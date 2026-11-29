@@ -40,6 +40,17 @@
   still uses real-provider `vp bench run` and separate pass/retry/unknown/cost
   reporting. The checked-in `docs/prompt-audit-baseline.json` is compared by
   the release preflight.
+- Live DeepSeek validation of the hardened prompt (key supplied at runtime via
+  a temporary 0600 file, deleted; never written to the repo, events, or
+  reports): `baseline-single-session` 1/1 solved (66.7% cache, 38,756 tokens,
+  illustrative $0.0514); `plan-worker-chain` 1/1 solved after fixing a
+  benchmark fixture ambiguity (Verifier 1/1 approved, merge 1/1, 0 retries,
+  88.7% cache, 19 provider calls, 261,499 tokens, 46.1s, illustrative
+  $0.2584). These are single trials on one host/model, not a prompt A/B or a
+  statistical claim. The first plan attempt exposed that the fixture's
+  acceptance did not state the exact target content and `max_turns` was 8;
+  `vp-bench` now states exact content and uses 24 turns, with a regression
+  test.
 - Verification: `cargo test --workspace` 5,004 passed / 0 failed / 6 ignored;
   `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 166 passed / 1 ignored;
   prompt-audit 2 and targeted role-contract/all-role evidence tests pass;

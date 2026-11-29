@@ -236,7 +236,7 @@ impl ScenarioConfig {
             model: "bench-fake-1".to_string(),
             pricing: Pricing::benchmark_default(),
             pricing_provenance: PricingProvenance::illustrative_default(),
-            max_turns: 8,
+            max_turns: 24,
             max_workers: 4,
             max_labour: 8,
             compact_after_tokens: 0,
@@ -645,10 +645,10 @@ fn plan_worker_scenario() -> Scenario {
     let content = "solved by the plan worker chain\n";
     let task = PlanTaskSpec {
         id: "T1".to_string(),
-        title: format!("Create {target} with the required benchmark content"),
+        title: format!("Create {target} containing exactly {content:?}"),
         kind: "coding".to_string(),
         write_scope: vec![target.to_string()],
-        acceptance: vec![format!("{target} contains the exact benchmark content")],
+        acceptance: vec![format!("{target} contains exactly {content:?}")],
         target_path: target.to_string(),
         target_content: content.to_string(),
     };
@@ -669,7 +669,7 @@ fn plan_worker_scenario() -> Scenario {
             department: "implementation".to_string(),
             manager_title: "Implementation".to_string(),
             profile: "coding".to_string(),
-            objective: "Create the required benchmark target.".to_string(),
+            objective: format!("Create {target} containing exactly {content:?}."),
             tasks: vec![task],
         }),
         acceptance: AcceptanceSpec::new()
@@ -842,12 +842,10 @@ fn parallel_scenario(workers: usize) -> Scenario {
             let content = format!("solved by parallel worker task T{index}\n");
             PlanTaskSpec {
                 id: format!("T{index}"),
-                title: format!(
-                    "Create {target} with the required benchmark content for task T{index}"
-                ),
+                title: format!("Create {target} containing exactly {content:?} for task T{index}"),
                 kind: "coding".to_string(),
                 write_scope: vec![target.clone()],
-                acceptance: vec![format!("{target} contains the exact benchmark content")],
+                acceptance: vec![format!("{target} contains exactly {content:?}")],
                 target_path: target,
                 target_content: content,
             }
@@ -918,6 +916,26 @@ mod tests {
         let ids = Scenario::catalog_ids();
         assert!(ids.contains(&"baseline-single-session".to_string()));
         assert!(ids.contains(&"worktree-parallelism-4".to_string()));
+    }
+
+    #[test]
+    fn plan_task_acceptance_states_the_exact_target_content() {
+        for scenario in Scenario::catalog() {
+            let Some(plan) = &scenario.plan else {
+                continue;
+            };
+            for task in &plan.tasks {
+                let quoted = format!("{:?}", task.target_content);
+                assert!(
+                    task.acceptance
+                        .iter()
+                        .any(|criterion| criterion.contains(&quoted)),
+                    "{} / {} acceptance does not state the exact target content {quoted}",
+                    scenario.id,
+                    task.id
+                );
+            }
+        }
     }
 
     #[test]
