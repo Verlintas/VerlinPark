@@ -72,6 +72,7 @@ mod delegation;
 mod dispatch;
 mod merge;
 mod plan;
+mod prompt_audit;
 mod provider;
 mod run_loop;
 mod schemas;
@@ -81,6 +82,8 @@ mod service;
 mod service_run;
 mod support;
 mod tools;
+
+pub use prompt_audit::{PromptClauseAudit, RolePromptAudit, audit_role_prompts};
 
 // Keep the original `crate::agent::...` paths for items that moved into
 // child modules but are still referenced from other `vp-core` modules.

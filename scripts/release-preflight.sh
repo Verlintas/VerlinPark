@@ -69,9 +69,11 @@ if [[ "$MODE" == "full" ]]; then
   echo "==> backup/restore drill"
   cargo build --locked -p vp-cli -p vp-daemon
   ./scripts/backup-restore-drill.sh
-  echo "==> scale/fault harness"
+  echo "==> scale/fault/prompt harness"
   cargo run --locked -q -p vp-cli -- bench scale
   cargo run --locked -q -p vp-cli -- bench fault
+  cargo run --locked -q -p vp-cli -- bench prompt-audit \
+    --baseline docs/prompt-audit-baseline.json
 fi
 
 echo "==> release binaries"

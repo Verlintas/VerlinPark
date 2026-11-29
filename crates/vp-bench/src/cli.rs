@@ -10,10 +10,11 @@
 //! `vp bench compare` exits 0 only when both reports are fully solved and
 //! comparable; an unsolved side returns 1, and a refused comparison returns 2.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -75,6 +76,10 @@ pub enum BenchCommand {
     /// Provider retry/truncation/cancellation use a real AgentService session;
     /// duplicate-tool and batch-abort cases are labeled harness models.
     Fault,
+    /// Deterministic prompt-contract audit: section sizes, hashes, and required
+    /// clauses for every role. No provider call; this is not a model-quality
+    /// benchmark.
+    PromptAudit(PromptAuditArgs),
     /// Prompt-cache benchmark: deterministic simulator or explicit live mode.
     #[command(name = "cache-bench")]
     CacheBench {
@@ -149,6 +154,19 @@ pub struct ScaleArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct PromptAuditArgs {
+    /// Compare against a saved `vp bench prompt-audit --output` JSON snapshot.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+    /// Maximum allowed `core/charter` byte growth vs the baseline (0-100).
+    #[arg(long, default_value_t = 10.0)]
+    pub max_growth_percent: f64,
+    /// Write the current audit JSON snapshot to this path.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct ReliabilityArgs {
     /// Scenario id; repeatable. Defaults to all available scenarios.
     #[arg(long = "scenario")]
@@ -218,6 +236,7 @@ pub async fn execute(command: BenchCommand, json_mode: bool) -> Result<CommandOu
         BenchCommand::Reliability(args) => reliability_command(args, json_mode).await,
         BenchCommand::Scale(args) => scale_command(args, json_mode).await,
         BenchCommand::Fault => fault_command(json_mode).await,
+        BenchCommand::PromptAudit(args) => prompt_audit_command(args, json_mode),
         BenchCommand::CacheBench { command } => {
             let exit_code = crate::cache_bench::execute(command, json_mode).await?;
             Ok(CommandOutcome {
@@ -361,6 +380,193 @@ async fn fault_command(json_mode: bool) -> Result<CommandOutcome> {
         human,
         json,
     })
+}
+
+const PROMPT_AUDIT_SCHEMA: &str = "verlinpark.prompt_audit.v1";
+const PROMPT_AUDIT_CAVEAT: &str = "Structural prompt-contract audit only; it does not measure model quality, verifier pass rate, retries, unknown effects, or cost. Live A/B requires real-provider runs and separate reporting.";
+
+#[derive(Debug, Deserialize)]
+struct PromptAuditBaseline {
+    #[serde(default)]
+    schema: Option<String>,
+    roles: Vec<PromptAuditBaselineRole>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptAuditBaselineRole {
+    role: String,
+    #[serde(default)]
+    core_charter_bytes: usize,
+    #[serde(default)]
+    clauses: Vec<PromptAuditBaselineClause>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptAuditBaselineClause {
+    id: String,
+    #[serde(default)]
+    present: bool,
+}
+
+fn prompt_audit_command(args: PromptAuditArgs, json_mode: bool) -> Result<CommandOutcome> {
+    if !(0.0..=100.0).contains(&args.max_growth_percent) {
+        bail!("--max-growth-percent must be 0-100");
+    }
+    let roles = vp_core::agent::audit_role_prompts();
+    if roles.is_empty() {
+        bail!("prompt audit returned no roles");
+    }
+    let mut passed = roles.iter().all(|row| row.passed);
+    let mut diffs = Vec::new();
+    if let Some(path) = args.baseline.as_deref() {
+        let baseline = load_prompt_audit_baseline(path)?;
+        if let Some(schema) = baseline.schema.as_deref()
+            && schema != PROMPT_AUDIT_SCHEMA
+        {
+            bail!("unsupported prompt audit schema '{schema}'; expected {PROMPT_AUDIT_SCHEMA}");
+        }
+        let mut current_by_role = roles
+            .iter()
+            .map(|row| (row.role.as_str(), row))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for old in &baseline.roles {
+            let Some(current) = current_by_role.remove(old.role.as_str()) else {
+                passed = false;
+                diffs.push(json!({"kind": "role_removed", "role": old.role}));
+                continue;
+            };
+            if old.core_charter_bytes > 0 && current.core_charter_bytes > old.core_charter_bytes {
+                let growth = ((current.core_charter_bytes - old.core_charter_bytes) as f64
+                    / old.core_charter_bytes as f64)
+                    * 100.0;
+                if growth > args.max_growth_percent {
+                    passed = false;
+                    diffs.push(json!({
+                        "kind": "core_charter_growth",
+                        "role": old.role,
+                        "baseline_bytes": old.core_charter_bytes,
+                        "current_bytes": current.core_charter_bytes,
+                        "growth_percent": growth,
+                    }));
+                }
+            }
+            for old_clause in &old.clauses {
+                if old_clause.present
+                    && !current
+                        .clauses
+                        .iter()
+                        .any(|clause| clause.id == old_clause.id && clause.present)
+                {
+                    passed = false;
+                    diffs.push(json!({
+                        "kind": "clause_removed",
+                        "role": old.role,
+                        "clause": old_clause.id,
+                    }));
+                }
+            }
+        }
+        for role in current_by_role.keys() {
+            diffs.push(json!({"kind": "role_added", "role": role}));
+        }
+    }
+    if let Some(path) = args.output.as_deref() {
+        write_prompt_audit_snapshot(path, &roles)?;
+    }
+    let exit_code = if passed { 0 } else { 1 };
+    let human = render_prompt_audit_summary(&roles, args.baseline.as_deref(), &diffs, exit_code);
+    let json = json_mode.then(|| {
+        json!({
+            "exit_code": exit_code,
+            "schema": PROMPT_AUDIT_SCHEMA,
+            "passed": passed,
+            "roles": roles,
+            "baseline": args.baseline.as_ref(),
+            "output": args.output.as_ref(),
+            "diffs": diffs,
+            "caveat": PROMPT_AUDIT_CAVEAT,
+        })
+    });
+    Ok(CommandOutcome {
+        exit_code,
+        human,
+        json,
+    })
+}
+
+fn load_prompt_audit_baseline(path: &Path) -> Result<PromptAuditBaseline> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading prompt audit baseline {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parsing prompt audit baseline {}", path.display()))
+}
+
+fn write_prompt_audit_snapshot(
+    path: &Path,
+    roles: &[vp_core::agent::RolePromptAudit],
+) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let generated_at = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_string());
+    let body = json!({
+        "schema": PROMPT_AUDIT_SCHEMA,
+        "generated_at": generated_at,
+        "roles": roles,
+        "caveat": PROMPT_AUDIT_CAVEAT,
+    });
+    let text = serde_json::to_string_pretty(&body)?;
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn render_prompt_audit_summary(
+    roles: &[vp_core::agent::RolePromptAudit],
+    baseline: Option<&Path>,
+    diffs: &[Value],
+    exit_code: i32,
+) -> String {
+    let mut human = format!(
+        "vp bench prompt-audit: {}\nrole       profile       bytes  ~tokens  hash          missing\n",
+        pass_label(exit_code == 0)
+    );
+    for row in roles {
+        let hash = row
+            .core_charter_sha256
+            .get(..12)
+            .unwrap_or(&row.core_charter_sha256);
+        let missing = if row.missing_clauses.is_empty() {
+            "none".to_string()
+        } else {
+            row.missing_clauses.join(",")
+        };
+        human.push_str(&format!(
+            "{:<10} {:<12} {:>6} {:>8} {:<12} {}\n",
+            row.role,
+            row.profile,
+            row.core_charter_bytes,
+            row.core_charter_estimated_tokens,
+            hash,
+            missing
+        ));
+    }
+    human.push_str(&format!(
+        "baseline: {}\n",
+        baseline
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    ));
+    for diff in diffs {
+        human.push_str(&format!("diff: {diff}\n"));
+    }
+    human.push_str(&format!(
+        "caveat: {PROMPT_AUDIT_CAVEAT}\nexit: {exit_code}\n"
+    ));
+    human
 }
 
 async fn run_command(args: RunArgs, json_mode: bool) -> Result<CommandOutcome> {
@@ -915,6 +1121,94 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn parses_prompt_audit_and_accepts_a_clean_baseline() {
+        let cli = BenchCli::parse_from([
+            "vp-bench",
+            "prompt-audit",
+            "--baseline",
+            "old.json",
+            "--max-growth-percent",
+            "5",
+            "--output",
+            "new.json",
+        ]);
+        match cli.command {
+            BenchCommand::PromptAudit(args) => {
+                assert_eq!(args.baseline.unwrap().to_string_lossy(), "old.json");
+                assert_eq!(args.max_growth_percent, 5.0);
+                assert_eq!(args.output.unwrap().to_string_lossy(), "new.json");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("audit.json");
+        let first = prompt_audit_command(
+            PromptAuditArgs {
+                baseline: None,
+                max_growth_percent: 10.0,
+                output: Some(output.clone()),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(first.exit_code, 0);
+        assert!(first.human.contains("leader"));
+        assert!(first.human.contains("PASS"));
+        assert!(output.exists());
+
+        let second = prompt_audit_command(
+            PromptAuditArgs {
+                baseline: Some(output),
+                max_growth_percent: 10.0,
+                output: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.exit_code, 0);
+        assert!(second.human.contains("baseline:"));
+    }
+
+    #[test]
+    fn prompt_audit_detects_growth_and_a_removed_clause() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("audit.json");
+        let first = prompt_audit_command(
+            PromptAuditArgs {
+                baseline: None,
+                max_growth_percent: 10.0,
+                output: Some(output.clone()),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(first.exit_code, 0);
+
+        let text = std::fs::read_to_string(&output).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["roles"][0]["core_charter_bytes"] = json!(1);
+        value["roles"][0]["clauses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "ghost", "present": true}));
+        std::fs::write(&output, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let failed = prompt_audit_command(
+            PromptAuditArgs {
+                baseline: Some(output),
+                max_growth_percent: 10.0,
+                output: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(failed.exit_code, 1);
+        assert!(failed.human.contains("core_charter_growth"));
+        assert!(failed.human.contains("clause_removed"));
     }
 
     #[test]

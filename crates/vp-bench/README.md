@@ -140,6 +140,45 @@ cargo test -p vp-bench --test harness real_provider_baseline_smoke -- --ignored
 
 Real-provider runs may incur provider charges.
 
+## Prompt audit and live A/B
+
+`vp bench prompt-audit` renders all six role prompts with a fixed synthetic
+project/session and reports `core/charter` bytes, estimated tokens, a content
+hash, and required evidence/review clauses. It performs no provider call and
+does not mutate a session:
+
+```bash
+vp bench prompt-audit
+vp bench prompt-audit --output prompt-audit.json
+vp bench prompt-audit --baseline docs/prompt-audit-baseline.json --max-growth-percent 10
+```
+
+The checked-in baseline is `docs/prompt-audit-baseline.json`; the release
+preflight compares against it so a clause cannot disappear or the charter cannot
+grow silently without an intentional baseline update.
+
+A baseline comparison fails (exit 1) when a previously present clause disappears,
+a role disappears, or `core/charter` grows beyond the requested percentage. The
+JSON snapshot contains metadata and clause booleans only, never prompt text.
+This is a **structural regression check**, not a model-quality benchmark. It
+cannot measure Verifier pass rate, retries, unknown effects, or cost.
+
+For a real prompt A/B, build the baseline and candidate revisions in separate
+worktrees, run `vp bench prompt-audit` in each to label the prompt variant, then
+run the same scenarios with the same real provider/model/pricing:
+
+```bash
+vp bench run --provider real --allow-real-provider \
+  --scenario plan-worker-chain --repetitions 3 --output ./baseline-report
+vp bench run --provider real --allow-real-provider \
+  --scenario plan-worker-chain --repetitions 3 --output ./candidate-report
+vp bench compare ./baseline-report/<stem>.json ./candidate-report/<stem>.json
+```
+
+Report pass/retry/unknown/cost per run; do not claim statistical significance
+from a small trial count. The fake provider is deterministic and useful for
+runtime mechanics, not prompt quality.
+
 ## Exit codes
 
 - `0` — every selected scenario solved;

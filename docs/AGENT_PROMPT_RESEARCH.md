@@ -129,6 +129,8 @@ VerlinPark 现有的 `core / project / volatile`、`agent/identity`、`session/c
 
 本轮已落地第一批：`core/charter` 增加证据/完成合同、范围/阻塞规则和指令优先级；Leader/Manager/Worker/Verifier/Labour 的评审与完成职责加了独立证据要求。实现与测试见 `docs/PROGRESS.md` 的 2026-11-30 条目。
 
+同时新增 `vp bench prompt-audit`：确定性渲染六个角色 prompt，输出 bytes/估算 tokens/hash/必需条款，并支持 baseline 对比（条款消失、角色消失或 `core/charter` 增长超阈值则失败）。它明确只是结构回归审计，不是模型质量 benchmark；live A/B 仍需真实 provider 的 `vp bench run`，分别看 pass/retry/unknown/cost。
+
 ## 7. 不确定性与边界
 
 - 本报告是源码/文档级调研，不是 live prompt capture；provider 端可能还有隐藏 system 注入。

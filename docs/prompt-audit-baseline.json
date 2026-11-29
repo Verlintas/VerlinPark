@@ -1,0 +1,315 @@
+{
+  "caveat": "Structural prompt-contract audit only; it does not measure model quality, verifier pass rate, retries, unknown effects, or cost. Live A/B requires real-provider runs and separate reporting.",
+  "generated_at": "2026-11-29T19:32:53.198681Z",
+  "roles": [
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "leader_integration_state",
+          "present": true
+        },
+        {
+          "id": "leader_no_summary_merge",
+          "present": true
+        }
+      ],
+      "core_bytes": 6805,
+      "core_charter_bytes": 4399,
+      "core_charter_estimated_tokens": 1100,
+      "core_charter_sha256": "c67311c7ab38d916667cf75ef43a42a25b7cf4588008209275c3891e92b2e0f9",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "coding",
+      "recipes_bytes": 2404,
+      "role": "leader",
+      "run_context_bytes": 469
+    },
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "manager_commit_evidence",
+          "present": true
+        },
+        {
+          "id": "manager_no_summary_proof",
+          "present": true
+        },
+        {
+          "id": "manager_rework",
+          "present": true
+        }
+      ],
+      "core_bytes": 5652,
+      "core_charter_bytes": 3862,
+      "core_charter_estimated_tokens": 966,
+      "core_charter_sha256": "8793b4da4b75685f077c908cdd17f1bdecf9d4875437e8d495d461160535b551",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "generic",
+      "recipes_bytes": 1788,
+      "role": "manager",
+      "run_context_bytes": 493
+    },
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "worker_inspect_labour",
+          "present": true
+        },
+        {
+          "id": "worker_no_merge_claim",
+          "present": true
+        }
+      ],
+      "core_bytes": 6212,
+      "core_charter_bytes": 3806,
+      "core_charter_estimated_tokens": 952,
+      "core_charter_sha256": "a34495c3b069a564030bdd08e4424637bb03b9479d224b263f2159c4ce5f01ba",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "coding",
+      "recipes_bytes": 2404,
+      "role": "worker",
+      "run_context_bytes": 551
+    },
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "labour_final_checks",
+          "present": true
+        },
+        {
+          "id": "labour_reproduce_bug",
+          "present": true
+        }
+      ],
+      "core_bytes": 5736,
+      "core_charter_bytes": 3332,
+      "core_charter_estimated_tokens": 833,
+      "core_charter_sha256": "42c97a3f9c61de48da8ce8db8c8d1618190c48716ef857cc0cc844ba547e5fe8",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "coding",
+      "recipes_bytes": 2402,
+      "role": "labour",
+      "run_context_bytes": 526
+    },
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "verifier_no_worker_summary",
+          "present": true
+        },
+        {
+          "id": "verifier_rerun",
+          "present": true
+        },
+        {
+          "id": "verifier_reject_stale",
+          "present": true
+        }
+      ],
+      "core_bytes": 4936,
+      "core_charter_bytes": 3135,
+      "core_charter_estimated_tokens": 784,
+      "core_charter_sha256": "40fec47f0d54bc08e97c82d6cd614532bb896d3cfe47ff4c91b007ffe5dccce3",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "verification",
+      "recipes_bytes": 1799,
+      "role": "verifier",
+      "run_context_bytes": 475
+    },
+    {
+      "clauses": [
+        {
+          "id": "evidence",
+          "present": true
+        },
+        {
+          "id": "no_check_weakening",
+          "present": true
+        },
+        {
+          "id": "unverified_check",
+          "present": true
+        },
+        {
+          "id": "acceptance_mapping",
+          "present": true
+        },
+        {
+          "id": "scope_blocking",
+          "present": true
+        },
+        {
+          "id": "instruction_precedence",
+          "present": true
+        },
+        {
+          "id": "untrusted_data",
+          "present": true
+        },
+        {
+          "id": "scout_citation",
+          "present": true
+        },
+        {
+          "id": "scout_missing_evidence",
+          "present": true
+        }
+      ],
+      "core_bytes": 4223,
+      "core_charter_bytes": 3205,
+      "core_charter_estimated_tokens": 802,
+      "core_charter_sha256": "520ec08ded16ecaa96f147da72ea68bcb20f12f278c6e2cc19a7ecbe4ec194af",
+      "missing_clauses": [],
+      "passed": true,
+      "profile": "research",
+      "recipes_bytes": 1016,
+      "role": "scout",
+      "run_context_bytes": 512
+    }
+  ],
+  "schema": "verlinpark.prompt_audit.v1"
+}

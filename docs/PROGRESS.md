@@ -32,10 +32,19 @@
 - This is prompt-level guidance; the Rust sandbox, contract, approvals,
   Verifier, and Integrator remain the enforcement boundary. No prompt cache
   layout, tool schema, or runtime policy changed.
-- Verification: `vp-core` lib 2,799 passed / 2 ignored; the targeted role
-  contract and all-role evidence tests pass; `vp-protocol` test_cache 11 and
-  `vp-core` program 60 pass after two equivalently rewritten `needless_bool`
-  lints; clippy `-D warnings` and fmt pass.
+- Added `vp bench prompt-audit`: deterministic rendering of all six role
+  prompts with section bytes, estimated tokens, hashes, and required
+  evidence/review clause checks. `--baseline` rejects disappearing clauses,
+  missing roles, and `core/charter` growth beyond the configured percentage.
+  It is explicitly a structural audit, not a model-quality benchmark; live A/B
+  still uses real-provider `vp bench run` and separate pass/retry/unknown/cost
+  reporting. The checked-in `docs/prompt-audit-baseline.json` is compared by
+  the release preflight.
+- Verification: `cargo test --workspace` 5,004 passed / 0 failed / 6 ignored;
+  `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 166 passed / 1 ignored;
+  prompt-audit 2 and targeted role-contract/all-role evidence tests pass;
+  clippy `-D warnings` and fmt pass. Two pre-existing `needless_bool` lints
+  were rewritten equivalently.
 
 ## 2026-11-27 V1 release hardening batch
 
