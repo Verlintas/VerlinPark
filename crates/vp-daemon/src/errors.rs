@@ -553,8 +553,10 @@ pub(crate) fn custos_action_error(id: Option<Value>, error: anyhow::Error) -> Rp
     if let Some(typed) = error.downcast_ref::<vp_core::custos_action::CustosActionError>() {
         use vp_protocol::custos::{
             CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_UNAVAILABLE,
-            CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED, CUSTOS_SESSION_IMPORTED,
-            CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
+            CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED,
+            CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
+            CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH,
+            CUSTOS_TARGET_MISSING,
         };
         let rpc_code = match typed.code {
             CUSTOS_TARGET_MISSING => codes::NOT_FOUND,
@@ -562,6 +564,9 @@ pub(crate) fn custos_action_error(id: Option<Value>, error: anyhow::Error) -> Rp
             | CUSTOS_ACTION_REPLAYED
             | CUSTOS_POSTCONDITION_FAILED
             | CUSTOS_SESSION_IMPORTED
+            | CUSTOS_SESSION_NOT_RUNNING
+            | CUSTOS_SESSION_STATUS_MISMATCH
+            | CUSTOS_SESSION_ACTION_UNAVAILABLE
             | CUSTOS_ACTION_UNAVAILABLE
             | CUSTOS_ACTION_EXPIRED => codes::CONFLICT,
             CUSTOS_ATTESTATION_INVALID | CUSTOS_TARGET_MISMATCH => codes::INVALID_PARAMS,

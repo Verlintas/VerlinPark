@@ -24,8 +24,9 @@ use uuid::Uuid;
 use super::Store;
 use super::{RUNTIME_LEASE_COLUMNS, RuntimeLease, insert_event_tx, now_rfc3339};
 use vp_protocol::custos::{
-    ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, CUSTOS_ACTION_RPR_01,
-    CustosActionReceipt, RuntimeLeaseTarget,
+    ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, ACTION_STATUS_REQUESTED,
+    CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01, CustosActionReceipt,
+    RuntimeLeaseTarget, SessionTarget,
 };
 
 fn parse_lease_time(value: &str) -> Option<OffsetDateTime> {
@@ -1093,6 +1094,33 @@ pub enum CustosActionReclaimOutcome {
     },
 }
 
+/// One cooperative session containment action recorded by the L3a bridge.
+/// The daemon has already verified the root install-key attestation, checked
+/// the live run, and signalled the existing operator pause/preempt path. This
+/// request only records the event and idempotency receipt.
+#[derive(Debug, Clone)]
+pub struct CustosSessionActionRequest {
+    pub target: SessionTarget,
+    pub action_id: String,
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub target_hash: String,
+    pub status: String,
+    pub postcondition: String,
+    pub now_unix: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum CustosSessionActionOutcome {
+    Applied {
+        receipt: CustosActionReceipt,
+        event: super::Event,
+    },
+    Replayed {
+        receipt: CustosActionReceipt,
+    },
+}
+
 #[derive(Debug)]
 pub enum CustosActionStoreError {
     TargetMissing,
@@ -1485,6 +1513,134 @@ impl Store {
             .transpose()
             .map_err(Into::into)
     }
+
+    /// Record one cooperative session containment action (`CTN-01`/`CTN-02`).
+    /// The event and idempotency receipt commit together. Replay returns the
+    /// stored receipt without appending a second event; a different target for
+    /// the same intent id fails closed.
+    pub fn record_custos_session_action(
+        &self,
+        request: &CustosSessionActionRequest,
+    ) -> Result<CustosSessionActionOutcome, CustosActionStoreError> {
+        if !matches!(
+            request.action_id.as_str(),
+            CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+        ) {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "unsupported CUSTOS session action {}",
+                request.action_id
+            )));
+        }
+        if !matches!(
+            request.status.as_str(),
+            ACTION_STATUS_REQUESTED | ACTION_STATUS_APPLIED
+        ) {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "invalid CUSTOS session action status {}",
+                request.status
+            )));
+        }
+        if request.postcondition.is_empty()
+            || request.postcondition.len() > 64
+            || request.postcondition.chars().any(char::is_control)
+        {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "invalid CUSTOS session action postcondition"
+            )));
+        }
+        request
+            .target
+            .validate()
+            .map_err(|reason| CustosActionStoreError::TargetMismatch { reason })?;
+        let expected_hash = request
+            .target
+            .target_hash_for_action(&request.action_id)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        if request.target_hash != expected_hash {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target hash does not match the supplied session target".into(),
+            });
+        }
+        let now = OffsetDateTime::from_unix_timestamp(request.now_unix)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(stored) = load_custos_receipt_tx(&tx, &request.intent_id)? {
+            let same = stored.receipt.action_id == request.action_id
+                && stored.receipt.target_hash == request.target_hash
+                && stored.receipt.session_id == request.target.session_id;
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(CustosSessionActionOutcome::Replayed {
+                receipt: stored.receipt,
+            });
+        }
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![request.target.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => {
+                return Err(CustosActionStoreError::SessionUnavailable(
+                    "session not found".into(),
+                ));
+            }
+            Some("imported") => return Err(CustosActionStoreError::SessionImported),
+            Some(_) => {}
+        }
+
+        let receipt = CustosActionReceipt::new_session(
+            &request.target,
+            &request.action_id,
+            &request.target_hash,
+            &request.intent_id,
+            &request.status,
+            &request.postcondition,
+            request.now_unix,
+        );
+        let event = insert_event_tx(
+            &tx,
+            &request.target.session_id,
+            "custos.action.applied",
+            serde_json::json!({
+                "action_id": request.action_id,
+                "intent_id": request.intent_id,
+                "intent_hash": request.intent_hash,
+                "target_hash": request.target_hash,
+                "session_id": request.target.session_id,
+                "status": receipt.status,
+                "postcondition": request.postcondition,
+                "session_status": status,
+            }),
+        )?;
+        tx.execute(
+            "INSERT INTO custos_action_receipts
+             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request.intent_id,
+                request.action_id,
+                receipt.target_hash,
+                receipt.session_id,
+                receipt.status,
+                serde_json::to_string(&receipt)?,
+                now_text
+            ],
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.append_event_mirror(&event) {
+            tracing::warn!(%error, "failed to append CUSTOS session action event mirror");
+        }
+        Ok(CustosSessionActionOutcome::Applied { receipt, event })
+    }
 }
 
 #[cfg(test)]
@@ -1724,6 +1880,132 @@ mod custos_action_tests {
                 .iter()
                 .any(|event| event.kind == "custos.action.postcondition_failed")
         );
+    }
+
+    fn session_target(session_id: &str) -> SessionTarget {
+        SessionTarget {
+            session_id: session_id.to_string(),
+            expected_status: Some("running".into()),
+        }
+    }
+
+    fn session_request(
+        target: SessionTarget,
+        action_id: &str,
+        intent_id: &str,
+        target_hash: &str,
+        status: &str,
+    ) -> CustosSessionActionRequest {
+        CustosSessionActionRequest {
+            target,
+            action_id: action_id.into(),
+            intent_id: intent_id.into(),
+            intent_hash: "22".repeat(32),
+            target_hash: target_hash.into(),
+            status: status.into(),
+            postcondition: "pause_requested".into(),
+            now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+
+    #[test]
+    fn session_action_records_event_receipt_and_replays_idempotently() {
+        let (_data, store, session_id) = fixture();
+        let target = session_target(&session_id);
+        let target_hash = target.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap();
+        let request = session_request(
+            target.clone(),
+            CUSTOS_ACTION_CTN_01,
+            &"41".repeat(16),
+            &target_hash,
+            ACTION_STATUS_REQUESTED,
+        );
+        let CustosSessionActionOutcome::Applied { receipt, event } =
+            store.record_custos_session_action(&request).unwrap()
+        else {
+            panic!("expected applied");
+        };
+        assert_eq!(receipt.action_id, CUSTOS_ACTION_CTN_01);
+        assert_eq!(receipt.status, ACTION_STATUS_REQUESTED);
+        assert_eq!(receipt.postcondition.as_deref(), Some("pause_requested"));
+        assert!(receipt.lease_id.is_empty());
+        assert_eq!(receipt.generation, 0);
+        assert_eq!(event.kind, "custos.action.applied");
+        assert_eq!(event.payload["postcondition"], "pause_requested");
+        assert_eq!(event.payload["action_id"], CUSTOS_ACTION_CTN_01);
+
+        let seq = store.latest_session_seq(&session_id).unwrap();
+        let CustosSessionActionOutcome::Replayed { receipt: replayed } =
+            store.record_custos_session_action(&request).unwrap()
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.intent_id, request.intent_id);
+        assert_eq!(store.latest_session_seq(&session_id).unwrap(), seq);
+
+        let changed = target.target_hash_for_action(CUSTOS_ACTION_CTN_02).unwrap();
+        let mut conflict = request;
+        conflict.action_id = CUSTOS_ACTION_CTN_02.into();
+        conflict.target_hash = changed;
+        assert!(matches!(
+            store.record_custos_session_action(&conflict),
+            Err(CustosActionStoreError::Replayed)
+        ));
+    }
+
+    #[test]
+    fn session_action_rejects_imported_missing_and_bad_targets() {
+        let (_data, store, session_id) = fixture();
+        let target = session_target(&session_id);
+        let target_hash = target.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap();
+        let mut bad_hash = session_request(
+            target.clone(),
+            CUSTOS_ACTION_CTN_01,
+            &"51".repeat(16),
+            &"33".repeat(32),
+            ACTION_STATUS_REQUESTED,
+        );
+        assert!(matches!(
+            store.record_custos_session_action(&bad_hash),
+            Err(CustosActionStoreError::TargetMismatch { .. })
+        ));
+
+        bad_hash.target_hash = target_hash.clone();
+        bad_hash.action_id = CUSTOS_ACTION_RPR_01.into();
+        assert!(matches!(
+            store.record_custos_session_action(&bad_hash),
+            Err(CustosActionStoreError::Internal(_))
+        ));
+
+        let missing = session_target("missing-session");
+        let request = session_request(
+            missing.clone(),
+            CUSTOS_ACTION_CTN_01,
+            &"52".repeat(16),
+            &missing
+                .target_hash_for_action(CUSTOS_ACTION_CTN_01)
+                .unwrap(),
+            ACTION_STATUS_REQUESTED,
+        );
+        assert!(matches!(
+            store.record_custos_session_action(&request),
+            Err(CustosActionStoreError::SessionUnavailable(_))
+        ));
+
+        store
+            .update_session_status(&session_id, "imported")
+            .unwrap();
+        let request = session_request(
+            target.clone(),
+            CUSTOS_ACTION_CTN_01,
+            &"53".repeat(16),
+            &target_hash,
+            ACTION_STATUS_REQUESTED,
+        );
+        assert!(matches!(
+            store.record_custos_session_action(&request),
+            Err(CustosActionStoreError::SessionImported)
+        ));
     }
 }
 

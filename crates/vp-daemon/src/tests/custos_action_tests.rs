@@ -1,5 +1,5 @@
-//! Daemon-side CUSTOS L2a tests. All state is a temp store; no root install,
-//! sudo, `/Library`, or real daemon is used.
+//! Daemon-side CUSTOS L2a scoped-action tests. All state is a temp store; no
+//! root install, sudo, `/Library`, or real daemon is used.
 
 mod custos_action_rpc_tests {
     use crate::tests::*;
@@ -14,7 +14,7 @@ mod custos_action_rpc_tests {
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
         CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
         CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
-        CustosActionApplyParams, CustosActionAttestation, RuntimeLeaseTarget,
+        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget, RuntimeLeaseTarget,
         action_install_key_id,
     };
     use vp_store::store::RuntimeLease;
@@ -102,18 +102,19 @@ mod custos_action_rpc_tests {
                 .lease
         }
 
-        fn target(&self, lease: &RuntimeLease) -> RuntimeLeaseTarget {
-            RuntimeLeaseTarget {
+        fn target(&self, lease: &RuntimeLease) -> CustosActionTarget {
+            CustosActionTarget::RuntimeLease(RuntimeLeaseTarget {
                 lease_id: lease.lease_key.clone(),
                 session_id: lease.session_id.clone().unwrap(),
                 daemon_id: lease.owner_instance.clone(),
                 generation: lease.fencing_token,
-            }
+            })
         }
 
         fn attestation(
             &self,
-            target: &RuntimeLeaseTarget,
+            target: &CustosActionTarget,
+            action_id: &str,
             intent_id: &str,
             issued: i64,
             expires: i64,
@@ -121,10 +122,10 @@ mod custos_action_rpc_tests {
             let mut attestation = CustosActionAttestation {
                 schema: ACTION_ATTESTATION_SCHEMA.into(),
                 install_id: INSTALL_ID.into(),
-                action_id: CUSTOS_ACTION_RPR_01.into(),
+                action_id: action_id.into(),
                 intent_id: intent_id.into(),
                 intent_hash: "22".repeat(32),
-                target_hash: target.target_hash().unwrap(),
+                target_hash: target.target_hash_for_action(action_id).unwrap(),
                 epoch: EPOCH,
                 issued_at_unix: issued,
                 expires_at_unix: expires,
@@ -136,10 +137,16 @@ mod custos_action_rpc_tests {
             attestation
         }
 
-        fn params(&self, target: &RuntimeLeaseTarget, intent_id: &str) -> CustosActionApplyParams {
+        fn params(&self, target: &CustosActionTarget, intent_id: &str) -> CustosActionApplyParams {
             CustosActionApplyParams {
                 target: target.clone(),
-                attestation: self.attestation(target, intent_id, now_unix() - 1, now_unix() + 60),
+                attestation: self.attestation(
+                    target,
+                    CUSTOS_ACTION_RPR_01,
+                    intent_id,
+                    now_unix() - 1,
+                    now_unix() + 60,
+                ),
             }
         }
     }
@@ -210,7 +217,7 @@ mod custos_action_rpc_tests {
         assert_eq!(result["status"], "applied");
         assert_eq!(result["replayed"], false);
         assert_eq!(result["session_id"], fixture.session_id);
-        assert_eq!(result["generation"], target.generation);
+        assert_eq!(result["generation"], target_lease.fencing_token);
         assert!(
             fixture
                 .store
@@ -253,6 +260,7 @@ mod custos_action_rpc_tests {
         conflict.target = fixture.target(&other);
         conflict.attestation = fixture.attestation(
             &conflict.target,
+            CUSTOS_ACTION_RPR_01,
             &"11".repeat(16),
             now_unix() - 1,
             now_unix() + 60,
@@ -284,12 +292,12 @@ mod custos_action_rpc_tests {
             .expect_err("live");
         assert_eq!(typed_code(&error), CUSTOS_TARGET_LIVE);
 
-        let missing = RuntimeLeaseTarget {
+        let missing = CustosActionTarget::RuntimeLease(RuntimeLeaseTarget {
             lease_id: "session:missing".into(),
             session_id: fixture.session_id.clone(),
             daemon_id: format!("foreign:{}", dead_pid()),
             generation: 1,
-        };
+        });
         let params = fixture.params(&missing, &"32".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
@@ -298,7 +306,10 @@ mod custos_action_rpc_tests {
 
         let expired = fixture.expired_lease("session:mismatch");
         let mut target = fixture.target(&expired);
-        target.generation = target.generation.saturating_add(1);
+        let CustosActionTarget::RuntimeLease(lease) = &mut target else {
+            panic!("expected a runtime lease target");
+        };
+        lease.generation = lease.generation.saturating_add(1);
         let params = fixture.params(&target, &"33".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
@@ -323,8 +334,13 @@ mod custos_action_rpc_tests {
         let lease = fixture.expired_lease("session:auth");
         let target = fixture.target(&lease);
         let mut params = fixture.params(&target, &"41".repeat(16));
-        params.attestation =
-            fixture.attestation(&target, &"41".repeat(16), now_unix() - 120, now_unix() - 1);
+        params.attestation = fixture.attestation(
+            &target,
+            CUSTOS_ACTION_RPR_01,
+            &"41".repeat(16),
+            now_unix() - 120,
+            now_unix() - 1,
+        );
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
             .expect_err("expired");

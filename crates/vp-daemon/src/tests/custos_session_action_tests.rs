@@ -1,0 +1,585 @@
+//! Daemon-side CUSTOS L3a cooperative session containment tests.
+//!
+//! All state is a temp store/repository and a local fake provider. Nothing here
+//! calls sudo, writes `/Library`, starts the real daemon, or signals a process.
+
+mod custos_session_action_rpc_tests {
+    use crate::tests::*;
+    use async_trait::async_trait;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use futures_util::stream;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::Semaphore;
+    use vp_core::agent::{AgentConfig, AgentService, CapacityController, ScopeLocks};
+    use vp_core::custos_guard::CustosGuard;
+    use vp_core::tools::ToolRegistry;
+    use vp_protocol::custos::{
+        ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
+        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_UNAVAILABLE,
+        CUSTOS_ATTESTATION_INVALID, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
+        CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CustosActionApplyParams,
+        CustosActionAttestation, CustosActionTarget, RuntimeLeaseTarget, SessionTarget,
+        action_install_key_id,
+    };
+    use vp_protocol::types::{ApprovalMode, RoleModels};
+    use vp_providers::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent};
+
+    const INSTALL_ID: &str = "install-session-action-test";
+    const EPOCH: u64 = 11;
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+
+    fn init_repo(path: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "CUSTOS Test"]);
+        run(&["config", "user.email", "custos@example.test"]);
+        std::fs::write(path.join("README.md"), "custos session action\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "initial"]);
+    }
+
+    /// A provider that signals when it has been reached and blocks until the
+    /// test releases it. This keeps one run alive while the containment action
+    /// is applied without depending on wall-clock racing inside the run loop.
+    struct GateProvider {
+        started: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl Provider for GateProvider {
+        fn id(&self) -> &str {
+            "gate"
+        }
+
+        async fn stream_chat(&self, _request: ChatRequest) -> Result<EventStream, ProviderError> {
+            self.started.add_permits(1);
+            self.release.acquire().await.expect("release").forget();
+            Ok(Box::pin(stream::iter(vec![
+                Ok(StreamEvent::TextDelta("done".into())),
+                Ok(StreamEvent::Done),
+            ])))
+        }
+    }
+
+    struct Fixture {
+        _temp: TempDir,
+        store: Store,
+        state: AppState,
+        session_id: String,
+        key: Ed25519KeyPair,
+        key_bytes: [u8; 32],
+        marker: std::path::PathBuf,
+        started: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let data = temp.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo);
+            let store = Store::open(&data).unwrap();
+            let project = store
+                .add_project(repo.to_str().unwrap(), Some("custos session action"))
+                .unwrap();
+
+            let key = Ed25519KeyPair::from_seed_unchecked(&[13u8; 32]).unwrap();
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(key.public_key().as_ref());
+            let keys = temp.path().join("custos/public/keys");
+            std::fs::create_dir_all(&keys).unwrap();
+            write_public_key(&keys.join("install.pub"), &key_bytes);
+            let marker = temp.path().join("custos/public/advanced.json");
+            write_marker(
+                &marker,
+                INSTALL_ID,
+                EPOCH,
+                &action_install_key_id(&key_bytes),
+            );
+
+            let guard = CustosGuard::at(&marker, false);
+            let engine = Engine::new(store.clone()).with_custos_guard(guard);
+            let started = Arc::new(Semaphore::new(0));
+            let release = Arc::new(Semaphore::new(0));
+            let provider = Arc::new(GateProvider {
+                started: started.clone(),
+                release: release.clone(),
+            });
+            let config = AgentConfig {
+                provider,
+                provider_name: "gate".into(),
+                model: "test".into(),
+                role_models: RoleModels::default(),
+                base_url: None,
+                max_turns: Some(2),
+                max_tokens: Some(256),
+                max_managers: 1,
+                max_workers: 1,
+                max_labour: 1,
+                auto_expand_workers: false,
+                integration_command: None,
+                tools: ToolRegistry::default_tools(),
+                max_active_sessions: 4,
+                scope_locks: Arc::new(ScopeLocks::with_store(store.clone())),
+                capacity: Arc::new(CapacityController::new(2, 2)),
+                provider_idle_timeout_secs: 300,
+                question_timeout_secs: 1800,
+                approval_mode: ApprovalMode::default(),
+                delegate_approvals: false,
+                approval_timeout_secs: 600,
+                compact_after_tokens: 0,
+                compact_keep_messages: 8,
+                compact_keep_tokens: 15_000,
+                compact_prepare_ratio: 0.6,
+                context_window: 0,
+            };
+            let agent = AgentService::configured(engine.clone(), config);
+            let state = AppState {
+                agent,
+                engine: engine.clone(),
+                token: Arc::new("test-token".into()),
+                data_dir: data,
+                started_at: now_rfc3339(),
+                started: Instant::now(),
+                pid: std::process::id(),
+            };
+            let session = engine
+                .create_session(project.id.clone(), "contain me".into(), None)
+                .await
+                .expect("session");
+            Self {
+                _temp: temp,
+                store,
+                state,
+                session_id: session.id,
+                key,
+                key_bytes,
+                marker,
+                started,
+                release,
+            }
+        }
+
+        async fn start_blocked_run(&self) {
+            self.state
+                .agent
+                .start(&self.session_id, "run until contained")
+                .await
+                .expect("start");
+            tokio::time::timeout(Duration::from_secs(10), self.started.acquire())
+                .await
+                .expect("provider reached")
+                .expect("started permit")
+                .forget();
+        }
+
+        async fn finish_run(&self) {
+            self.release.add_permits(1);
+            self.state.agent.cancel(&self.session_id);
+            for _ in 0..100 {
+                if let Ok(Some(session)) = self.store.get_session(&self.session_id)
+                    && matches!(
+                        session.status.as_str(),
+                        "idle" | "failed" | "cancelled" | "landed" | "interrupted"
+                    )
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn session_target(&self, expected_status: Option<&str>) -> CustosActionTarget {
+            CustosActionTarget::Session(SessionTarget {
+                session_id: self.session_id.clone(),
+                expected_status: expected_status.map(str::to_string),
+            })
+        }
+
+        fn attestation(
+            &self,
+            target: &CustosActionTarget,
+            action_id: &str,
+            intent_id: &str,
+            issued: i64,
+            expires: i64,
+        ) -> CustosActionAttestation {
+            let mut attestation = CustosActionAttestation {
+                schema: ACTION_ATTESTATION_SCHEMA.into(),
+                install_id: INSTALL_ID.into(),
+                action_id: action_id.into(),
+                intent_id: intent_id.into(),
+                intent_hash: "22".repeat(32),
+                target_hash: target.target_hash_for_action(action_id).unwrap(),
+                epoch: EPOCH,
+                issued_at_unix: issued,
+                expires_at_unix: expires,
+                key_id: action_install_key_id(&self.key_bytes),
+                signature: None,
+            };
+            let message = attestation.signing_message().unwrap();
+            attestation.signature = Some(BASE64.encode(self.key.sign(&message).as_ref()));
+            attestation
+        }
+
+        fn params(
+            &self,
+            target: &CustosActionTarget,
+            action_id: &str,
+            intent_id: &str,
+        ) -> CustosActionApplyParams {
+            CustosActionApplyParams {
+                target: target.clone(),
+                attestation: self.attestation(
+                    target,
+                    action_id,
+                    intent_id,
+                    now_unix() - 1,
+                    now_unix() + 60,
+                ),
+            }
+        }
+    }
+
+    fn write_public_key(path: &Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).ok();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    fn write_marker(path: &Path, install_id: &str, epoch: u64, key_id: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = vp_protocol::custos::CustosAdvancedMarker {
+            schema: vp_protocol::custos::ADVANCED_MARKER_SCHEMA.into(),
+            install_id: install_id.into(),
+            build_hash: "build".into(),
+            charter_hash: "charter".into(),
+            root_key_id: key_id.into(),
+            created_at: "2026-11-29T00:00:00Z".into(),
+            tier: Some("advanced".into()),
+            epoch: Some(epoch),
+            installed_at_unix: Some(1_764_460_800),
+            signature: None,
+        };
+        std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    async fn call(state: &AppState, params: Value) -> Result<Value, vp_protocol::rpc::RpcError> {
+        let response = dispatch(
+            state,
+            vp_protocol::rpc::RpcRequest::new(json!(1), "custos.action.apply", params),
+        )
+        .await;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (_, Some(error)) => Err(error),
+            _ => panic!("malformed RPC response"),
+        }
+    }
+
+    fn typed_code(error: &vp_protocol::rpc::RpcError) -> &str {
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    fn session_status(fixture: &Fixture) -> String {
+        fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session")
+            .status
+    }
+
+    fn session_events(fixture: &Fixture) -> Vec<vp_protocol::types::Event> {
+        fixture
+            .store
+            .list_events(&fixture.session_id, 0, 500)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ctn_01_pause_records_a_requested_receipt_event_and_replay() {
+        let fixture = Fixture::new().await;
+        fixture.start_blocked_run().await;
+        assert_eq!(session_status(&fixture), "running");
+
+        let target = fixture.session_target(Some("running"));
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"71".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("pause");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_01);
+        assert_eq!(result["status"], "requested");
+        assert_eq!(result["postcondition"], "pause_requested");
+        assert_eq!(result["replayed"], false);
+        assert_eq!(result["session_id"], fixture.session_id);
+        assert_eq!(result["lease_id"], "");
+        assert_eq!(result["generation"], 0);
+        assert_eq!(session_status(&fixture), "paused");
+
+        let events = session_events(&fixture);
+        assert!(
+            events.iter().any(|event| event.kind == "agent.paused"),
+            "pause path must append agent.paused"
+        );
+        let applied = events
+            .iter()
+            .find(|event| {
+                event.kind == "custos.action.applied"
+                    && event.payload["action_id"] == CUSTOS_ACTION_CTN_01
+            })
+            .expect("custos action event");
+        assert_eq!(applied.payload["postcondition"], "pause_requested");
+        assert_eq!(applied.payload["status"], "requested");
+        assert_eq!(applied.payload["session_status"], "paused");
+
+        let seq = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            fixture
+                .store
+                .latest_session_seq(&fixture.session_id)
+                .unwrap(),
+            seq,
+            "replay must not append a second event"
+        );
+
+        let different = fixture.session_target(Some("paused"));
+        let conflict = fixture.params(&different, CUSTOS_ACTION_CTN_01, &"71".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&conflict).unwrap())
+            .await
+            .expect_err("different target must conflict");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_REPLAYED);
+
+        fixture.finish_run().await;
+        // Replay remains a success after the run has ended: the receipt is the
+        // idempotency record, and replay must not require a second live run.
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("terminal replay");
+        assert_eq!(replay["replayed"], true);
+    }
+
+    #[tokio::test]
+    async fn ctn_02_preempt_records_a_requested_receipt_event_and_replay() {
+        let fixture = Fixture::new().await;
+        fixture.start_blocked_run().await;
+
+        let target = fixture.session_target(Some("running"));
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_02, &"72".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("preempt");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_02);
+        assert_eq!(result["status"], "requested");
+        assert_eq!(result["postcondition"], "preempt_requested");
+        assert_eq!(result["replayed"], false);
+        assert_eq!(result["lease_id"], "");
+        assert_eq!(result["generation"], 0);
+
+        let events = session_events(&fixture);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "session.preempt_requested"),
+            "preempt path must append session.preempt_requested"
+        );
+        let applied = events
+            .iter()
+            .find(|event| {
+                event.kind == "custos.action.applied"
+                    && event.payload["action_id"] == CUSTOS_ACTION_CTN_02
+            })
+            .expect("custos action event");
+        assert_eq!(applied.payload["postcondition"], "preempt_requested");
+
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+
+        fixture.finish_run().await;
+        // The run must not claim success; preemption is terminal.
+        let terminal_events = session_events(&fixture);
+        assert!(
+            terminal_events
+                .iter()
+                .any(|event| event.kind == "session.preempted" || event.kind == "agent.cancelled"),
+            "preemption should terminate the run"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_actions_require_a_live_non_imported_session() {
+        let fixture = Fixture::new().await;
+        let idle = fixture.session_target(None);
+        let params = fixture.params(&idle, CUSTOS_ACTION_CTN_01, &"73".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("no live run");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_NOT_RUNNING);
+
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "failed")
+            .unwrap();
+        let params = fixture.params(&idle, CUSTOS_ACTION_CTN_01, &"74".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("terminal run");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_NOT_RUNNING);
+
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "imported")
+            .unwrap();
+        let params = fixture.params(&idle, CUSTOS_ACTION_CTN_01, &"75".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("imported archive");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_IMPORTED);
+
+        let missing = CustosActionTarget::Session(SessionTarget {
+            session_id: "missing-session".into(),
+            expected_status: None,
+        });
+        let params = fixture.params(&missing, CUSTOS_ACTION_CTN_01, &"76".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("missing session");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_NOT_RUNNING);
+    }
+
+    #[tokio::test]
+    async fn session_actions_reject_wrong_expected_status_and_target_kind() {
+        let fixture = Fixture::new().await;
+        fixture.start_blocked_run().await;
+        let target = fixture.session_target(Some("idle"));
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"77".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("status mismatch");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_STATUS_MISMATCH);
+        assert_eq!(session_status(&fixture), "running");
+
+        let lease = CustosActionTarget::RuntimeLease(RuntimeLeaseTarget {
+            lease_id: format!("session:{}", fixture.session_id),
+            session_id: fixture.session_id.clone(),
+            daemon_id: "foreign:1".into(),
+            generation: 1,
+        });
+        let params = fixture.params(&lease, CUSTOS_ACTION_CTN_01, &"78".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("target kind mismatch");
+        assert_eq!(typed_code(&error), CUSTOS_TARGET_MISMATCH);
+
+        fixture.finish_run().await;
+    }
+
+    #[tokio::test]
+    async fn ctn_bad_attestation_marker_epoch_and_expiry_are_typed() {
+        let fixture = Fixture::new().await;
+        let target = fixture.session_target(Some("running"));
+
+        let mut params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"81".repeat(16));
+        params.attestation.signature = Some(BASE64.encode([0u8; 64]));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("bad signature");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        let mut params = fixture.params(&target, CUSTOS_ACTION_CTN_02, &"82".repeat(16));
+        params.attestation = fixture.attestation(
+            &target,
+            CUSTOS_ACTION_CTN_02,
+            &"82".repeat(16),
+            now_unix() - 120,
+            now_unix() - 1,
+        );
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("expired");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_EXPIRED);
+
+        write_marker(
+            &fixture.marker,
+            INSTALL_ID,
+            EPOCH + 1,
+            &action_install_key_id(&fixture.key_bytes),
+        );
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"83".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("epoch");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        write_marker(
+            &fixture.marker,
+            "different-install",
+            EPOCH,
+            &action_install_key_id(&fixture.key_bytes),
+        );
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"84".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("install");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        std::fs::remove_file(&fixture.marker).unwrap();
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_02, &"85".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("observer");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn unknown_actions_are_not_routed() {
+        let fixture = Fixture::new().await;
+        let target = fixture.session_target(None);
+        let mut params = fixture.params(&target, CUSTOS_ACTION_CTN_01, &"91".repeat(16));
+        params.attestation.action_id = "CTN-99".into();
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("unknown action");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
+    }
+}

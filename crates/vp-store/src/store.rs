@@ -6798,9 +6798,10 @@ pub use coordination::{AGENT_COORDINATION_EVENT_LIMIT, AssignmentMutation};
 pub use gate::{GateTransition, gates_from_events};
 pub use identity_memory::{MemorySupersede, MemorySweep};
 pub use lease::{
-    CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError, DaemonIdentity,
-    LeaseLostReason, MAX_RUNTIME_LEASE_TTL_SECS, RuntimeLeaseAcquisition, RuntimeLeaseAuditEntry,
-    RuntimeLeaseError, RuntimeLeaseState, RuntimeLeaseToken,
+    CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError,
+    CustosSessionActionOutcome, CustosSessionActionRequest, DaemonIdentity, LeaseLostReason,
+    MAX_RUNTIME_LEASE_TTL_SECS, RuntimeLeaseAcquisition, RuntimeLeaseAuditEntry, RuntimeLeaseError,
+    RuntimeLeaseState, RuntimeLeaseToken,
 };
 
 #[cfg(test)]

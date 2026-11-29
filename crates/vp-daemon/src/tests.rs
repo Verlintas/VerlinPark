@@ -13,11 +13,11 @@ use vp_protocol::rpc::{RpcError, codes};
 use vp_protocol::runtime::{PlanMigrateParams, SessionCompatibilityParams};
 use vp_store::Store;
 
-use crate::AppState;
-use crate::backup_status::backup_status_in;
-use crate::dispatch::dispatch;
+use crate::{AppState, backup_status::backup_status_in, dispatch::dispatch};
 #[cfg(test)]
 mod custos_action_tests;
+#[cfg(test)]
+mod custos_session_action_tests;
 #[cfg(test)]
 mod project_preflight_tests;
 use crate::errors::{

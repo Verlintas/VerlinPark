@@ -2,10 +2,10 @@
 //!
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
-//! signed public marker. `apply --yes` runs the scoped RPR-01 action after
-//! verifying the 2-of-3 intent, publishing the public keys, and calling the
-//! daemon's single `custos.action.apply` method. `daemon` is a minimal root
-//! liveness loop and performs no actions.
+//! signed public marker. `apply --yes` runs a scoped RPR-01/CTN-01/CTN-02
+//! action after verifying the 2-of-3 intent, publishing the public keys, and
+//! calling the daemon's single `custos.action.apply` method. `daemon` is a
+//! minimal root liveness loop and performs no actions.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -21,13 +21,13 @@ use vp_custos_root::action::{
 use vp_custos_root::audit::verify_audit_chain;
 use vp_custos_root::daemon_client::{DEFAULT_ACTION_TIMEOUT, TcpDaemonTransport};
 use vp_custos_root::executor::{
-    ExecutorConfig, MarkerContext, RootAction, RootExecutor, SELFTEST_01,
+    ExecutorConfig, MarkerContext, RPR_01, RootAction, RootExecutor, SELFTEST_01,
 };
 use vp_custos_root::installer::read_install_record;
 use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
-use vp_protocol::custos::RuntimeLeaseTarget;
+use vp_protocol::custos::{CustosActionTarget, RuntimeLeaseTarget, SessionTarget};
 
 fn main() -> ExitCode {
     match run() {
@@ -127,11 +127,11 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
                 print_verified(&verified);
             }
         }
-        RootAction::Rpr01 => {
+        RootAction::Rpr01 | RootAction::Ctn01 | RootAction::Ctn02 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
             if execute {
-                return Err("RPR-01 uses `apply`, not `verify --execute`".to_string());
+                return Err("scoped daemon actions use `apply`, not `verify --execute`".to_string());
             }
             let target = parse_target_json(&target_json).map_err(|error| error.to_string())?;
             let now = unix_now();
@@ -196,10 +196,18 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     println!("applied: true");
     println!("status: {}", outcome.receipt.status);
+    println!("action: {}", outcome.receipt.action_id);
     println!("replayed: {}", outcome.receipt.replayed);
     println!("intent: {}", outcome.receipt.intent_id);
-    println!("lease: {}", outcome.receipt.lease_id);
-    println!("generation: {}", outcome.receipt.generation);
+    println!("session: {}", outcome.receipt.session_id);
+    if outcome.receipt.lease_id.is_empty() {
+        if let Some(postcondition) = &outcome.receipt.postcondition {
+            println!("postcondition: {postcondition}");
+        }
+    } else {
+        println!("lease: {}", outcome.receipt.lease_id);
+        println!("generation: {}", outcome.receipt.generation);
+    }
     println!("keys: {}", outcome.published_keys.display());
     println!("receipt-sha256: {}", outcome.receipt_sha256);
     println!("audit-seq: {}", outcome.audit.entry.seq);
@@ -212,16 +220,34 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
 }
 
 fn target(mut args: Vec<String>) -> Result<(), String> {
-    let target = RuntimeLeaseTarget {
-        lease_id: take_required(&mut args, "--lease")?,
-        session_id: take_required(&mut args, "--session")?,
-        daemon_id: take_required(&mut args, "--daemon")?,
-        generation: take_required(&mut args, "--generation")?
-            .parse::<u64>()
-            .map_err(|_| "--generation must be u64".to_string())?,
+    let action = take_optional(&mut args, "--action").unwrap_or_else(|| RPR_01.to_string());
+    let root_action =
+        RootAction::from_id(&action).ok_or_else(|| format!("unknown action {action:?}"))?;
+    let target = match root_action {
+        RootAction::Selftest01 => {
+            return Err("SELFTEST-01 uses the self-test target, not a daemon target".to_string());
+        }
+        RootAction::Rpr01 => {
+            let target = RuntimeLeaseTarget {
+                lease_id: take_required(&mut args, "--lease")?,
+                session_id: take_required(&mut args, "--session")?,
+                daemon_id: take_required(&mut args, "--daemon")?,
+                generation: take_required(&mut args, "--generation")?
+                    .parse::<u64>()
+                    .map_err(|_| "--generation must be u64".to_string())?,
+            };
+            CustosActionTarget::RuntimeLease(target)
+        }
+        RootAction::Ctn01 | RootAction::Ctn02 => {
+            let target = SessionTarget {
+                session_id: take_required(&mut args, "--session")?,
+                expected_status: take_optional(&mut args, "--expected-status"),
+            };
+            CustosActionTarget::Session(target)
+        }
     };
     reject_leftovers(&args)?;
-    let value = target_helper(&target).map_err(|error| error.to_string())?;
+    let value = target_helper(&action, &target).map_err(|error| error.to_string())?;
     println!(
         "target: {}",
         value
@@ -355,13 +381,16 @@ fn print_help() {
            verify --intent HEX [--intent-file FILE] [--execute --yes] [--root DIR]\n\
            verify --intent HEX --target TARGET_JSON [--root DIR]\n\
            apply --intent HEX --target TARGET_JSON --data-dir DIR --yes [--root DIR]\n\
-           target --lease LEASE_KEY --session ID --daemon OWNER_INSTANCE --generation N\n\
+           target [--action RPR-01] --lease LEASE_KEY --session ID --daemon OWNER_INSTANCE --generation N\n\
+           target --action <CTN-01|CTN-02> --session ID [--expected-status STATUS]\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
          \n\
-         SELFTEST-01 keeps the original --execute path. RPR-01 requires the\n\
-         root executor to verify the 2-of-3 intent, publish public keys, sign an\n\
-         install-key attestation, and call only custos.action.apply."
+         SELFTEST-01 keeps the original --execute path. RPR-01, CTN-01, and\n\
+         CTN-02 require the root executor to verify the 2-of-3 intent, publish\n\
+         public keys, sign an install-key attestation, and call only\n\
+         custos.action.apply. CTN-01/CTN-02 are cooperative session\n\
+         pause/preempt requests, not process kills."
     );
 }

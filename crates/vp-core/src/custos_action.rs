@@ -1,15 +1,31 @@
-//! Scoped CUSTOS daemon action bridge (L2a).
+//! Scoped CUSTOS daemon action bridge (L2a/L3a).
 //!
-//! The daemon accepts exactly one method, `custos.action.apply`, and one action,
-//! `RPR-01`: reclaim one expired runtime lease. The root executor verifies the
-//! 2-of-3 intent and signs a short-lived install-key attestation. The daemon
-//! verifies that attestation against `public/keys/install.pub` and compares the
-//! Advanced marker's install id, epoch, and root key id.
+//! The daemon accepts exactly one method, `custos.action.apply`, and a closed
+//! action catalog:
 //!
-//! Explicit limitation: the daemon does **not** independently verify the 2-of-3
-//! quorum. The root executor enforces quorum; the daemon trusts the install key
-//! as the root action authority. This module also does not approve approvals,
-//! widen sandbox/write scope, or touch any lease other than the exact target.
+//! - `RPR-01`: reclaim one expired runtime lease (L2a);
+//! - `CTN-01`: cooperatively pause one live session (L3a);
+//! - `CTN-02`: cooperatively preempt one live session (L3a).
+//!
+//! The root executor verifies the 2-of-3 intent and signs a short-lived
+//! install-key attestation. The daemon verifies that attestation against
+//! `public/keys/install.pub` and compares the Advanced marker's install id,
+//! epoch, and root key id.
+//!
+//! Explicit limitations:
+//!
+//! - the daemon does **not** independently verify the 2-of-3 quorum; the root
+//!   executor enforces quorum and the daemon trusts the install key as the root
+//!   action authority;
+//! - `CTN-01`/`CTN-02` call the existing operator pause/preempt paths. Pause is
+//!   cooperative at a turn/tool boundary; preemption may interrupt a provider
+//!   stream between chunks, but neither path kills a process or bypasses
+//!   approvals, budgets, the Verifier, or the Integrator;
+//! - receipts are operational SQLite rows, not merge evidence or a distributed
+//!   exactly-once record.
+//!
+//! This module also does not approve approvals, widen sandbox/write scope, or
+//! touch any lease other than the exact RPR-01 target.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -20,18 +36,25 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 
 use vp_protocol::custos::{
-    ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, CUSTOS_ACTION_EXPIRED,
-    CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_UNAVAILABLE,
-    CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED, CUSTOS_SESSION_IMPORTED,
-    CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, MAX_ACTION_ATTESTATION_TTL_SECS,
-    MAX_ACTION_CLOCK_SKEW_SECS, RuntimeLeaseTarget, action_install_key_id,
+    ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_REQUESTED,
+    CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
+    CUSTOS_POSTCONDITION_FAILED, CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
+    CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE,
+    CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED, SessionTarget, action_install_key_id,
 };
+use vp_protocol::types::Session;
 use vp_store::store::{
     CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError,
+    CustosSessionActionOutcome, CustosSessionActionRequest,
 };
 
 use crate::Engine;
+use crate::agent::AgentService;
 use crate::custos_guard::CustosGuard;
 
 const MAX_INSTALL_ID_CHARS: usize = 128;
@@ -85,7 +108,7 @@ fn invalid(message: impl Into<String>) -> CustosActionError {
         CUSTOS_ATTESTATION_INVALID,
         message,
         false,
-        "request a fresh RPR-01 intent and attestation from the root executor",
+        "request a fresh CUSTOS action intent and attestation from the root executor",
     )
 }
 
@@ -95,6 +118,15 @@ fn unavailable(message: impl Into<String>) -> CustosActionError {
         message,
         false,
         "install CUSTOS Advanced and keep the root-owned marker/key files readable",
+    )
+}
+
+fn replayed_conflict() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_ACTION_REPLAYED,
+        "the intent id was already used for a different action target",
+        false,
+        "use a new intent id for a different action target",
     )
 }
 
@@ -119,9 +151,48 @@ fn target_missing() -> CustosActionError {
 fn target_mismatch(reason: impl Into<String>) -> CustosActionError {
     CustosActionError::new(
         CUSTOS_TARGET_MISMATCH,
-        format!("target runtime lease does not match: {}", reason.into()),
+        format!("action target does not match: {}", reason.into()),
         false,
-        "use the exact lease key, session, owner instance, and fencing generation",
+        "use the exact action target and action id the root intent commits to",
+    )
+}
+
+fn session_imported() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SESSION_IMPORTED,
+        "imported sessions are read-only archives",
+        false,
+        "create or rehydrate a live session before requesting containment",
+    )
+}
+
+fn session_not_running(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SESSION_NOT_RUNNING,
+        format!("session is not running: {}", reason.into()),
+        true,
+        "wait for a live run or target a different session; an ended run has no containment boundary",
+    )
+}
+
+fn session_status_mismatch(expected: &str, actual: &str) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SESSION_STATUS_MISMATCH,
+        format!("session status is {actual:?}, expected {expected:?}"),
+        true,
+        "re-read the session status and sign a fresh intent for the current target",
+    )
+}
+
+fn session_action_unavailable(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SESSION_ACTION_UNAVAILABLE,
+        format!(
+            "the session containment action is unavailable: {}",
+            reason.into()
+        ),
+        false,
+        "inspect the live run state; this slice never falls back to a process kill",
     )
 }
 
@@ -130,18 +201,8 @@ fn map_store_error(error: CustosActionStoreError) -> CustosActionError {
         CustosActionStoreError::TargetMissing => target_missing(),
         CustosActionStoreError::TargetLive { reason } => target_live(reason),
         CustosActionStoreError::TargetMismatch { reason } => target_mismatch(reason),
-        CustosActionStoreError::Replayed => CustosActionError::new(
-            CUSTOS_ACTION_REPLAYED,
-            "the intent id was already used for a different action target",
-            false,
-            "use a new intent id for a different target",
-        ),
-        CustosActionStoreError::SessionImported => CustosActionError::new(
-            CUSTOS_SESSION_IMPORTED,
-            "imported sessions are read-only archives",
-            false,
-            "rehydrate or create a live session before reclaiming its lease",
-        ),
+        CustosActionStoreError::Replayed => replayed_conflict(),
+        CustosActionStoreError::SessionImported => session_imported(),
         CustosActionStoreError::SessionUnavailable(reason) => unavailable(reason),
         CustosActionStoreError::PostconditionFailed => CustosActionError::new(
             CUSTOS_POSTCONDITION_FAILED,
@@ -170,6 +231,13 @@ fn map_store_error(error: CustosActionStoreError) -> CustosActionError {
     }
 }
 
+fn map_session_store_error(error: CustosActionStoreError) -> CustosActionError {
+    match error {
+        CustosActionStoreError::SessionUnavailable(reason) => session_not_running(reason),
+        other => map_store_error(other),
+    }
+}
+
 fn valid_hex(text: &str, min: usize, max: usize) -> bool {
     text.len() >= min
         && text.len() <= max
@@ -186,7 +254,10 @@ fn validate_attestation_shape(
     if attestation.schema != ACTION_ATTESTATION_SCHEMA {
         return Err(invalid("attestation schema is not supported"));
     }
-    if attestation.action_id != CUSTOS_ACTION_RPR_01 {
+    if !matches!(
+        attestation.action_id.as_str(),
+        CUSTOS_ACTION_RPR_01 | CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+    ) {
         return Err(unavailable(format!(
             "action {:?} is not available",
             attestation.action_id
@@ -283,7 +354,7 @@ fn read_install_public_key(guard: &CustosGuard) -> Result<[u8; 32], CustosAction
 
 fn verify_attestation(
     guard: &CustosGuard,
-    target: &RuntimeLeaseTarget,
+    target: &CustosActionTarget,
     attestation: &CustosActionAttestation,
 ) -> Result<(), CustosActionError> {
     if guard.current_tier() != vp_protocol::custos::CustosTier::Advanced {
@@ -301,8 +372,13 @@ fn verify_attestation(
     if marker.epoch != Some(attestation.epoch) {
         return Err(invalid("attestation epoch does not match the marker"));
     }
+    if !target.matches_action(&attestation.action_id) {
+        return Err(target_mismatch(
+            "target kind does not match the attested action",
+        ));
+    }
     let target_hash = target
-        .target_hash_for_action(CUSTOS_ACTION_RPR_01)
+        .target_hash_for_action(&attestation.action_id)
         .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
     if attestation.target_hash != target_hash {
         return Err(target_mismatch(
@@ -336,6 +412,27 @@ fn verify_attestation(
         .map_err(|_| invalid("attestation signature is invalid"))
 }
 
+fn verify_request(
+    guard: &CustosGuard,
+    params: &CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<(), CustosActionError> {
+    params.target.validate().map_err(target_mismatch)?;
+    validate_attestation_shape(&params.attestation, now_unix)?;
+    verify_attestation(guard, &params.target, &params.attestation)
+}
+
+fn receipt_matches(
+    receipt: &CustosActionReceipt,
+    action_id: &str,
+    target_hash: &str,
+    session_id: &str,
+) -> bool {
+    receipt.action_id == action_id
+        && receipt.target_hash == target_hash
+        && receipt.session_id == session_id
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,19 +440,20 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Verify and apply one RPR-01 action. Pure of any provider/model call.
+/// Verify and apply one RPR-01 lease action. Pure of any provider/model call.
 pub fn apply(
     store: &vp_store::Store,
     guard: &CustosGuard,
     params: CustosActionApplyParams,
     now_unix: i64,
 ) -> Result<CustosActionReceipt, CustosActionError> {
-    params.target.validate().map_err(target_mismatch)?;
-    validate_attestation_shape(&params.attestation, now_unix)?;
-    verify_attestation(guard, &params.target, &params.attestation)?;
+    verify_request(guard, &params, now_unix)?;
+    let CustosActionTarget::RuntimeLease(target) = &params.target else {
+        return Err(unavailable("RPR-01 requires a runtime lease target"));
+    };
 
     let request = CustosActionReclaimRequest {
-        target: params.target.clone(),
+        target: target.clone(),
         action_id: CUSTOS_ACTION_RPR_01.to_string(),
         intent_id: params.attestation.intent_id.clone(),
         intent_hash: params.attestation.intent_hash.clone(),
@@ -367,7 +465,7 @@ pub fn apply(
         .map_err(map_store_error)?
     {
         CustosActionReclaimOutcome::Applied { receipt, .. } => store
-            .finalize_custos_reclaim_postcondition(&receipt.intent_id, &params.target, now_unix)
+            .finalize_custos_reclaim_postcondition(&receipt.intent_id, target, now_unix)
             .map_err(map_store_error),
         CustosActionReclaimOutcome::Replayed { receipt } => {
             if receipt.status != ACTION_STATUS_APPLIED {
@@ -385,9 +483,262 @@ pub fn apply(
     }
 }
 
+enum PreparedSessionAction {
+    Replay(CustosActionReceipt),
+    Live {
+        target: SessionTarget,
+        attestation: CustosActionAttestation,
+    },
+}
+
+fn is_terminal_session_status(status: &str) -> bool {
+    matches!(
+        status,
+        "idle" | "failed" | "cancelled" | "landed" | "interrupted"
+    )
+}
+
+fn validate_session_status(
+    session: &Session,
+    target: &SessionTarget,
+) -> Result<(), CustosActionError> {
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    if let Some(expected) = &target.expected_status
+        && session.status != *expected
+    {
+        return Err(session_status_mismatch(expected, &session.status));
+    }
+    if is_terminal_session_status(&session.status) {
+        return Err(session_not_running(format!(
+            "the session is {:?}",
+            session.status
+        )));
+    }
+    Ok(())
+}
+
+fn prepare_session_action(
+    store: &vp_store::Store,
+    guard: &CustosGuard,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<PreparedSessionAction, CustosActionError> {
+    verify_request(guard, &params, now_unix)?;
+    let CustosActionTarget::Session(target) = &params.target else {
+        return Err(target_mismatch(
+            "session containment requires a session target",
+        ));
+    };
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        let target_hash = target
+            .target_hash_for_action(&params.attestation.action_id)
+            .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+        if receipt_matches(
+            &receipt,
+            &params.attestation.action_id,
+            &target_hash,
+            &target.session_id,
+        ) {
+            return Ok(PreparedSessionAction::Replay(receipt));
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("session lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+        .ok_or_else(|| session_not_running("session not found"))?;
+    validate_session_status(&session, target)?;
+    Ok(PreparedSessionAction::Live {
+        target: target.clone(),
+        attestation: params.attestation,
+    })
+}
+
+async fn observe_preempt(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<(String, String), CustosActionError> {
+    let store = engine.store().clone();
+    let id = session_id.to_string();
+    let session = tokio::task::spawn_blocking(move || store.get_session(&id))
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("session lookup task failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("session lookup failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?;
+    if let Some(session) = &session
+        && is_terminal_session_status(&session.status)
+    {
+        return Ok((ACTION_STATUS_APPLIED.to_string(), session.status.clone()));
+    }
+    let events = engine
+        .recent_events_of_kind(session_id, "session.preempted", 10)
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("preemption event lookup failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?;
+    if !events.is_empty() {
+        return Ok((
+            ACTION_STATUS_APPLIED.to_string(),
+            SESSION_POSTCONDITION_PREEMPTED.to_string(),
+        ));
+    }
+    Ok((
+        ACTION_STATUS_REQUESTED.to_string(),
+        SESSION_POSTCONDITION_PREEMPT_REQUESTED.to_string(),
+    ))
+}
+
+async fn apply_session_action(
+    engine: &Engine,
+    agent: &AgentService,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    let store = engine.store().clone();
+    let guard = engine.custos_guard().clone();
+    let params_for_prepare = params.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_session_action(&store, &guard, params_for_prepare, now_unix)
+    })
+    .await
+    .map_err(|error| {
+        CustosActionError::new(
+            CUSTOS_ACTION_UNAVAILABLE,
+            format!("action preparation task failed: {error}"),
+            false,
+            "inspect the daemon log and retry after the task runtime is healthy",
+        )
+    })??;
+    let (target, attestation) = match prepared {
+        PreparedSessionAction::Replay(mut receipt) => {
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        PreparedSessionAction::Live {
+            target,
+            attestation,
+        } => (target, attestation),
+    };
+
+    if !agent.has_live_run(&target.session_id) {
+        return Err(session_not_running("no live run holds the session"));
+    }
+
+    let action_id = attestation.action_id.clone();
+    let (status, postcondition) = match action_id.as_str() {
+        CUSTOS_ACTION_CTN_01 => {
+            let paused = agent.pause(&target.session_id).await.map_err(|error| {
+                session_action_unavailable(format!("pause request failed: {error:#}"))
+            })?;
+            if !paused {
+                return Err(session_action_unavailable(
+                    "the existing pause path declined this run",
+                ));
+            }
+            (
+                ACTION_STATUS_REQUESTED.to_string(),
+                SESSION_POSTCONDITION_PAUSE_REQUESTED.to_string(),
+            )
+        }
+        CUSTOS_ACTION_CTN_02 => {
+            if !agent.run_is_preempted(&target.session_id) {
+                let result = agent
+                    .preempt(
+                        &target.session_id,
+                        Some("CUSTOS CTN-02 cooperative containment"),
+                    )
+                    .await
+                    .map_err(|error| {
+                        session_action_unavailable(format!("preempt request failed: {error:#}"))
+                    })?;
+                if !result.preempted {
+                    return Err(session_action_unavailable(result.detail));
+                }
+            }
+            observe_preempt(engine, &target.session_id).await?
+        }
+        _ => {
+            return Err(unavailable(format!(
+                "action {action_id:?} is not a session containment action"
+            )));
+        }
+    };
+
+    let target_hash = target
+        .target_hash_for_action(&action_id)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    let request = CustosSessionActionRequest {
+        target,
+        action_id,
+        intent_id: attestation.intent_id,
+        intent_hash: attestation.intent_hash,
+        target_hash,
+        status,
+        postcondition,
+        now_unix,
+    };
+    let outcome = tokio::task::spawn_blocking(move || store.record_custos_session_action(&request))
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action recording task failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the task runtime is healthy",
+            )
+        })?
+        .map_err(map_session_store_error)?;
+    match outcome {
+        CustosSessionActionOutcome::Applied { receipt, .. } => Ok(receipt),
+        CustosSessionActionOutcome::Replayed { mut receipt } => {
+            receipt.replayed = true;
+            Ok(receipt)
+        }
+    }
+}
+
 impl Engine {
-    /// Daemon-side `custos.action.apply`. Run on a blocking worker because the
-    /// SQLite transaction and file reads are synchronous.
+    /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
+    /// blocking worker because the SQLite transaction and file reads are
+    /// synchronous.
     pub async fn custos_action_apply(
         &self,
         params: CustosActionApplyParams,
@@ -399,13 +750,38 @@ impl Engine {
             .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
             .map_err(anyhow::Error::from)
     }
+
+    /// Daemon-side `custos.action.apply` router for the closed action catalog.
+    /// RPR-01 keeps the existing scoped lease path; CTN-01/CTN-02 delegate to
+    /// the existing cooperative operator pause/preempt paths.
+    pub async fn custos_action_apply_with_agent(
+        &self,
+        agent: &AgentService,
+        params: CustosActionApplyParams,
+    ) -> anyhow::Result<CustosActionReceipt> {
+        match params.attestation.action_id.as_str() {
+            CUSTOS_ACTION_RPR_01 => self.custos_action_apply(params).await,
+            CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 => {
+                apply_session_action(self, agent, params, unix_now())
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            other => Err(CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action {other:?} is not available"),
+                false,
+                "use RPR-01, CTN-01, or CTN-02 from the root executor",
+            )
+            .into()),
+        }
+    }
 }
 
 /// Test/diagnostic helper: verify only the attestation shape and signature.
 #[doc(hidden)]
 pub fn verify_only(
     guard: &CustosGuard,
-    target: &RuntimeLeaseTarget,
+    target: &CustosActionTarget,
     attestation: &CustosActionAttestation,
     now_unix: i64,
 ) -> Result<(), CustosActionError> {

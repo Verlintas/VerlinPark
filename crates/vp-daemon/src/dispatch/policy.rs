@@ -8,7 +8,11 @@ pub(super) async fn handle(
 ) -> RpcResponse {
     match request.method.as_str() {
         "custos.action.apply" => match parse_params::<CustosActionApplyParams>(request.params) {
-            Ok(params) => match state.engine.custos_action_apply(params).await {
+            Ok(params) => match state
+                .engine
+                .custos_action_apply_with_agent(&state.agent, params)
+                .await
+            {
                 Ok(receipt) => RpcResponse::success(id, receipt),
                 Err(error) => custos_action_error(id, error),
             },

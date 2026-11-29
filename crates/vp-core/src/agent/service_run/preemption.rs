@@ -1,6 +1,25 @@
 use super::*;
 
 impl AgentService {
+    /// Whether this daemon holds an active run-control entry for the session.
+    /// The map entry is removed when the run loop finishes, so this is a
+    /// same-daemon liveness check, not a cross-host lease.
+    pub(crate) fn has_live_run(&self, session_id: &str) -> bool {
+        self.runs
+            .lock()
+            .ok()
+            .is_some_and(|runs| runs.contains_key(session_id))
+    }
+
+    /// Whether the current run-control token has already been preempted.
+    pub(crate) fn run_is_preempted(&self, session_id: &str) -> bool {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|runs| runs.get(session_id).cloned())
+            .is_some_and(|control| control.is_preempted())
+    }
+
     pub fn cancel(&self, session_id: &str) -> bool {
         if let Ok(runs) = self.runs.lock()
             && let Some(control) = runs.get(session_id)

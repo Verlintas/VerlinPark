@@ -1,4 +1,4 @@
-//! Offline tests for the root-side RPR-01 action path.
+//! Offline tests for the root-side scoped daemon action path.
 //!
 //! Every test uses temp directories and a fake transport. Nothing calls sudo,
 //! writes `/Library`, starts a daemon, or touches VerlinPark state.
@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use vp_protocol::custos::{
-    ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_RPR_01,
-    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, RuntimeLeaseTarget,
-    action_install_key_id,
+    ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
+    CUSTOS_ACTION_RPR_01, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
+    CustosActionTarget, RuntimeLeaseTarget, SessionTarget, action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -158,13 +158,24 @@ impl Fixture {
         }
     }
 
-    fn signed_intent(&self, target: &RuntimeLeaseTarget) -> SignedIntent {
+    fn lease(&self) -> CustosActionTarget {
+        CustosActionTarget::RuntimeLease(self.target())
+    }
+
+    fn session(&self) -> CustosActionTarget {
+        CustosActionTarget::Session(SessionTarget {
+            session_id: "s1".into(),
+            expected_status: Some("running".into()),
+        })
+    }
+
+    fn signed_intent(&self, target: &CustosActionTarget) -> SignedIntent {
         self.signed_intent_with(target, RPR_01, NOW - 10, NOW + 60)
     }
 
     fn signed_intent_with(
         &self,
-        target: &RuntimeLeaseTarget,
+        target: &CustosActionTarget,
         action: &str,
         issued: i64,
         expires: i64,
@@ -176,7 +187,7 @@ impl Fixture {
             epoch: EPOCH,
             issued_at_unix: issued,
             expires_at_unix: expires,
-            target_hash: target.target_hash().expect("target hash"),
+            target_hash: target.target_hash_for_action(action).expect("target hash"),
             nonce: "22".repeat(16),
         };
         let signatures = [&self.core, &self.warden]
@@ -223,7 +234,7 @@ enum Behavior {
 struct SeenRequest {
     method: String,
     token: String,
-    target: RuntimeLeaseTarget,
+    target: CustosActionTarget,
     attestation: CustosActionAttestation,
 }
 
@@ -264,10 +275,16 @@ impl DaemonTransport for FakeTransport {
             .expect("attestation signature");
         assert_eq!(
             params.attestation.target_hash,
-            params.target.target_hash().expect("target hash")
+            params
+                .target
+                .target_hash_for_action(&params.attestation.action_id)
+                .expect("target hash")
+        );
+        assert!(
+            params.target.matches_action(&params.attestation.action_id),
+            "target kind must match the action"
         );
         assert_eq!(params.attestation.schema, ACTION_ATTESTATION_SCHEMA);
-        assert_eq!(params.attestation.action_id, CUSTOS_ACTION_RPR_01);
         self.seen.lock().expect("seen").push(SeenRequest {
             method: parsed.method,
             token: request.token.to_string(),
@@ -284,12 +301,43 @@ impl DaemonTransport for FakeTransport {
             return Ok(HttpResponse { status: 409, body });
         }
 
-        let mut receipt = CustosActionReceipt::new(
-            &params.target,
-            &params.attestation.target_hash,
-            &params.attestation.intent_id,
-            NOW,
-        );
+        let mut receipt = match (&params.target, params.attestation.action_id.as_str()) {
+            (CustosActionTarget::RuntimeLease(target), CUSTOS_ACTION_RPR_01) => {
+                CustosActionReceipt::new(
+                    target,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    NOW,
+                )
+            }
+            (CustosActionTarget::Session(target), CUSTOS_ACTION_CTN_01) => {
+                CustosActionReceipt::new_session(
+                    target,
+                    CUSTOS_ACTION_CTN_01,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "requested",
+                    "pause_requested",
+                    NOW,
+                )
+            }
+            (CustosActionTarget::Session(target), CUSTOS_ACTION_CTN_02) => {
+                CustosActionReceipt::new_session(
+                    target,
+                    CUSTOS_ACTION_CTN_02,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "requested",
+                    "preempt_requested",
+                    NOW,
+                )
+            }
+            _ => {
+                return Err(TransportError::MalformedResponse(
+                    "target/action mismatch".into(),
+                ));
+            }
+        };
         if matches!(self.behavior, Behavior::Replayed) {
             receipt.replayed = true;
         }
@@ -308,31 +356,52 @@ impl DaemonTransport for FakeTransport {
 #[test]
 fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(RPR_01), Some(RootAction::Rpr01));
+    assert_eq!(RootAction::from_id("CTN-01"), Some(RootAction::Ctn01));
+    assert_eq!(RootAction::from_id("CTN-02"), Some(RootAction::Ctn02));
     assert_eq!(
         RootAction::from_id(SELFTEST_01),
         Some(RootAction::Selftest01)
     );
     assert_eq!(RootAction::from_id("REBOOT"), None);
     assert_eq!(RootAction::Rpr01.id(), RPR_01);
+    assert!(RootAction::Ctn01.is_daemon_action());
+    assert!(!RootAction::Selftest01.is_daemon_action());
 
     let fixture = Fixture::new();
-    let target = fixture.target();
-    let helper = target_helper(&target).expect("helper");
+    let lease = fixture.lease();
+    let helper = target_helper(RPR_01, &lease).expect("helper");
     assert_eq!(
         helper.get("target_hash").and_then(Value::as_str),
-        Some(target.target_hash().expect("hash").as_str())
+        Some(lease.target_hash_for_action(RPR_01).expect("hash").as_str())
     );
     let parsed = parse_target_json(helper["target"].as_str().expect("target")).expect("parse");
-    assert_eq!(parsed, target);
+    assert_eq!(parsed, lease);
     let mut value = helper["target"].as_str().expect("target").to_string();
     value.insert_str(value.len() - 1, ",\"extra\":1");
     assert!(parse_target_json(&value).is_err());
+
+    let session = fixture.session();
+    let helper = target_helper("CTN-01", &session).expect("session helper");
+    assert_eq!(
+        helper.get("target_hash").and_then(Value::as_str),
+        Some(
+            session
+                .target_hash_for_action("CTN-01")
+                .expect("hash")
+                .as_str()
+        )
+    );
+    let parsed = parse_target_json(helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, session);
+    assert!(target_helper("RPR-01", &session).is_err());
+    assert!(target_helper("CTN-01", &lease).is_err());
 }
 
 #[test]
 fn apply_signs_attestation_publishes_keys_and_appends_audit() {
     let fixture = Fixture::new();
-    let target = fixture.target();
+    let lease_target = fixture.target();
+    let target = CustosActionTarget::RuntimeLease(lease_target.clone());
     let signed = fixture.signed_intent(&target);
     let transport = fixture.transport(Behavior::Success);
     let outcome = apply_action(
@@ -353,8 +422,8 @@ fn apply_signs_attestation_publishes_keys_and_appends_audit() {
         outcome.attestation.key_id,
         action_install_key_id(&fixture.install_key.public_key_bytes())
     );
-    assert_eq!(outcome.receipt.session_id, target.session_id);
-    assert_eq!(outcome.receipt.generation, target.generation);
+    assert_eq!(outcome.receipt.session_id, lease_target.session_id);
+    assert_eq!(outcome.receipt.generation, lease_target.generation);
 
     let seen = transport.seen.lock().expect("seen");
     assert_eq!(seen.len(), 1);
@@ -383,14 +452,58 @@ fn apply_signs_attestation_publishes_keys_and_appends_audit() {
     assert_eq!(chain.entries, 1);
     let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
     assert!(audit.contains("\"kind\":\"action.applied\""));
-    assert!(audit.contains(&target.target_hash().expect("hash")));
+    assert!(audit.contains(&target.target_hash_for_action(RPR_01).expect("hash")));
     assert!(!audit.contains("test-discovery-token"));
+}
+
+#[test]
+fn ctn_actions_sign_and_apply_session_targets_without_lease_fields() {
+    for (action, postcondition) in [
+        (CUSTOS_ACTION_CTN_01, "pause_requested"),
+        (CUSTOS_ACTION_CTN_02, "preempt_requested"),
+    ] {
+        let fixture = Fixture::new();
+        let target = fixture.session();
+        let signed = fixture.signed_intent_with(&target, action, NOW - 10, NOW + 60);
+        let transport = fixture.transport(Behavior::Success);
+        let outcome = apply_action(
+            &fixture.layout,
+            fixture.uid,
+            &fixture.record,
+            &signed,
+            &target,
+            &fixture.data_dir,
+            NOW,
+            Duration::from_secs(2),
+            &transport,
+        )
+        .expect("apply");
+        assert_eq!(outcome.attestation.action_id, action);
+        assert_eq!(outcome.receipt.action_id, action);
+        assert_eq!(outcome.receipt.status, "requested");
+        assert_eq!(outcome.receipt.session_id, "s1");
+        assert!(outcome.receipt.lease_id.is_empty());
+        assert_eq!(outcome.receipt.generation, 0);
+        assert_eq!(
+            outcome.receipt.postcondition.as_deref(),
+            Some(postcondition)
+        );
+        let seen = transport.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, target);
+        assert_eq!(seen[0].attestation.action_id, action);
+        drop(seen);
+        let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+        assert!(audit.contains("\"kind\":\"action.requested\""));
+        assert!(audit.contains(&format!("\"action_id\":\"{action}\"")));
+        assert!(audit.contains(&target.target_hash_for_action(action).expect("hash")));
+    }
 }
 
 #[test]
 fn replayed_daemon_receipt_is_success_and_audited_as_replay() {
     let fixture = Fixture::new();
-    let target = fixture.target();
+    let target = fixture.lease();
     let signed = fixture.signed_intent(&target);
     let transport = fixture.transport(Behavior::Replayed);
     let outcome = apply_action(
@@ -413,7 +526,7 @@ fn replayed_daemon_receipt_is_success_and_audited_as_replay() {
 #[test]
 fn expired_or_wrong_action_intents_fail_before_the_daemon() {
     let fixture = Fixture::new();
-    let target = fixture.target();
+    let target = fixture.lease();
     let expired = fixture.signed_intent_with(&target, RPR_01, NOW - 120, NOW - 1);
     let error = verify_action_intent(
         &fixture.layout,
@@ -436,12 +549,12 @@ fn expired_or_wrong_action_intents_fail_before_the_daemon() {
         NOW,
     )
     .expect_err("wrong action");
-    assert!(error.to_string().contains("not the RPR-01"));
+    assert!(error.to_string().contains("scoped daemon action"));
 
-    let other = RuntimeLeaseTarget {
+    let other = CustosActionTarget::RuntimeLease(RuntimeLeaseTarget {
         generation: 4,
-        ..target.clone()
-    };
+        ..fixture.target()
+    });
     let error = verify_action_intent(
         &fixture.layout,
         fixture.uid,
@@ -452,6 +565,39 @@ fn expired_or_wrong_action_intents_fail_before_the_daemon() {
     )
     .expect_err("target mismatch");
     assert!(error.to_string().contains("target hash"));
+
+    // A CTN intent cannot be verified against a runtime-lease target, even if
+    // the action id itself is valid.
+    let session = fixture.session();
+    let ctn = fixture.signed_intent_with(&session, CUSTOS_ACTION_CTN_01, NOW - 10, NOW + 60);
+    let error = verify_action_intent(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &ctn,
+        &target,
+        NOW,
+    )
+    .expect_err("target/action mismatch");
+    assert!(error.to_string().contains("requires a session target"));
+}
+
+#[test]
+fn ctn_intent_requires_two_of_three_voting_roles() {
+    let fixture = Fixture::new();
+    let target = fixture.session();
+    let mut signed = fixture.signed_intent_with(&target, CUSTOS_ACTION_CTN_01, NOW - 10, NOW + 60);
+    signed.signatures.truncate(1);
+    let error = verify_action_intent(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+    )
+    .expect_err("one signature is not quorum");
+    assert!(error.to_string().contains("insufficient quorum"));
 }
 
 #[test]
@@ -462,7 +608,7 @@ fn transport_rpc_and_receipt_failures_fail_closed_without_audit() {
         Behavior::WrongReceipt,
     ] {
         let fixture = Fixture::new();
-        let target = fixture.target();
+        let target = fixture.lease();
         let signed = fixture.signed_intent(&target);
         let transport = fixture.transport(behavior.clone());
         let error = apply_action(

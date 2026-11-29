@@ -1,8 +1,10 @@
-//! Root-side RPR-01 action: verify the 2-of-3 intent, sign a short-lived
-//! install-key attestation, publish the public keys, and call the daemon's
-//! single `custos.action.apply` method.
+//! Root-side scoped daemon actions: verify the 2-of-3 intent, sign a
+//! short-lived install-key attestation, publish the public keys, and call the
+//! daemon's single `custos.action.apply` method.
 //!
-//! The root executor enforces the quorum. The daemon verifies only the
+//! L2a `RPR-01` reclaims one expired runtime lease. L3a `CTN-01`/`CTN-02`
+//! request cooperative session pause/preempt through the existing operator
+//! paths. The root executor enforces the quorum. The daemon verifies only the
 //! install-key attestation and the Advanced marker; it does not independently
 //! verify the 2-of-3 quorum. That limitation is intentional and documented.
 //!
@@ -19,8 +21,10 @@ use serde_json::json;
 use thiserror::Error;
 
 use vp_protocol::custos::{
-    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_RPR_01, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, MAX_ACTION_TARGET_JSON_BYTES, RuntimeLeaseTarget,
+    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, CustosActionTarget, MAX_ACTION_TARGET_JSON_BYTES,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED,
 };
 use vp_protocol::discovery::Discovery;
 
@@ -49,12 +53,14 @@ pub struct ActionOutcome {
     pub receipt_sha256: String,
 }
 
-/// Parse a bounded target JSON document and reject unknown fields.
-pub fn parse_target_json(text: &str) -> Result<RuntimeLeaseTarget, ActionError> {
+/// Parse a bounded target JSON document and reject unknown fields. Runtime
+/// lease targets keep the original bare shape; session targets carry
+/// `kind: "session"`.
+pub fn parse_target_json(text: &str) -> Result<CustosActionTarget, ActionError> {
     if text.len() > MAX_ACTION_TARGET_JSON_BYTES {
         return Err(ActionError::Target("target JSON is too large".into()));
     }
-    let target: RuntimeLeaseTarget =
+    let target: CustosActionTarget =
         serde_json::from_str(text).map_err(|error| ActionError::Target(error.to_string()))?;
     target.validate().map_err(ActionError::Target)?;
     Ok(target)
@@ -68,24 +74,33 @@ pub fn verify_action_intent(
     expected_uid: u32,
     record: &InstallRecord,
     signed: &SignedIntent,
-    target: &RuntimeLeaseTarget,
+    target: &CustosActionTarget,
     now_unix: i64,
 ) -> Result<(String, VerifiedIntent), ActionError> {
     let action = RootAction::from_id(&signed.payload.action_id)
         .ok_or_else(|| ActionError::UnsupportedAction(signed.payload.action_id.clone()))?;
-    if action != RootAction::Rpr01 {
-        return Err(ActionError::UnsupportedAction(
-            signed.payload.action_id.clone(),
-        ));
+    if !action.is_daemon_action() {
+        return Err(ActionError::UnsupportedAction(action.id().to_string()));
+    }
+    if !action.accepts_target(target) {
+        return Err(ActionError::Target(format!(
+            "action {} requires a {} target",
+            action.id(),
+            match action {
+                RootAction::Rpr01 => "runtime lease",
+                RootAction::Ctn01 | RootAction::Ctn02 => "session",
+                RootAction::Selftest01 => "self-test",
+            }
+        )));
     }
     target.validate().map_err(ActionError::Target)?;
     let target_hash = target
-        .target_hash()
+        .target_hash_for_action(action.id())
         .map_err(|error| ActionError::Canonical(error.to_string()))?;
     let trust = load_trust_store(layout, expected_uid)?;
     let verifier = IntentVerifier::new(trust, record.epoch, target_hash.clone())?;
     let verified = verifier.verify(signed, now_unix)?;
-    if verified.payload.action_id != CUSTOS_ACTION_RPR_01 {
+    if verified.payload.action_id != action.id() {
         return Err(ActionError::UnsupportedAction(
             verified.payload.action_id.clone(),
         ));
@@ -119,7 +134,7 @@ pub fn sign_action_attestation(
     let mut attestation = CustosActionAttestation {
         schema: ACTION_ATTESTATION_SCHEMA.to_string(),
         install_id: record.install_id.clone(),
-        action_id: CUSTOS_ACTION_RPR_01.to_string(),
+        action_id: payload.action_id.clone(),
         intent_id: payload.intent_id.clone(),
         intent_hash,
         target_hash: target_hash.to_string(),
@@ -227,7 +242,7 @@ pub fn apply_action(
     expected_uid: u32,
     record: &InstallRecord,
     signed: &SignedIntent,
-    target: &RuntimeLeaseTarget,
+    target: &CustosActionTarget,
     data_dir: &Path,
     now_unix: i64,
     timeout: Duration,
@@ -257,6 +272,8 @@ pub fn apply_action(
     let receipt_sha256 = sha256_hex(&receipt_bytes);
     let kind = if receipt.replayed {
         "action.replayed"
+    } else if receipt.is_requested() {
+        "action.requested"
     } else {
         "action.applied"
     };
@@ -266,7 +283,7 @@ pub fn apply_action(
         AuditEvent {
             recorded_at_unix: now_unix,
             kind: kind.to_string(),
-            action_id: CUSTOS_ACTION_RPR_01.to_string(),
+            action_id: verified.payload.action_id.clone(),
             intent_id: signed.payload.intent_id.clone(),
             epoch: record.epoch,
             target_hash: target_hash.clone(),
@@ -287,26 +304,71 @@ pub fn apply_action(
 fn validate_receipt(
     receipt: &CustosActionReceipt,
     signed: &SignedIntent,
-    target: &RuntimeLeaseTarget,
+    target: &CustosActionTarget,
     target_hash: &str,
 ) -> Result<(), ActionError> {
-    if receipt.action_id != CUSTOS_ACTION_RPR_01
+    if receipt.action_id != signed.payload.action_id
         || receipt.intent_id != signed.payload.intent_id
         || receipt.target_hash != target_hash
-        || receipt.session_id != target.session_id
-        || receipt.lease_id != target.lease_id
-        || receipt.generation != target.generation
+        || receipt.session_id != target.session_id()
     {
         return Err(ActionError::ReceiptMismatch);
     }
-    if !receipt.is_applied() {
-        return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+    match target {
+        CustosActionTarget::RuntimeLease(target) => {
+            if receipt.lease_id != target.lease_id || receipt.generation != target.generation {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied() {
+                return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+            }
+        }
+        CustosActionTarget::Session(_) => {
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_requested() && !receipt.is_applied() {
+                return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+            }
+            let Some(postcondition) = receipt.postcondition.as_deref() else {
+                return Err(ActionError::ReceiptMismatch);
+            };
+            let valid = match receipt.action_id.as_str() {
+                CUSTOS_ACTION_CTN_01 => postcondition == SESSION_POSTCONDITION_PAUSE_REQUESTED,
+                CUSTOS_ACTION_CTN_02 => {
+                    matches!(
+                        postcondition,
+                        SESSION_POSTCONDITION_PREEMPT_REQUESTED | SESSION_POSTCONDITION_PREEMPTED
+                    ) || matches!(
+                        postcondition,
+                        "idle" | "failed" | "cancelled" | "landed" | "interrupted"
+                    )
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
     }
     Ok(())
 }
 
 /// Print helper values for `custos-executor target`.
-pub fn target_helper(target: &RuntimeLeaseTarget) -> Result<serde_json::Value, ActionError> {
+pub fn target_helper(
+    action_id: &str,
+    target: &CustosActionTarget,
+) -> Result<serde_json::Value, ActionError> {
+    let action = RootAction::from_id(action_id)
+        .ok_or_else(|| ActionError::UnsupportedAction(action_id.to_string()))?;
+    if !action.is_daemon_action() {
+        return Err(ActionError::UnsupportedAction(action_id.to_string()));
+    }
+    if !action.accepts_target(target) {
+        return Err(ActionError::Target(format!(
+            "action {action_id} does not accept this target kind"
+        )));
+    }
     target.validate().map_err(ActionError::Target)?;
     let json = String::from_utf8(
         target
@@ -315,14 +377,14 @@ pub fn target_helper(target: &RuntimeLeaseTarget) -> Result<serde_json::Value, A
     )
     .map_err(|error| ActionError::Canonical(error.to_string()))?;
     let hash = target
-        .target_hash()
+        .target_hash_for_action(action_id)
         .map_err(|error| ActionError::Canonical(error.to_string()))?;
     Ok(json!({"target": json, "target_hash": hash}))
 }
 
 #[derive(Debug, Error)]
 pub enum ActionError {
-    #[error("action {0:?} is not the RPR-01 action")]
+    #[error("action {0:?} is not a scoped daemon action")]
     UnsupportedAction(String),
     #[error("invalid target: {0}")]
     Target(String),

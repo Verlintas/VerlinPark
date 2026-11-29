@@ -11,9 +11,10 @@
 //!   2-of-3 quorum, expiry, epoch, target-hash, and replay checks;
 //! - one closed SELFTEST-01 action, [`SELFTEST-01`](executor::SELFTEST_01),
 //!   which writes a root-owned-style success receipt and appends a hash-chained
-//!   audit entry, plus the scoped `RPR-01` action bridge
-//!   ([`action::apply_action`]) that verifies the 2-of-3 intent, signs an
-//!   install-key attestation, publishes public keys, and calls only
+//!   audit entry, plus the scoped `RPR-01` lease action and `CTN-01`/`CTN-02`
+//!   cooperative session containment actions
+//!   ([`action::apply_action`]) that verify the 2-of-3 intent, sign an
+//!   install-key attestation, publish public keys, and call only
 //!   `custos.action.apply`;
 //! - an installer plan plus transactional execution with an explicit
 //!   `--dry-run`/`--yes` contract, safe rollback, and uninstall;
@@ -24,9 +25,11 @@
 //! no shell) and ownership changes through an injectable [`Ownership`] trait.
 //! Tests use temp directories plus fakes; nothing in this crate requires a
 //! network, language model, Apple signing, or VerlinPark state mutation.
-//! L3–L4 actions are intentionally out of scope. The RPR-01 daemon bridge
-//! verifies the install-key attestation; only the root executor verifies the
-//! 2-of-3 quorum.
+//! `CTN-01`/`CTN-02` request the existing cooperative pause/preempt paths; they
+//! are not process kills. Process stop, GUI lease, quarantine, safe mode, and
+//! the remaining L3–L4 actions are intentionally out of scope. The daemon
+//! bridge verifies the install-key attestation; only the root executor verifies
+//! the 2-of-3 quorum.
 //!
 //! The SELFTEST-01 receipt is evidence that signing, quorum, replay, and audit
 //! plumbing worked. It is not merge evidence, an approval, or a VerlinPark

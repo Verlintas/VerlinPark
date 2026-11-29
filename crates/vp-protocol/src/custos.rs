@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -457,12 +457,22 @@ pub struct ProjectCustosStatusResult {
 
 /// The first scoped action: reclaim exactly one expired runtime lease.
 pub const CUSTOS_ACTION_RPR_01: &str = "RPR-01";
+/// Cooperative session containment: request a pause at the next turn/tool
+/// boundary. This never kills a process and never claims the run stopped before
+/// the run loop observes the pause flag.
+pub const CUSTOS_ACTION_CTN_01: &str = "CTN-01";
+/// Cooperative session containment: request hard preemption. Preemption may
+/// interrupt an in-flight provider stream between chunks, but it is still the
+/// existing operator preemption path, not an arbitrary process kill.
+pub const CUSTOS_ACTION_CTN_02: &str = "CTN-02";
 /// Signed install-key attestation schema.
 pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
 /// Domain separator for action attestation signatures.
 pub const ACTION_ATTESTATION_DOMAIN: &[u8] = b"VP-CUSTOS-ACTION-ATTESTATION-V1\0";
 /// Domain separator for action target commitments.
 pub const ACTION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-RUNTIME-LEASE-TARGET-V1\0";
+/// Domain separator for cooperative session containment commitments.
+pub const ACTION_SESSION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -473,8 +483,15 @@ pub const MAX_ACTION_CLOCK_SKEW_SECS: i64 = 60;
 pub const MAX_ACTION_TARGET_JSON_BYTES: usize = 8 * 1024;
 
 /// Stable action status values stored in the daemon receipt table.
+pub const ACTION_STATUS_REQUESTED: &str = "requested";
 pub const ACTION_STATUS_APPLIED: &str = "applied";
 pub const ACTION_STATUS_POSTCONDITION_FAILED: &str = "postcondition_failed";
+
+/// Stable postcondition labels. `requested` is honest: the cooperative
+/// boundary has not necessarily been observed yet.
+pub const SESSION_POSTCONDITION_PAUSE_REQUESTED: &str = "pause_requested";
+pub const SESSION_POSTCONDITION_PREEMPT_REQUESTED: &str = "preempt_requested";
+pub const SESSION_POSTCONDITION_PREEMPTED: &str = "preempted";
 
 /// Stable action/error codes. They are carried in `data.code` on the RPC error
 /// and never inferred from human message text.
@@ -488,6 +505,13 @@ pub const CUSTOS_POSTCONDITION_FAILED: &str = "CUSTOS_POSTCONDITION_FAILED";
 pub const CUSTOS_ACTION_UNAVAILABLE: &str = "CUSTOS_ACTION_UNAVAILABLE";
 /// An imported archive session is read-only and can never be acted on.
 pub const CUSTOS_SESSION_IMPORTED: &str = "CUSTOS_SESSION_IMPORTED";
+/// The session has no live run to contain, or it is already terminal.
+pub const CUSTOS_SESSION_NOT_RUNNING: &str = "CUSTOS_SESSION_NOT_RUNNING";
+/// The session's current status does not match the target's expected status.
+pub const CUSTOS_SESSION_STATUS_MISMATCH: &str = "CUSTOS_SESSION_STATUS_MISMATCH";
+/// A run is present but the existing operator path cannot pause/preempt it in
+/// its current state. The action never falls back to a process kill.
+pub const CUSTOS_SESSION_ACTION_UNAVAILABLE: &str = "CUSTOS_SESSION_ACTION_UNAVAILABLE";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -528,6 +552,153 @@ impl RuntimeLeaseTarget {
     /// `RPR-01` target commitment.
     pub fn target_hash(&self) -> Result<String, serde_json::Error> {
         self.target_hash_for_action(CUSTOS_ACTION_RPR_01)
+    }
+}
+
+/// One cooperative session containment target. `expected_status` is optional;
+/// when present the daemon requires an exact match before signalling the action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTarget {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<String>,
+}
+
+impl SessionTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        if let Some(status) = &self.expected_status {
+            validate_bounded_text("expected_status", status, 32)?;
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_session_target_hash(action_id, self)
+    }
+
+    /// `CTN-01` target commitment.
+    pub fn pause_target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_CTN_01)
+    }
+
+    /// `CTN-02` target commitment.
+    pub fn preempt_target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_CTN_02)
+    }
+}
+
+/// Closed action target envelope. Runtime leases retain the original bare JSON
+/// shape so existing `RPR-01` intents and attestations keep the same
+/// `target_hash` semantics. Session targets carry an explicit `kind` tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustosActionTarget {
+    RuntimeLease(RuntimeLeaseTarget),
+    Session(SessionTarget),
+}
+
+impl CustosActionTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::RuntimeLease(target) => target.validate(),
+            Self::Session(target) => target.validate(),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::RuntimeLease(target) => &target.session_id,
+            Self::Session(target) => &target.session_id,
+        }
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        match self {
+            Self::RuntimeLease(target) => action_target_hash(action_id, target),
+            Self::Session(target) => action_session_target_hash(action_id, target),
+        }
+    }
+
+    pub fn matches_action(&self, action_id: &str) -> bool {
+        matches!(
+            (self, action_id),
+            (Self::RuntimeLease(_), CUSTOS_ACTION_RPR_01)
+                | (
+                    Self::Session(_),
+                    CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+                )
+        )
+    }
+}
+
+impl Serialize for CustosActionTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::RuntimeLease(target) => target.serialize(serializer),
+            Self::Session(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("session".to_string()));
+                }
+                value.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CustosActionTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Err(serde::de::Error::custom(
+                "action target must be a JSON object",
+            ));
+        };
+        match object.get("kind").and_then(Value::as_str) {
+            Some("session") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: SessionTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::Session(target))
+            }
+            // Tagged runtime-lease targets are accepted for forward
+            // compatibility. The canonical serialized form stays bare so the
+            // RPR-01 target hash is unchanged.
+            Some("runtime_lease" | "runtimeLease") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: RuntimeLeaseTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::RuntimeLease(target))
+            }
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "unknown action target kind {other:?}"
+            ))),
+            None => {
+                let target: RuntimeLeaseTarget =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::RuntimeLease(target))
+            }
+        }
     }
 }
 
@@ -580,12 +751,14 @@ impl CustosActionAttestation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustosActionApplyParams {
-    pub target: RuntimeLeaseTarget,
+    pub target: CustosActionTarget,
     pub attestation: CustosActionAttestation,
 }
 
 /// Bounded daemon receipt. It contains no lease token, daemon discovery token,
-/// install seed, or signature body.
+/// install seed, or signature body. Session actions leave `lease_id` empty and
+/// `generation` zero; `postcondition` is the honest observation label
+/// (`pause_requested`, `preempt_requested`, `preempted`, or a terminal status).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustosActionReceipt {
@@ -601,11 +774,17 @@ pub struct CustosActionReceipt {
     pub applied_at_unix: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postcondition: Option<String>,
 }
 
 impl CustosActionReceipt {
     pub fn is_applied(&self) -> bool {
         self.status == ACTION_STATUS_APPLIED
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.status == ACTION_STATUS_REQUESTED
     }
 
     pub fn new(
@@ -626,6 +805,36 @@ impl CustosActionReceipt {
             replayed: false,
             applied_at_unix,
             failed_at_unix: None,
+            postcondition: None,
+        }
+    }
+
+    /// Build a cooperative session-action receipt. `status` is `requested` or
+    /// `applied`; the caller must only pass `applied` for an observed
+    /// postcondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session(
+        target: &SessionTarget,
+        action_id: &str,
+        target_hash: &str,
+        intent_id: &str,
+        status: &str,
+        postcondition: &str,
+        applied_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: ACTION_RECEIPT_SCHEMA.to_string(),
+            action_id: action_id.to_string(),
+            intent_id: intent_id.to_string(),
+            target_hash: target_hash.to_string(),
+            session_id: target.session_id.clone(),
+            lease_id: String::new(),
+            generation: 0,
+            status: status.to_string(),
+            replayed: false,
+            applied_at_unix,
+            failed_at_unix: None,
+            postcondition: Some(postcondition.to_string()),
         }
     }
 
@@ -653,13 +862,35 @@ pub fn action_target_hash(
     target: &RuntimeLeaseTarget,
 ) -> Result<String, serde_json::Error> {
     let body = canonical_action_json(target)?;
-    let mut message =
-        Vec::with_capacity(ACTION_TARGET_DOMAIN.len() + action_id.len() + 1 + body.len());
-    message.extend_from_slice(ACTION_TARGET_DOMAIN);
+    Ok(hash_action_target_body(
+        ACTION_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for a cooperative session target. The session
+/// domain is distinct from the runtime-lease domain so the two commitments can
+/// never be confused even before the action id is considered.
+pub fn action_session_target_hash(
+    action_id: &str,
+    target: &SessionTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_SESSION_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+fn hash_action_target_body(domain: &[u8], action_id: &str, body: &[u8]) -> String {
+    let mut message = Vec::with_capacity(domain.len() + action_id.len() + 1 + body.len());
+    message.extend_from_slice(domain);
     message.extend_from_slice(action_id.as_bytes());
     message.push(0);
-    message.extend_from_slice(&body);
-    Ok(sha256_hex(&message))
+    message.extend_from_slice(body);
+    sha256_hex(&message)
 }
 
 /// Deterministic canonical JSON for signatures and commitments: sorted object
@@ -1038,6 +1269,94 @@ mod tests {
         }
     }
 
+    fn session_target() -> SessionTarget {
+        SessionTarget {
+            session_id: "s1".into(),
+            expected_status: Some("running".into()),
+        }
+    }
+
+    #[test]
+    fn runtime_lease_serialization_and_hash_are_unchanged() {
+        let target = lease_target();
+        let canonical = String::from_utf8(target.canonical_json().unwrap()).unwrap();
+        assert_eq!(
+            canonical,
+            r#"{"daemon_id":"instance-a:4242","generation":3,"lease_id":"session:s1","session_id":"s1"}"#
+        );
+        let wrapped = CustosActionTarget::RuntimeLease(target.clone());
+        let wrapped_json = String::from_utf8(wrapped.canonical_json().unwrap()).unwrap();
+        assert_eq!(wrapped_json, canonical);
+        assert_eq!(
+            wrapped
+                .target_hash_for_action(CUSTOS_ACTION_RPR_01)
+                .unwrap(),
+            target.target_hash().unwrap()
+        );
+        let parsed: CustosActionTarget = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(parsed, wrapped);
+        // A tagged lease target is accepted but still normalizes to the bare
+        // legacy shape, so its target hash is identical.
+        let tagged = format!(r#"{{"kind":"runtime_lease",{}"#, &canonical[1..]);
+        let parsed: CustosActionTarget = serde_json::from_str(&tagged).unwrap();
+        assert_eq!(parsed, wrapped);
+        assert_eq!(
+            parsed.target_hash_for_action(CUSTOS_ACTION_RPR_01).unwrap(),
+            target.target_hash().unwrap()
+        );
+    }
+
+    #[test]
+    fn session_target_is_tagged_bounded_and_action_bound() {
+        let target = session_target();
+        let value = serde_json::to_value(CustosActionTarget::Session(target.clone())).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "session",
+                "session_id": "s1",
+                "expected_status": "running",
+            })
+        );
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, CustosActionTarget::Session(target.clone()));
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_01));
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_02));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_01));
+        assert_eq!(parsed.session_id(), "s1");
+        let pause_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap();
+        let preempt_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_02).unwrap();
+        assert_eq!(pause_hash.len(), 64);
+        assert_ne!(pause_hash, preempt_hash);
+        assert_ne!(
+            pause_hash,
+            CustosActionTarget::RuntimeLease(lease_target())
+                .target_hash_for_action(CUSTOS_ACTION_CTN_01)
+                .unwrap()
+        );
+
+        let mut changed = target.clone();
+        changed.expected_status = None;
+        assert_ne!(
+            pause_hash,
+            CustosActionTarget::Session(changed)
+                .target_hash_for_action(CUSTOS_ACTION_CTN_01)
+                .unwrap()
+        );
+
+        let mut unknown =
+            serde_json::to_value(CustosActionTarget::Session(target.clone())).unwrap();
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), Value::Bool(true));
+        assert!(serde_json::from_value::<CustosActionTarget>(unknown).is_err());
+
+        let mut invalid = target;
+        invalid.expected_status = Some("running\nother".into());
+        assert!(invalid.validate().is_err());
+    }
+
     #[test]
     fn target_hash_is_canonical_action_bound_and_field_sensitive() {
         let target = lease_target();
@@ -1109,7 +1428,7 @@ mod tests {
     #[test]
     fn apply_params_reject_unknown_fields() {
         let params = CustosActionApplyParams {
-            target: lease_target(),
+            target: CustosActionTarget::RuntimeLease(lease_target()),
             attestation: CustosActionAttestation {
                 schema: ACTION_ATTESTATION_SCHEMA.into(),
                 install_id: "install".into(),
@@ -1130,5 +1449,26 @@ mod tests {
             .unwrap()
             .insert("method".into(), serde_json::json!("other"));
         assert!(serde_json::from_value::<CustosActionApplyParams>(value).is_err());
+
+        let target = session_target();
+        let session = CustosActionApplyParams {
+            target: CustosActionTarget::Session(target.clone()),
+            attestation: CustosActionAttestation {
+                schema: ACTION_ATTESTATION_SCHEMA.into(),
+                install_id: "install".into(),
+                action_id: CUSTOS_ACTION_CTN_01.into(),
+                intent_id: "11".repeat(16),
+                intent_hash: "22".repeat(32),
+                target_hash: target.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap(),
+                epoch: 7,
+                issued_at_unix: 1_800_000_000,
+                expires_at_unix: 1_800_000_060,
+                key_id: "ed25519:test".into(),
+                signature: None,
+            },
+        };
+        let value = serde_json::to_value(&session).unwrap();
+        let parsed: CustosActionApplyParams = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, session);
     }
 }

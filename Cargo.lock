@@ -4111,10 +4111,12 @@ name = "vp-daemon"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
  "fs2",
+ "futures-util",
  "rand 0.9.5",
  "ring",
  "serde",
@@ -4126,6 +4128,7 @@ dependencies = [
  "tracing-subscriber",
  "vp-core",
  "vp-protocol",
+ "vp-providers",
  "vp-store",
  "zip",
 ]

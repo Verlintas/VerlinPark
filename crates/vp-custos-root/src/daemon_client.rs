@@ -17,7 +17,8 @@ use std::time::Duration;
 use serde_json::Value;
 use thiserror::Error;
 use vp_protocol::custos::{
-    ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_RPR_01, CustosActionApplyParams, CustosActionReceipt,
+    ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
+    CustosActionApplyParams, CustosActionReceipt,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcRequest, RpcResponse};
@@ -155,7 +156,12 @@ pub fn call_apply(
     }
     let receipt: CustosActionReceipt = serde_json::from_value(parsed.result.unwrap_or(Value::Null))
         .map_err(|_| ActionClientError::InvalidReceipt)?;
-    if receipt.schema != ACTION_RECEIPT_SCHEMA || receipt.action_id != CUSTOS_ACTION_RPR_01 {
+    if receipt.schema != ACTION_RECEIPT_SCHEMA
+        || !matches!(
+            receipt.action_id.as_str(),
+            CUSTOS_ACTION_RPR_01 | CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+        )
+    {
         return Err(ActionClientError::InvalidReceipt);
     }
     Ok(receipt)
@@ -377,12 +383,14 @@ mod tests {
 
     fn params() -> CustosActionApplyParams {
         CustosActionApplyParams {
-            target: vp_protocol::custos::RuntimeLeaseTarget {
-                lease_id: "session:s1".into(),
-                session_id: "s1".into(),
-                daemon_id: "instance-a:4242".into(),
-                generation: 1,
-            },
+            target: vp_protocol::custos::CustosActionTarget::RuntimeLease(
+                vp_protocol::custos::RuntimeLeaseTarget {
+                    lease_id: "session:s1".into(),
+                    session_id: "s1".into(),
+                    daemon_id: "instance-a:4242".into(),
+                    generation: 1,
+                },
+            ),
             attestation: vp_protocol::custos::CustosActionAttestation {
                 schema: vp_protocol::custos::ACTION_ATTESTATION_SCHEMA.into(),
                 install_id: "install".into(),
@@ -400,8 +408,13 @@ mod tests {
     }
 
     fn receipt_json() -> Value {
-        let receipt =
-            CustosActionReceipt::new(&params().target, &"33".repeat(32), &"11".repeat(16), 5);
+        let lease = vp_protocol::custos::RuntimeLeaseTarget {
+            lease_id: "session:s1".into(),
+            session_id: "s1".into(),
+            daemon_id: "instance-a:4242".into(),
+            generation: 1,
+        };
+        let receipt = CustosActionReceipt::new(&lease, &"33".repeat(32), &"11".repeat(16), 5);
         serde_json::to_value(receipt).unwrap()
     }
 

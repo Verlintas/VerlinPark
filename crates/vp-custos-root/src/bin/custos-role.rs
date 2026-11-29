@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 
 use vp_custos_root::canonical::{hex_encode, is_lower_hex};
+use vp_custos_root::executor::RootAction;
 use vp_custos_root::installer::{InstallLocations, ROLE_STATE_ROOT};
 use vp_custos_root::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent};
 use vp_custos_root::layout::ADVANCED_ROOT;
@@ -273,10 +274,13 @@ fn role_stop_path(role_dir: &Path) -> PathBuf {
 }
 
 fn validate_action(action: &str) -> Result<(), String> {
-    if action == "SELFTEST-01" || action == vp_custos_root::executor::RPR_01 {
-        Ok(())
-    } else {
-        Err("only SELFTEST-01 or RPR-01 may be signed by this slice".to_string())
+    match RootAction::from_id(action) {
+        Some(
+            RootAction::Selftest01 | RootAction::Rpr01 | RootAction::Ctn01 | RootAction::Ctn02,
+        ) => Ok(()),
+        _ => Err(
+            "only SELFTEST-01, RPR-01, CTN-01, or CTN-02 may be signed by this slice".to_string(),
+        ),
     }
 }
 
@@ -325,15 +329,16 @@ fn print_help() {
          \n\
          Commands:\n\
            keygen --role <core|warden|anchor|sentinel> --out <seed>\n\
-           sign --role R --action <SELFTEST-01|RPR-01> --intent HEX --epoch N --target HEX \\\n\
+           sign --role R --action <SELFTEST-01|RPR-01|CTN-01|CTN-02> --intent HEX --epoch N --target HEX \\\n\
                 --ttl-secs N --out FILE [--key SEED] [--role-state-root DIR]\n\
            combine --out FILE INPUT...\n\
            pubkey --role R [--key SEED] [--role-state-root DIR]\n\
            daemon --role R [--root DIR] [--role-state-root DIR]\n\
          \n\
-         RPR-01 targets are produced by `custos-executor target`. No network, no\n\
-         actions, no model. SIGTERM ends the daemon via the normal launchd/process\n\
-         default; a clean stop file also exits the heartbeat loop."
+         RPR-01 and CTN-01/CTN-02 targets are produced by `custos-executor\n\
+         target`. No network, no actions, no model. SIGTERM ends the daemon via\n\
+         the normal launchd/process default; a clean stop file also exits the\n\
+         heartbeat loop."
     );
 }
 
@@ -345,6 +350,8 @@ mod tests {
     fn only_catalog_actions_are_accepted() {
         assert!(validate_action("SELFTEST-01").is_ok());
         assert!(validate_action("RPR-01").is_ok());
+        assert!(validate_action("CTN-01").is_ok());
+        assert!(validate_action("CTN-02").is_ok());
         assert!(validate_action("SELFTEST-02").is_err());
         assert!(validate_action("REBOOT").is_err());
         assert_eq!(parse_role("core").expect("core"), Role::Core);
