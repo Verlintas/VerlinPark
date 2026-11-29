@@ -436,8 +436,10 @@ listed below; Phase 0/2 live and scale evidence is still required.
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
 Observer remains the default and no Advanced protection is claimed. The
-admission gate and root SELFTEST-01 installer foundation are implemented, but
-Advanced has not been installed or verified on a real machine.
+admission gate and root SELFTEST-01 installer are implemented; the ring was
+installed and verified in a disposable macOS 15 arm64 VM on 2026-11-29 (97
+checks) and then uninstalled. No primary-machine install was performed; L2–L4,
+safe mode, and the setup UI remain open.
 
 Direction:
 
@@ -483,10 +485,14 @@ Phase 1 backend slice implemented now:
   atomic symlink-safe writes, a closed executor with receipt and hash-chained
   audit, a signed Advanced marker, six root LaunchDaemons, monitor/role
   liveness, allowlisted uninstall with record-fenced `--purge-users`, and a
-  disposable-VM drill script. 56 lib + 2 bin tests pass without root/sudo.
+  disposable-VM drill script. 56 lib + 2 bin tests pass without root/sudo, and
+  a disposable macOS 15 arm64 VM drill on 2026-11-29 installed and uninstalled
+  the ring with 97 checks (install, 2-of-3, executor, audit, signed marker, key
+  isolation, negatives, allowlisted uninstall, `--purge-users`); no
+  primary-machine install was performed.
 
-Still open: the Observer/Advanced setup UI, real-machine install/verify and the
-SELFTEST drill, daemon-side marker signature verification, root-owned
+Still open: the Observer/Advanced setup UI, a primary-machine install (not
+recommended), daemon-side marker signature verification, root-owned
 vault/anchor wiring, L2–L4 actions, action-specific fault injection, safe mode,
 and a live tool-call success-rate measurement. These are not claimed as
 implemented.
@@ -495,8 +501,8 @@ Verification: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
 `vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
 `vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
-script is syntax/fake-runner tested only; no root install has been performed in
-this workspace.
+script was executed in a disposable macOS 15 arm64 VM: PASS 97 checks / 0
+failed, then uninstalled; no primary-machine install was performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -934,7 +940,8 @@ scale/soak evidence.
 | `just backup-drill` | v1 ZIP plus signed/encrypted repository restore passed |
 | `vp bench scale` | PASS, 100/100 tasks, 10 batches, peak 10 |
 | `vp bench fault` | PASS, 5/5 cases, 3 real fake-provider runtime cases |
-| CUSTOS SELFTEST archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `e3f269c8d410e91c439a8696ec34eebc995b9ee8d44060fe6f52df316f4b35f8`); fake-runner/syntax tested only |
+| CUSTOS SELFTEST archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `508d43d14578bc28daf03a56d9fc1a87db7e7f34434c7f509a3b5b196e4694bf`); macOS 14.0 target |
+| CUSTOS SELFTEST-01 VM drill | PASS 97 checks / 0 failed in a disposable macOS 15 arm64 VM; installed and uninstalled; evidence `dist/custos-selftest-evidence.tgz` (SHA-256 `27698572c90f5897210baf46dd73861e07acc923f91949e537e985b62cc7cac7`); no primary-machine install |
 | `cargo clippy ... -D warnings` | passed |
 | `swiftformat --lint` | passed |
 | `just release-preflight full` | passed after the CUSTOS admission gate and SELFTEST installer batch (4,962 Rust; 545 app + 132 helper Swift) |

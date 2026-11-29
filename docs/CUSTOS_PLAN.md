@@ -4,9 +4,10 @@ Status: **Observer foundation and admission gate implemented** (ADR-0235 /
 ADR-0247); **v2 direction accepted**: CUSTOS Observer by default and CUSTOS
 Advanced as a one-time, local-only root guardian with L2–L4. The Observer/
 Advanced admission gate is enforced in the daemon, and `vp-custos-root` has an
-executable SELFTEST-01 installer foundation. Advanced has not been installed or
-verified on a real machine; the setup UI, L2–L4, safe mode, root-owned
-vault/anchor wiring, and release signing remain open.
+executable SELFTEST-01 installer. The SELFTEST-01 ring was drilled in a
+disposable macOS 15 arm64 VM (97 checks) and uninstalled; no primary-machine
+install. The setup UI, L2–L4, safe mode, root-owned vault/anchor wiring, and
+release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault

@@ -210,16 +210,17 @@ product surfaces:
   a signed Advanced marker, six root LaunchDaemons, monitor/role liveness,
   allowlisted uninstall with record-fenced `--purge-users`, and a disposable-VM
   drill script. 56 lib + 2 bin tests pass without root.
-- The runtime remains Observer by default; Advanced has not been installed or
-  verified on a real machine, and L2–L4, safe mode, the setup sheet, and
-  root-owned vault/anchor wiring remain open.
+- The runtime remains Observer by default. The SELFTEST-01 ring was installed
+  and verified only in a disposable macOS 15 arm64 VM (97 checks) and then
+  uninstalled; no primary-machine install. L2–L4, safe mode, the setup sheet,
+  and root-owned vault/anchor wiring remain open.
 
 Evidence: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
 `vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
 `vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
-script is syntax/fake-runner tested only; no root install has been performed in
-this workspace.
+script was executed in a disposable macOS 15 arm64 VM: PASS 97 checks / 0
+failed, then uninstalled; no primary-machine install was performed.
 
 ## 2026-11-29 Tool-call reliability hardening
 

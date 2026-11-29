@@ -276,8 +276,8 @@ grep -q '"state": "awaiting_self_test"' "$EVIDENCE/status-before.json" \
 pass
 
 # Key isolation: core cannot read warden's seed, but can read its own.
-run_fail sudo -u _custos_core /usr/bin/test -r "$ROLE_ROOT/warden/intent.seed"
-run_ok sudo -u _custos_core /usr/bin/test -r "$ROLE_ROOT/core/intent.seed"
+run_fail sudo -u _custos_core /bin/sh -c "test -r '$ROLE_ROOT/warden/intent.seed'"
+run_ok sudo -u _custos_core /bin/sh -c "test -r '$ROLE_ROOT/core/intent.seed'"
 
 # Wait for the monitor's first heartbeat.
 MONITOR_JSON="$ROOT_DIR/public/observations/monitor.json"
