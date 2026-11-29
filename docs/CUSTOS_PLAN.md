@@ -63,6 +63,7 @@ proposal. It is intentionally outside the agent tool surface.
 
 Recent commits:
 
+- `16ae5c7` — CUSTOS admission gates across daemon/orchestration + docs
 - `d24b555` — executable CUSTOS Advanced SELFTEST installer and drill script
 - `566aa5d` — plan-validation errors, repeated-tool-failure guard, incomplete
   tool-history normalization, runtime config RPC, approval-mode GUI path

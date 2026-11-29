@@ -884,8 +884,9 @@ four-tier path with a deliberately non-human spatial output.
   turn ceiling, task-aware completion-reserve, shell-analysis, clean live
   two-task validation, supervisor-delegated approvals, live 10-task scale/crash
   recovery, contract-cwd/lease-recovery, CUSTOS Observer gate/root-selftest,
-  and tool-call schema-hardening changes and reverified; SHA-256
-  `cab9ba138e02bd11221234f464cc6cc81aeb2c427f337e87f8be672e0f98c0c8`.
+  tool-call schema-hardening, and the CUSTOS admission-gate/SELFTEST-installer
+  changes and reverified; SHA-256
+  `eedea61fda63e7e9bd921bbec74b9601d8fa5a9f58c2c73859274c6e2f65634e`.
   This is not Developer ID signing or notarization.
 - **A bad project entry could not be removed.** `project.remove` /
   `vp project-remove --yes` removes only an empty project (no sessions,
@@ -933,9 +934,10 @@ scale/soak evidence.
 | `just backup-drill` | v1 ZIP plus signed/encrypted repository restore passed |
 | `vp bench scale` | PASS, 100/100 tasks, 10 batches, peak 10 |
 | `vp bench fault` | PASS, 5/5 cases, 3 real fake-provider runtime cases |
+| CUSTOS SELFTEST archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `e3f269c8d410e91c439a8696ec34eebc995b9ee8d44060fe6f52df316f4b35f8`); fake-runner/syntax tested only |
 | `cargo clippy ... -D warnings` | passed |
 | `swiftformat --lint` | passed |
-| `just release-preflight full` | passed repeatedly, including after the shell-analysis fixes |
+| `just release-preflight full` | passed after the CUSTOS admission gate and SELFTEST installer batch (4,962 Rust; 545 app + 132 helper Swift) |
 | `cargo test --workspace` | 4,962 passed / 0 failed / 6 ignored |
 | `xcodebuild test` | 545 app + 132 helper passed |
 | `scripts/package-release.sh` | DMG created (universal, ad-hoc signed) |
