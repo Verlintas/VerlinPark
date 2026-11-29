@@ -1,0 +1,1000 @@
+//! Installer execution tests. All privileged effects use `FakeRunner` and a
+//! recording `Ownership`; paths are temporary directories.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tempfile::TempDir;
+
+use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
+use crate::install::{
+    DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, SW_VERS, UninstallOptions,
+    atomic_write_file, install, uninstall, verify_installation,
+};
+use crate::installer::{
+    EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
+    ROLE_BINARY, read_install_record,
+};
+use crate::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent, TrustStore};
+use crate::layout::RootLayout;
+use crate::marker::read_seed;
+use crate::runner::{CommandRequest, FakeResponse, FakeRunner};
+use crate::status::{AdvancedState, CustosTier, read_status};
+
+const NOW: i64 = 1_800_000_000;
+
+struct Fixture {
+    _temp: TempDir,
+    layout: RootLayout,
+    locations: InstallLocations,
+    source_dir: PathBuf,
+    uid: u32,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = RootLayout::new(temp.path().join("state")).expect("layout");
+        let locations =
+            InstallLocations::new(temp.path().join("LaunchDaemons"), temp.path().join("roles"));
+        let source_dir = temp.path().join("source");
+        fs::create_dir(&source_dir).expect("source dir");
+        for binary in [
+            INSTALLER_BINARY,
+            MONITOR_BINARY,
+            EXECUTOR_BINARY,
+            ROLE_BINARY,
+        ] {
+            fs::write(source_dir.join(binary), b"binary").expect("binary");
+        }
+        let uid = fs::metadata(temp.path()).expect("metadata").uid();
+        Self {
+            _temp: temp,
+            layout,
+            locations,
+            source_dir,
+            uid,
+        }
+    }
+
+    fn options(&self, dry_run: bool) -> InstallOptions {
+        let mut options = InstallOptions::for_test(
+            self.layout.clone(),
+            self.locations.clone(),
+            self.source_dir.clone(),
+            self.uid,
+            NOW,
+        );
+        options.dry_run = dry_run;
+        options
+    }
+
+    fn runner() -> FakeRunner {
+        install_runner(None)
+    }
+}
+
+#[derive(Default)]
+struct RecordingOwnership {
+    calls: Mutex<Vec<(PathBuf, u32, u32)>>,
+}
+
+impl Ownership for RecordingOwnership {
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+        self.calls
+            .lock()
+            .expect("ownership lock")
+            .push((path.to_path_buf(), uid, gid));
+        Ok(())
+    }
+}
+
+fn role_ids(path: &str) -> (u32, u32) {
+    if path.contains("_custos_core") {
+        (450, 451)
+    } else if path.contains("_custos_warden") {
+        (452, 453)
+    } else if path.contains("_custos_anchor") {
+        (454, 455)
+    } else if path.contains("_custos_sentinel") {
+        (456, 457)
+    } else {
+        (0, 0)
+    }
+}
+
+fn install_runner(fail_bootstrap_at: Option<usize>) -> FakeRunner {
+    let bootstraps = Arc::new(AtomicUsize::new(0));
+    FakeRunner::with_handler(
+        move |request: &CommandRequest| match request.program.as_str() {
+            ID_BIN => FakeResponse::ok(b"0\n".to_vec()),
+            SW_VERS if request.args.iter().any(|arg| arg == "-productName") => {
+                FakeResponse::ok(b"macOS\n".to_vec())
+            }
+            SW_VERS => FakeResponse::ok(b"14.6\n".to_vec()),
+            DSCL if request.args.iter().any(|arg| arg == "-list") => {
+                if request.args.iter().any(|arg| arg == "/Users") {
+                    FakeResponse::ok(b"root 0\n".to_vec())
+                } else {
+                    FakeResponse::ok(b"wheel 0\n".to_vec())
+                }
+            }
+            DSCL if request.args.iter().any(|arg| arg == "-read") => {
+                let path = request.args.get(2).map(String::as_str).unwrap_or_default();
+                let key = request.args.get(3).map(String::as_str);
+                if path == "/Groups/admin" {
+                    return FakeResponse::ok(b"GroupMembership: root\n".to_vec());
+                }
+                let (uid, gid) = role_ids(path);
+                if key.is_none() {
+                    return FakeResponse::ok(
+                        format!(
+                            "UniqueID: {uid}\nPrimaryGroupID: {gid}\nUserShell: /usr/bin/false\nNFSHomeDirectory: /var/empty\nIsHidden: 1\nAuthenticationAuthority: ;DisabledUser;\n"
+                        )
+                        .into_bytes(),
+                    );
+                }
+                match key.unwrap_or_default() {
+                    "UniqueID" => FakeResponse::ok(format!("UniqueID: {uid}\n").into_bytes()),
+                    "PrimaryGroupID" => {
+                        FakeResponse::ok(format!("PrimaryGroupID: {gid}\n").into_bytes())
+                    }
+                    _ => FakeResponse::ok(Vec::new()),
+                }
+            }
+            LAUNCHCTL if request.args.first().is_some_and(|arg| arg == "bootstrap") => {
+                let index = bootstraps.fetch_add(1, Ordering::SeqCst);
+                if fail_bootstrap_at == Some(index) {
+                    FakeResponse::failure(1, b"bootstrap denied\n".to_vec())
+                } else {
+                    FakeResponse::ok(Vec::new())
+                }
+            }
+            _ => FakeResponse::ok(Vec::new()),
+        },
+    )
+}
+
+fn existing_account_runner(
+    user_shell: &'static str,
+    unique_id: u32,
+    admin_member: bool,
+) -> FakeRunner {
+    FakeRunner::with_handler(
+        move |request: &CommandRequest| match request.program.as_str() {
+            ID_BIN => FakeResponse::ok(b"0\n".to_vec()),
+            SW_VERS if request.args.iter().any(|arg| arg == "-productName") => {
+                FakeResponse::ok(b"macOS\n".to_vec())
+            }
+            SW_VERS => FakeResponse::ok(b"14.6\n".to_vec()),
+            DSCL if request.args.iter().any(|arg| arg == "-list") => {
+                if request.args.iter().any(|arg| arg == "/Users") {
+                    FakeResponse::ok(b"root 0\n_custos_core 450\n".to_vec())
+                } else {
+                    FakeResponse::ok(b"wheel 0\n_custos_core 451\n".to_vec())
+                }
+            }
+            DSCL if request.args.iter().any(|arg| arg == "-read") => {
+                let path = request.args.get(2).map(String::as_str).unwrap_or_default();
+                let key = request.args.get(3).map(String::as_str);
+                if path == "/Groups/admin" {
+                    let members = if admin_member {
+                        "GroupMembership: root _custos_core\n"
+                    } else {
+                        "GroupMembership: root\n"
+                    };
+                    return FakeResponse::ok(members.as_bytes().to_vec());
+                }
+                if path == "/Groups/_custos_core" {
+                    return FakeResponse::ok(b"PrimaryGroupID: 451\n".to_vec());
+                }
+                let whole = format!(
+                    "UniqueID: {unique_id}\nPrimaryGroupID: 451\nUserShell: {user_shell}\nNFSHomeDirectory: /var/empty\nIsHidden: 1\nAuthenticationAuthority: ;DisabledUser;\n"
+                );
+                match key {
+                    None => FakeResponse::ok(whole.into_bytes()),
+                    Some("UniqueID") => {
+                        FakeResponse::ok(format!("UniqueID: {unique_id}\n").into_bytes())
+                    }
+                    Some("PrimaryGroupID") => FakeResponse::ok(b"PrimaryGroupID: 451\n".to_vec()),
+                    Some("UserShell") => {
+                        FakeResponse::ok(format!("UserShell: {user_shell}\n").into_bytes())
+                    }
+                    Some("NFSHomeDirectory") => {
+                        FakeResponse::ok(b"NFSHomeDirectory: /var/empty\n".to_vec())
+                    }
+                    Some("IsHidden") => FakeResponse::ok(b"IsHidden: 1\n".to_vec()),
+                    _ => FakeResponse::ok(Vec::new()),
+                }
+            }
+            _ => FakeResponse::ok(Vec::new()),
+        },
+    )
+}
+
+fn sign_intent(record: &crate::installer::InstallRecord, uid: u32) -> (SignedIntent, TrustStore) {
+    let core = signer_for(record, Role::Core, uid);
+    let warden = signer_for(record, Role::Warden, uid);
+    let anchor = signer_for(record, Role::Anchor, uid);
+    let sentinel = signer_for(record, Role::Sentinel, uid);
+    let payload = IntentPayload {
+        version: 1,
+        intent_id: format!("{:032x}", 42),
+        action_id: SELFTEST_01.to_string(),
+        epoch: record.epoch,
+        issued_at_unix: NOW - 10,
+        expires_at_unix: NOW + 60,
+        target_hash: record.selftest_target_hash.clone(),
+        nonce: format!("{:032x}", 43),
+    };
+    let signatures = vec![
+        core.sign_payload(&payload).expect("core signature"),
+        warden.sign_payload(&payload).expect("warden signature"),
+    ];
+    let trust = TrustStore::from_signers([&core, &warden, &anchor, &sentinel]).expect("trust");
+    (SignedIntent::new(payload, signatures), trust)
+}
+
+fn signer_for(record: &crate::installer::InstallRecord, role: Role, uid: u32) -> Ed25519Signer {
+    let installed = record.role(role).expect("role");
+    let seed = read_seed(&installed.private_key_path, uid, 0o400).expect("role seed");
+    Ed25519Signer::from_seed(role, seed).expect("signer")
+}
+
+fn install_fixture() -> (Fixture, RecordingOwnership, crate::installer::InstallRecord) {
+    let fixture = Fixture::new();
+    let ownership = RecordingOwnership::default();
+    let outcome =
+        install(&fixture.options(false), &Fixture::runner(), &ownership).expect("install succeeds");
+    let record = outcome.record.expect("record");
+    (fixture, ownership, record)
+}
+
+#[test]
+fn atomic_write_replaces_symlink_without_following_it() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sentinel = temp.path().join("sentinel");
+    fs::write(&sentinel, b"sentinel").expect("sentinel");
+    let destination = temp.path().join("advanced.json");
+    std::os::unix::fs::symlink(&sentinel, &destination).expect("symlink");
+    let uid = fs::metadata(temp.path()).expect("metadata").uid();
+    atomic_write_file(
+        &destination,
+        temp.path(),
+        b"replacement",
+        crate::install::WriteSpec {
+            mode: 0o644,
+            uid,
+            gid: 0,
+            context: "test atomic write",
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("atomic write");
+    assert_eq!(fs::read(&sentinel).expect("sentinel"), b"sentinel");
+    let metadata = fs::symlink_metadata(&destination).expect("destination");
+    assert!(!metadata.file_type().is_symlink());
+    assert!(metadata.is_file());
+    assert_eq!(metadata.mode() & 0o777, 0o644);
+    assert_eq!(fs::read(&destination).expect("destination"), b"replacement");
+}
+
+#[test]
+fn fresh_install_refuses_preexisting_plist_target() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.locations.launch_daemons_dir).expect("launch dir");
+    fs::set_permissions(
+        &fixture.locations.launch_daemons_dir,
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("mode");
+    let plist = fixture
+        .locations
+        .launch_daemons_dir
+        .join("com.verlintas.custos-core.plist");
+    fs::write(&plist, b"sentinel plist").expect("sentinel plist");
+    fs::set_permissions(&plist, fs::Permissions::from_mode(0o644)).expect("plist mode");
+    let error = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("pre-existing plist must fail fresh install");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::PreExistingTarget(ref path) if path == &plist
+    ));
+    assert_eq!(fs::read(&plist).expect("plist"), b"sentinel plist");
+    assert!(!fixture.layout.root().exists());
+}
+
+#[test]
+fn preflight_requires_installer_binary() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.source_dir.join(INSTALLER_BINARY)).expect("remove installer");
+    let error = install(
+        &fixture.options(true),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("missing installer binary must fail");
+    assert!(error.to_string().contains("source binary"), "{error}");
+    assert!(!fixture.layout.root().exists());
+}
+
+#[test]
+fn existing_launch_directory_is_validated_not_mutated() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.locations.launch_daemons_dir).expect("launch dir");
+    fs::set_permissions(
+        &fixture.locations.launch_daemons_dir,
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("mode");
+    let ownership = RecordingOwnership::default();
+    install(&fixture.options(false), &Fixture::runner(), &ownership)
+        .expect("install with existing launch dir");
+    let metadata = fs::metadata(&fixture.locations.launch_daemons_dir).expect("metadata");
+    assert_eq!(metadata.mode() & 0o777, 0o755);
+    assert!(
+        !ownership
+            .calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|(path, _, _)| path == &fixture.locations.launch_daemons_dir)
+    );
+}
+
+#[test]
+fn existing_launch_directory_with_broad_mode_fails_closed() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.locations.launch_daemons_dir).expect("launch dir");
+    fs::set_permissions(
+        &fixture.locations.launch_daemons_dir,
+        fs::Permissions::from_mode(0o777),
+    )
+    .expect("mode");
+    let error = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("0777 launch dir must fail");
+    assert!(
+        error.to_string().contains("launch daemons directory"),
+        "{error}"
+    );
+    assert!(!fixture.layout.root().exists());
+    assert_eq!(
+        fs::metadata(&fixture.locations.launch_daemons_dir)
+            .expect("metadata")
+            .mode()
+            & 0o777,
+        0o777
+    );
+}
+
+#[test]
+fn existing_launch_directory_with_wrong_owner_fails_closed() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.locations.launch_daemons_dir).expect("launch dir");
+    let mut options = fixture.options(false);
+    options.expected_uid = options.expected_uid.wrapping_add(1);
+    let error = install(&options, &Fixture::runner(), &RecordingOwnership::default())
+        .expect_err("wrong launch dir owner must fail");
+    assert!(
+        error.to_string().contains("launch daemons directory"),
+        "{error}"
+    );
+    assert!(!fixture.layout.root().exists());
+}
+
+#[test]
+fn dry_run_runs_only_read_only_preflight_and_creates_nothing() {
+    let fixture = Fixture::new();
+    let runner = Fixture::runner();
+    let ownership = RecordingOwnership::default();
+    let outcome = install(&fixture.options(true), &runner, &ownership).expect("dry run");
+    assert!(outcome.dry_run);
+    assert!(outcome.record.is_none());
+    assert!(!fixture.layout.root().exists());
+    assert!(!fixture.locations.launch_daemons_dir.exists());
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|call| { call.program == ID_BIN || call.program == SW_VERS })
+    );
+    assert!(ownership.calls.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn existing_account_with_wrong_shell_is_refused() {
+    let fixture = Fixture::new();
+    let error = install(
+        &fixture.options(false),
+        &existing_account_runner("/bin/zsh", 450, false),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("wrong shell must fail");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::AccountMismatch { ref account, ref reason }
+            if account == "_custos_core" && reason.contains("UserShell")
+    ));
+    assert!(!fixture.layout.root().exists());
+}
+
+#[test]
+fn existing_account_with_wrong_uid_is_refused() {
+    let fixture = Fixture::new();
+    let error = install(
+        &fixture.options(false),
+        &existing_account_runner("/usr/bin/false", 999, false),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("wrong uid must fail");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::AccountMismatch { ref account, ref reason }
+            if account == "_custos_core" && reason.contains("UniqueID")
+    ));
+}
+
+#[test]
+fn existing_account_in_admin_group_is_refused() {
+    let fixture = Fixture::new();
+    let error = install(
+        &fixture.options(false),
+        &existing_account_runner("/usr/bin/false", 450, true),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("admin membership must fail");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::AccountMismatch { ref account, ref reason }
+            if account == "_custos_core" && reason.contains("admin")
+    ));
+}
+
+#[test]
+fn install_writes_expected_commands_and_no_marker() {
+    let fixture = Fixture::new();
+    let runner = Fixture::runner();
+    let ownership = RecordingOwnership::default();
+    let outcome = install(&fixture.options(false), &runner, &ownership).expect("install");
+    let record = outcome.record.expect("record");
+    let calls = runner.calls();
+
+    assert_eq!(
+        calls[0],
+        CommandRequest::new(ID_BIN, vec!["-u".to_string()])
+    );
+    assert_eq!(
+        calls[1],
+        CommandRequest::new(SW_VERS, vec!["-productName".to_string()])
+    );
+    assert_eq!(
+        calls[2],
+        CommandRequest::new(SW_VERS, vec!["-productVersion".to_string()])
+    );
+    assert_eq!(
+        calls[3],
+        CommandRequest::new(
+            DSCL,
+            vec![
+                ".".to_string(),
+                "-list".to_string(),
+                "/Users".to_string(),
+                "UniqueID".to_string()
+            ]
+        )
+    );
+    assert!(
+        calls.iter().all(|call| call.program != "/bin/sh"
+            && call.program != "sh"
+            && call.program != "sudo")
+    );
+    assert_eq!(
+        calls.iter().filter(|call| call.program == PLUTIL).count(),
+        6
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.program == LAUNCHCTL
+                && call.args.first().is_some_and(|arg| arg == "bootstrap"))
+            .count(),
+        6
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.program == DSCL && call.args.iter().any(|arg| arg == "-create"))
+            .count()
+            == 52
+    );
+    assert_eq!(calls.len(), 75, "unexpected command sequence: {calls:#?}");
+    assert!(calls.iter().any(|call| {
+        call.program == DSCL
+            && call.args.iter().any(|arg| arg == "AuthenticationAuthority")
+            && call.args.iter().any(|arg| arg == ";DisabledUser;")
+    }));
+    assert!(fixture.layout.install_record().exists());
+    assert!(fixture.layout.epoch_file().exists());
+    assert!(!fixture.layout.advanced_marker().exists());
+    assert_eq!(
+        read_status(&fixture.layout, fixture.uid).state,
+        AdvancedState::AwaitingSelfTest
+    );
+    assert_eq!(
+        read_install_record(&fixture.layout, fixture.uid)
+            .expect("record")
+            .install_id,
+        record.install_id
+    );
+    assert!(
+        ownership
+            .calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|(_, uid, gid)| *uid == 450 && *gid == 451)
+    );
+}
+
+#[test]
+fn uninstall_without_record_never_deletes_accounts() {
+    let fixture = Fixture::new();
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    options.purge_users = true;
+    options.now_unix = NOW;
+    let runner = Fixture::runner();
+    let outcome = uninstall(&options, &runner, &RecordingOwnership::default())
+        .expect("uninstall without record");
+    assert!(outcome.receipt.removed_users.is_empty());
+    assert_eq!(outcome.receipt.skipped_users.len(), 4);
+    assert!(
+        !runner
+            .calls()
+            .iter()
+            .any(|call| { call.program == DSCL && call.args.iter().any(|arg| arg == "-delete") })
+    );
+}
+
+#[test]
+fn uninstall_skips_account_when_record_uid_does_not_match() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let path = fixture.layout.install_record();
+    let mut record = read_install_record(&fixture.layout, fixture.uid).expect("record");
+    record
+        .roles
+        .iter_mut()
+        .find(|role| role.role == Role::Core)
+        .expect("core role")
+        .uid += 1;
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&record).expect("record JSON"),
+    )
+    .expect("rewrite record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("record mode");
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    options.purge = true;
+    options.purge_users = true;
+    options.now_unix = NOW;
+    let runner = Fixture::runner();
+    let outcome = uninstall(&options, &runner, &RecordingOwnership::default())
+        .expect("uninstall with mismatched record uid");
+    assert!(
+        !outcome
+            .receipt
+            .removed_users
+            .iter()
+            .any(|user| user == "_custos_core")
+    );
+    assert!(
+        outcome
+            .receipt
+            .skipped_users
+            .iter()
+            .any(|user| user == "_custos_core")
+    );
+    assert_eq!(outcome.receipt.removed_users.len(), 3);
+    assert!(!runner.calls().iter().any(|call| {
+        call.program == DSCL
+            && call.args.iter().any(|arg| arg == "/Users/_custos_core")
+            && call.args.iter().any(|arg| arg == "-delete")
+    }));
+}
+
+#[test]
+fn uninstall_skips_account_when_record_gid_does_not_match() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let path = fixture.layout.install_record();
+    let mut record = read_install_record(&fixture.layout, fixture.uid).expect("record");
+    record
+        .roles
+        .iter_mut()
+        .find(|role| role.role == Role::Warden)
+        .expect("warden role")
+        .gid += 1;
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&record).expect("record JSON"),
+    )
+    .expect("rewrite record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("record mode");
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    options.purge = true;
+    options.purge_users = true;
+    options.now_unix = NOW;
+    let runner = Fixture::runner();
+    let outcome = uninstall(&options, &runner, &RecordingOwnership::default())
+        .expect("uninstall with mismatched record gid");
+    assert!(
+        !outcome
+            .receipt
+            .removed_users
+            .iter()
+            .any(|user| user == "_custos_warden")
+    );
+    assert!(
+        outcome
+            .receipt
+            .skipped_users
+            .iter()
+            .any(|user| user == "_custos_warden")
+    );
+    assert!(!runner.calls().iter().any(|call| {
+        call.program == DSCL
+            && call.args.iter().any(|arg| arg == "/Users/_custos_warden")
+            && call.args.iter().any(|arg| arg == "-delete")
+    }));
+}
+
+#[test]
+fn uninstall_purge_without_users_allows_reinstall() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let mut uninstall_options = UninstallOptions::production(fixture.layout.clone());
+    uninstall_options.locations = fixture.locations.clone();
+    uninstall_options.expected_uid = fixture.uid;
+    uninstall_options.purge = true;
+    uninstall_options.purge_users = false;
+    uninstall_options.now_unix = NOW;
+    uninstall(
+        &uninstall_options,
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect("uninstall with purge");
+    assert!(!fixture.layout.install_record().exists());
+    assert!(!fixture.layout.advanced_marker().exists());
+    assert!(!fixture.layout.keys_dir().exists());
+    assert!(!fixture.layout.audit_dir().exists());
+    assert!(
+        fixture
+            .layout
+            .root()
+            .join("uninstall-receipt.json")
+            .exists()
+    );
+    let outcome = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect("reinstall reuses retained accounts");
+    assert_eq!(
+        outcome.record.expect("record").epoch,
+        1,
+        "fresh reinstall starts a new epoch"
+    );
+}
+
+#[test]
+fn upgrade_without_record_is_refused() {
+    let fixture = Fixture::new();
+    let mut options = fixture.options(false);
+    options.upgrade = true;
+    let error = install(&options, &Fixture::runner(), &RecordingOwnership::default())
+        .expect_err("upgrade without record must fail");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::UpgradeWithoutInstall
+    ));
+    assert!(!fixture.layout.root().exists());
+}
+
+#[test]
+fn bootstrap_failure_rolls_back_installed_paths_and_accounts() {
+    let fixture = Fixture::new();
+    let runner = install_runner(Some(1));
+    let ownership = RecordingOwnership::default();
+    let error =
+        install(&fixture.options(false), &runner, &ownership).expect_err("second bootstrap fails");
+    assert!(error.to_string().contains("launchctl bootstrap"), "{error}");
+    assert!(!fixture.layout.root().exists());
+    assert!(!fixture.locations.launch_daemons_dir.exists());
+    assert!(!fixture.locations.role_state_root.exists());
+    let calls = runner.calls();
+    assert!(
+        calls.iter().any(|call| call.program == LAUNCHCTL
+            && call.args.first().is_some_and(|arg| arg == "bootout"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.program == DSCL && call.args.iter().any(|arg| arg == "-delete"))
+    );
+}
+
+#[test]
+fn already_installed_requires_upgrade() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let error = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("second install must fail");
+    assert!(matches!(
+        error,
+        crate::install::InstallError::AlreadyInstalled
+    ));
+}
+
+#[test]
+fn selftest_writes_signed_marker_after_install_only() {
+    let (fixture, _ownership, record) = install_fixture();
+    let (signed, trust) = sign_intent(&record, fixture.uid);
+    let executor = RootExecutor::new(
+        fixture.layout.clone(),
+        trust,
+        ExecutorConfig {
+            expected_uid: fixture.uid,
+            expected_epoch: record.epoch,
+            expected_target_hash: record.selftest_target_hash.clone(),
+        },
+    )
+    .expect("executor")
+    .with_marker(MarkerContext {
+        install_id: record.install_id.clone(),
+        expected_key_id: Some(record.install_key_id.clone()),
+        key_seed_path: fixture.layout.install_key_seed(),
+    });
+    let outcome = executor.execute(&signed, NOW).expect("selftest executes");
+    assert_eq!(outcome.marker_path, Some(fixture.layout.advanced_marker()));
+    assert!(fixture.layout.advanced_marker().exists());
+    let status = read_status(&fixture.layout, fixture.uid);
+    assert_eq!(status.tier, CustosTier::Advanced);
+    assert!(status.advanced_marker_valid);
+    assert_eq!(status.state, AdvancedState::Installed);
+    assert_eq!(status.audit_entries, 1);
+
+    let second = executor.execute(&signed, NOW).expect_err("replay");
+    assert!(matches!(
+        second,
+        crate::executor::ExecuteError::Replay { .. }
+    ));
+}
+
+#[test]
+fn uninstall_uses_allowlist_and_retains_receipt() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let sentinel = fixture._temp.path().join("outside-sentinel");
+    fs::write(&sentinel, b"keep").expect("sentinel");
+    let unknown_plist = fixture
+        .locations
+        .launch_daemons_dir
+        .join("com.example.keep.plist");
+    fs::write(&unknown_plist, b"keep").expect("unknown plist");
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    options.purge = true;
+    options.purge_users = true;
+    options.now_unix = NOW;
+    let runner = Fixture::runner();
+    let ownership = RecordingOwnership::default();
+    let outcome = uninstall(&options, &runner, &ownership).expect("uninstall");
+    assert!(outcome.receipt.purge);
+    assert!(sentinel.exists());
+    assert!(unknown_plist.exists());
+    assert!(!fixture.layout.install_record().exists());
+    assert!(!fixture.layout.advanced_marker().exists());
+    assert!(!fixture.layout.keys_dir().exists());
+    assert!(!fixture.layout.observations_dir().exists());
+    assert!(!fixture.layout.bin_dir().exists());
+    assert!(
+        fixture
+            .layout
+            .root()
+            .join("uninstall-receipt.json")
+            .exists()
+    );
+    let calls = runner.calls();
+    assert!(
+        calls.iter().any(|call| call.program == LAUNCHCTL
+            && call.args.first().is_some_and(|arg| arg == "bootout"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.program == DSCL && call.args.iter().any(|arg| arg == "-delete"))
+    );
+    assert_eq!(outcome.receipt.removed_users.len(), 4);
+}
+
+#[test]
+fn verify_installation_reports_missing_when_absent() {
+    let fixture = Fixture::new();
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    let verification = verify_installation(&options).expect("verify");
+    assert!(!verification.installed);
+    assert!(!verification.issues.is_empty());
+}
+
+#[test]
+fn install_record_status_before_and_after_marker() {
+    let (fixture, _ownership, record) = install_fixture();
+    let before = read_status(&fixture.layout, fixture.uid);
+    assert_eq!(before.tier, CustosTier::Advanced);
+    assert!(before.install_record_present);
+    assert!(!before.advanced_marker);
+    assert_eq!(before.state, AdvancedState::AwaitingSelfTest);
+    let (signed, trust) = sign_intent(&record, fixture.uid);
+    let executor = RootExecutor::new(
+        fixture.layout.clone(),
+        trust,
+        ExecutorConfig {
+            expected_uid: fixture.uid,
+            expected_epoch: record.epoch,
+            expected_target_hash: record.selftest_target_hash.clone(),
+        },
+    )
+    .expect("executor")
+    .with_marker(MarkerContext {
+        install_id: record.install_id.clone(),
+        expected_key_id: Some(record.install_key_id.clone()),
+        key_seed_path: fixture.layout.install_key_seed(),
+    });
+    executor.execute(&signed, NOW).expect("selftest");
+    let after = read_status(&fixture.layout, fixture.uid);
+    assert!(after.advanced_marker);
+    assert!(after.advanced_marker_valid);
+    assert_eq!(after.state, AdvancedState::Installed);
+}
+
+#[test]
+fn installer_plan_can_use_injected_locations() {
+    let fixture = Fixture::new();
+    let plan =
+        InstallerPlan::advanced_with_locations(&fixture.layout, &fixture.locations).expect("plan");
+    assert_eq!(plan.locations, fixture.locations);
+    assert!(plan.daemons.iter().all(|daemon| {
+        daemon
+            .plist_path
+            .starts_with(&fixture.locations.launch_daemons_dir)
+    }));
+    assert!(plan.role_accounts.iter().all(|account| {
+        account
+            .home_dir
+            .starts_with(&fixture.locations.role_state_root)
+    }));
+}
+
+#[test]
+fn marker_key_cannot_verify_wrong_public_key() {
+    let (fixture, _ownership, record) = install_fixture();
+    let (signed, trust) = sign_intent(&record, fixture.uid);
+    let executor = RootExecutor::new(
+        fixture.layout.clone(),
+        trust,
+        ExecutorConfig {
+            expected_uid: fixture.uid,
+            expected_epoch: record.epoch,
+            expected_target_hash: record.selftest_target_hash.clone(),
+        },
+    )
+    .expect("executor")
+    .with_marker(MarkerContext {
+        install_id: record.install_id.clone(),
+        expected_key_id: Some(record.install_key_id.clone()),
+        key_seed_path: fixture.layout.install_key_seed(),
+    });
+    executor.execute(&signed, NOW).expect("selftest");
+    let marker = crate::marker::read_signed_marker(&fixture.layout, fixture.uid).expect("marker");
+    assert!(crate::marker::verify_marker(&marker, &[7u8; 32]).is_err());
+}
+
+#[test]
+fn plists_are_root_daemon_plists_without_aqua_limit() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let plan =
+        InstallerPlan::advanced_with_locations(&fixture.layout, &fixture.locations).expect("plan");
+    for daemon in &plan.daemons {
+        let text = fs::read_to_string(&daemon.plist_path).expect("plist");
+        assert!(text.contains("<key>UserName</key>"));
+        assert!(text.contains(&format!("<string>{}</string>", daemon.user_name())));
+        assert!(text.contains("<key>GroupName</key>"));
+        assert!(text.contains("<key>Umask</key>"));
+        assert!(text.contains("<integer>63</integer>"));
+        assert!(text.contains("<key>WorkingDirectory</key>"));
+        assert!(!text.contains("LimitLoadToSessionType"));
+        assert!(!text.contains("Aqua"));
+    }
+}
+
+#[test]
+fn logs_are_0600_and_owned_by_the_daemon_user() {
+    let (fixture, ownership, record) = install_fixture();
+    let plan =
+        InstallerPlan::advanced_with_locations(&fixture.layout, &fixture.locations).expect("plan");
+    let calls = ownership.calls.lock().expect("ownership lock").clone();
+    for daemon in &plan.daemons {
+        let metadata = fs::metadata(&daemon.stdout_path).expect("log metadata");
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        let (uid, gid) = match daemon.run_as {
+            crate::installer::ServiceUser::Root => (0, 0),
+            crate::installer::ServiceUser::Role(role) => {
+                let installed = record.role(role).expect("role record");
+                (installed.uid, installed.gid)
+            }
+        };
+        // The atomic writer owns/chowns a `create_new` temp before renaming it
+        // over the log; the final path inherits that ownership without a
+        // second path-based chown (which would reintroduce a symlink race).
+        assert!(
+            calls.iter().any(|(path, call_uid, call_gid)| {
+                path.parent() == daemon.stdout_path.parent()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains(".custos-tmp-"))
+                    && *call_uid == uid
+                    && *call_gid == gid
+            }),
+            "missing atomic ownership for {}",
+            daemon.stdout_path.display()
+        );
+    }
+}
+
+#[test]
+fn installed_file_modes_are_restrictive() {
+    let (fixture, _ownership, record) = install_fixture();
+    let receipt_assert = |path: &Path, mode: u32| {
+        let metadata = fs::metadata(path).expect("metadata");
+        assert_eq!(metadata.uid(), fixture.uid);
+        assert_eq!(metadata.mode() & 0o777, mode);
+    };
+    receipt_assert(&fixture.layout.install_record(), 0o644);
+    receipt_assert(&fixture.layout.epoch_file(), 0o600);
+    receipt_assert(&record.install_key_public, 0o444);
+    receipt_assert(&record.install_key_seed, 0o400);
+    for role in &record.roles {
+        receipt_assert(&role.private_key_path, 0o400);
+        receipt_assert(&role.public_key_path, 0o444);
+    }
+    for binary in [
+        INSTALLER_BINARY,
+        MONITOR_BINARY,
+        EXECUTOR_BINARY,
+        ROLE_BINARY,
+    ] {
+        receipt_assert(&fixture.layout.bin_dir().join(binary), 0o755);
+    }
+}

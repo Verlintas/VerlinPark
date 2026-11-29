@@ -11,13 +11,16 @@
 //!   2-of-3 quorum, expiry, epoch, target-hash, and replay checks;
 //! - one closed action, [`SELFTEST-01`](executor::SELFTEST_01), which writes a
 //!   root-owned-style success receipt and appends a hash-chained audit entry;
-//! - an installer **plan** with an explicit `--dry-run`/`--yes` contract, and a
-//!   read-only status model.
+//! - an installer plan plus transactional execution with an explicit
+//!   `--dry-run`/`--yes` contract, safe rollback, and uninstall;
+//! - four argv-only binaries (`custos-install`, `custos-role`,
+//!   `custos-executor`, `custos-monitor`) with a read-only status model.
 //!
-//! It does not call `launchctl`, `dscl`, or `sudo`, does not create users, does
-//! not write `/Library`, does not use a network or a language model, and never
-//! mutates VerlinPark state. Installer execution, role daemons, the root
-//! monitor/executor process, and L2–L4 actions are intentionally out of scope.
+//! Privileged commands go through an injectable [`CommandRunner`] (argv only,
+//! no shell) and ownership changes through an injectable [`Ownership`] trait.
+//! Tests use temp directories plus fakes; nothing in this crate requires a
+//! network, language model, Apple signing, or VerlinPark state mutation.
+//! L2–L4 actions are intentionally out of scope; SELFTEST-01 is the only action.
 //!
 //! The SELFTEST-01 receipt is evidence that signing, quorum, replay, and audit
 //! plumbing worked. It is not merge evidence, an approval, or a VerlinPark
@@ -28,11 +31,17 @@
 pub mod audit;
 pub mod canonical;
 pub mod executor;
+pub mod install;
 pub mod installer;
 pub mod intent;
 pub mod layout;
+pub mod marker;
+pub mod runner;
+pub mod runtime;
 pub mod status;
 
+#[cfg(test)]
+mod install_tests;
 #[cfg(test)]
 mod tests;
 
@@ -40,11 +49,17 @@ pub use audit::{
     AuditChain, AuditEntry, AuditEvent, AuditRecord, append_audit, verify_audit_chain,
 };
 pub use executor::{
-    ExecutionOutcome, ExecutorConfig, RootAction, RootExecutor, SELFTEST_01, SuccessReceipt,
+    ExecutionOutcome, ExecutorConfig, MarkerContext, RootAction, RootExecutor, SELFTEST_01,
+    SuccessReceipt,
+};
+pub use install::{
+    InstallError, InstallOptions, InstallOutcome, InstallVerification, Ownership, RealOwnership,
+    UninstallOptions, UninstallOutcome, UninstallReceipt, install, uninstall, verify_installation,
 };
 pub use installer::{
-    InstallContract, InstallContractError, InstallDecision, InstallFlags, InstallerPlan,
-    LaunchDaemonPlan, RoleAccountPlan,
+    InstallContract, InstallContractError, InstallDecision, InstallFlags, InstallLocations,
+    InstallRecord, InstalledLayout, InstalledRole, InstallerPlan, LaunchDaemonPlan,
+    RoleAccountPlan, read_install_record,
 };
 pub use intent::{
     Ed25519Signer, IntentPayload, IntentVerifier, Role, RoleSignature, SignedIntent, TrustStore,
@@ -53,5 +68,16 @@ pub use intent::{
 pub use layout::{
     ADVANCED_ROOT, DIR_PRIVATE_MODE, DIR_ROOT_MODE, FILE_MARKER_MODE, FILE_PRIVATE_MODE,
     FILE_PUBLIC_KEY_MODE, ROOT_UID, RootLayout, validate_existing_dir, validate_existing_file,
+};
+pub use marker::{
+    MarkerKey, build_hash, charter_hash, read_signed_marker, selftest_target_hash, verify_marker,
+    write_marker,
+};
+pub use runner::{
+    CommandOutput, CommandRequest, CommandRunner, FakeResponse, FakeRunner, RealRunner, RunnerError,
+};
+pub use runtime::{
+    RuntimeError, load_intent, load_intent_file, load_own_role_seed, load_trust_store,
+    role_key_path,
 };
 pub use status::{AdvancedMarker, AdvancedState, CustosTier, RootStatus, read_status};

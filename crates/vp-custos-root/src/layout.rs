@@ -82,8 +82,24 @@ impl RootLayout {
         self.root.join("public")
     }
 
+    pub fn observations_dir(&self) -> PathBuf {
+        self.public_dir().join("observations")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
     pub fn keys_dir(&self) -> PathBuf {
         self.root.join("keys")
+    }
+
+    pub fn install_key_public(&self) -> PathBuf {
+        self.keys_dir().join("install.pub")
+    }
+
+    pub fn install_key_seed(&self) -> PathBuf {
+        self.keys_dir().join("install.seed")
     }
 
     pub fn intents_dir(&self) -> PathBuf {
@@ -152,6 +168,8 @@ impl RootLayout {
         for path in [
             self.bin_dir(),
             self.public_dir(),
+            self.observations_dir(),
+            self.logs_dir(),
             self.keys_dir(),
             self.intents_dir(),
             self.receipts_dir(),
@@ -159,9 +177,11 @@ impl RootLayout {
             self.state_dir(),
             self.replay_dir(),
         ] {
-            let mode = if path == self.bin_dir() {
-                DIR_BIN_MODE
-            } else if path == self.public_dir() {
+            let mode = if path == self.bin_dir()
+                || path == self.public_dir()
+                || path == self.observations_dir()
+                || path == self.logs_dir()
+            {
                 DIR_ROOT_MODE
             } else {
                 DIR_PRIVATE_MODE
@@ -185,6 +205,8 @@ impl RootLayout {
         let required_dirs = [
             (self.bin_dir(), DIR_BIN_MODE),
             (self.public_dir(), DIR_ROOT_MODE),
+            (self.observations_dir(), DIR_ROOT_MODE),
+            (self.logs_dir(), DIR_ROOT_MODE),
             (self.keys_dir(), DIR_PRIVATE_MODE),
             (self.intents_dir(), DIR_PRIVATE_MODE),
             (self.receipts_dir(), DIR_PRIVATE_MODE),
@@ -201,6 +223,8 @@ impl RootLayout {
             (self.audit_log(), FILE_PRIVATE_MODE),
             (self.audit_lock(), FILE_PRIVATE_MODE),
             (self.epoch_file(), FILE_PRIVATE_MODE),
+            (self.install_key_public(), FILE_PUBLIC_KEY_MODE),
+            (self.install_key_seed(), 0o400),
             (self.advanced_marker(), FILE_MARKER_MODE),
             (self.safe_mode_marker(), FILE_MARKER_MODE),
             (self.install_record(), FILE_MARKER_MODE),

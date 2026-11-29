@@ -11,13 +11,18 @@ use tempfile::TempDir;
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::executor::{ExecuteError, ExecutorConfig, RootExecutor, SELFTEST_01};
-use crate::installer::{InstallDecision, InstallFlags, InstallerPlan, LAUNCH_DAEMONS_DIR};
+use crate::installer::{
+    INSTALL_RECORD_SCHEMA, InstallDecision, InstallFlags, InstallRecord, InstalledLayout,
+    InstalledRole, InstallerPlan, LAUNCH_DAEMONS_DIR,
+};
 use crate::intent::{
     Ed25519Signer, IntentError, IntentPayload, Role, RoleSignature, SignedIntent, TrustStore,
     key_id_for_public_key,
 };
 use crate::layout::{DIR_PRIVATE_MODE, LayoutError, RootLayout, validate_existing_dir};
+use crate::marker::{MARKER_SCHEMA, MarkerKey};
 use crate::status::{AdvancedState, CustosTier, read_status};
+use vp_protocol::custos::CustosAdvancedMarker;
 
 const NOW: i64 = 1_800_000_000;
 const EPOCH: u64 = 7;
@@ -32,6 +37,7 @@ struct Fixture {
     anchor: Ed25519Signer,
     sentinel: Ed25519Signer,
     target_hash: String,
+    marker_key: MarkerKey,
 }
 
 impl Fixture {
@@ -47,6 +53,12 @@ impl Fixture {
         let anchor = Ed25519Signer::from_seed(Role::Anchor, [3u8; 32]).expect("anchor signer");
         let sentinel =
             Ed25519Signer::from_seed(Role::Sentinel, [4u8; 32]).expect("sentinel signer");
+        let marker_key = MarkerKey::from_seed([9u8; 32]).expect("marker key");
+        crate::marker::write_public_key(
+            &layout.install_key_public(),
+            &marker_key.public_key_bytes(),
+        )
+        .expect("install public key");
         let trust = TrustStore::from_signers([&core, &warden, &anchor, &sentinel]).expect("trust");
         let target_hash = sha256_hex(b"target:selftest:fixture");
         let executor = RootExecutor::new(
@@ -69,6 +81,7 @@ impl Fixture {
             anchor,
             sentinel,
             target_hash,
+            marker_key,
         }
     }
 
@@ -115,15 +128,71 @@ fn write_marker(path: &std::path::Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("marker mode");
 }
 
-fn marker_json(epoch: u64) -> Vec<u8> {
-    format!(
-        r#"{{"schema":"verlinpark.custos_advanced/v1","tier":"advanced","installed_at_unix":{},"epoch":{},"install_id":"{}","build_hash":"build","root_key_id":"root-key","created_at":"2026-11-29T00:00:00Z","charter_hash":"{}","signature":null}}"#,
-        NOW,
-        epoch,
-        intent_id(77),
-        sha256_hex(b"charter")
+fn write_install_record(fixture: &Fixture) {
+    let roles = Role::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, role)| InstalledRole {
+            role: *role,
+            user_name: format!("_custos_{role}"),
+            group_name: format!("_custos_{role}"),
+            uid: 450 + index as u32,
+            gid: 460 + index as u32,
+            private_key_path: fixture
+                .layout
+                .root()
+                .join("roles")
+                .join(role.as_str())
+                .join("intent.seed"),
+            public_key_path: fixture.layout.public_key_file(*role),
+        })
+        .collect();
+    let record = InstallRecord {
+        schema: INSTALL_RECORD_SCHEMA.to_string(),
+        install_id: intent_id(77),
+        epoch: EPOCH,
+        installed_at_unix: NOW,
+        build_hash: "build".to_string(),
+        charter_hash: sha256_hex(b"charter"),
+        selftest_target_hash: sha256_hex(b"target:selftest:fixture"),
+        install_key_id: fixture.marker_key.key_id().to_string(),
+        install_key_public: fixture.layout.install_key_public(),
+        install_key_seed: fixture.layout.install_key_seed(),
+        layout: InstalledLayout {
+            root: fixture.layout.root().to_path_buf(),
+            launch_daemons_dir: std::path::PathBuf::from(LAUNCH_DAEMONS_DIR),
+            role_state_root: std::path::PathBuf::from("/var/db/verlinpark-custos"),
+        },
+        roles,
+        upgraded_from_epoch: None,
+    };
+    let bytes = serde_json::to_vec_pretty(&record).expect("record JSON");
+    fs::write(fixture.layout.install_record(), bytes).expect("record");
+    fs::set_permissions(
+        fixture.layout.install_record(),
+        fs::Permissions::from_mode(0o644),
     )
-    .into_bytes()
+    .expect("record mode");
+}
+
+fn signed_marker_json(fixture: &Fixture, epoch: u64) -> Vec<u8> {
+    let mut marker = CustosAdvancedMarker {
+        schema: MARKER_SCHEMA.to_string(),
+        install_id: intent_id(77),
+        build_hash: "build".to_string(),
+        charter_hash: sha256_hex(b"charter"),
+        root_key_id: String::new(),
+        created_at: format!("unix:{NOW}"),
+        tier: Some("advanced".to_string()),
+        epoch: Some(epoch),
+        installed_at_unix: Some(NOW),
+        signature: None,
+    };
+    fixture
+        .marker_key
+        .sign_marker(&mut marker)
+        .expect("sign marker");
+    serde_json::to_vec(&marker).expect("marker JSON")
 }
 
 #[test]
@@ -487,7 +556,7 @@ fn installer_plan_is_complete_and_dry_run_only() {
     assert!(
         plan.files
             .iter()
-            .any(|file| file.path.ends_with("bin/custos-rootd"))
+            .any(|file| file.path.ends_with("bin/custos-monitor"))
     );
     for daemon in &plan.daemons {
         assert_eq!(
@@ -564,7 +633,11 @@ fn status_is_observer_without_marker() {
 #[test]
 fn status_reports_advanced_install_and_safe_mode() {
     let fixture = Fixture::new();
-    write_marker(&fixture.layout.advanced_marker(), &marker_json(EPOCH));
+    write_install_record(&fixture);
+    write_marker(
+        &fixture.layout.advanced_marker(),
+        &signed_marker_json(&fixture, EPOCH),
+    );
     let status = read_status(&fixture.layout, fixture.uid);
     assert_eq!(status.tier, CustosTier::Advanced);
     assert!(status.advanced_marker);
@@ -590,9 +663,33 @@ fn status_degrades_on_invalid_marker() {
 }
 
 #[test]
+fn status_signed_marker_without_record_is_degraded() {
+    let fixture = Fixture::new();
+    write_marker(
+        &fixture.layout.advanced_marker(),
+        &signed_marker_json(&fixture, EPOCH),
+    );
+    let status = read_status(&fixture.layout, fixture.uid);
+    assert_eq!(status.tier, CustosTier::Advanced);
+    assert!(status.advanced_marker_valid);
+    assert!(!status.install_record_present);
+    assert_eq!(status.state, AdvancedState::Degraded);
+    assert!(
+        status
+            .issues
+            .iter()
+            .any(|issue| issue.contains("install record"))
+    );
+}
+
+#[test]
 fn status_degrades_on_tampered_audit_chain() {
     let fixture = Fixture::new();
-    write_marker(&fixture.layout.advanced_marker(), &marker_json(EPOCH));
+    write_install_record(&fixture);
+    write_marker(
+        &fixture.layout.advanced_marker(),
+        &signed_marker_json(&fixture, EPOCH),
+    );
     let signed = fixture.sign(fixture.payload(14), &[&fixture.core, &fixture.anchor]);
     fixture.execute(&signed).expect("execution");
 

@@ -1,19 +1,19 @@
-//! Installer plan and CLI contract. This module performs no installation.
+//! Installer plan and CLI contract.
 //!
-//! It models the root LaunchDaemons, independent role users and keys, state
-//! directories, plist ownership, and the explicit `--dry-run` / `--yes`
-//! contract that a future privileged installer must implement. There is no
-//! `launchctl`, `dscl`, `sudo`, user creation, or filesystem write here, and
-//! tests cannot accidentally execute one.
+//! This module is data only: root LaunchDaemons, independent role users and
+//! keys, state directories, plist ownership, and the explicit `--dry-run` /
+//! `--yes` contract. Execution lives in [`mod@crate::install`] behind an injectable
+//! command runner and ownership surface; nothing here spawns a process.
 //!
-//! The plan is intentionally data, not a script: execution needs separate
-//! review, an authorization prompt, checksum verification, and rollback design.
+//! The plan stays separate from execution so it can be reviewed before any
+//! privileged mutation and exercised with temporary locations in tests.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::canonical::is_lower_hex;
 use crate::intent::Role;
 use crate::layout::{
     DIR_BIN_MODE, DIR_PRIVATE_MODE, DIR_ROOT_MODE, FILE_MARKER_MODE, FILE_PRIVATE_MODE,
@@ -23,6 +23,60 @@ use crate::layout::{
 pub const LAUNCH_DAEMONS_DIR: &str = "/Library/LaunchDaemons";
 pub const ROLE_STATE_ROOT: &str = "/var/db/verlinpark-custos";
 pub const LABEL_PREFIX: &str = "com.verlintas.custos";
+pub const MONITOR_BINARY: &str = "custos-monitor";
+pub const EXECUTOR_BINARY: &str = "custos-executor";
+pub const ROLE_BINARY: &str = "custos-role";
+pub const INSTALLER_BINARY: &str = "custos-install";
+
+/// System locations used by an installation. Tests replace both with temp
+/// directories; production uses the defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallLocations {
+    pub launch_daemons_dir: PathBuf,
+    pub role_state_root: PathBuf,
+}
+
+impl Default for InstallLocations {
+    fn default() -> Self {
+        Self {
+            launch_daemons_dir: PathBuf::from(LAUNCH_DAEMONS_DIR),
+            role_state_root: PathBuf::from(ROLE_STATE_ROOT),
+        }
+    }
+}
+
+impl InstallLocations {
+    pub fn new(
+        launch_daemons_dir: impl Into<PathBuf>,
+        role_state_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            launch_daemons_dir: launch_daemons_dir.into(),
+            role_state_root: role_state_root.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        for path in [&self.launch_daemons_dir, &self.role_state_root] {
+            if !path.is_absolute() || path == Path::new("/") {
+                return Err(LayoutError::PlanInvalid(format!(
+                    "install location must be an absolute non-root path: {}",
+                    path.display()
+                )));
+            }
+            if path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            {
+                return Err(LayoutError::PlanInvalid(format!(
+                    "install location must not contain '..': {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// One independent role account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +106,8 @@ impl std::fmt::Display for ServiceUser {
     }
 }
 
-/// One root LaunchDaemon plist. Execution is explicitly out of scope.
+/// One root LaunchDaemon plist. Execution is explicitly out of scope here; the
+/// install executor writes and lints these through an injected runner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchDaemonPlan {
     pub label: String,
@@ -65,6 +120,26 @@ pub struct LaunchDaemonPlan {
     pub keep_alive: bool,
     pub run_at_load: bool,
     pub throttle_interval_secs: u64,
+    pub umask: u32,
+    pub working_directory: PathBuf,
+    pub stdout_path: PathBuf,
+    pub stderr_path: PathBuf,
+}
+
+impl LaunchDaemonPlan {
+    pub fn user_name(&self) -> &'static str {
+        match self.run_as {
+            ServiceUser::Root => "root",
+            ServiceUser::Role(role) => role_user_name(role),
+        }
+    }
+
+    pub fn group_name(&self) -> &'static str {
+        match self.run_as {
+            ServiceUser::Root => "wheel",
+            ServiceUser::Role(role) => role_user_name(role),
+        }
+    }
 }
 
 /// One directory the installer would create/chown.
@@ -89,6 +164,7 @@ pub struct FilePlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallerPlan {
     pub root: PathBuf,
+    pub locations: InstallLocations,
     pub role_accounts: Vec<RoleAccountPlan>,
     pub daemons: Vec<LaunchDaemonPlan>,
     pub directories: Vec<DirectoryPlan>,
@@ -117,6 +193,92 @@ impl Default for InstallContract {
             default_without_flags: "refuse".to_string(),
         }
     }
+}
+
+/// Install record schema.
+pub const INSTALL_RECORD_SCHEMA: &str = "verlinpark.custos_root_install/v1";
+
+/// One installed role identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledRole {
+    pub role: Role,
+    pub user_name: String,
+    pub group_name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub private_key_path: PathBuf,
+    pub public_key_path: PathBuf,
+}
+
+/// Installed locations captured for uninstall and verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledLayout {
+    pub root: PathBuf,
+    pub launch_daemons_dir: PathBuf,
+    pub role_state_root: PathBuf,
+}
+
+/// Root-owned installation record. It contains no secret key material, only
+/// paths and public identifiers. Written only after all services start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallRecord {
+    pub schema: String,
+    pub install_id: String,
+    pub epoch: u64,
+    pub installed_at_unix: i64,
+    pub build_hash: String,
+    pub charter_hash: String,
+    pub selftest_target_hash: String,
+    pub install_key_id: String,
+    pub install_key_public: PathBuf,
+    pub install_key_seed: PathBuf,
+    pub layout: InstalledLayout,
+    pub roles: Vec<InstalledRole>,
+    #[serde(default)]
+    pub upgraded_from_epoch: Option<u64>,
+}
+
+impl InstallRecord {
+    pub fn role(&self, role: Role) -> Option<&InstalledRole> {
+        self.roles.iter().find(|entry| entry.role == role)
+    }
+}
+
+/// Read the install record with no-follow ownership/mode checks.
+pub fn read_install_record(
+    layout: &RootLayout,
+    expected_uid: u32,
+) -> Result<InstallRecord, LayoutError> {
+    use std::fs;
+    let path = layout.install_record();
+    let metadata = crate::layout::validate_existing_file(
+        &path,
+        expected_uid,
+        crate::layout::FILE_MARKER_MODE,
+    )?;
+    if metadata.len() > 64 * 1024 {
+        return Err(LayoutError::InvalidMarker(path));
+    }
+    let bytes = fs::read(&path).map_err(|source| LayoutError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let record: InstallRecord =
+        serde_json::from_slice(&bytes).map_err(|_| LayoutError::InvalidMarker(path))?;
+    let roles_ok = record.roles.len() == Role::ALL.len()
+        && Role::ALL
+            .iter()
+            .all(|role| record.roles.iter().any(|entry| entry.role == *role));
+    if record.schema != INSTALL_RECORD_SCHEMA
+        || !is_lower_hex(&record.install_id, 32, 64)
+        || !is_lower_hex(&record.selftest_target_hash, 64, 64)
+        || record.epoch == 0
+        || record.install_key_id.is_empty()
+        || !roles_ok
+    {
+        return Err(LayoutError::InvalidMarker(layout.install_record()));
+    }
+    Ok(record)
 }
 
 /// Flags parsed from the future installer CLI.
@@ -175,11 +337,24 @@ pub enum InstallContractError {
 impl InstallerPlan {
     /// Build the Advanced plan for a layout root. No path is created or read.
     pub fn advanced(layout: &RootLayout) -> Result<Self, LayoutError> {
+        Self::advanced_with_locations(layout, &InstallLocations::default())
+    }
+
+    /// Build the plan with injected system locations for tests or a disposable
+    /// VM rehearsal. No path is created or read.
+    pub fn advanced_with_locations(
+        layout: &RootLayout,
+        locations: &InstallLocations,
+    ) -> Result<Self, LayoutError> {
+        locations.validate()?;
         let root = layout.root().to_path_buf();
-        let program = layout.bin_dir().join("custos-rootd");
+        let monitor_program = layout.bin_dir().join(MONITOR_BINARY);
+        let executor_program = layout.bin_dir().join(EXECUTOR_BINARY);
+        let role_program = layout.bin_dir().join(ROLE_BINARY);
+        let installer_program = layout.bin_dir().join(INSTALLER_BINARY);
         let mut role_accounts = Vec::with_capacity(4);
         for role in Role::ALL {
-            let state_dir = PathBuf::from(ROLE_STATE_ROOT).join(role.as_str());
+            let state_dir = locations.role_state_root.join(role.as_str());
             role_accounts.push(RoleAccountPlan {
                 role,
                 user_name: role_user_name(role).to_string(),
@@ -190,63 +365,73 @@ impl InstallerPlan {
             });
         }
 
+        let log_path = |label: &str| layout.logs_dir().join(format!("{label}.log"));
+        let plist_path = |label: &str| locations.launch_daemons_dir.join(format!("{label}.plist"));
         let mut daemons = Vec::with_capacity(6);
-        daemons.push(LaunchDaemonPlan {
-            label: format!("{LABEL_PREFIX}-root-monitor"),
-            run_as: ServiceUser::Root,
-            program: program.clone(),
-            arguments: vec![
-                "monitor".to_string(),
-                "--root".to_string(),
-                root.display().to_string(),
-            ],
-            plist_path: PathBuf::from(LAUNCH_DAEMONS_DIR)
-                .join(format!("{LABEL_PREFIX}-root-monitor.plist")),
-            plist_owner: "root:wheel".to_string(),
-            plist_mode: FILE_MARKER_MODE,
-            keep_alive: true,
-            run_at_load: true,
-            throttle_interval_secs: 10,
-        });
-        daemons.push(LaunchDaemonPlan {
-            label: format!("{LABEL_PREFIX}-root-executor"),
-            run_as: ServiceUser::Root,
-            program: program.clone(),
-            arguments: vec![
-                "executor".to_string(),
-                "--root".to_string(),
-                root.display().to_string(),
-            ],
-            plist_path: PathBuf::from(LAUNCH_DAEMONS_DIR)
-                .join(format!("{LABEL_PREFIX}-root-executor.plist")),
-            plist_owner: "root:wheel".to_string(),
-            plist_mode: FILE_MARKER_MODE,
-            keep_alive: true,
-            run_at_load: true,
-            throttle_interval_secs: 10,
-        });
-        for account in &role_accounts {
-            daemons.push(LaunchDaemonPlan {
-                label: account.launch_label.clone(),
-                run_as: ServiceUser::Role(account.role),
-                program: program.clone(),
-                arguments: vec![
-                    "role".to_string(),
-                    account.role.as_str().to_string(),
+        for (label, run_as, program, arguments) in [
+            (
+                format!("{LABEL_PREFIX}-root-monitor"),
+                ServiceUser::Root,
+                monitor_program.clone(),
+                vec!["--root".to_string(), root.display().to_string()],
+            ),
+            (
+                format!("{LABEL_PREFIX}-root-executor"),
+                ServiceUser::Root,
+                executor_program.clone(),
+                vec![
+                    "daemon".to_string(),
                     "--root".to_string(),
                     root.display().to_string(),
                 ],
-                plist_path: PathBuf::from(LAUNCH_DAEMONS_DIR)
-                    .join(format!("{}.plist", account.launch_label)),
+            ),
+        ] {
+            daemons.push(LaunchDaemonPlan {
+                plist_path: plist_path(&label),
+                stdout_path: log_path(&label),
+                stderr_path: log_path(&label),
+                label,
+                run_as,
+                program,
+                arguments,
                 plist_owner: "root:wheel".to_string(),
                 plist_mode: FILE_MARKER_MODE,
                 keep_alive: true,
                 run_at_load: true,
                 throttle_interval_secs: 10,
+                umask: 0o077,
+                working_directory: layout.state_dir(),
+            });
+        }
+        for account in &role_accounts {
+            let label = account.launch_label.clone();
+            daemons.push(LaunchDaemonPlan {
+                plist_path: plist_path(&label),
+                stdout_path: log_path(&label),
+                stderr_path: log_path(&label),
+                label: label.clone(),
+                run_as: ServiceUser::Role(account.role),
+                program: role_program.clone(),
+                arguments: vec![
+                    "daemon".to_string(),
+                    "--role".to_string(),
+                    account.role.as_str().to_string(),
+                    "--root".to_string(),
+                    root.display().to_string(),
+                    "--role-state-root".to_string(),
+                    locations.role_state_root.display().to_string(),
+                ],
+                plist_owner: "root:wheel".to_string(),
+                plist_mode: FILE_MARKER_MODE,
+                keep_alive: true,
+                run_at_load: true,
+                throttle_interval_secs: 10,
+                umask: 0o077,
+                working_directory: account.home_dir.clone(),
             });
         }
 
-        let directories = vec![
+        let mut all_directories = vec![
             directory(&root, DIR_ROOT_MODE, "root:wheel", "Advanced root state"),
             directory(
                 &layout.bin_dir(),
@@ -255,10 +440,28 @@ impl InstallerPlan {
                 "root-owned helper binaries",
             ),
             directory(
+                &layout.public_dir(),
+                DIR_ROOT_MODE,
+                "root:wheel",
+                "public signed Advanced marker",
+            ),
+            directory(
+                &layout.observations_dir(),
+                DIR_ROOT_MODE,
+                "root:wheel",
+                "public monitor observations",
+            ),
+            directory(
+                &layout.logs_dir(),
+                DIR_ROOT_MODE,
+                "root:wheel",
+                "root-owned daemon logs",
+            ),
+            directory(
                 &layout.keys_dir(),
                 DIR_PRIVATE_MODE,
                 "root:wheel",
-                "trusted role public keys",
+                "role and install signing keys",
             ),
             directory(
                 &layout.intents_dir(),
@@ -291,9 +494,8 @@ impl InstallerPlan {
                 "replay markers",
             ),
         ];
-        let mut all_directories = directories;
         all_directories.push(directory(
-            Path::new(ROLE_STATE_ROOT),
+            &locations.role_state_root,
             0o755,
             "root:wheel",
             "role account state root",
@@ -321,24 +523,57 @@ impl InstallerPlan {
                 "monotonic generation epoch",
             ),
             file(
-                &layout.advanced_marker(),
-                FILE_MARKER_MODE,
-                "root:wheel",
-                "Advanced tier marker",
-            ),
-            file(
                 &layout.install_record(),
                 FILE_MARKER_MODE,
                 "root:wheel",
                 "installer record",
             ),
             file(
-                &program,
+                &layout.install_key_public(),
+                FILE_PUBLIC_KEY_MODE,
+                "root:wheel",
+                "trusted marker-signing public key",
+            ),
+            file(
+                &layout.install_key_seed(),
+                0o400,
+                "root:wheel",
+                "marker-signing private seed",
+            ),
+            file(&monitor_program, 0o755, "root:wheel", "root monitor daemon"),
+            file(
+                &executor_program,
                 0o755,
                 "root:wheel",
-                "root monitor/executor and role helper binary",
+                "root executor daemon",
+            ),
+            file(
+                &role_program,
+                0o755,
+                "root:wheel",
+                "role signer/daemon binary",
+            ),
+            file(
+                &installer_program,
+                0o755,
+                "root:wheel",
+                "installer, verifier, and uninstaller binary",
             ),
         ];
+        for daemon in &daemons {
+            let owner = match daemon.run_as {
+                ServiceUser::Root => "root:wheel".to_string(),
+                ServiceUser::Role(role) => {
+                    format!("{}:{}", role_user_name(role), role_user_name(role))
+                }
+            };
+            files.push(file(
+                &daemon.stdout_path,
+                FILE_PRIVATE_MODE,
+                &owner,
+                "daemon-private log",
+            ));
+        }
         for account in &role_accounts {
             files.push(file(
                 &account.public_key_path,
@@ -348,7 +583,7 @@ impl InstallerPlan {
             ));
             files.push(file(
                 &account.private_key_path,
-                FILE_PRIVATE_MODE,
+                0o400,
                 &account.user_name,
                 "role-private Ed25519 seed",
             ));
@@ -357,17 +592,22 @@ impl InstallerPlan {
         let steps = vec![
             "verify the installer bundle checksum and display this plan".to_string(),
             "require explicit --yes; --dry-run never mutates state".to_string(),
-            "create the independent _custos_* role users with no login shell".to_string(),
+            "create the independent _custos_* role users and primary groups with no login shell"
+                .to_string(),
             "create root-owned state directories and role-private key directories".to_string(),
-            "generate one Ed25519 key per role in its private directory and publish only public keys".to_string(),
-            "install root LaunchDaemon plists with root:wheel ownership and 0644 mode".to_string(),
+            "generate one Ed25519 key per role and one root marker-signing key".to_string(),
+            "install the installer, monitor, executor, and role binaries and root-owned logs"
+                .to_string(),
+            "write and lint six root LaunchDaemon plists with no Aqua limit".to_string(),
             "bootstrap the root monitor, root executor, and four role daemons".to_string(),
-            "run SELFTEST-01 and verify receipt and audit-chain evidence before reporting success".to_string(),
-            "write the Advanced marker only after the self-test passes".to_string(),
+            "write install.json and the monotonic epoch only after all services start".to_string(),
+            "run SELFTEST-01 separately; only the executor may write public/advanced.json"
+                .to_string(),
         ];
 
         let plan = Self {
             root,
+            locations: locations.clone(),
             role_accounts,
             daemons,
             directories: all_directories,
@@ -402,6 +642,7 @@ impl InstallerPlan {
                 "expected exactly four role accounts".to_string(),
             ));
         }
+        self.locations.validate()?;
         let mut labels = std::collections::HashSet::new();
         for daemon in &self.daemons {
             if !labels.insert(daemon.label.clone()) {
@@ -410,9 +651,10 @@ impl InstallerPlan {
                     daemon.label
                 )));
             }
-            if daemon.plist_path.parent() != Some(Path::new(LAUNCH_DAEMONS_DIR)) {
+            if daemon.plist_path.parent() != Some(self.locations.launch_daemons_dir.as_path()) {
                 return Err(LayoutError::PlanInvalid(format!(
-                    "plist outside {LAUNCH_DAEMONS_DIR}: {}",
+                    "plist outside {}: {}",
+                    self.locations.launch_daemons_dir.display(),
                     daemon.plist_path.display()
                 )));
             }
@@ -420,6 +662,21 @@ impl InstallerPlan {
                 return Err(LayoutError::PlanInvalid(format!(
                     "plist ownership/mode is not root:wheel 0644: {}",
                     daemon.plist_path.display()
+                )));
+            }
+            if daemon.umask != 0o077 {
+                return Err(LayoutError::PlanInvalid(format!(
+                    "daemon {} must set Umask 077",
+                    daemon.label
+                )));
+            }
+            if daemon.stdout_path.parent() != Some(self.root.join("logs").as_path())
+                || daemon.stderr_path.parent() != Some(self.root.join("logs").as_path())
+            {
+                return Err(LayoutError::PlanInvalid(format!(
+                    "daemon {} logs must be root-owned under {}/logs",
+                    daemon.label,
+                    self.root.display()
                 )));
             }
         }

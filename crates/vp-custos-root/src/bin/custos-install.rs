@@ -1,0 +1,208 @@
+//! CUSTOS Advanced installer CLI.
+//!
+//! `plan` is read-only. `install` requires exactly `--dry-run` or `--yes`; every
+//! privileged command goes through `RealRunner` and every ownership change
+//! through `RealOwnership`. `verify` and `uninstall` are explicit.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use vp_custos_root::install::{
+    InstallOptions, RealOwnership, UninstallOptions, install, uninstall, unix_now,
+    verify_installation,
+};
+use vp_custos_root::installer::{
+    InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
+};
+use vp_custos_root::layout::RootLayout;
+use vp_custos_root::runner::RealRunner;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("custos-install: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let command = if args.is_empty() {
+        "help".to_string()
+    } else {
+        args.remove(0)
+    };
+    match command.as_str() {
+        "plan" => plan_command(args),
+        "install" => install_command(args),
+        "verify" => verify_command(args),
+        "uninstall" => uninstall_command(args),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
+        other => Err(format!("unknown command {other:?}; use --help")),
+    }
+}
+
+fn plan_command(mut args: Vec<String>) -> Result<(), String> {
+    let json = take_switch(&mut args, "--json");
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let plan = InstallerPlan::advanced_with_locations(&layout, &locations)
+        .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?
+        );
+    } else {
+        print!("{}", plan.render_dry_run());
+    }
+    Ok(())
+}
+
+fn install_command(mut args: Vec<String>) -> Result<(), String> {
+    let dry_run = take_switch(&mut args, "--dry-run");
+    let yes = take_switch(&mut args, "--yes");
+    let upgrade = take_switch(&mut args, "--upgrade");
+    let decision = InstallFlags { dry_run, yes }
+        .resolve()
+        .map_err(|error| error.to_string())?;
+    let source_dir = take_value(&mut args, "--source-dir")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(PathBuf::from))
+        })
+        .ok_or_else(|| {
+            "--source-dir is required (cannot infer current binary directory)".to_string()
+        })?;
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let options = InstallOptions {
+        layout: layout.clone(),
+        locations,
+        source_dir,
+        expected_uid: 0,
+        upgrade,
+        dry_run: decision == vp_custos_root::installer::InstallDecision::DryRun,
+        now_unix: unix_now(),
+    };
+    let outcome =
+        install(&options, &RealRunner, &RealOwnership).map_err(|error| error.to_string())?;
+    if outcome.dry_run {
+        print!("{}", outcome.plan.render_dry_run());
+        return Ok(());
+    }
+    let record = outcome
+        .record
+        .as_ref()
+        .ok_or_else(|| "install succeeded without an install record".to_string())?;
+    println!("installed: true");
+    println!("install-id: {}", record.install_id);
+    println!("epoch: {}", record.epoch);
+    println!("selftest-target: {}", record.selftest_target_hash);
+    println!("install-record: {}", layout.install_record().display());
+    println!("marker: not written (run SELFTEST-01 with custos-executor)");
+    Ok(())
+}
+
+fn verify_command(mut args: Vec<String>) -> Result<(), String> {
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let mut options = UninstallOptions::production(layout);
+    options.locations = locations;
+    options.expected_uid = 0;
+    let verification = verify_installation(&options).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&verification).map_err(|error| error.to_string())?
+    );
+    if !verification.installed {
+        return Err("verification failed; see issues".to_string());
+    }
+    Ok(())
+}
+
+fn uninstall_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let purge = take_switch(&mut args, "--purge");
+    let purge_users = take_switch(&mut args, "--purge-users");
+    if !yes {
+        return Err("uninstall requires --yes".to_string());
+    }
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let mut options = UninstallOptions::production(layout);
+    options.locations = locations;
+    options.expected_uid = 0;
+    options.purge = purge;
+    options.purge_users = purge_users;
+    options.now_unix = unix_now();
+    let outcome =
+        uninstall(&options, &RealRunner, &RealOwnership).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&outcome.receipt).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+fn parse_common(args: &mut Vec<String>) -> Result<(RootLayout, InstallLocations), String> {
+    let root = take_value(args, "--root")
+        .unwrap_or_else(|| vp_custos_root::layout::ADVANCED_ROOT.to_string());
+    let launch =
+        take_value(args, "--launch-daemons").unwrap_or_else(|| LAUNCH_DAEMONS_DIR.to_string());
+    let role_state =
+        take_value(args, "--role-state-root").unwrap_or_else(|| ROLE_STATE_ROOT.to_string());
+    let layout = RootLayout::new(root).map_err(|error| error.to_string())?;
+    let locations = InstallLocations::new(launch, role_state);
+    locations.validate().map_err(|error| error.to_string())?;
+    Ok((layout, locations))
+}
+
+fn take_value(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let index = args.iter().position(|arg| arg == flag)?;
+    if index + 1 >= args.len() {
+        return None;
+    }
+    let value = args.remove(index + 1);
+    args.remove(index);
+    Some(value)
+}
+
+fn take_switch(args: &mut Vec<String>, flag: &str) -> bool {
+    if let Some(index) = args.iter().position(|arg| arg == flag) {
+        args.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+fn reject_leftovers(args: &[String]) -> Result<(), String> {
+    if let Some(arg) = args.first() {
+        Err(format!("unknown argument {arg:?}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn print_help() {
+    println!(
+        "custos-install — CUSTOS Advanced installer\n\
+         \n\
+         Commands:\n\
+           plan [--root PATH] [--launch-daemons PATH] [--role-state-root PATH] [--json]\n\
+           install (--dry-run|--yes) [--upgrade] [--source-dir DIR] [paths...]\n\
+           verify [paths...]\n\
+           uninstall --yes [--purge] [--purge-users] [paths...]\n\
+         \n\
+         install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\
+         read-only preflight and writes nothing. No command touches ~/Library."
+    );
+}

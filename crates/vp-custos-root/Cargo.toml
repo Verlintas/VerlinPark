@@ -10,6 +10,26 @@ authors.workspace = true
 name = "vp_custos_root"
 path = "src/lib.rs"
 
+[[bin]]
+name = "custos-install"
+path = "src/bin/custos-install.rs"
+
+[[bin]]
+name = "custos-role"
+path = "src/bin/custos-role.rs"
+
+[[bin]]
+name = "custos-executor"
+path = "src/bin/custos-executor.rs"
+
+[[bin]]
+name = "custos-monitor"
+path = "src/bin/custos-monitor.rs"
+
+[[bin]]
+name = "custos-root"
+path = "src/bin/custos-root.rs"
+
 [dependencies]
 base64.workspace = true
 fs2.workspace = true

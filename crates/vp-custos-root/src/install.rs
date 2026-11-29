@@ -1,0 +1,1888 @@
+//! Executable Advanced install/uninstall engine.
+//!
+//! This is the only module that performs privileged mutations. Every command
+//! goes through [`CommandRunner`] (argv only, no shell) and every ownership
+//! change goes through [`Ownership`] (`std::os::unix::fs::chown` in production,
+//! a recorder in tests). Paths are always supplied by [`InstallOptions`], so
+//! tests use temporary roots and never `/Library`, `/var/db`, or real users.
+//!
+//! Install ordering is transactional in intent: directories, accounts, keys,
+//! binaries, logs, and plists are created first; `install.json` and the epoch
+//! are written only after all six services pass `launchctl print`. On any
+//! failure the transaction boots out started labels and removes only paths and
+//! accounts created by this run. The Advanced marker is never written here.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::installer::{
+    EXECUTOR_BINARY, INSTALL_RECORD_SCHEMA, INSTALLER_BINARY, InstallLocations, InstallRecord,
+    InstalledLayout, InstalledRole, InstallerPlan, LaunchDaemonPlan, MONITOR_BINARY, ROLE_BINARY,
+    read_install_record,
+};
+use crate::intent::{Ed25519Signer, Role};
+use crate::layout::{
+    DIR_BIN_MODE, DIR_PRIVATE_MODE, DIR_ROOT_MODE, FILE_MARKER_MODE, FILE_PRIVATE_MODE,
+    FILE_PUBLIC_KEY_MODE, LayoutError, RootLayout, validate_existing_dir, validate_existing_file,
+};
+use crate::marker::{
+    MarkerError, MarkerKey, build_hash, charter_hash, generate_seed, selftest_target_hash,
+};
+use crate::runner::{CommandRequest, CommandRunner, RunnerError};
+use crate::status::read_status;
+
+pub const DSCL: &str = "/usr/bin/dscl";
+pub const PLUTIL: &str = "/usr/bin/plutil";
+pub const LAUNCHCTL: &str = "/bin/launchctl";
+pub const SW_VERS: &str = "/usr/bin/sw_vers";
+pub const ID_BIN: &str = "/usr/bin/id";
+pub const MIN_MACOS_MAJOR: u32 = 14;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriteSpec {
+    pub(crate) mode: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) context: &'static str,
+}
+
+/// Ownership mutation surface. Production uses `std::os::unix::fs::chown`;
+/// tests use a recorder so no real uid/gid change occurs.
+pub trait Ownership {
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealOwnership;
+
+impl Ownership for RealOwnership {
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+    }
+}
+
+/// One install request. Production sets `expected_uid = 0`.
+#[derive(Clone, Debug)]
+pub struct InstallOptions {
+    pub layout: RootLayout,
+    pub locations: InstallLocations,
+    pub source_dir: PathBuf,
+    pub expected_uid: u32,
+    pub upgrade: bool,
+    pub dry_run: bool,
+    pub now_unix: i64,
+}
+
+impl InstallOptions {
+    pub fn production(layout: RootLayout, source_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            layout,
+            locations: InstallLocations::default(),
+            source_dir: source_dir.into(),
+            expected_uid: 0,
+            upgrade: false,
+            dry_run: false,
+            now_unix: unix_now(),
+        }
+    }
+
+    pub fn for_test(
+        layout: RootLayout,
+        locations: InstallLocations,
+        source_dir: impl Into<PathBuf>,
+        expected_uid: u32,
+        now_unix: i64,
+    ) -> Self {
+        Self {
+            layout,
+            locations,
+            source_dir: source_dir.into(),
+            expected_uid,
+            upgrade: false,
+            dry_run: false,
+            now_unix,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallOutcome {
+    pub plan: InstallerPlan,
+    pub dry_run: bool,
+    pub record: Option<InstallRecord>,
+}
+
+impl InstallOutcome {
+    pub fn target_hash(&self) -> Option<&str> {
+        self.record
+            .as_ref()
+            .map(|record| record.selftest_target_hash.as_str())
+    }
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Run preflight and, unless `dry_run`, apply the installation.
+pub fn install(
+    options: &InstallOptions,
+    runner: &dyn CommandRunner,
+    ownership: &dyn Ownership,
+) -> Result<InstallOutcome, InstallError> {
+    let plan = preflight(options, runner)?;
+    if options.dry_run {
+        return Ok(InstallOutcome {
+            plan,
+            dry_run: true,
+            record: None,
+        });
+    }
+    let mut installer = Installer {
+        options,
+        plan,
+        runner,
+        ownership,
+        tx: Transaction::default(),
+    };
+    match installer.apply() {
+        Ok(record) => {
+            installer.tx.commit();
+            Ok(InstallOutcome {
+                plan: installer.plan,
+                dry_run: false,
+                record: Some(record),
+            })
+        }
+        Err(error) => {
+            installer.tx.rollback(runner, ownership);
+            Err(error)
+        }
+    }
+}
+
+fn preflight(
+    options: &InstallOptions,
+    runner: &dyn CommandRunner,
+) -> Result<InstallerPlan, InstallError> {
+    let plan = InstallerPlan::advanced_with_locations(&options.layout, &options.locations)
+        .map_err(|error| InstallError::Preflight(format!("installer plan is invalid: {error}")))?;
+    options
+        .locations
+        .validate()
+        .map_err(|error| InstallError::Preflight(error.to_string()))?;
+
+    let id = run_stdout(runner, ID_BIN, &["-u"], "check privileged uid")?;
+    if id.trim() != "0" {
+        return Err(InstallError::Preflight(format!(
+            "installer must run as root (id -u returned {:?})",
+            id.trim()
+        )));
+    }
+    let product = run_stdout(runner, SW_VERS, &["-productName"], "check macOS")?;
+    if !product.trim().eq_ignore_ascii_case("macOS") {
+        return Err(InstallError::Preflight(format!(
+            "unsupported OS: sw_vers -productName returned {:?}",
+            product.trim()
+        )));
+    }
+    let version = run_stdout(runner, SW_VERS, &["-productVersion"], "check macOS version")?;
+    let major = version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .ok_or_else(|| {
+            InstallError::Preflight(format!("cannot parse macOS version {:?}", version.trim()))
+        })?;
+    if major < MIN_MACOS_MAJOR {
+        return Err(InstallError::Preflight(format!(
+            "CUSTOS Advanced requires macOS {MIN_MACOS_MAJOR}+; found {}",
+            version.trim()
+        )));
+    }
+
+    let root_text = options.layout.root().to_string_lossy();
+    if root_text.ends_with("/Library/Application Support/VerlinPark")
+        || root_text.contains("/Library/Application Support/VerlinPark/")
+    {
+        return Err(InstallError::Preflight(
+            "refusing to install inside ~/Library/Application Support/VerlinPark".to_string(),
+        ));
+    }
+    if fs::symlink_metadata(options.layout.root()).is_ok() {
+        options
+            .layout
+            .validate(options.expected_uid, false)
+            .map_err(|error| InstallError::Preflight(error.to_string()))?;
+    }
+    if fs::symlink_metadata(&options.locations.launch_daemons_dir).is_ok() {
+        validate_existing_dir(
+            &options.locations.launch_daemons_dir,
+            options.expected_uid,
+            DIR_ROOT_MODE,
+        )
+        .map_err(|error| {
+            InstallError::Preflight(format!(
+                "launch daemons directory {} is unsafe: {error}",
+                options.locations.launch_daemons_dir.display()
+            ))
+        })?;
+    }
+    let record_path = options.layout.install_record();
+    if fs::symlink_metadata(&record_path).is_ok() {
+        if !options.upgrade {
+            return Err(InstallError::AlreadyInstalled);
+        }
+        read_install_record(&options.layout, options.expected_uid).map_err(|error| {
+            InstallError::Preflight(format!("existing install is invalid: {error}"))
+        })?;
+    } else if options.upgrade {
+        return Err(InstallError::UpgradeWithoutInstall);
+    }
+    for binary in [
+        INSTALLER_BINARY,
+        MONITOR_BINARY,
+        EXECUTOR_BINARY,
+        ROLE_BINARY,
+    ] {
+        let path = options.source_dir.join(binary);
+        let metadata = fs::symlink_metadata(&path).map_err(|source| InstallError::Io {
+            context: "inspect source binary",
+            path: path.clone(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(InstallError::Preflight(format!(
+                "source binary is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    if !options.upgrade {
+        for path in install_target_paths(options, &plan) {
+            if fs::symlink_metadata(&path).is_ok() {
+                return Err(InstallError::PreExistingTarget(path));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn install_target_paths(options: &InstallOptions, plan: &InstallerPlan) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.extend(plan.files.iter().map(|file| file.path.clone()));
+    paths.extend(plan.daemons.iter().map(|daemon| daemon.plist_path.clone()));
+    paths.push(options.layout.advanced_marker());
+    paths.push(options.layout.safe_mode_marker());
+    paths.push(options.layout.observations_dir().join("monitor.json"));
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn run_stdout(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[&str],
+    context: &str,
+) -> Result<String, InstallError> {
+    let request = CommandRequest::new(
+        program,
+        args.iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>(),
+    );
+    let output = runner
+        .run(&request)
+        .map_err(|source| InstallError::Command {
+            context: context.to_string(),
+            source: Box::new(source),
+        })?;
+    Ok(output.stdout_string())
+}
+
+fn run_ok(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: Vec<String>,
+    context: &str,
+) -> Result<(), InstallError> {
+    let output = runner
+        .run(&CommandRequest::new(program, args))
+        .map_err(|source| InstallError::Command {
+            context: context.to_string(),
+            source: Box::new(source),
+        })?;
+    let _ = output;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Transaction {
+    created_dirs: Vec<PathBuf>,
+    created_roots: Vec<PathBuf>,
+    created_files: Vec<PathBuf>,
+    backup_root: Option<PathBuf>,
+    backups: Vec<(PathBuf, PathBuf)>,
+    restore_bootstrap: Vec<(String, PathBuf)>,
+    bootstrapped_labels: Vec<String>,
+    created_users: Vec<String>,
+    created_groups: Vec<String>,
+}
+
+impl Transaction {
+    fn commit(&mut self) {
+        if let Some(root) = self.backup_root.take() {
+            let _ = fs::remove_dir_all(root);
+        }
+        self.backups.clear();
+        self.restore_bootstrap.clear();
+    }
+
+    fn backed_up(&self, path: &Path) -> bool {
+        self.backups.iter().any(|(original, _)| original == path)
+    }
+
+    fn backup_existing(&mut self, path: &Path) -> Result<(), InstallError> {
+        let Some(root) = &self.backup_root else {
+            return Ok(());
+        };
+        if self.backed_up(path) || fs::symlink_metadata(path).is_err() {
+            return Ok(());
+        }
+        let backup = root.join(format!("backup-{}", self.backups.len()));
+        fs::rename(path, &backup).map_err(|source| InstallError::Io {
+            context: "backup existing install file",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        self.backups.push((path.to_path_buf(), backup));
+        Ok(())
+    }
+
+    fn rollback(&mut self, runner: &dyn CommandRunner, ownership: &dyn Ownership) {
+        for label in self.bootstrapped_labels.drain(..).rev() {
+            let _ = runner.run(&CommandRequest::new(
+                LAUNCHCTL,
+                vec!["bootout".to_string(), format!("system/{label}")],
+            ));
+        }
+        for path in self.created_files.drain(..).rev() {
+            let _ = fs::remove_file(&path);
+        }
+        for (original, backup) in self.backups.drain(..).rev() {
+            if fs::symlink_metadata(&original).is_ok() {
+                let _ = fs::remove_file(&original);
+            }
+            let _ = fs::rename(&backup, &original);
+            if let Ok(metadata) = fs::symlink_metadata(&original) {
+                use std::os::unix::fs::MetadataExt as _;
+                let _ = ownership.chown(&original, metadata.uid(), metadata.gid());
+            }
+        }
+        for (label, plist) in self.restore_bootstrap.drain(..).rev() {
+            if fs::symlink_metadata(&plist).is_ok() {
+                let _ = runner.run(&CommandRequest::new(
+                    LAUNCHCTL,
+                    vec![
+                        "bootstrap".to_string(),
+                        "system".to_string(),
+                        plist.display().to_string(),
+                    ],
+                ));
+                let _ = runner.run(&CommandRequest::new(
+                    LAUNCHCTL,
+                    vec!["print".to_string(), format!("system/{label}")],
+                ));
+            }
+        }
+        if let Some(root) = &self.backup_root {
+            let _ = fs::remove_dir_all(root);
+        }
+        self.backup_root = None;
+        for path in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(&path);
+        }
+        for path in self.created_roots.drain(..).rev() {
+            if let Ok(metadata) = fs::symlink_metadata(&path)
+                && metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+        for user in self.created_users.drain(..).rev() {
+            let _ = runner.run(&CommandRequest::new(
+                DSCL,
+                vec![
+                    ".".to_string(),
+                    "-delete".to_string(),
+                    format!("/Users/{user}"),
+                ],
+            ));
+        }
+        for group in self.created_groups.drain(..).rev() {
+            let _ = runner.run(&CommandRequest::new(
+                DSCL,
+                vec![
+                    ".".to_string(),
+                    "-delete".to_string(),
+                    format!("/Groups/{group}"),
+                ],
+            ));
+        }
+    }
+}
+
+struct Installer<'a> {
+    options: &'a InstallOptions,
+    plan: InstallerPlan,
+    runner: &'a dyn CommandRunner,
+    ownership: &'a dyn Ownership,
+    tx: Transaction,
+}
+
+impl Installer<'_> {
+    fn apply(&mut self) -> Result<InstallRecord, InstallError> {
+        if self.options.upgrade {
+            for daemon in &self.plan.daemons {
+                let _ = self.runner.run(&CommandRequest::new(
+                    LAUNCHCTL,
+                    vec!["bootout".to_string(), format!("system/{}", daemon.label)],
+                ));
+            }
+        }
+        self.create_base_directories()?;
+        if self.options.upgrade {
+            let backup = self.options.layout.state_dir().join(format!(
+                "install-backup-{}-{}",
+                self.options.now_unix,
+                std::process::id()
+            ));
+            self.ensure_dir(&backup, DIR_PRIVATE_MODE, self.options.expected_uid, 0)?;
+            self.tx.backup_root = Some(backup);
+        }
+        let accounts = self.create_accounts()?;
+        self.create_role_directories(&accounts)?;
+        let (roles, install_key) = self.create_keys(&accounts)?;
+        self.install_binaries()?;
+        self.create_logs(&accounts)?;
+        self.write_plists()?;
+        self.bootstrap_services()?;
+        self.write_install_record(roles, install_key)
+    }
+
+    fn create_base_directories(&mut self) -> Result<(), InstallError> {
+        let root = self.options.layout.root().to_path_buf();
+        let root_existed = fs::symlink_metadata(&root).is_ok();
+        self.ensure_dir(&root, DIR_ROOT_MODE, self.options.expected_uid, 0)?;
+        if !root_existed {
+            self.tx.created_roots.push(root.clone());
+        }
+        for (path, mode) in [
+            (self.options.layout.bin_dir(), DIR_BIN_MODE),
+            (self.options.layout.public_dir(), DIR_ROOT_MODE),
+            (self.options.layout.observations_dir(), DIR_ROOT_MODE),
+            (self.options.layout.logs_dir(), DIR_ROOT_MODE),
+            (self.options.layout.keys_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.intents_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.receipts_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.audit_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.state_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.replay_dir(), DIR_PRIVATE_MODE),
+            (
+                self.options.locations.role_state_root.clone(),
+                DIR_ROOT_MODE,
+            ),
+        ] {
+            self.ensure_dir(&path, mode, self.options.expected_uid, 0)?;
+        }
+        let launch_dir = self.options.locations.launch_daemons_dir.clone();
+        self.ensure_dir(&launch_dir, DIR_ROOT_MODE, self.options.expected_uid, 0)?;
+        Ok(())
+    }
+
+    fn create_accounts(&mut self) -> Result<Accounts, InstallError> {
+        let existing = self.list_accounts()?;
+        let mut used: HashSet<u32> = existing
+            .users
+            .values()
+            .chain(existing.groups.values())
+            .copied()
+            .collect();
+        let mut next: u32 = 450;
+        let mut accounts = Accounts::default();
+        for role in Role::ALL {
+            let user = role_user_name(role).to_string();
+            let group = user.clone();
+            let existing_uid = existing.users.get(&user).copied();
+            let existing_gid = existing.groups.get(&group).copied();
+            if existing_uid.is_some() != existing_gid.is_some() {
+                return Err(InstallError::ExistingAccount(user));
+            }
+            if let (Some(uid), Some(gid)) = (existing_uid, existing_gid) {
+                self.validate_existing_account(&user, &group, uid, gid)?;
+            }
+            let uid = match existing_uid {
+                Some(uid) => uid,
+                None => allocate_id(&mut next, &mut used),
+            };
+            let gid = match existing_gid {
+                Some(gid) => gid,
+                None => allocate_id(&mut next, &mut used),
+            };
+            accounts.roles.insert(
+                role,
+                Account {
+                    user_name: user,
+                    group_name: group,
+                    uid,
+                    gid,
+                    created_user: existing_uid.is_none(),
+                    created_group: existing_gid.is_none(),
+                    home_dir: self.options.locations.role_state_root.join(role.as_str()),
+                },
+            );
+        }
+        for role in Role::ALL {
+            let account = accounts.roles.get(&role).expect("account assigned");
+            if account.created_group {
+                self.create_group(account)?;
+            }
+            if account.created_user {
+                self.create_user(account)?;
+            }
+        }
+        Ok(accounts)
+    }
+
+    fn list_accounts(&self) -> Result<ExistingAccounts, InstallError> {
+        let users = self.dscl_list("/Users", "UniqueID")?;
+        let groups = self.dscl_list("/Groups", "PrimaryGroupID")?;
+        Ok(ExistingAccounts { users, groups })
+    }
+
+    fn dscl_list(&self, record: &str, key: &str) -> Result<HashMap<String, u32>, InstallError> {
+        let args = vec![
+            ".".to_string(),
+            "-list".to_string(),
+            record.to_string(),
+            key.to_string(),
+        ];
+        let output = self
+            .runner
+            .run(&CommandRequest::new(DSCL, args))
+            .map_err(|source| InstallError::Command {
+                context: format!("list {record}"),
+                source: Box::new(source),
+            })?;
+        let mut values = HashMap::new();
+        for line in output.stdout_string().lines() {
+            let mut fields = line.split_whitespace();
+            let Some(name) = fields.next() else {
+                continue;
+            };
+            let Some(id) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+                continue;
+            };
+            values.insert(name.to_string(), id);
+        }
+        Ok(values)
+    }
+
+    fn validate_existing_account(
+        &self,
+        user: &str,
+        group: &str,
+        expected_uid: u32,
+        expected_gid: u32,
+    ) -> Result<(), InstallError> {
+        let user_path = format!("/Users/{user}");
+        let group_path = format!("/Groups/{group}");
+        let uid = self.dscl_read_value(&user_path, "UniqueID", user)?;
+        if uid.parse::<u32>().ok() != Some(expected_uid) {
+            return Err(account_mismatch(user, "UniqueID does not match dscl -list"));
+        }
+        let gid = self.dscl_read_value(&user_path, "PrimaryGroupID", user)?;
+        if gid.parse::<u32>().ok() != Some(expected_gid) {
+            return Err(account_mismatch(
+                user,
+                "PrimaryGroupID does not match dscl -list",
+            ));
+        }
+        if self.dscl_read_value(&user_path, "UserShell", user)? != "/usr/bin/false" {
+            return Err(account_mismatch(user, "UserShell is not /usr/bin/false"));
+        }
+        if self.dscl_read_value(&user_path, "NFSHomeDirectory", user)? != "/var/empty" {
+            return Err(account_mismatch(user, "NFSHomeDirectory is not /var/empty"));
+        }
+        if self.dscl_read_value(&user_path, "IsHidden", user)? != "1" {
+            return Err(account_mismatch(user, "IsHidden is not 1"));
+        }
+        let auth = self.dscl_read_output(&user_path, user)?;
+        if !auth.contains(";DisabledUser;") {
+            return Err(account_mismatch(
+                user,
+                "AuthenticationAuthority lacks ;DisabledUser;",
+            ));
+        }
+        let admin = self.dscl_read_output("/Groups/admin", user)?;
+        if admin_members(&admin).iter().any(|member| member == user) {
+            return Err(account_mismatch(user, "is a member of admin"));
+        }
+        let group_gid = self.dscl_read_value(&group_path, "PrimaryGroupID", user)?;
+        if group_gid.parse::<u32>().ok() != Some(expected_gid) {
+            return Err(account_mismatch(
+                user,
+                "group PrimaryGroupID does not match",
+            ));
+        }
+        Ok(())
+    }
+
+    fn dscl_read_output(&self, path: &str, account: &str) -> Result<String, InstallError> {
+        let args = vec![".".to_string(), "-read".to_string(), path.to_string()];
+        self.runner
+            .run(&CommandRequest::new(DSCL, args))
+            .map(|output| output.stdout_string())
+            .map_err(|source| InstallError::AccountMismatch {
+                account: account.to_string(),
+                reason: format!("dscl -read {path} failed: {source}"),
+            })
+    }
+
+    fn dscl_read_value(
+        &self,
+        path: &str,
+        key: &str,
+        account: &str,
+    ) -> Result<String, InstallError> {
+        let output = self.dscl_read_output(path, account)?;
+        parse_dscl_value(&output, key)
+            .ok_or_else(|| account_mismatch(account, &format!("missing {key}")))
+    }
+
+    fn create_group(&mut self, account: &Account) -> Result<(), InstallError> {
+        let path = format!("/Groups/{}", account.group_name);
+        self.tx.created_groups.push(account.group_name.clone());
+        self.run_batch(
+            "create role group",
+            vec![
+                vec![".", "-create", &path],
+                vec![
+                    ".",
+                    "-create",
+                    &path,
+                    "PrimaryGroupID",
+                    &account.gid.to_string(),
+                ],
+                vec![".", "-create", &path, "RealName", "CUSTOS role group"],
+                vec![".", "-create", &path, "Password", "*"],
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn create_user(&mut self, account: &Account) -> Result<(), InstallError> {
+        let path = format!("/Users/{}", account.user_name);
+        self.tx.created_users.push(account.user_name.clone());
+        self.run_batch(
+            "create role user",
+            vec![
+                vec![".", "-create", &path],
+                vec![".", "-create", &path, "UniqueID", &account.uid.to_string()],
+                vec![
+                    ".",
+                    "-create",
+                    &path,
+                    "PrimaryGroupID",
+                    &account.gid.to_string(),
+                ],
+                vec![".", "-create", &path, "RealName", "CUSTOS role user"],
+                vec![".", "-create", &path, "NFSHomeDirectory", "/var/empty"],
+                vec![".", "-create", &path, "UserShell", "/usr/bin/false"],
+                vec![".", "-create", &path, "IsHidden", "1"],
+                vec![".", "-create", &path, "Password", "*"],
+                vec![
+                    ".",
+                    "-create",
+                    &path,
+                    "AuthenticationAuthority",
+                    ";DisabledUser;",
+                ],
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn run_batch(&self, context: &str, batches: Vec<Vec<&str>>) -> Result<(), InstallError> {
+        for args in batches {
+            run_ok(
+                self.runner,
+                DSCL,
+                args.into_iter().map(str::to_string).collect(),
+                context,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_role_directories(&mut self, accounts: &Accounts) -> Result<(), InstallError> {
+        for role in Role::ALL {
+            let account = accounts.role(role);
+            self.ensure_dir(
+                &account.home_dir(),
+                DIR_PRIVATE_MODE,
+                account.uid,
+                account.gid,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_keys(
+        &mut self,
+        accounts: &Accounts,
+    ) -> Result<(Vec<InstalledRole>, InstallKeyRecord), InstallError> {
+        let mut roles = Vec::with_capacity(4);
+        for role in Role::ALL {
+            let account = accounts.role(role);
+            let private = self
+                .options
+                .locations
+                .role_state_root
+                .join(role.as_str())
+                .join("intent.seed");
+            let public = self.options.layout.public_key_file(role);
+            let (seed, _reused) = self.role_seed(&private, account)?;
+            let signer = Ed25519Signer::from_seed(role, seed)
+                .map_err(|error| InstallError::Preflight(error.to_string()))?;
+            self.write_file(
+                &public,
+                &signer.public_key_bytes(),
+                FILE_PUBLIC_KEY_MODE,
+                0,
+                0,
+                "write role public key",
+            )?;
+            roles.push(InstalledRole {
+                role,
+                user_name: account.user_name.clone(),
+                group_name: account.group_name.clone(),
+                uid: account.uid,
+                gid: account.gid,
+                private_key_path: private,
+                public_key_path: public,
+            });
+        }
+        let (install_key, seed) = self.install_key()?;
+        let install_seed_path = self.options.layout.install_key_seed();
+        if fs::symlink_metadata(&install_seed_path).is_err() {
+            self.write_seed(
+                &install_seed_path,
+                &self.options.layout.keys_dir(),
+                &seed,
+                0,
+                0,
+            )?;
+        }
+        let key = MarkerKey::from_seed(seed).map_err(InstallError::Marker)?;
+        let install_public = self.options.layout.install_key_public();
+        self.write_public_key_owned(&install_public, key.public_key_bytes(), 0, 0)?;
+        Ok((roles, install_key))
+    }
+
+    fn role_seed(
+        &mut self,
+        path: &Path,
+        account: &Account,
+    ) -> Result<([u8; 32], bool), InstallError> {
+        if fs::symlink_metadata(path).is_ok() {
+            let seed =
+                crate::marker::read_seed(path, account.uid, 0o400).map_err(InstallError::Marker)?;
+            return Ok((seed, true));
+        }
+        let seed = generate_seed().map_err(InstallError::Marker)?;
+        self.write_seed(
+            path,
+            &self.options.locations.role_state_root,
+            &seed,
+            account.uid,
+            account.gid,
+        )?;
+        Ok((seed, false))
+    }
+
+    fn install_key(&mut self) -> Result<(InstallKeyRecord, [u8; 32]), InstallError> {
+        let seed_path = self.options.layout.install_key_seed();
+        if fs::symlink_metadata(&seed_path).is_ok() {
+            let seed =
+                crate::marker::read_seed(&seed_path, 0, 0o400).map_err(InstallError::Marker)?;
+            let key = MarkerKey::from_seed(seed).map_err(InstallError::Marker)?;
+            return Ok((
+                InstallKeyRecord {
+                    key_id: key.key_id().to_string(),
+                    public_path: self.options.layout.install_key_public(),
+                    seed_path,
+                },
+                seed,
+            ));
+        }
+        let seed = generate_seed().map_err(InstallError::Marker)?;
+        let key = MarkerKey::from_seed(seed).map_err(InstallError::Marker)?;
+        Ok((
+            InstallKeyRecord {
+                key_id: key.key_id().to_string(),
+                public_path: self.options.layout.install_key_public(),
+                seed_path,
+            },
+            seed,
+        ))
+    }
+
+    fn install_binaries(&mut self) -> Result<(), InstallError> {
+        for binary in [
+            INSTALLER_BINARY,
+            MONITOR_BINARY,
+            EXECUTOR_BINARY,
+            ROLE_BINARY,
+        ] {
+            let source = self.options.source_dir.join(binary);
+            let destination = self.options.layout.bin_dir().join(binary);
+            let bytes = fs::read(&source).map_err(|source_error| InstallError::Io {
+                context: "read source binary",
+                path: source.clone(),
+                source: source_error,
+            })?;
+            self.write_file(&destination, &bytes, 0o755, 0, 0, "install helper binary")?;
+        }
+        Ok(())
+    }
+
+    fn create_logs(&mut self, accounts: &Accounts) -> Result<(), InstallError> {
+        let mut paths: HashMap<PathBuf, crate::installer::ServiceUser> = HashMap::new();
+        for daemon in &self.plan.daemons {
+            paths.insert(daemon.stdout_path.clone(), daemon.run_as);
+            paths.insert(daemon.stderr_path.clone(), daemon.run_as);
+        }
+        for (path, run_as) in paths {
+            let (uid, gid) = match run_as {
+                crate::installer::ServiceUser::Root => (0, 0),
+                crate::installer::ServiceUser::Role(role) => {
+                    let account = accounts.role(role);
+                    (account.uid, account.gid)
+                }
+            };
+            self.write_file(&path, b"", FILE_PRIVATE_MODE, uid, gid, "create daemon log")?;
+        }
+        Ok(())
+    }
+
+    fn write_plists(&mut self) -> Result<(), InstallError> {
+        let plists: Vec<(PathBuf, String)> = self
+            .plan
+            .daemons
+            .iter()
+            .map(|daemon| (daemon.plist_path.clone(), render_plist(daemon)))
+            .collect();
+        for (path, text) in &plists {
+            self.write_file(
+                path,
+                text.as_bytes(),
+                FILE_MARKER_MODE,
+                0,
+                0,
+                "write LaunchDaemon plist",
+            )?;
+        }
+        let paths: Vec<PathBuf> = plists.into_iter().map(|(path, _)| path).collect();
+        for path in paths {
+            run_ok(
+                self.runner,
+                PLUTIL,
+                vec!["-lint".to_string(), path.display().to_string()],
+                "plutil lint",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn bootstrap_services(&mut self) -> Result<(), InstallError> {
+        for daemon in &self.plan.daemons {
+            run_ok(
+                self.runner,
+                LAUNCHCTL,
+                vec![
+                    "bootstrap".to_string(),
+                    "system".to_string(),
+                    daemon.plist_path.display().to_string(),
+                ],
+                "launchctl bootstrap",
+            )?;
+            self.tx.bootstrapped_labels.push(daemon.label.clone());
+            run_ok(
+                self.runner,
+                LAUNCHCTL,
+                vec!["print".to_string(), format!("system/{}", daemon.label)],
+                "launchctl print",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_install_record(
+        &mut self,
+        roles: Vec<InstalledRole>,
+        install_key: InstallKeyRecord,
+    ) -> Result<InstallRecord, InstallError> {
+        let existing = if self.options.upgrade {
+            read_install_record(&self.options.layout, self.options.expected_uid).ok()
+        } else {
+            None
+        };
+        let install_id = match existing.as_ref() {
+            Some(record) => record.install_id.clone(),
+            None => random_install_id()?,
+        };
+        let epoch = existing
+            .as_ref()
+            .map(|record| record.epoch.saturating_add(1))
+            .unwrap_or(1);
+        let target_hash = selftest_target_hash(&install_id, epoch, &install_key.key_id);
+        let record = InstallRecord {
+            schema: INSTALL_RECORD_SCHEMA.to_string(),
+            install_id,
+            epoch,
+            installed_at_unix: self.options.now_unix,
+            build_hash: build_hash(),
+            charter_hash: charter_hash(),
+            selftest_target_hash: target_hash,
+            install_key_id: install_key.key_id,
+            install_key_public: install_key.public_path,
+            install_key_seed: install_key.seed_path,
+            layout: InstalledLayout {
+                root: self.options.layout.root().to_path_buf(),
+                launch_daemons_dir: self.options.locations.launch_daemons_dir.clone(),
+                role_state_root: self.options.locations.role_state_root.clone(),
+            },
+            roles,
+            upgraded_from_epoch: existing.map(|record| record.epoch),
+        };
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
+            InstallError::Preflight(format!("serialize install record: {error}"))
+        })?;
+        self.write_file(
+            &self.options.layout.install_record(),
+            &bytes,
+            FILE_MARKER_MODE,
+            0,
+            0,
+            "write install record",
+        )?;
+        self.write_file(
+            &self.options.layout.epoch_file(),
+            format!("{epoch}\n").as_bytes(),
+            FILE_PRIVATE_MODE,
+            0,
+            0,
+            "write epoch",
+        )?;
+        Ok(record)
+    }
+
+    fn ensure_dir(
+        &mut self,
+        path: &Path,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), InstallError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(InstallError::Layout(LayoutError::Symlink(
+                    path.to_path_buf(),
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                validate_existing_dir(path, uid, mode)?;
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(InstallError::Layout(LayoutError::NotDirectory(
+                    path.to_path_buf(),
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(InstallError::Io {
+                    context: "inspect directory",
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        fs::create_dir(path).map_err(|source| InstallError::Io {
+            context: "create directory",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        self.tx.created_dirs.push(path.to_path_buf());
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
+            InstallError::Io {
+                context: "chmod new directory",
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        self.ownership
+            .chown(path, uid, gid)
+            .map_err(|source| InstallError::Io {
+                context: "chown new directory",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Ok(())
+    }
+
+    fn write_file(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        context: &'static str,
+    ) -> Result<(), InstallError> {
+        let staging = path.parent().ok_or_else(|| InstallError::Io {
+            context,
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"),
+        })?;
+        self.write_file_staged(
+            path,
+            staging,
+            bytes,
+            WriteSpec {
+                mode,
+                uid,
+                gid,
+                context,
+            },
+        )
+    }
+
+    fn write_file_staged(
+        &mut self,
+        path: &Path,
+        staging_dir: &Path,
+        bytes: &[u8],
+        spec: WriteSpec,
+    ) -> Result<(), InstallError> {
+        let existed = match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.is_dir() {
+                    return Err(InstallError::Layout(LayoutError::NotRegularFile(
+                        path.to_path_buf(),
+                    )));
+                }
+                self.tx.backup_existing(path)?;
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => {
+                return Err(InstallError::Io {
+                    context: spec.context,
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if !existed {
+            self.tx.created_files.push(path.to_path_buf());
+        }
+        atomic_write_file(path, staging_dir, bytes, spec, self.ownership)?;
+        Ok(())
+    }
+
+    fn write_seed(
+        &mut self,
+        path: &Path,
+        staging_dir: &Path,
+        seed: &[u8; 32],
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), InstallError> {
+        self.write_file_staged(
+            path,
+            staging_dir,
+            seed,
+            WriteSpec {
+                mode: 0o400,
+                uid,
+                gid,
+                context: "write private Ed25519 seed",
+            },
+        )
+    }
+
+    fn write_public_key_owned(
+        &mut self,
+        path: &Path,
+        key: [u8; 32],
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), InstallError> {
+        self.write_file(
+            path,
+            &key,
+            FILE_PUBLIC_KEY_MODE,
+            uid,
+            gid,
+            "write public Ed25519 key",
+        )
+    }
+}
+
+#[derive(Default)]
+struct Accounts {
+    roles: HashMap<Role, Account>,
+}
+
+impl Accounts {
+    fn role(&self, role: Role) -> &Account {
+        self.roles.get(&role).expect("role account")
+    }
+}
+
+struct Account {
+    user_name: String,
+    group_name: String,
+    uid: u32,
+    gid: u32,
+    created_user: bool,
+    created_group: bool,
+    home_dir: PathBuf,
+}
+
+impl Account {
+    fn home_dir(&self) -> PathBuf {
+        self.home_dir.clone()
+    }
+}
+
+struct ExistingAccounts {
+    users: HashMap<String, u32>,
+    groups: HashMap<String, u32>,
+}
+
+struct InstallKeyRecord {
+    key_id: String,
+    public_path: PathBuf,
+    seed_path: PathBuf,
+}
+
+fn account_mismatch(account: &str, reason: &str) -> InstallError {
+    InstallError::AccountMismatch {
+        account: account.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn parse_dscl_value(output: &str, key: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix(&format!("{key}:")) {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
+fn admin_members(output: &str) -> Vec<String> {
+    parse_dscl_value(output, "GroupMembership")
+        .map(|value| value.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn read_dscl_output(runner: &dyn CommandRunner, path: &str) -> Result<String, InstallError> {
+    runner
+        .run(&CommandRequest::new(
+            DSCL,
+            vec![".".to_string(), "-read".to_string(), path.to_string()],
+        ))
+        .map(|output| output.stdout_string())
+        .map_err(|source| InstallError::Command {
+            context: format!("dscl -read {path}"),
+            source: Box::new(source),
+        })
+}
+
+fn read_dscl_value(runner: &dyn CommandRunner, path: &str, key: &str) -> Option<String> {
+    read_dscl_output(runner, path)
+        .ok()
+        .and_then(|output| parse_dscl_value(&output, key))
+}
+
+fn remove_empty_dir(path: &Path, allowed_root: &Path, removed: &mut Vec<PathBuf>) {
+    if !path.starts_with(allowed_root) || path == allowed_root {
+        return;
+    }
+    let Ok(mut entries) = fs::read_dir(path) else {
+        return;
+    };
+    if entries.next().is_none() && fs::remove_dir(path).is_ok() {
+        removed.push(path.to_path_buf());
+    }
+}
+
+pub(crate) fn atomic_write_file(
+    path: &Path,
+    staging_dir: &Path,
+    bytes: &[u8],
+    spec: WriteSpec,
+    ownership: &dyn Ownership,
+) -> Result<(), InstallError> {
+    let mode = spec.mode;
+    let uid = spec.uid;
+    let gid = spec.gid;
+    let context = spec.context;
+    let staging = fs::symlink_metadata(staging_dir).map_err(|source| InstallError::Io {
+        context: "inspect staging directory",
+        path: staging_dir.to_path_buf(),
+        source,
+    })?;
+    if staging.file_type().is_symlink() || !staging.is_dir() {
+        return Err(InstallError::Layout(LayoutError::NotDirectory(
+            staging_dir.to_path_buf(),
+        )));
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let temp = staging_dir.join(format!(
+        ".custos-tmp-{}-{}-{name}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|source| InstallError::Io {
+                context,
+                path: temp.clone(),
+                source,
+            })?;
+        file.write_all(bytes).map_err(|source| InstallError::Io {
+            context,
+            path: temp.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| InstallError::Io {
+            context,
+            path: temp.clone(),
+            source,
+        })?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|source| InstallError::Io {
+                context,
+                path: temp.clone(),
+                source,
+            })?;
+        ownership
+            .chown(&temp, uid, gid)
+            .map_err(|source| InstallError::Io {
+                context,
+                path: temp.clone(),
+                source,
+            })?;
+        drop(file);
+        // The temp file was already chowned before the rename. Renaming
+        // preserves ownership and mode; a second path-based chown would
+        // reintroduce a symlink race in a role-owned destination directory.
+        fs::rename(&temp, path).map_err(|source| InstallError::Io {
+            context,
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if let Ok(dir) = File::open(staging_dir) {
+            let _ = dir.sync_all();
+        }
+        if let Some(parent) = path.parent()
+            && parent != staging_dir
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn allocate_id(next: &mut u32, used: &mut HashSet<u32>) -> u32 {
+    while used.contains(next) {
+        *next = next.saturating_add(1);
+    }
+    let value = *next;
+    used.insert(value);
+    *next = next.saturating_add(1);
+    value
+}
+
+fn role_user_name(role: Role) -> &'static str {
+    match role {
+        Role::Core => "_custos_core",
+        Role::Warden => "_custos_warden",
+        Role::Anchor => "_custos_anchor",
+        Role::Sentinel => "_custos_sentinel",
+    }
+}
+
+fn random_install_id() -> Result<String, InstallError> {
+    use crate::canonical::hex_encode;
+    let seed = generate_seed().map_err(InstallError::Marker)?;
+    Ok(hex_encode(&seed[..16]))
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn render_plist(daemon: &LaunchDaemonPlan) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
+    out.push_str("<plist version=\"1.0\">\n<dict>\n");
+    out.push_str("  <key>Label</key>\n  <string>");
+    out.push_str(&xml_escape(&daemon.label));
+    out.push_str("</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>");
+    out.push_str(&xml_escape(&daemon.program.display().to_string()));
+    out.push_str("</string>\n");
+    for arg in &daemon.arguments {
+        out.push_str("    <string>");
+        out.push_str(&xml_escape(arg));
+        out.push_str("</string>\n");
+    }
+    out.push_str("  </array>\n");
+    out.push_str("  <key>UserName</key>\n  <string>");
+    out.push_str(&xml_escape(daemon.user_name()));
+    out.push_str("</string>\n  <key>GroupName</key>\n  <string>");
+    out.push_str(&xml_escape(daemon.group_name()));
+    out.push_str("</string>\n  <key>Umask</key>\n  <integer>63</integer>\n");
+    out.push_str("  <key>WorkingDirectory</key>\n  <string>");
+    out.push_str(&xml_escape(&daemon.working_directory.display().to_string()));
+    out.push_str("</string>\n  <key>StandardOutPath</key>\n  <string>");
+    out.push_str(&xml_escape(&daemon.stdout_path.display().to_string()));
+    out.push_str("</string>\n  <key>StandardErrorPath</key>\n  <string>");
+    out.push_str(&xml_escape(&daemon.stderr_path.display().to_string()));
+    out.push_str(
+        "</string>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n",
+    );
+    out.push_str("  <key>ThrottleInterval</key>\n  <integer>");
+    out.push_str(&daemon.throttle_interval_secs.to_string());
+    out.push_str("</integer>\n</dict>\n</plist>\n");
+    out
+}
+
+/// One uninstall request.
+#[derive(Clone, Debug)]
+pub struct UninstallOptions {
+    pub layout: RootLayout,
+    pub locations: InstallLocations,
+    pub expected_uid: u32,
+    pub purge: bool,
+    pub purge_users: bool,
+    pub now_unix: i64,
+}
+
+impl UninstallOptions {
+    pub fn production(layout: RootLayout) -> Self {
+        Self {
+            layout,
+            locations: InstallLocations::default(),
+            expected_uid: 0,
+            purge: false,
+            purge_users: false,
+            now_unix: unix_now(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallReceipt {
+    pub schema: String,
+    pub removed_at_unix: i64,
+    pub install_id: Option<String>,
+    pub purge: bool,
+    pub purge_users: bool,
+    pub removed_paths: Vec<String>,
+    pub removed_users: Vec<String>,
+    pub removed_groups: Vec<String>,
+    #[serde(default)]
+    pub skipped_users: Vec<String>,
+    #[serde(default)]
+    pub skipped_groups: Vec<String>,
+    pub receipt_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct UninstallOutcome {
+    pub receipt: UninstallReceipt,
+}
+
+/// Uninstall through the same runner/ownership injection. Without `purge`,
+/// state keys/audit/receipts are retained; plists, binaries, the signed marker,
+/// and install record are removed. With `purge`, allowlisted state directories
+/// and role directories are removed, but the uninstall receipt is retained.
+pub fn uninstall(
+    options: &UninstallOptions,
+    runner: &dyn CommandRunner,
+    ownership: &dyn Ownership,
+) -> Result<UninstallOutcome, InstallError> {
+    let plan = InstallerPlan::advanced_with_locations(&options.layout, &options.locations)
+        .map_err(|error| InstallError::Preflight(error.to_string()))?;
+    if fs::symlink_metadata(options.layout.root()).is_ok() {
+        options
+            .layout
+            .validate(options.expected_uid, false)
+            .map_err(|error| InstallError::Preflight(format!("uninstall root: {error}")))?;
+    }
+    let record = read_install_record(&options.layout, options.expected_uid).ok();
+    let mut removed_paths = Vec::new();
+    for daemon in &plan.daemons {
+        let _ = runner.run(&CommandRequest::new(
+            LAUNCHCTL,
+            vec!["bootout".to_string(), format!("system/{}", daemon.label)],
+        ));
+    }
+    for daemon in &plan.daemons {
+        remove_known_file(
+            &daemon.plist_path,
+            &options.locations.launch_daemons_dir,
+            &mut removed_paths,
+        );
+    }
+    for binary in [
+        INSTALLER_BINARY,
+        MONITOR_BINARY,
+        EXECUTOR_BINARY,
+        ROLE_BINARY,
+    ] {
+        remove_known_file(
+            &options.layout.bin_dir().join(binary),
+            &options.layout.bin_dir(),
+            &mut removed_paths,
+        );
+    }
+    remove_empty_dir(
+        &options.layout.bin_dir(),
+        options.layout.root(),
+        &mut removed_paths,
+    );
+    remove_known_file(
+        &options.layout.advanced_marker(),
+        &options.layout.public_dir(),
+        &mut removed_paths,
+    );
+    remove_known_file(
+        &options.layout.safe_mode_marker(),
+        &options.layout.public_dir(),
+        &mut removed_paths,
+    );
+    remove_known_file(
+        &options.layout.install_record(),
+        options.layout.root(),
+        &mut removed_paths,
+    );
+    if options.purge {
+        for path in [
+            options.layout.public_dir(),
+            options.layout.observations_dir(),
+            options.layout.keys_dir(),
+            options.layout.intents_dir(),
+            options.layout.receipts_dir(),
+            options.layout.audit_dir(),
+            options.layout.state_dir(),
+            options.layout.replay_dir(),
+            options.layout.logs_dir(),
+        ] {
+            remove_known_tree(&path, options.layout.root(), &mut removed_paths);
+        }
+        for role in Role::ALL {
+            remove_known_tree(
+                &options.locations.role_state_root.join(role.as_str()),
+                &options.locations.role_state_root,
+                &mut removed_paths,
+            );
+        }
+    }
+
+    let mut removed_users = Vec::new();
+    let mut removed_groups = Vec::new();
+    let mut skipped_users = Vec::new();
+    let mut skipped_groups = Vec::new();
+    if options.purge_users {
+        for role in Role::ALL {
+            remove_known_tree(
+                &options.locations.role_state_root.join(role.as_str()),
+                &options.locations.role_state_root,
+                &mut removed_paths,
+            );
+        }
+        for role in Role::ALL {
+            let user = role_user_name(role);
+            let Some(record) = record.as_ref() else {
+                skipped_users.push(user.to_string());
+                skipped_groups.push(user.to_string());
+                continue;
+            };
+            let Some(installed) = record.role(role) else {
+                skipped_users.push(user.to_string());
+                skipped_groups.push(user.to_string());
+                continue;
+            };
+            let uid = read_dscl_value(runner, &format!("/Users/{user}"), "UniqueID")
+                .and_then(|value| value.parse::<u32>().ok());
+            let gid = read_dscl_value(runner, &format!("/Users/{user}"), "PrimaryGroupID")
+                .and_then(|value| value.parse::<u32>().ok());
+            let group_gid = read_dscl_value(runner, &format!("/Groups/{user}"), "PrimaryGroupID")
+                .and_then(|value| value.parse::<u32>().ok());
+            if uid != Some(installed.uid) || gid != Some(installed.gid) {
+                skipped_users.push(user.to_string());
+                skipped_groups.push(user.to_string());
+                continue;
+            }
+            if group_gid != Some(installed.gid) {
+                skipped_users.push(user.to_string());
+                skipped_groups.push(user.to_string());
+                continue;
+            }
+            if runner
+                .run(&CommandRequest::new(
+                    DSCL,
+                    vec![
+                        ".".to_string(),
+                        "-delete".to_string(),
+                        format!("/Users/{user}"),
+                    ],
+                ))
+                .is_ok()
+            {
+                removed_users.push(user.to_string());
+            }
+            if runner
+                .run(&CommandRequest::new(
+                    DSCL,
+                    vec![
+                        ".".to_string(),
+                        "-delete".to_string(),
+                        format!("/Groups/{user}"),
+                    ],
+                ))
+                .is_ok()
+            {
+                removed_groups.push(user.to_string());
+            }
+        }
+    }
+
+    let root = options.layout.root().to_path_buf();
+    if fs::symlink_metadata(&root).is_err() {
+        fs::create_dir_all(&root).map_err(|source| InstallError::Io {
+            context: "create uninstall receipt root",
+            path: root.clone(),
+            source,
+        })?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(DIR_ROOT_MODE)).map_err(
+            |source| InstallError::Io {
+                context: "chmod uninstall receipt root",
+                path: root.clone(),
+                source,
+            },
+        )?;
+        ownership
+            .chown(&root, 0, 0)
+            .map_err(|source| InstallError::Io {
+                context: "chown uninstall receipt root",
+                path: root.clone(),
+                source,
+            })?;
+    }
+    let receipt_path = root.join("uninstall-receipt.json");
+    let receipt = UninstallReceipt {
+        schema: "verlinpark.custos_root_uninstall/v1".to_string(),
+        removed_at_unix: options.now_unix,
+        install_id: record.as_ref().map(|record| record.install_id.clone()),
+        purge: options.purge,
+        purge_users: options.purge_users,
+        removed_paths: removed_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        removed_users,
+        removed_groups,
+        skipped_users,
+        skipped_groups,
+        receipt_path: receipt_path.display().to_string(),
+    };
+    let bytes = serde_json::to_vec_pretty(&receipt).map_err(|error| {
+        InstallError::Preflight(format!("serialize uninstall receipt: {error}"))
+    })?;
+    write_standalone_file(&receipt_path, &bytes, FILE_PRIVATE_MODE, 0, 0, ownership)?;
+    Ok(UninstallOutcome { receipt })
+}
+
+fn remove_known_file(path: &Path, allowed_parent: &Path, removed: &mut Vec<PathBuf>) {
+    if path.parent() != Some(allowed_parent) {
+        return;
+    }
+    if fs::symlink_metadata(path).is_ok() && fs::remove_file(path).is_ok() {
+        removed.push(path.to_path_buf());
+    }
+}
+
+fn remove_known_tree(path: &Path, allowed_root: &Path, removed: &mut Vec<PathBuf>) {
+    if !path.starts_with(allowed_root) || path == allowed_root {
+        return;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        if fs::remove_file(path).is_ok() {
+            removed.push(path.to_path_buf());
+        }
+    } else if metadata.is_dir() && fs::remove_dir_all(path).is_ok() {
+        removed.push(path.to_path_buf());
+    }
+}
+
+fn write_standalone_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    ownership: &dyn Ownership,
+) -> Result<(), InstallError> {
+    let staging = path.parent().ok_or_else(|| InstallError::Io {
+        context: "write receipt",
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "receipt has no parent"),
+    })?;
+    atomic_write_file(
+        path,
+        staging,
+        bytes,
+        WriteSpec {
+            mode,
+            uid,
+            gid,
+            context: "write receipt",
+        },
+        ownership,
+    )
+}
+
+/// Read-only install verification result.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstallVerification {
+    pub installed: bool,
+    pub epoch: Option<u64>,
+    pub install_id: Option<String>,
+    pub target_hash: Option<String>,
+    pub status: crate::status::RootStatus,
+    pub issues: Vec<String>,
+}
+
+/// Verify the installed file modes, record, audit chain, and status without
+/// writing anything.
+pub fn verify_installation(
+    options: &UninstallOptions,
+) -> Result<InstallVerification, InstallError> {
+    let mut issues = Vec::new();
+    let record = match read_install_record(&options.layout, options.expected_uid) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            issues.push(error.to_string());
+            None
+        }
+    };
+    if let Err(error) = options.layout.validate(options.expected_uid, true) {
+        issues.push(error.to_string());
+    }
+    if let Some(record) = &record {
+        for role in &record.roles {
+            if let Err(error) = validate_existing_file(&role.private_key_path, role.uid, 0o400) {
+                issues.push(format!("role {} private key: {error}", role.role));
+            }
+            if let Err(error) = validate_existing_file(
+                &role.public_key_path,
+                options.expected_uid,
+                FILE_PUBLIC_KEY_MODE,
+            ) {
+                issues.push(format!("role {} public key: {error}", role.role));
+            }
+        }
+        if let Err(error) = validate_existing_file(
+            &record.install_key_public,
+            options.expected_uid,
+            FILE_PUBLIC_KEY_MODE,
+        ) {
+            issues.push(format!("install public key: {error}"));
+        }
+        if let Err(error) =
+            validate_existing_file(&record.install_key_seed, options.expected_uid, 0o400)
+        {
+            issues.push(format!("install private seed: {error}"));
+        }
+        for binary in [
+            INSTALLER_BINARY,
+            MONITOR_BINARY,
+            EXECUTOR_BINARY,
+            ROLE_BINARY,
+        ] {
+            if let Err(error) = validate_existing_file(
+                &options.layout.bin_dir().join(binary),
+                options.expected_uid,
+                0o755,
+            ) {
+                issues.push(format!("binary {binary}: {error}"));
+            }
+        }
+        for label in daemon_labels() {
+            if let Err(error) = validate_existing_file(
+                &options
+                    .locations
+                    .launch_daemons_dir
+                    .join(format!("{label}.plist")),
+                options.expected_uid,
+                FILE_MARKER_MODE,
+            ) {
+                issues.push(format!("plist {label}: {error}"));
+            }
+        }
+    }
+    let status = read_status(&options.layout, options.expected_uid);
+    issues.extend(status.issues.iter().cloned());
+    if let Err(error) = crate::audit::verify_audit_chain(&options.layout, options.expected_uid) {
+        issues.push(format!("audit chain: {error}"));
+    }
+    Ok(InstallVerification {
+        installed: record.is_some() && issues.is_empty(),
+        epoch: record.as_ref().map(|record| record.epoch),
+        install_id: record.as_ref().map(|record| record.install_id.clone()),
+        target_hash: record
+            .as_ref()
+            .map(|record| record.selftest_target_hash.clone()),
+        status,
+        issues,
+    })
+}
+
+fn daemon_labels() -> [String; 6] {
+    [
+        "com.verlintas.custos-root-monitor".to_string(),
+        "com.verlintas.custos-root-executor".to_string(),
+        "com.verlintas.custos-core".to_string(),
+        "com.verlintas.custos-warden".to_string(),
+        "com.verlintas.custos-anchor".to_string(),
+        "com.verlintas.custos-sentinel".to_string(),
+    ]
+}
+
+/// Errors from install/preflight/uninstall.
+#[derive(Debug, Error)]
+pub enum InstallError {
+    #[error("preflight failed: {0}")]
+    Preflight(String),
+    #[error("CUSTOS Advanced is already installed; pass --upgrade to replace it")]
+    AlreadyInstalled,
+    #[error("--upgrade requires an existing valid install record")]
+    UpgradeWithoutInstall,
+    #[error("role account or group exists only partially: {0}")]
+    ExistingAccount(String),
+    #[error("pre-existing install target must be upgraded explicitly: {0}")]
+    PreExistingTarget(PathBuf),
+    #[error("existing account {account} failed validation: {reason}")]
+    AccountMismatch { account: String, reason: String },
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(transparent)]
+    Marker(#[from] MarkerError),
+    #[error("{context}: {path}: {source}")]
+    Io {
+        context: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{context}: {source}")]
+    Command {
+        context: String,
+        #[source]
+        source: Box<RunnerError>,
+    },
+}
+
+#[cfg(test)]
+mod tx_tests {
+    use super::*;
+    use crate::runner::FakeRunner;
+
+    struct NoopOwnership;
+
+    impl Ownership for NoopOwnership {
+        fn chown(&self, _path: &Path, _uid: u32, _gid: u32) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn upgrade_backup_restores_existing_file_on_rollback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("install.json");
+        fs::write(&path, b"old").expect("old file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("old mode");
+        let backup_root = temp.path().join("backup");
+        fs::create_dir(&backup_root).expect("backup root");
+        let mut tx = Transaction {
+            backup_root: Some(backup_root),
+            ..Transaction::default()
+        };
+        tx.backup_existing(&path).expect("backup");
+        fs::write(&path, b"new").expect("new file");
+        tx.rollback(&FakeRunner::new(), &NoopOwnership);
+        assert_eq!(fs::read(&path).expect("restored"), b"old");
+        let metadata = fs::metadata(&path).expect("metadata");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::mode(&metadata) & 0o777,
+            0o644
+        );
+    }
+}

@@ -30,8 +30,10 @@ use crate::audit::{AuditEvent, AuditRecord, append_audit};
 use crate::canonical::{canonical_json, sha256_hex};
 use crate::intent::{
     IntentError, IntentPayload, IntentVerifier, ReplayCache, Role, SignedIntent, TrustStore,
+    VerifiedIntent,
 };
 use crate::layout::{FILE_PRIVATE_MODE, LayoutError, RootLayout};
+use crate::marker::{MarkerError, MarkerKey, new_marker, read_seed, write_marker};
 
 /// The only action authorized by this slice.
 pub const SELFTEST_01: &str = "SELFTEST-01";
@@ -83,6 +85,16 @@ pub struct SuccessReceipt {
     pub effect: String,
 }
 
+/// Optional post-SELFTEST-01 marker signing. The install key seed is read with
+/// the executor's expected uid and 0400 mode; the marker is written only after
+/// the receipt and audit entry succeed.
+#[derive(Clone, Debug)]
+pub struct MarkerContext {
+    pub install_id: String,
+    pub expected_key_id: Option<String>,
+    pub key_seed_path: PathBuf,
+}
+
 /// Result of one successful execution.
 #[derive(Clone, Debug)]
 pub struct ExecutionOutcome {
@@ -90,6 +102,7 @@ pub struct ExecutionOutcome {
     pub receipt_path: PathBuf,
     pub receipt_sha256: String,
     pub audit: AuditRecord,
+    pub marker_path: Option<PathBuf>,
 }
 
 /// Root executor. It owns no global state beyond the supplied layout and trust
@@ -99,6 +112,7 @@ pub struct RootExecutor {
     verifier: IntentVerifier,
     config: ExecutorConfig,
     replay: ReplayCache,
+    marker: Option<MarkerContext>,
 }
 
 impl RootExecutor {
@@ -118,11 +132,27 @@ impl RootExecutor {
             verifier,
             config,
             replay,
+            marker: None,
         })
+    }
+
+    /// Write a signed `public/advanced.json` after a successful execution.
+    pub fn with_marker(mut self, marker: MarkerContext) -> Self {
+        self.marker = Some(marker);
+        self
     }
 
     pub fn layout(&self) -> &RootLayout {
         &self.layout
+    }
+
+    /// Verify only; no receipt, replay marker, audit entry, or marker write.
+    pub fn verify(
+        &self,
+        signed: &SignedIntent,
+        now_unix: i64,
+    ) -> Result<VerifiedIntent, IntentError> {
+        self.verifier.verify(signed, now_unix)
     }
 
     /// Execute the closed self-test action.
@@ -180,11 +210,32 @@ impl RootExecutor {
             },
         )?;
 
+        let marker_path = if let Some(context) = &self.marker {
+            let seed = read_seed(&context.key_seed_path, self.config.expected_uid, 0o400)?;
+            let key = MarkerKey::from_seed(seed)?;
+            if let Some(expected) = &context.expected_key_id
+                && key.key_id() != expected
+            {
+                return Err(MarkerError::KeyIdMismatch.into());
+            }
+            let mut marker = new_marker(
+                context.install_id.clone(),
+                self.config.expected_epoch,
+                now_unix,
+            );
+            key.sign_marker(&mut marker)?;
+            write_marker(&self.layout, self.config.expected_uid, &marker)?;
+            Some(self.layout.advanced_marker())
+        } else {
+            None
+        };
+
         Ok(ExecutionOutcome {
             receipt,
             receipt_path,
             receipt_sha256,
             audit,
+            marker_path,
         })
     }
 }
@@ -251,6 +302,8 @@ pub enum ExecuteError {
     Intent(#[from] IntentError),
     #[error(transparent)]
     Audit(#[from] crate::audit::AuditError),
+    #[error(transparent)]
+    Marker(#[from] MarkerError),
     #[error("canonical receipt error: {0}")]
     Canonical(#[from] crate::canonical::CanonicalError),
     #[error("intent {intent_id} was already executed (replay)")]
