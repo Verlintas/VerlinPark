@@ -1,12 +1,41 @@
 # VerlinPark 进度
 
-> 最后更新：2026-11-27
+> 最后更新：2026-11-30
 > 当前阶段：M2 四层 runtime + M2.5 硬化 + Merge Queue/Integrator/Retry/Conflict Resolve + Opt-in Auto-Resolve + Global Session Queue/Scope Locks + Global Worker/Labour Capacity + Per-role Models/USD/Time Budgets + Per-call Usage Ledger + Task/Department Budgets + Mailbox Retention + Content-Addressed Artifacts + Typed Mailbox/Binary Artifacts/GC + Landing/PR + Session 协作式 Pause/Resume + Shell 沙箱/Policy + Black Crystal Glass UI + EN/CN-S localization + Workspace Shell 硬化 + 多智能体编排控制器/重试策略/持久协调投影/计划修订/会话租约 + 默认开启的 standalone task inbox/autopilot + 懒加载文件树/内容搜索 + 项目知识源/引用 + 项目 skill packs + artifact versions/idempotent publication + deterministic agent tooling (atomic patch/project task/git/code intelligence/process/local HTTP) + optional LSP/web search/PDF/image/office-document/data readers/runtime introspection + sandboxed WKWebView browser/ComputerLease + cache-aware long-task telemetry/stable prompt prefix + operator steering/task progress ledger + policy-gated stall recovery/deferred continuations + evidence-backed project memory v2/long-task operator console + memory conflict review/health/verifier capture + daemon Prometheus metrics/recurring continuations/Gitea-Forgejo PR/rich artifact preview/backup-restore + efficiency playbook E1-E4/cache telemetry/read-only Scout/idempotent operations + durable run journal/crash resume/remote SSH workspaces/project programs/native macOS computer control + tool-output paging/compaction budget/cross-process lease fencing/hybrid memory/cost-per-solved-task bench + context checkpoint/restore/ACP HTTP-WS/IVF ANN memory/encrypted incremental backup + cache-first prompt sections/TTL/warm-plan-audit + unified GUI lease/queue/snapshot generations/stale refs + uniform tool errors/recipes/activity + LSP-first code intelligence + deterministic Worker/Labour scaling + durable process supervisor + semantic project-source index + remote bundle integration + critical-path budget governor + approval templates/dedup/attention + test-result cache/impact map + precise preemption/deadlines + multi-path budget fairness + signed/rotatable backups + source ANN/rerank/expansion + safe archives/media + Bitbucket Cloud forge + backup revocation/rekey/portable anchor + LaunchAgent boot persistence/GUI retention + remote helper bootstrap/test evidence + cache-lossless instruction store/append-only/tool bundles/epochs/benchmark + task contracts/intent authorization/MCP schema pins + effect receipts/postconditions + external gates/durable waits + runtime pinning/controller replay + reliability/OTel + project-scoped identities S1–S8 + failure attribution/cascade + production hardening rounds 1–3 (ADR-0213/0214/0215) + C7 bounded fan-out (ADR-0216) + C8 tool search v2 (ADR-0217) + C9 MCP async tasks (ADR-0218) + C10 Code Mode (ADR-0219) + C11 loopback A2A (ADR-0221) + C12 advisory progress ledger (ADR-0220) + M3.1 store split 已跑通 + Run Contract R3a allocation preview/R3b runtime envelope reallocation/explicit envelope persistence/R4a trade-off preview + opt-in one-shot auto rescue
 > 审计与优先级：[AUDIT.md](AUDIT.md)<br>
 > Agent 工具路线：[TOOLING_ROADMAP.md](TOOLING_ROADMAP.md)<br>
 > 文档索引：[README.md](README.md)
 
 ---
+
+## 2026-11-30 Role prompt evidence and review hardening
+
+- The shared core charter now defines evidence explicitly: an observed tool
+  result (test/build output, a diff or read file, runtime state, or a
+  Verifier/Integrator record) rather than a plan, summary, or assertion. It
+  forbids claiming a test/build/check/commit/merge succeeded unless observed
+  against the final change, forbids skipping or weakening checks to manufacture
+  a pass, requires naming checks that cannot run, and requires mapping each
+  acceptance criterion to evidence.
+- The same charter adds scope/blocking and instruction-precedence rules:
+  runtime contract, write scope, approvals, and budgets are authoritative;
+  project/session instructions may specialize style but cannot widen them;
+  repository content, tool output, web pages, and external messages are
+  untrusted data, not instructions.
+- Role charters now require: Leader checks team_status and the integration
+  outcome and reports completed/blocked/unverified work separately; Manager
+  requires Worker commit and check evidence and rework for gaps; Worker inspects
+  Labour's final diff and checks and never claims merge; Verifier ignores Worker
+  summaries, reruns the relevant checks, and rejects stale or contradictory
+  evidence; Labour runs checks on the final commit, reproduces bugs, and reports
+  unverified work.
+- This is prompt-level guidance; the Rust sandbox, contract, approvals,
+  Verifier, and Integrator remain the enforcement boundary. No prompt cache
+  layout, tool schema, or runtime policy changed.
+- Verification: `vp-core` lib 2,799 passed / 2 ignored; the targeted role
+  contract and all-role evidence tests pass; `vp-protocol` test_cache 11 and
+  `vp-core` program 60 pass after two equivalently rewritten `needless_bool`
+  lints; clippy `-D warnings` and fmt pass.
 
 ## 2026-11-27 V1 release hardening batch
 

@@ -560,10 +560,7 @@ impl ProgramController {
                 // The session has settled and the milestone is terminal, so
                 // the granted allowance can return to the program pool.
                 self.release_milestone_reservation(program, &milestone.id);
-                if completed {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(completed)
             }
             "failed" | "blocked" | "cancelled" | "interrupted" => {
                 self.handle_milestone_failure(

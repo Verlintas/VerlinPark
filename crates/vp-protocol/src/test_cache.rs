@@ -512,15 +512,11 @@ pub fn valid_scope_env_name(name: &str) -> bool {
 /// canonicalizes and re-checks the path before reading it so a symlink cannot
 /// escape the worktree.
 pub fn valid_scope_path(path: &str) -> bool {
-    if path.is_empty()
+    !(path.is_empty()
         || path.chars().count() > MAX_TEST_CACHE_EXTRA_PATH_CHARS
         || path.starts_with('/')
         || path.contains('\0')
-        || path.split('/').any(|part| part == ".." || part == ".git")
-    {
-        return false;
-    }
-    true
+        || path.split('/').any(|part| part == ".." || part == ".git"))
 }
 
 /// Test-impact map provenance sources. A target always carries exactly one
