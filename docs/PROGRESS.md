@@ -56,7 +56,7 @@ first-run still needs a real-machine pass; and release signing/notarization plus
 a real CUSTOS ring install remain open.
 
 Repeated clean `just release-preflight full` runs on 2026-11-29 (final counts after the CUSTOS gate and installer batch):
-4,962 Rust passed / 0 failed / 6 ignored; 545 app + 132 helper Swift tests
+4,987 Rust passed / 0 failed / 6 ignored; 572 app + 132 helper Swift tests
 passed; backup/restore drill, `vp bench scale`, `vp bench fault`, and release
 binaries passed.
 
@@ -203,24 +203,57 @@ product surfaces:
   `project.custos.status`, `vp custos-policy*`, and `vp custos-status`.
   High-value work is never allowed by an Observer acknowledgement; Advanced
   only skips this gate.
-- `vp-custos-root` now contains an executable SELFTEST-01 installer: root
-  layout/no-follow checks, `_custos_*` users/groups with `DisabledUser`,
-  Ed25519 2-of-3 intents with expiry/epoch/target/replay, atomic
-  symlink-safe writes, a closed executor with receipt and hash-chained audit,
-  a signed Advanced marker, six root LaunchDaemons, monitor/role liveness,
-  allowlisted uninstall with record-fenced `--purge-users`, and a disposable-VM
-  drill script. 56 lib + 2 bin tests pass without root.
+- `vp-custos-root` now contains an executable SELFTEST-01 installer and the
+  L2a RPR-01 bridge: root layout/no-follow checks, `_custos_*` users/groups with
+  `DisabledUser`, Ed25519 2-of-3 intents with expiry/epoch/target/replay,
+  atomic symlink-safe writes, a closed executor with receipt and hash-chained
+  audit, a signed Advanced marker, six root LaunchDaemons, monitor/role
+  liveness, allowlisted uninstall with record-fenced `--purge-users`, and a
+  disposable-VM drill script. 67 lib + 2 bin tests pass without root.
+- Manage Dash → Policies has a project CUSTOS setup card: tier, policy
+  (high-value, bounded large-plan threshold, Observer acknowledgement), gate
+  matrix, and an operator-run install command copy. It never auto-elevates,
+  never asks for a password, and keeps the sealed CUSTOS window read-only.
+- L2a adds the scoped `custos.action.apply` bridge and `RPR-01`: the root
+  executor verifies the 2-of-3 intent, signs a short-lived install-key
+  attestation, publishes public keys, and calls one closed daemon method; the
+  daemon verifies the attestation/marker/epoch/target/expiry, reclaims exactly
+  one expired runtime lease with an idempotency receipt and postcondition, and
+  never uses the global sweep. The daemon verifies the root install-key
+  attestation, not the 2-of-3 quorum independently.
 - The runtime remains Observer by default. The SELFTEST-01 ring was installed
-  and verified only in a disposable macOS 15 arm64 VM (97 checks) and then
-  uninstalled; no primary-machine install. L2–L4, safe mode, the setup sheet,
-  and root-owned vault/anchor wiring remain open.
+  and verified in a disposable macOS 15 arm64 VM (97 checks), kept installed
+  for the L2a drill (82 checks) and live RPR-01 (`applied` then `replayed:
+  true`, lease released, receipt/events/root audit), then uninstalled; no
+  primary-machine install. The rest of L2, L3–L4, safe mode, root-owned
+  vault/anchor, and daemon-side quorum verification remain open.
 
-Evidence: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
-`vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
+Evidence: `cargo test --workspace` 4,987 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 322; `vp-store` 442; `vp-daemon` 69;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
-script was executed in a disposable macOS 15 arm64 VM: PASS 97 checks / 0
-failed, then uninstalled; no primary-machine install was performed.
+`vp-custos-root` 67 lib + 2 bin; workspace clippy and fmt pass. The full app
+suite passed **704 tests (572 app + 132 helper)**. The SELFTEST-01 and L2a VM
+drills above are the only root installs; no primary-machine install was
+performed.
+
+## 2026-11-29 CUSTOS L2a, setup card, and live VM action drill
+
+- Manage Dash → Policies now exposes a project CUSTOS setup card (tier, policy,
+  gate matrix, install command copy; no auto-elevation).
+- L2a adds the closed `custos.action.apply` / `RPR-01` bridge: root 2-of-3
+  verification + install-key attestation + public-key publication, daemon
+  attestation/marker/epoch/target/expiry verification, one scoped runtime-lease
+  reclaim with receipt/replay/postcondition, and no global sweep.
+- A disposable macOS 15 arm64 VM kept the SELFTEST ring installed (82 checks)
+  and live-applied RPR-01: `applied: true`, lease released, events
+  `session.lease.released` + `custos.action.applied`, replay `replayed: true`,
+  and a four-entry root audit chain. The lease row was later removed by the
+  daemon's expired-lease sweep; the events and receipt are the evidence. No
+  primary-machine install was performed.
+- The daemon verifies the root install-key attestation, not the 2-of-3 quorum
+  independently; receipts are operational SQLite state, not bundle/replay/
+  `db-rebuild` projections. The rest of L2, L3–L4, safe mode, and root-owned
+  vault/anchor remain open.
 
 ## 2026-11-29 Tool-call reliability hardening
 

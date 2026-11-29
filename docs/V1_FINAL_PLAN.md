@@ -449,12 +449,13 @@ drill passes; a clean local first-run cannot report false success.
 approval fail-closed, remote ACP/header handling, source rebuild reporting,
 imported repair semantics, schema guard, Git/provider/Auto-cap/New-Session
 preflights, empty-project recovery, and a scripted backup/restore drill are
-implemented. A clean `just release-preflight full` reported 4,962 Rust passed /
-0 failed / 6 ignored, 545 app + 132 helper Swift tests passed, the backup drill
+implemented. A clean `just release-preflight full` reported 4,987 Rust passed /
+0 failed / 6 ignored, 572 app + 132 helper Swift tests passed, the backup drill
 and scale/fault harness passed, a universal ad-hoc DMG was built and verified,
-and release binaries built. A disposable macOS 15 arm64 VM drill installed and
-uninstalled the CUSTOS SELFTEST-01 ring with 97 checks; no primary-machine
-install. Live DeepSeek validation on 2026-11-27 confirmed
+and release binaries built. A disposable macOS 15 arm64 VM drill installed the
+CUSTOS SELFTEST-01 ring (97 checks), kept it installed (82 checks), live-applied
+the L2a RPR-01 action (`applied` + `replayed: true`), and uninstalled it; no
+primary-machine install. Live DeepSeek validation on 2026-11-27 confirmed
 the provider text stream, `tool_calling=true` for `probe_echo`, a full
 Leader→`write_file`→idle session (5 calls, 93.85% cache hit), and a small
 cache-bench; the key was environment-only. A real-machine GUI smoke also

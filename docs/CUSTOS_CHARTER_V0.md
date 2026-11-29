@@ -62,10 +62,11 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
 - **No network dependency** in the default authority path. A future outbound
   security anchor is optional, cannot send actions, cannot widen policy, and
   has no inbound control plane.
-- Observer remains the default. The admission gate and the SELFTEST-01
-  installer are implemented; the ring was drilled in a disposable macOS 15
-  arm64 VM (97 checks) and uninstalled. Advanced L2–L4 actions remain
-  unimplemented until their fault-injection/shadow/rollback gates pass.
+- Observer remains the default. The admission gate, Manage Dash setup card,
+  SELFTEST-01 installer, and L2a RPR-01 bridge are implemented; the ring was
+  drilled in a disposable macOS 15 arm64 VM (97 checks, then kept installed for
+  a live RPR-01 action) and uninstalled. The rest of L2 and L3–L4 actions
+  remain unimplemented until their fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 

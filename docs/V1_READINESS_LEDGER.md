@@ -436,10 +436,13 @@ listed below; Phase 0/2 live and scale evidence is still required.
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
 Observer remains the default and no Advanced protection is claimed. The
-admission gate and root SELFTEST-01 installer are implemented; the ring was
-installed and verified in a disposable macOS 15 arm64 VM on 2026-11-29 (97
-checks) and then uninstalled. No primary-machine install was performed; L2–L4,
-safe mode, and the setup UI remain open.
+admission gate, Manage Dash setup card, root SELFTEST-01 installer, and L2a
+RPR-01 bridge are implemented. A disposable macOS 15 arm64 VM on 2026-11-29
+installed the ring (97 checks), kept it installed for the L2a drill (82 checks),
+live-applied RPR-01 (`applied` then `replayed: true`, lease released,
+receipt/events/root audit), and uninstalled it. No primary-machine install was
+performed; the rest of L2, L3–L4, safe mode, root-owned vault/anchor, and
+daemon-side quorum verification remain open.
 
 Direction:
 
@@ -479,30 +482,45 @@ Phase 1 backend slice implemented now:
   `ProjectCustosPolicy` is persisted in SQLite and the project manifest,
   rebuilt by `db-rebuild`, and exposed through `project.custos_policy.*` /
   `project.custos.status`, `vp custos-policy*`, and `vp custos-status`;
-- `vp-custos-root` now contains an executable SELFTEST-01 installer: root
-  layout/no-follow ownership checks, `_custos_*` users/groups with
-  `DisabledUser`, Ed25519 2-of-3 intents with expiry/epoch/target/replay,
-  atomic symlink-safe writes, a closed executor with receipt and hash-chained
-  audit, a signed Advanced marker, six root LaunchDaemons, monitor/role
-  liveness, allowlisted uninstall with record-fenced `--purge-users`, and a
-  disposable-VM drill script. 56 lib + 2 bin tests pass without root/sudo, and
-  a disposable macOS 15 arm64 VM drill on 2026-11-29 installed and uninstalled
-  the ring with 97 checks (install, 2-of-3, executor, audit, signed marker, key
-  isolation, negatives, allowlisted uninstall, `--purge-users`); no
-  primary-machine install was performed.
+- Manage Dash → Policies has a project CUSTOS setup card (tier, policy, gate
+  matrix, operator-run install command copy; no auto-elevation); the sealed
+  CUSTOS window remains read-only;
+- `vp-custos-root` now contains an executable SELFTEST-01 installer and the
+  L2a RPR-01 bridge: root layout/no-follow ownership checks, `_custos_*`
+  users/groups with `DisabledUser`, Ed25519 2-of-3 intents with
+  expiry/epoch/target/replay, atomic symlink-safe writes, a closed executor
+  with receipt and hash-chained audit, a signed Advanced marker, six root
+  LaunchDaemons, monitor/role liveness, allowlisted uninstall with
+  record-fenced `--purge-users`, and a disposable-VM drill script. 67 lib + 2
+  bin tests pass without root/sudo;
+- L2a adds `RPR-01` through a closed daemon bridge: the root executor verifies
+  the 2-of-3 intent, signs a short-lived install-key attestation, publishes the
+  role/install public keys, and calls only `custos.action.apply`; the daemon
+  verifies the attestation/marker install id/epoch/root key id/target/expiry,
+  reclaims exactly one expired runtime lease with a receipt/replay and
+  postcondition, and never uses the global sweep. The daemon verifies the root
+  install-key attestation, not the 2-of-3 quorum independently;
+- the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
+  installed (82 checks) and live-applied RPR-01 (`applied` then `replayed:
+  true`, lease released, events `session.lease.released` +
+  `custos.action.applied`, root audit 4 entries); the lease row was later
+  removed by the daemon's expired-lease sweep, with the events/receipt as
+  evidence. No primary-machine install was performed.
 
-Still open: the Observer/Advanced setup UI, a primary-machine install (not
-recommended), daemon-side marker signature verification, root-owned
-vault/anchor wiring, L2–L4 actions, action-specific fault injection, safe mode,
-and a live tool-call success-rate measurement. These are not claimed as
-implemented.
+Still open: the rest of L2 (other actions and broader containment), L3–L4
+actions, safe mode, root-owned vault/anchor wiring, a primary-machine install
+(not recommended), daemon-side marker signature verification, independent
+daemon verification of the 2-of-3 quorum, receipt bundle/replay/`db-rebuild`
+projection, action-specific fault injection, and a live tool-call success-rate
+measurement. These are not claimed as implemented.
 
-Verification: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
-`vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
+Verification: `cargo test --workspace` 4,987 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 322; `vp-store` 442; `vp-daemon` 69;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
-script was executed in a disposable macOS 15 arm64 VM: PASS 97 checks / 0
-failed, then uninstalled; no primary-machine install was performed.
+`vp-custos-root` 67 lib + 2 bin; workspace clippy and fmt pass. The full app
+suite passed 704 tests (572 app + 132 helper). The SELFTEST-01 and L2a drills
+above were executed in a disposable macOS 15 arm64 VM; no primary-machine
+install was performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -932,21 +950,22 @@ scale/soak evidence.
 | `cargo test -p vp-core --test secret_redaction` | 3 passed |
 | `cargo test -p vp-bench` | 160 passed / 1 ignored |
 | `cargo test -p vp-cli` | unit + integration suites passed |
-| `cargo test -p vp-daemon` | 63 passed plus module governance |
-| `cargo test -p vp-protocol` | 317 passed |
-| `cargo test -p vp-store` | 438 passed plus module governance |
+| `cargo test -p vp-daemon` | 69 passed plus module governance |
+| `cargo test -p vp-protocol` | 322 passed |
+| `cargo test -p vp-store` | 442 passed plus module governance |
 | `cargo test -p vp-custos` | 73 passed |
-| `cargo test -p vp-custos-root` | 56 lib + 2 bin passed |
+| `cargo test -p vp-custos-root` | 67 lib + 2 bin passed |
 | `just backup-drill` | v1 ZIP plus signed/encrypted repository restore passed |
 | `vp bench scale` | PASS, 100/100 tasks, 10 batches, peak 10 |
 | `vp bench fault` | PASS, 5/5 cases, 3 real fake-provider runtime cases |
-| CUSTOS SELFTEST archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `508d43d14578bc28daf03a56d9fc1a87db7e7f34434c7f509a3b5b196e4694bf`); macOS 14.0 target |
+| CUSTOS SELFTEST + L2a archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `f49fc781852a9b3d445afb3325e55624fbcea1d1de510fdaae7ac341b4ed4448`); macOS 14.0 target; `--keep-installed` |
 | CUSTOS SELFTEST-01 VM drill | PASS 97 checks / 0 failed in a disposable macOS 15 arm64 VM; installed and uninstalled; evidence `dist/custos-selftest-evidence.tgz` (SHA-256 `27698572c90f5897210baf46dd73861e07acc923f91949e537e985b62cc7cac7`); no primary-machine install |
+| CUSTOS L2a RPR-01 VM drill | ring kept installed (82 checks), then live `applied` + `replayed: true`, lease released, events `session.lease.released` + `custos.action.applied`, root audit 4 entries; evidence `dist/custos-l2-evidence.tgz` (SHA-256 `07fef1ccde334719df0b64da6639d18a3f7c815066a69d3fa3873a20bfd93b5e`); no primary-machine install |
 | `cargo clippy ... -D warnings` | passed |
 | `swiftformat --lint` | passed |
-| `just release-preflight full` | passed after the CUSTOS admission gate and SELFTEST installer batch (4,962 Rust; 545 app + 132 helper Swift) |
-| `cargo test --workspace` | 4,962 passed / 0 failed / 6 ignored |
-| `xcodebuild test` | 545 app + 132 helper passed |
+| `just release-preflight full` | passed after the CUSTOS L2a/setup-card batch (4,987 Rust; 572 app + 132 helper Swift) |
+| `cargo test --workspace` | 4,987 passed / 0 failed / 6 ignored |
+| `xcodebuild test` | 572 app + 132 helper passed |
 | `scripts/package-release.sh` | DMG created (universal, ad-hoc signed) |
 | `just verify-dmg` | checksum, image, helpers, layout, signature passed |
 | live DeepSeek smoke | provider probe + `tool_calling=true`; full E2E idle; 93.85% cache hit |
