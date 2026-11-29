@@ -27,6 +27,20 @@ pub(super) async fn handle(
         },
         "session.create" => match parse_params::<CreateSessionParams>(request.params) {
             Ok(params) => {
+                // Unattended is the only approval mode that represents
+                // unattended autonomous work. Interactive smart/strict session
+                // creation is never gated here, and this check cannot approve
+                // an approval or widen any other gate.
+                if state.agent.info().approval_mode == vp_protocol::types::ApprovalMode::Unattended
+                    && let Err(error) = state.engine.custos_guard().ensure_project_allowed(
+                        state.engine.store(),
+                        &params.project_id,
+                        vp_protocol::custos::CustosGateReason::Unattended,
+                        0,
+                    )
+                {
+                    return custos_error(id, error);
+                }
                 let created = state
                     .engine
                     .create_session_with_budget_options(

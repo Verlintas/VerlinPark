@@ -434,8 +434,10 @@ listed below; Phase 0/2 live and scale evidence is still required.
 ## CUSTOS v2 direction and Phase 1 (2026-11-29)
 
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
-**CUSTOS Advanced** (one explicit admin install, all capabilities at once). The
-current code remains observe-only; Advanced is not implemented or installed.
+**CUSTOS Advanced** (one explicit admin install, all capabilities at once).
+Observer remains the default and no Advanced protection is claimed. The
+admission gate and root SELFTEST-01 installer foundation are implemented, but
+Advanced has not been installed or verified on a real machine.
 
 Direction:
 
@@ -468,17 +470,33 @@ Phase 1 backend slice implemented now:
 - the shared `CustosTier`/`ProjectCustosPolicy` gate model is implemented
   (unattended, scheduler, large plan, high-value; Observer ack; Advanced
   required for high-value) and the CUSTOS window shows the read-only tier;
-- `vp-custos-root` adds a SELFTEST-01 foundation: root layout/no-follow
-  ownership checks, Ed25519 role intents with 2-of-3 quorum,
-  expiry/epoch/target/replay, a closed self-test executor with receipt and
-  hash-chained audit, an installer **plan** only, and read-only Advanced
-  status. 25 tests pass without root/sudo.
+- the admission gate is enforced at Unattended session creation, scheduler
+  auto-dispatch, plan dispatch/resume, `run_team_plan`, one-task dispatch,
+  intake, `delegate`/`delegate_many`/`delegate_acp`/`scout`, deferred
+  continuations, program milestones, and opt-in stall recovery;
+  `ProjectCustosPolicy` is persisted in SQLite and the project manifest,
+  rebuilt by `db-rebuild`, and exposed through `project.custos_policy.*` /
+  `project.custos.status`, `vp custos-policy*`, and `vp custos-status`;
+- `vp-custos-root` now contains an executable SELFTEST-01 installer: root
+  layout/no-follow ownership checks, `_custos_*` users/groups with
+  `DisabledUser`, Ed25519 2-of-3 intents with expiry/epoch/target/replay,
+  atomic symlink-safe writes, a closed executor with receipt and hash-chained
+  audit, a signed Advanced marker, six root LaunchDaemons, monitor/role
+  liveness, allowlisted uninstall with record-fenced `--purge-users`, and a
+  disposable-VM drill script. 56 lib + 2 bin tests pass without root/sudo.
 
-Still open: daemon enforcement of the gate, Observer/Advanced setup UI,
-installer execution, role daemons, root monitor/executor, root-owned
-audit/vault/anchor wiring, L2–L4 actions, action-specific fault injection,
-safe mode/uninstall, real-machine install/verify. These are not claimed as
+Still open: the Observer/Advanced setup UI, real-machine install/verify and the
+SELFTEST drill, daemon-side marker signature verification, root-owned
+vault/anchor wiring, L2–L4 actions, action-specific fault injection, safe mode,
+and a live tool-call success-rate measurement. These are not claimed as
 implemented.
+
+Verification: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
+`vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
+`vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
+script is syntax/fake-runner tested only; no root install has been performed in
+this workspace.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -903,19 +921,22 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test -p vp-core --lib` | 2,775 passed / 0 failed / 2 ignored |
+| `cargo test -p vp-core --lib` | 2,798 passed / 0 failed / 2 ignored |
 | `cargo test -p vp-core --test secret_redaction` | 3 passed |
-| `cargo test -p vp-bench` | 164 passed / 1 ignored |
+| `cargo test -p vp-bench` | 160 passed / 1 ignored |
 | `cargo test -p vp-cli` | unit + integration suites passed |
-| `cargo test -p vp-daemon` | 57 passed plus module governance |
-| `cargo test -p vp-protocol` | 306 passed |
+| `cargo test -p vp-daemon` | 63 passed plus module governance |
+| `cargo test -p vp-protocol` | 317 passed |
+| `cargo test -p vp-store` | 438 passed plus module governance |
+| `cargo test -p vp-custos` | 73 passed |
+| `cargo test -p vp-custos-root` | 56 lib + 2 bin passed |
 | `just backup-drill` | v1 ZIP plus signed/encrypted repository restore passed |
 | `vp bench scale` | PASS, 100/100 tasks, 10 batches, peak 10 |
 | `vp bench fault` | PASS, 5/5 cases, 3 real fake-provider runtime cases |
 | `cargo clippy ... -D warnings` | passed |
 | `swiftformat --lint` | passed |
 | `just release-preflight full` | passed repeatedly, including after the shell-analysis fixes |
-| `cargo test --workspace` | 4,890 passed / 0 failed / 6 ignored |
+| `cargo test --workspace` | 4,962 passed / 0 failed / 6 ignored |
 | `xcodebuild test` | 545 app + 132 helper passed |
 | `scripts/package-release.sh` | DMG created (universal, ad-hoc signed) |
 | `just verify-dmg` | checksum, image, helpers, layout, signature passed |

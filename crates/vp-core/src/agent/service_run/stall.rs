@@ -1,6 +1,37 @@
 use super::*;
 
 impl AgentService {
+    /// CUSTOS admission for an automatic stall-recovery resume. A blocked
+    /// recovery is left active and retried on a later sweep; no task is
+    /// retried, no resume is queued, and no recovery row is failed.
+    fn stall_recovery_custos_allowed(&self, session: &Session) -> Result<bool> {
+        match self.engine.custos_guard().ensure_all_allowed(
+            self.engine.store(),
+            &session.project_id,
+            &[
+                vp_protocol::custos::CustosGateReason::SchedulerAutoDispatch,
+                vp_protocol::custos::CustosGateReason::Unattended,
+                vp_protocol::custos::CustosGateReason::HighValueProject,
+            ],
+            1,
+        ) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let (code, reason) = error
+                    .downcast_ref::<crate::custos_guard::CustosGateError>()
+                    .map(|typed| (typed.code, typed.gate.reason.as_str()))
+                    .unwrap_or((crate::custos_guard::CUSTOS_GATE_UNAVAILABLE, "unavailable"));
+                tracing::warn!(
+                    session_id = %session.id,
+                    code,
+                    reason,
+                    "stall recovery deferred by the CUSTOS gate"
+                );
+                Ok(false)
+            }
+        }
+    }
+
     /// Advance pending stall-recovery requests. This is deliberately separate
     /// from the task scheduler: it first waits for the cancelled task to become
     /// terminal and for the session to become quiescent, then reuses the normal
@@ -129,6 +160,9 @@ impl AgentService {
                         .await?;
                     return Ok(true);
                 }
+                if !self.stall_recovery_custos_allowed(&session)? {
+                    return Ok(false);
+                }
                 match self
                     .engine
                     .retry_plan_task(&recovery.session_id, &recovery.task_id)
@@ -172,6 +206,9 @@ impl AgentService {
                     )
                     .await?;
                     return Ok(true);
+                }
+                if !self.stall_recovery_custos_allowed(&session)? {
+                    return Ok(false);
                 }
                 self.complete_recovery_retry(&recovery).await?;
                 match self.resume_plan(&recovery.session_id).await {

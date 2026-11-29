@@ -12,7 +12,6 @@ impl Store {
         paths::ensure_private_dir(&data_dir.join("run"))?;
         paths::ensure_private_dir(&data_dir.join("sessions"))?;
         paths::ensure_private_dir(&data_dir.join("logs"))?;
-
         let conn = Connection::open(data_dir.join("verlinpark.db"))
             .with_context(|| format!("opening database in {}", data_dir.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -2440,6 +2439,7 @@ impl Store {
             "#,
         )?;
         super::schema_run_policy::ensure(&conn)?;
+        super::schema_custos_policy::ensure(&conn)?;
         let fts_migrated = conn
             .query_row(
                 "SELECT value FROM store_meta WHERE key = 'memory_fts'",

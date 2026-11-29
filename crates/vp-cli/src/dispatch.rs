@@ -130,6 +130,9 @@ pub(crate) async fn run_command(
         | Command::ProjectAutoBudgetSet { .. }
         | Command::ProjectRunPolicy { .. }
         | Command::ProjectRunPolicySet { .. }
+        | Command::CustosPolicy { .. }
+        | Command::CustosPolicySet { .. }
+        | Command::CustosStatus { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }
         | Command::GovernorPreview { .. }

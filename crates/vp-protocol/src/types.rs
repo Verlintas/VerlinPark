@@ -1506,6 +1506,23 @@ pub struct SchedulerProjectStatus {
     pub queued_intake: usize,
     pub active_intake: usize,
     pub failed_intake: usize,
+    /// Bounded CUSTOS auto-dispatch decision for this project. This is derived
+    /// on read and never grants authority.
+    #[serde(default)]
+    pub custos_gate: Option<SchedulerCustosGate>,
+}
+
+/// One bounded CUSTOS decision in scheduler status. The first blocking reason
+/// is reported; secrets, marker signatures, and file contents are never
+/// included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchedulerCustosGate {
+    pub tier: String,
+    pub reason: String,
+    pub decision: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

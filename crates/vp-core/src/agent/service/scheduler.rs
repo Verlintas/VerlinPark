@@ -70,34 +70,92 @@ impl AgentService {
                         .await
                         .map(|policy| policy.policy.dispatch_tasks)
                         .unwrap_or(false);
-                    tracing::info!(
-                        session_id = %candidate.session_id,
-                        project_id = %candidate.project_id,
-                        pending = candidate.pending,
-                        session_priority = candidate.priority,
-                        task_priority = candidate.task_priority,
-                        effective_priority = candidate.effective_priority,
-                        cooldown_secs = candidate.cooldown_secs,
-                        dispatch_tasks,
-                        "global task scheduler dispatching work"
+                    // CUSTOS Observer/Advanced admission is evaluated before
+                    // the scheduler spends budget or takes a lease. A blocked
+                    // decision is persisted as one bounded session event; the
+                    // candidate cooldown already inserted above prevents a hot
+                    // retry loop on the next tick.
+                    let custos = service.engine.custos_guard().ensure_all_allowed(
+                        service.engine.store(),
+                        &candidate.project_id,
+                        &[
+                            vp_protocol::custos::CustosGateReason::SchedulerAutoDispatch,
+                            vp_protocol::custos::CustosGateReason::HighValueProject,
+                        ],
+                        candidate.pending,
                     );
-                    let result = if dispatch_tasks {
-                        service.dispatch_next_task(&candidate.session_id).await
+                    if let Err(error) = custos {
+                        let (code, tier, reason, decision, message) = error
+                            .downcast_ref::<crate::custos_guard::CustosGateError>()
+                            .map(|typed| {
+                                (
+                                    typed.code,
+                                    typed.gate.tier.as_str(),
+                                    typed.gate.reason.as_str(),
+                                    typed.gate.decision.as_str(),
+                                    typed.gate.message.clone(),
+                                )
+                            })
+                            .unwrap_or((
+                                crate::custos_guard::CUSTOS_GATE_UNAVAILABLE,
+                                "observer",
+                                "scheduler_auto_dispatch",
+                                "require_advanced",
+                                format!("{error:#}").chars().take(500).collect::<String>(),
+                            ));
+                        let _ = service
+                            .engine
+                            .append_event(
+                                &candidate.session_id,
+                                "custos.gate_blocked",
+                                serde_json::json!({
+                                    "phase": "scheduler",
+                                    "code": code,
+                                    "tier": tier,
+                                    "reason": reason,
+                                    "decision": decision,
+                                    "task_count": candidate.pending,
+                                    "message": message,
+                                }),
+                            )
+                            .await;
+                        tracing::warn!(
+                            session_id = %candidate.session_id,
+                            project_id = %candidate.project_id,
+                            code,
+                            reason,
+                            "global task scheduler deferred by the CUSTOS gate"
+                        );
                     } else {
-                        service.resume_plan(&candidate.session_id).await
-                    };
-                    match result {
-                        Ok(true) => {
-                            last_session = Some(candidate.session_id);
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(
-                                session_id = %candidate.session_id,
-                                dispatch_tasks,
-                                %error,
-                                "global task scheduler could not dispatch work"
-                            );
+                        tracing::info!(
+                            session_id = %candidate.session_id,
+                            project_id = %candidate.project_id,
+                            pending = candidate.pending,
+                            session_priority = candidate.priority,
+                            task_priority = candidate.task_priority,
+                            effective_priority = candidate.effective_priority,
+                            cooldown_secs = candidate.cooldown_secs,
+                            dispatch_tasks,
+                            "global task scheduler dispatching work"
+                        );
+                        let result = if dispatch_tasks {
+                            service.dispatch_next_task(&candidate.session_id).await
+                        } else {
+                            service.resume_plan(&candidate.session_id).await
+                        };
+                        match result {
+                            Ok(true) => {
+                                last_session = Some(candidate.session_id);
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    session_id = %candidate.session_id,
+                                    dispatch_tasks,
+                                    %error,
+                                    "global task scheduler could not dispatch work"
+                                );
+                            }
                         }
                     }
                 }
@@ -132,6 +190,23 @@ impl AgentService {
                     intake.task.id.clone(),
                     now + Duration::from_secs(policy.cooldown_secs),
                 );
+                if let Err(error) = service.engine.custos_guard().ensure_all_allowed(
+                    service.engine.store(),
+                    &intake.task.project_id,
+                    &[
+                        vp_protocol::custos::CustosGateReason::SchedulerAutoDispatch,
+                        vp_protocol::custos::CustosGateReason::HighValueProject,
+                    ],
+                    1,
+                ) {
+                    tracing::warn!(
+                        intake_task_id = %intake.task.id,
+                        project_id = %intake.task.project_id,
+                        %error,
+                        "global task scheduler deferred intake work by the CUSTOS gate"
+                    );
+                    continue;
+                }
                 tracing::info!(
                     intake_task_id = %intake.task.id,
                     project_id = %intake.task.project_id,

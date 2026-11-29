@@ -650,6 +650,38 @@ pub(super) async fn handle(
                 Err(response) => response_with_id(id, response),
             }
         }
+        "project.custos_policy.get" => {
+            match parse_params::<vp_protocol::custos::ProjectCustosPolicyParams>(request.params) {
+                Ok(params) => match state
+                    .engine
+                    .get_project_custos_policy(&params.project_id)
+                    .await
+                {
+                    Ok(result) => RpcResponse::success(id, result),
+                    Err(error) => validation_or_internal(id, error),
+                },
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "project.custos_policy.set" => {
+            match parse_params::<vp_protocol::custos::SetProjectCustosPolicyParams>(request.params)
+            {
+                Ok(params) => match state.engine.set_project_custos_policy(params).await {
+                    Ok(result) => RpcResponse::success(id, result),
+                    Err(error) => validation_or_internal(id, error),
+                },
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "project.custos.status" => {
+            match parse_params::<vp_protocol::custos::ProjectCustosPolicyParams>(request.params) {
+                Ok(params) => match state.engine.project_custos_status(&params.project_id).await {
+                    Ok(result) => RpcResponse::success(id, result),
+                    Err(error) => validation_or_internal(id, error),
+                },
+                Err(response) => response_with_id(id, response),
+            }
+        }
         "project.cleanup_worktrees" => {
             match parse_params::<CleanupWorktreesParams>(request.params) {
                 Ok(params) => match state

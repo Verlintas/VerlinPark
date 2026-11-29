@@ -352,6 +352,80 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosPolicy { project } => {
+            rpc(
+                &discovery,
+                "project.custos_policy.get",
+                json!({"project_id": project}),
+            )
+            .await?
+        }
+        Command::CustosPolicySet {
+            project,
+            high_value,
+            no_high_value,
+            large_plan_threshold,
+            acknowledge_observer,
+            no_observer_ack,
+        } => {
+            if !high_value
+                && !no_high_value
+                && large_plan_threshold.is_none()
+                && !acknowledge_observer
+                && !no_observer_ack
+            {
+                bail!(
+                    "pass at least one of --high-value, --no-high-value, --large-plan-threshold, --acknowledge-observer, or --no-observer-ack"
+                );
+            }
+            if high_value && no_high_value {
+                bail!("--high-value and --no-high-value are mutually exclusive");
+            }
+            if acknowledge_observer && no_observer_ack {
+                bail!("--acknowledge-observer and --no-observer-ack are mutually exclusive");
+            }
+            // Read-modify-write: unspecified fields keep the stored policy.
+            let current = rpc(
+                &discovery,
+                "project.custos_policy.get",
+                json!({"project_id": project}),
+            )
+            .await?;
+            let mut policy: vp_protocol::custos::ProjectCustosPolicy = serde_json::from_value(
+                current.get("policy").cloned().unwrap_or_else(|| json!({})),
+            )?;
+            if high_value {
+                policy.high_value = true;
+            }
+            if no_high_value {
+                policy.high_value = false;
+            }
+            if let Some(threshold) = large_plan_threshold {
+                policy.large_plan_threshold = threshold;
+            }
+            if acknowledge_observer {
+                policy.observer_unattended_ack = true;
+                policy.observer_ack_at = Some(vp_protocol::now_rfc3339());
+            }
+            if no_observer_ack {
+                policy.observer_unattended_ack = false;
+                policy.observer_ack_at = None;
+            }
+            rpc(
+                &discovery,
+                "project.custos_policy.set",
+                json!({"project_id": project, "policy": policy}),
+            )
+            .await?
+        }
+        Command::CustosStatus { project } => {
+            rpc(
+                &discovery,
+                "project.custos.status",
+                json!({"project_id": project}),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

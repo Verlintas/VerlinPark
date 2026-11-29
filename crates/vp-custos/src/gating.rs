@@ -1,69 +1,18 @@
 //! Pure CUSTOS Observer/Advanced gate.
 //!
+//! The decision matrix is defined once in `vp-protocol::custos`; this module
+//! re-exports it for the CUSTOS binary and keeps the crate-level API stable.
 //! This module does not mutate state or enforce by itself. Daemon/UI callers
 //! use the deterministic decision to block or acknowledge risky work.
 
-use vp_protocol::custos::{
-    CustosGate, CustosGateDecision, CustosGateReason, CustosTier, ProjectCustosPolicy,
-};
-
-/// Evaluate one risk reason. High-value projects always require Advanced;
-/// Observer can be acknowledged for unattended/scheduler/large-plan work.
-pub fn evaluate(
-    tier: CustosTier,
-    policy: &ProjectCustosPolicy,
-    reason: CustosGateReason,
-) -> CustosGate {
-    if tier == CustosTier::Advanced {
-        return CustosGate {
-            decision: CustosGateDecision::Allow,
-            tier,
-            reason,
-            message: "CUSTOS Advanced is installed; the local guardian is active.".to_string(),
-        };
-    }
-    if reason == CustosGateReason::HighValueProject {
-        return CustosGate {
-            decision: CustosGateDecision::RequireAdvanced,
-            tier,
-            reason,
-            message: "High-value projects require CUSTOS Advanced; Observer cannot contain a runaway process or restore corrupted state.".to_string(),
-        };
-    }
-    if policy.observer_unattended_ack {
-        return CustosGate {
-            decision: CustosGateDecision::Allow,
-            tier,
-            reason,
-            message: "CUSTOS Observer acknowledged for this project; only observation, diagnostics, and notifications are active.".to_string(),
-        };
-    }
-    CustosGate {
-        decision: CustosGateDecision::RequireObserverAcknowledgement,
-        tier,
-        reason,
-        message: format!(
-            "This {} action is eligible for CUSTOS Advanced. Install Advanced or explicitly acknowledge that Observer cannot stop a runaway process or recover state.",
-            reason.as_str()
-        ),
-    }
-}
-
-/// Convenience for a plan with `task_count` tasks: a plan above the project
-/// threshold is gated as `LargePlan`; otherwise it is allowed without a gate.
-pub fn evaluate_plan(
-    tier: CustosTier,
-    policy: &ProjectCustosPolicy,
-    task_count: usize,
-) -> Option<CustosGate> {
-    policy
-        .is_large_plan(task_count)
-        .then(|| evaluate(tier, policy, CustosGateReason::LargePlan))
-}
+pub use vp_protocol::custos::{evaluate, evaluate_plan};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vp_protocol::custos::{
+        CustosGateDecision, CustosGateReason, CustosTier, ProjectCustosPolicy,
+    };
 
     fn policy() -> ProjectCustosPolicy {
         ProjectCustosPolicy::default()
@@ -85,6 +34,7 @@ mod tests {
     #[test]
     fn observer_requires_advanced_for_high_value_even_with_ack() {
         let mut policy = policy();
+        policy.high_value = true;
         policy.observer_unattended_ack = true;
         let gate = evaluate(
             CustosTier::Observer,

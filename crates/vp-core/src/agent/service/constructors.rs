@@ -339,6 +339,13 @@ impl AgentService {
         Ok(self.info())
     }
 
+    /// Replace this service's CUSTOS guard. Production keeps the default
+    /// root-owned marker; tests and explicit deployments inject a path.
+    pub fn with_custos_guard(mut self, guard: crate::custos_guard::CustosGuard) -> Self {
+        self.engine.set_custos_guard(guard);
+        self
+    }
+
     pub fn info(&self) -> AgentInfo {
         let config = self
             .config

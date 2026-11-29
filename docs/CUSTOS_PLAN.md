@@ -1,10 +1,12 @@
 # ◇ CUSTOS — deterministic integrity and repair supervisor
 
-Status: **observe-only foundation implemented** (ADR-0235); **v2 direction
-accepted** (ADR-0247): CUSTOS Observer by default and CUSTOS Advanced as a
-one-time, local-only root guardian with L2–L4. The current code is still
-observe-only; Advanced is not implemented, the ring has not been
-installed/verified on a real machine, and release signing/L2–L4 remain open.
+Status: **Observer foundation and admission gate implemented** (ADR-0235 /
+ADR-0247); **v2 direction accepted**: CUSTOS Observer by default and CUSTOS
+Advanced as a one-time, local-only root guardian with L2–L4. The Observer/
+Advanced admission gate is enforced in the daemon, and `vp-custos-root` has an
+executable SELFTEST-01 installer foundation. Advanced has not been installed or
+verified on a real machine; the setup UI, L2–L4, safe mode, root-owned
+vault/anchor wiring, and release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
@@ -54,13 +56,14 @@ proposal. It is intentionally outside the agent tool surface.
 - Repo: `/Users/apple/orca/workspaces/VerlinPark/m3-round`
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
-- Working tree clean at write time
-- Rust workspace tests: 4,702 passed / 0 failed / 6 ignored
-- Swift tests: 659 passed / 0 failed
+- Working tree: committed for this batch (see commits below)
+- Rust workspace tests: 4,962 passed / 0 failed / 6 ignored
+- Swift tests: 545 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
 Recent commits:
 
+- `d24b555` — executable CUSTOS Advanced SELFTEST installer and drill script
 - `566aa5d` — plan-validation errors, repeated-tool-failure guard, incomplete
   tool-history normalization, runtime config RPC, approval-mode GUI path
 - `9bb8793` — completed spatial-instrument live run evidence

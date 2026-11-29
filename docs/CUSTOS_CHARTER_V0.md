@@ -62,8 +62,10 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
 - **No network dependency** in the default authority path. A future outbound
   security anchor is optional, cannot send actions, cannot widen policy, and
   has no inbound control plane.
-- The current implementation is still Observer-only; Advanced actions are not
-  implemented until their fault-injection/shadow/rollback gates pass.
+- Observer remains the default. The admission gate and the SELFTEST-01
+  installer foundation are implemented, but Advanced has not been installed or
+  verified on a real machine; Advanced L2–L4 actions remain unimplemented until
+  their fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 

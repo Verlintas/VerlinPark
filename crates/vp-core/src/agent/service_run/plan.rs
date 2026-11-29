@@ -100,6 +100,7 @@ impl AgentService {
     /// tasks are skipped; failed/blocked/cancelled/pending tasks are retried in
     /// dependency batches.
     pub async fn resume_plan(&self, session_id: &str) -> Result<bool> {
-        self.start_plan_run(session_id, None).await
+        self.start_plan_run(session_id, None, super::plan_run::PlanCustosGate::Resume)
+            .await
     }
 }

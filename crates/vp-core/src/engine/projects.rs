@@ -714,6 +714,73 @@ impl Engine {
         })
     }
 
+    /// Project-level CUSTOS Observer/Advanced policy. A missing row reports
+    /// the safe default with no `updated_at`.
+    pub async fn get_project_custos_policy(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectCustosPolicyResult> {
+        let store = self.store.clone();
+        let project_id_owned = project_id.to_string();
+        let (policy, updated_at) = tokio::task::spawn_blocking(move || {
+            if store.get_project(&project_id_owned)?.is_none() {
+                return Err(anyhow::anyhow!("project not found: {project_id_owned}"));
+            }
+            store.get_project_custos_policy_record(&project_id_owned)
+        })
+        .await??;
+        Ok(ProjectCustosPolicyResult {
+            project_id: project_id.to_string(),
+            policy,
+            updated_at,
+        })
+    }
+
+    /// Persist a validated CUSTOS policy. This only changes the Observer
+    /// acknowledgement and large-plan threshold; it cannot widen approvals,
+    /// sandbox, contracts, budgets, capacity, Verifier/Integrator, or routing.
+    pub async fn set_project_custos_policy(
+        &self,
+        params: SetProjectCustosPolicyParams,
+    ) -> Result<ProjectCustosPolicyResult> {
+        params
+            .policy
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid project CUSTOS policy: {error}"))?;
+        let store = self.store.clone();
+        let project_id = params.project_id.clone();
+        let policy = params.policy.clone();
+        let updated_at = tokio::task::spawn_blocking(move || {
+            store.set_project_custos_policy(&project_id, &policy)
+        })
+        .await??;
+        self.record_project_manifest_best_effort().await;
+        Ok(ProjectCustosPolicyResult {
+            project_id: params.project_id,
+            policy: params.policy,
+            updated_at: Some(updated_at),
+        })
+    }
+
+    /// Read-only CUSTOS status: current tier, marker validity, policy, and the
+    /// fixed four-row gate matrix. It appends no event and changes no state.
+    pub async fn project_custos_status(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectCustosStatusResult> {
+        let store = self.store.clone();
+        let guard = self.custos_guard.clone();
+        let project_id_owned = project_id.to_string();
+        let (policy, updated_at) = tokio::task::spawn_blocking(move || {
+            if store.get_project(&project_id_owned)?.is_none() {
+                return Err(anyhow::anyhow!("project not found: {project_id_owned}"));
+            }
+            store.get_project_custos_policy_record(&project_id_owned)
+        })
+        .await??;
+        Ok(guard.status(project_id, &policy, updated_at))
+    }
+
     pub async fn record_project_manifest(&self) -> Result<()> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.record_project_manifest()).await?

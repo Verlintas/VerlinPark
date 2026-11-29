@@ -126,6 +126,32 @@ impl AgentService {
             if recovery_active {
                 continue;
             }
+            // A continuation starts a normal unattended run, so it needs the
+            // same Observer/Advanced admission as other autonomous work. A
+            // blocked continuation stays ready: no claim, no start, no attempt
+            // increment, and no failure row.
+            if let Err(error) = self.engine.custos_guard().ensure_all_allowed(
+                self.engine.store(),
+                &session.project_id,
+                &[
+                    vp_protocol::custos::CustosGateReason::Unattended,
+                    vp_protocol::custos::CustosGateReason::HighValueProject,
+                ],
+                0,
+            ) {
+                let (code, reason) = error
+                    .downcast_ref::<crate::custos_guard::CustosGateError>()
+                    .map(|typed| (typed.code, typed.gate.reason.as_str()))
+                    .unwrap_or((crate::custos_guard::CUSTOS_GATE_UNAVAILABLE, "unavailable"));
+                tracing::warn!(
+                    continuation_id = %continuation.id,
+                    session_id = %continuation.session_id,
+                    code,
+                    reason,
+                    "continuation delivery deferred by the CUSTOS gate"
+                );
+                continue;
+            }
 
             attempted_sessions.insert(continuation.session_id.clone());
             let Some(claim) = self

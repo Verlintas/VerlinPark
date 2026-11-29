@@ -362,7 +362,7 @@ pub(super) async fn handle(
         "intake.dispatch" => match parse_params::<IntakeTaskParams>(request.params) {
             Ok(params) => match state.agent.dispatch_intake_task(&params.id).await {
                 Ok(result) => RpcResponse::success(id, result),
-                Err(error) => internal_error(id, error),
+                Err(error) => custos_error(id, error),
             },
             Err(response) => response_with_id(id, response),
         },
@@ -550,7 +550,7 @@ pub(super) async fn handle(
         "task.dispatch" => match parse_params::<TaskDispatchParams>(request.params) {
             Ok(params) => match state.agent.dispatch_next_task(&params.session_id).await {
                 Ok(started) => RpcResponse::success(id, TaskDispatchResult { started }),
-                Err(error) => internal_error(id, error),
+                Err(error) => custos_error(id, error),
             },
             Err(response) => response_with_id(id, response),
         },

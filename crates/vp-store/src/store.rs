@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
+use vp_protocol::custos::ProjectCustosPolicy;
 use vp_protocol::now_rfc3339;
 use vp_protocol::progress::{MAX_PROGRESS_ROUNDS, ProgressRound};
 use vp_protocol::types::{
@@ -1529,6 +1530,13 @@ pub struct ProjectManifestSnapshot {
     /// default-valued policy, and lets older manifests decode unchanged.
     #[serde(default)]
     pub run_policy: Option<ProjectRunPolicy>,
+    /// Explicit project CUSTOS Observer/Advanced policy. `None` preserves the
+    /// distinction between "no policy row" (safe defaults) and an explicit
+    /// default-valued policy.
+    #[serde(default)]
+    pub custos_policy: Option<ProjectCustosPolicy>,
+    #[serde(default)]
+    pub custos_policy_updated_at: Option<String>,
     #[serde(default)]
     pub memory_policy: MemoryPolicy,
     /// Opt-in derived source embedding policy. Older manifests decode as
@@ -6761,6 +6769,7 @@ mod runs;
 mod runtime;
 mod scheduler;
 mod schema;
+mod schema_custos_policy;
 mod schema_guard;
 mod schema_run_policy;
 mod sessions;

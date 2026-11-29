@@ -991,6 +991,16 @@ impl FaultRig {
                 Some(format!("vp-bench fault fixture {label}")),
             )
             .await?;
+        // Fault injection is an explicitly acknowledged deterministic test
+        // environment; it is not a real unattended project.
+        engine.store().set_project_custos_policy(
+            &project.id,
+            &vp_protocol::custos::ProjectCustosPolicy {
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+        )?;
         let session = engine
             .create_session(
                 project.id.clone(),

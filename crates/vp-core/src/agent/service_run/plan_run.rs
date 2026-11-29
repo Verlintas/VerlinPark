@@ -1,17 +1,47 @@
 use super::*;
 
+/// Which CUSTOS gate reasons apply to one plan-dispatch entry point. The
+/// child call sites keep their own reason sets: a manual/scheduler resume is
+/// high-value + large-plan, and a one-task scheduler dispatch is
+/// scheduler-auto-dispatch + high-value + large-plan. No reason can be removed
+/// by a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::agent) enum PlanCustosGate {
+    Resume,
+    SchedulerTask,
+}
+
+impl PlanCustosGate {
+    fn reasons(self) -> &'static [vp_protocol::custos::CustosGateReason] {
+        use vp_protocol::custos::CustosGateReason;
+        match self {
+            Self::Resume => &[
+                CustosGateReason::HighValueProject,
+                CustosGateReason::LargePlan,
+            ],
+            Self::SchedulerTask => &[
+                CustosGateReason::SchedulerAutoDispatch,
+                CustosGateReason::HighValueProject,
+                CustosGateReason::LargePlan,
+            ],
+        }
+    }
+}
+
 impl AgentService {
     /// Dispatch exactly one ready task from a stored TeamPlan. The session is
     /// released after the task settles so the global scheduler can make fair
     /// progress across sessions instead of running an entire plan at once.
     pub async fn dispatch_next_task(&self, session_id: &str) -> Result<bool> {
-        self.start_plan_run(session_id, Some(1)).await
+        self.start_plan_run(session_id, Some(1), PlanCustosGate::SchedulerTask)
+            .await
     }
 
     pub(in crate::agent) async fn start_plan_run(
         &self,
         session_id: &str,
         max_tasks: Option<usize>,
+        custos_gate: PlanCustosGate,
     ) -> Result<bool> {
         let config = self
             .config
@@ -33,9 +63,28 @@ impl AgentService {
         ) {
             anyhow::bail!("session must be idle, failed, cancelled, or draft to resume a plan");
         }
+        let Some(plan) = self.engine.get_team_plan(session_id).await? else {
+            anyhow::bail!("session has no TeamPlan");
+        };
+        // CUSTOS Observer/Advanced admission runs before any mutation or
+        // queue/lease event, so a blocked plan cannot create a revision and
+        // cannot be retried into a hidden dispatch loop. Advanced only skips
+        // this gate. Unattended is added from the effective config at call time
+        // so a mid-session mode switch cannot bypass the Observer ack.
+        let mut reasons = custos_gate.reasons().to_vec();
+        if config.approval_mode == vp_protocol::types::ApprovalMode::Unattended {
+            reasons.push(vp_protocol::custos::CustosGateReason::Unattended);
+        }
+        self.engine.custos_guard().ensure_all_allowed(
+            self.engine.store(),
+            &session.project_id,
+            &reasons,
+            plan.tasks.len(),
+        )?;
         // Opt-in pre-run persistence records already-effective runtime
         // envelopes into a plan revision. A failure is logged and never blocks
-        // an otherwise valid resume.
+        // an otherwise valid resume. It runs only after the gate; reload the
+        // plan because persistence may append a revision.
         match self
             .engine
             .auto_persist_recorded_envelopes(session_id, config.max_managers)

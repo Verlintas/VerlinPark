@@ -2344,6 +2344,35 @@ pub(crate) enum Command {
         #[arg(long)]
         csv: bool,
     },
+    /// Show a project's CUSTOS Observer/Advanced policy.
+    #[command(name = "custos-policy")]
+    CustosPolicy { project: String },
+    /// Update a project's CUSTOS policy. Unspecified fields keep their values.
+    #[command(name = "custos-policy-set")]
+    CustosPolicySet {
+        project: String,
+        /// Mark the project high-value. High-value always requires CUSTOS
+        /// Advanced, even when Observer is acknowledged.
+        #[arg(long, conflicts_with = "no_high_value")]
+        high_value: bool,
+        /// Clear the high-value flag.
+        #[arg(long, conflicts_with = "high_value")]
+        no_high_value: bool,
+        /// Plans with more than this many tasks require Advanced or an
+        /// explicit Observer acknowledgement.
+        #[arg(long)]
+        large_plan_threshold: Option<u32>,
+        /// Acknowledge CUSTOS Observer for unattended, scheduler, and
+        /// large-plan work. High-value work is never acknowledged.
+        #[arg(long, conflicts_with = "no_observer_ack")]
+        acknowledge_observer: bool,
+        /// Clear the Observer acknowledgement.
+        #[arg(long, conflicts_with = "acknowledge_observer")]
+        no_observer_ack: bool,
+    },
+    /// Show the current CUSTOS tier, marker validity, and gate matrix.
+    #[command(name = "custos-status")]
+    CustosStatus { project: String },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

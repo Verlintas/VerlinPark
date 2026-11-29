@@ -8814,3 +8814,62 @@ mod auto_budget_cli_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod custos_cli_tests {
+    use super::*;
+
+    #[test]
+    fn custos_policy_and_status_commands_parse() {
+        let cli =
+            Cli::try_parse_from(["vp", "custos-policy", "proj-1"]).expect("parse custos-policy");
+        assert!(matches!(
+            cli.command,
+            Command::CustosPolicy { project } if project == "proj-1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vp",
+            "custos-policy-set",
+            "proj-1",
+            "--high-value",
+            "--large-plan-threshold",
+            "10",
+            "--acknowledge-observer",
+        ])
+        .expect("parse custos-policy-set");
+        match cli.command {
+            Command::CustosPolicySet {
+                project,
+                high_value,
+                large_plan_threshold,
+                acknowledge_observer,
+                ..
+            } => {
+                assert_eq!(project, "proj-1");
+                assert!(high_value);
+                assert_eq!(large_plan_threshold, Some(10));
+                assert!(acknowledge_observer);
+            }
+            other => panic!("expected custos policy set, got {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["vp", "custos-status", "proj-1"]).expect("parse custos-status");
+        assert!(matches!(
+            cli.command,
+            Command::CustosStatus { project } if project == "proj-1"
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "vp",
+                "custos-policy-set",
+                "proj-1",
+                "--high-value",
+                "--no-high-value"
+            ])
+            .is_err()
+        );
+    }
+}

@@ -156,6 +156,18 @@ async fn run_one(
             Some("vp-bench fixture".to_string()),
         )
         .await?;
+    // The benchmark harness is an explicitly acknowledged Observer
+    // environment: it runs deterministic fake-provider scenarios, not a real
+    // user project. Without this the new CUSTOS admission gate would reject
+    // every unattended plan run.
+    engine.store().set_project_custos_policy(
+        &project.id,
+        &vp_protocol::custos::ProjectCustosPolicy {
+            observer_unattended_ack: true,
+            observer_ack_at: Some(vp_protocol::now_rfc3339()),
+            ..vp_protocol::custos::ProjectCustosPolicy::default()
+        },
+    )?;
     apply_scenario_tool_output_policy(scenario, &engine, &project.id)?;
     let built = build_provider(scenario, options)?;
     let config = build_agent_config(scenario, &engine, &built)?;

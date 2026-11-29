@@ -55,8 +55,8 @@ multi-Worker/merge-conflict/daemon-restart/soak evidence; Keychain/TCC
 first-run still needs a real-machine pass; and release signing/notarization plus
 a real CUSTOS ring install remain open.
 
-Repeated clean `just release-preflight full` runs on 2026-11-27 (final counts after cache fixes):
-4,890 Rust passed / 0 failed / 6 ignored; 545 app + 132 helper Swift tests
+Repeated clean `just release-preflight full` runs on 2026-11-29 (final counts after the CUSTOS gate and installer batch):
+4,962 Rust passed / 0 failed / 6 ignored; 545 app + 132 helper Swift tests
 passed; backup/restore drill, `vp bench scale`, `vp bench fault`, and release
 binaries passed.
 
@@ -190,19 +190,36 @@ product surfaces:
   counterfactual dependency closure, expected-loss decisions, cooldown/quorum,
   incident memory, and fixed-template explanations.
 - Unattended/large/high-value work is gated: install Advanced or explicitly
-  acknowledge Observer's limits. The Phase 1 backend slice now blocks agent
+  acknowledge Observer's limits. The Phase 1 backend slice blocks agent
   process-signaling commands and mutating `launchctl`, adds `custos/` to the
   shell read-deny roots, and adds the shared `CustosTier`/`ProjectCustosPolicy`
-  gate model plus a read-only tier label. Daemon enforcement and the setup
-  sheet remain to implement.
-- `vp-custos-root` is a test-only SELFTEST-01 foundation: root layout and
-  no-follow ownership checks, Ed25519 role intents with 2-of-3 quorum,
-  expiry/epoch/target/replay checks, a closed `SELFTEST-01` executor with a
-  receipt and hash-chained audit, an installer **plan** (dry-run/yes contract),
-  and read-only Advanced status. It has no installer execution, role daemons,
-  monitor/executor, L2–L4, or real root install; 25 tests pass without root.
-- The current runtime remains observe-only; Advanced L2–L4 and the root ring
-  are not implemented or installed yet, and no L2–L4 behavior is claimed.
+  gate model plus a read-only tier label.
+- The Observer/Advanced admission gate is enforced at Unattended session
+  creation, scheduler auto-dispatch, plan dispatch/resume, `run_team_plan`,
+  one-task dispatch, intake, `delegate`/`delegate_many`/`delegate_acp`/`scout`,
+  deferred continuations, program milestones, and opt-in stall recovery.
+  `ProjectCustosPolicy` is persisted in SQLite and the project manifest,
+  rebuilt by `db-rebuild`, and exposed through `project.custos_policy.*` /
+  `project.custos.status`, `vp custos-policy*`, and `vp custos-status`.
+  High-value work is never allowed by an Observer acknowledgement; Advanced
+  only skips this gate.
+- `vp-custos-root` now contains an executable SELFTEST-01 installer: root
+  layout/no-follow checks, `_custos_*` users/groups with `DisabledUser`,
+  Ed25519 2-of-3 intents with expiry/epoch/target/replay, atomic
+  symlink-safe writes, a closed executor with receipt and hash-chained audit,
+  a signed Advanced marker, six root LaunchDaemons, monitor/role liveness,
+  allowlisted uninstall with record-fenced `--purge-users`, and a disposable-VM
+  drill script. 56 lib + 2 bin tests pass without root.
+- The runtime remains Observer by default; Advanced has not been installed or
+  verified on a real machine, and L2–L4, safe mode, the setup sheet, and
+  root-owned vault/anchor wiring remain open.
+
+Evidence: `cargo test --workspace` 4,962 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 317; `vp-store` 438; `vp-daemon` 63;
+`vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
+`vp-custos-root` 56 lib + 2 bin; workspace clippy and fmt pass. The root drill
+script is syntax/fake-runner tested only; no root install has been performed in
+this workspace.
 
 ## 2026-11-29 Tool-call reliability hardening
 

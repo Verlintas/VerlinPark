@@ -458,6 +458,15 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
                 })?;
                 store.set_project_run_policy(&snapshot.project.id, run_policy)?;
             }
+            if let Some(custos_policy) = &snapshot.custos_policy {
+                custos_policy.validate().map_err(|error| {
+                    anyhow::anyhow!(
+                        "CUSTOS policy for project {} is invalid: {error}",
+                        snapshot.project.id
+                    )
+                })?;
+                store.set_project_custos_policy(&snapshot.project.id, custos_policy)?;
+            }
             store.set_memory_policy(&snapshot.project.id, &snapshot.memory_policy)?;
             crate::source_embedding::validate_source_embedding_policy(
                 &snapshot.source_embedding_policy,
@@ -1653,6 +1662,76 @@ mod project_run_policy_rebuild_tests {
         assert_eq!(report.projects, 1);
         let engine = Engine::new(Store::open(data.path()).unwrap());
         let restored = engine.get_project_run_policy(&project_id).await.unwrap();
+        assert_eq!(restored.policy, policy);
+        assert!(restored.updated_at.is_some());
+    }
+}
+
+#[cfg(test)]
+mod project_custos_policy_rebuild_tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::TempDir;
+    use vp_protocol::custos::{ProjectCustosPolicy, SetProjectCustosPolicyParams};
+    use vp_store::Store;
+
+    fn init_repo(path: &Path) {
+        std::fs::write(path.join("README.md"), "hello\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@verlinpark.local"],
+            vec!["config", "user.name", "VerlinPark Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(path)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_restores_an_explicit_project_custos_policy() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let (project_id, policy) = {
+            let engine = Engine::new(Store::open(data.path()).unwrap());
+            let project = engine
+                .add_project(
+                    repo.path().to_string_lossy().to_string(),
+                    Some("custos policy rebuild".into()),
+                )
+                .await
+                .unwrap();
+            let policy = ProjectCustosPolicy {
+                high_value: true,
+                large_plan_threshold: 9,
+                observer_unattended_ack: true,
+                observer_ack_at: Some("2026-11-29T00:00:00Z".into()),
+            };
+            engine
+                .set_project_custos_policy(SetProjectCustosPolicyParams {
+                    project_id: project.id.clone(),
+                    policy: policy.clone(),
+                })
+                .await
+                .unwrap();
+            engine.record_project_manifest().await.unwrap();
+            (project.id, policy)
+        };
+
+        let report = rebuild_database(data.path(), false).await.unwrap();
+        assert_eq!(report.projects, 1);
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let restored = engine.get_project_custos_policy(&project_id).await.unwrap();
         assert_eq!(restored.policy, policy);
         assert!(restored.updated_at.is_some());
     }

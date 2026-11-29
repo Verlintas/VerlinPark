@@ -217,6 +217,76 @@ impl Store {
         Ok(now)
     }
 
+    /// Project-level CUSTOS policy. A missing row is the safe default, not an
+    /// implicit acknowledgement or Advanced claim.
+    pub fn get_project_custos_policy(&self, project_id: &str) -> Result<ProjectCustosPolicy> {
+        Ok(self.get_project_custos_policy_record(project_id)?.0)
+    }
+
+    /// Return the stored CUSTOS policy plus its update timestamp, if a row
+    /// exists. `None` distinguishes an absent policy from an explicit default.
+    pub fn get_project_custos_policy_record(
+        &self,
+        project_id: &str,
+    ) -> Result<(ProjectCustosPolicy, Option<String>)> {
+        let conn = self.lock()?;
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT policy, updated_at FROM project_custos_policies WHERE project_id = ?1",
+                params![project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match stored {
+            Some((raw, updated_at)) => {
+                let policy: ProjectCustosPolicy =
+                    serde_json::from_str(&raw).context("parsing stored project CUSTOS policy")?;
+                policy
+                    .validate()
+                    .map_err(|error| anyhow!("stored project CUSTOS policy is invalid: {error}"))?;
+                Ok((policy, Some(updated_at)))
+            }
+            None => Ok((ProjectCustosPolicy::default(), None)),
+        }
+    }
+
+    /// Validate and upsert a project CUSTOS policy. Returns the stored
+    /// `updated_at` timestamp. This policy only selects the Observer
+    /// acknowledgement and the large-plan threshold; it cannot widen
+    /// approvals, sandbox, contracts, budgets, capacity, Verifier/Integrator,
+    /// or model routing.
+    pub fn set_project_custos_policy(
+        &self,
+        project_id: &str,
+        policy: &ProjectCustosPolicy,
+    ) -> Result<String> {
+        policy
+            .validate()
+            .map_err(|error| anyhow!("invalid project CUSTOS policy: {error}"))?;
+        let encoded = serde_json::to_string(policy)?;
+        let now = now_rfc3339();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(anyhow!("project not found: {project_id}"));
+        }
+        tx.execute(
+            "INSERT INTO project_custos_policies (project_id, policy, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+                policy = excluded.policy,
+                updated_at = excluded.updated_at",
+            params![project_id, encoded, now],
+        )?;
+        tx.commit()?;
+        Ok(now)
+    }
+
     /// Append a full project/policy snapshot to `projects.jsonl`. The latest
     /// line per project is used by `read_project_manifest` for rebuilds.
     pub fn record_project_manifest(&self) -> Result<()> {
@@ -246,6 +316,8 @@ impl Store {
                 crate::store::team_template::manifest_records(self, &project.id)?;
             let (run_policy, run_policy_updated_at) =
                 self.get_project_run_policy_record(&project.id)?;
+            let (custos_policy, custos_policy_updated_at) =
+                self.get_project_custos_policy_record(&project.id)?;
             let snapshot = ProjectManifestSnapshot {
                 version: PROJECT_MANIFEST_VERSION,
                 truncated: false,
@@ -326,6 +398,8 @@ impl Store {
                 scaling_policy: self.get_scaling_policy(&project.id)?,
                 session_run_policy: self.get_session_run_policy(&project.id)?,
                 run_policy: run_policy_updated_at.map(|_| run_policy),
+                custos_policy: custos_policy_updated_at.as_ref().map(|_| custos_policy),
+                custos_policy_updated_at,
                 memory_policy: self.get_memory_policy(&project.id)?,
                 source_embedding_policy: self.get_source_embedding_policy(&project.id)?,
                 source_retrieval_policy: self.get_source_retrieval_policy(&project.id)?,

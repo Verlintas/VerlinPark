@@ -39,6 +39,19 @@ impl AgentService {
         ) {
             anyhow::bail!("intake task {id} is not runnable (status: {})", task.status);
         }
+        // Intake dispatch always uses the scheduler auto-dispatch path, even
+        // when an operator clicked Run now. Observer acknowledgement or
+        // Advanced is required per the project policy; this gate never approves
+        // the task or widens any other gate.
+        self.engine.custos_guard().ensure_all_allowed(
+            self.engine.store(),
+            &task.project_id,
+            &[
+                vp_protocol::custos::CustosGateReason::SchedulerAutoDispatch,
+                vp_protocol::custos::CustosGateReason::HighValueProject,
+            ],
+            1,
+        )?;
         if task.status == "cancelled"
             || (task.attempts >= task.max_attempts
                 && matches!(task.status.as_str(), "failed" | "interrupted"))
@@ -473,6 +486,12 @@ impl AgentService {
                 .get_task_scheduler_policy(&project.id)
                 .await?
                 .policy;
+            let custos_policy = self
+                .engine
+                .get_project_custos_policy(&project.id)
+                .await?
+                .policy;
+            let custos_gate = Some(self.engine.custos_guard().scheduler_gate(&custos_policy));
             let project_tasks = tasks
                 .iter()
                 .filter(|task| task.project_id == project.id)
@@ -521,6 +540,7 @@ impl AgentService {
                     .iter()
                     .filter(|task| task.status == "failed" || task.status == "interrupted")
                     .count(),
+                custos_gate,
             });
         }
 

@@ -15,6 +15,9 @@ use async_recursion::async_recursion;
 use ignore::WalkBuilder;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
+use vp_protocol::custos::{
+    ProjectCustosPolicyResult, ProjectCustosStatusResult, SetProjectCustosPolicyParams,
+};
 use vp_protocol::lsp::{LspLanguageStatus, LspStatusResult};
 use vp_protocol::now_rfc3339;
 use vp_protocol::progress::{MAX_PROGRESS_ROUNDS, ProgressLedgerResult, ProgressRound};
@@ -145,6 +148,7 @@ pub mod contract;
 pub mod conversation;
 pub mod coordination;
 pub mod critical_path;
+pub mod custos_guard;
 pub mod custos_notice;
 pub mod daemon_agent;
 mod dashboard;
@@ -272,6 +276,9 @@ pub struct Engine {
     scheduler: Arc<scheduler::TaskScheduler>,
     process_supervisor: Arc<process_supervisor::ProcessSupervisor>,
     scaling: Arc<scaling::ScalingCoordinator>,
+    /// Observer/Advanced marker + project policy admission guard. The default
+    /// reads the root-owned marker on demand; tests replace it with a temp path.
+    custos_guard: Arc<custos_guard::CustosGuard>,
     runtime_id: String,
     continuation_claims: Arc<Mutex<HashMap<String, SessionContinuationClaim>>>,
     /// Serializes MCP pin discovery so two concurrent agents cannot both
@@ -360,6 +367,7 @@ impl Engine {
             browsers: Arc::new(browser::BrowserManager::new(data_dir.clone())),
             computers: Arc::new(computer::ComputerManager::new(data_dir)),
             gui: Arc::new(gui::GuiCoordinator::new()),
+            custos_guard: Arc::new(custos_guard::CustosGuard::production()),
             runtime_id,
             continuation_claims: Arc::new(Mutex::new(HashMap::new())),
             pin_sync: Arc::new(tokio::sync::Mutex::new(())),
@@ -430,6 +438,21 @@ impl Engine {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub fn custos_guard(&self) -> &custos_guard::CustosGuard {
+        &self.custos_guard
+    }
+
+    /// Replace the guard path for tests or an explicit deployment. Production
+    /// callers must keep `require_root_owner=true`.
+    pub fn with_custos_guard(mut self, guard: custos_guard::CustosGuard) -> Self {
+        self.custos_guard = Arc::new(guard);
+        self
+    }
+
+    pub fn set_custos_guard(&mut self, guard: custos_guard::CustosGuard) {
+        self.custos_guard = Arc::new(guard);
     }
 
     pub fn remote_manager(&self) -> &Arc<remote::RemoteManager> {

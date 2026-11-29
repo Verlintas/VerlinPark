@@ -1,0 +1,484 @@
+//! Deterministic CUSTOS Observer/Advanced admission guard.
+//!
+//! The daemon owns state and enforcement. This module is the only place that
+//! combines the root-owned Advanced marker with a project's
+//! [`ProjectCustosPolicy`] and the shared gate matrix. It never approves an
+//! approval, widens a sandbox/write scope/contract, bypasses Verifier,
+//! Integrator, capacity, budget, effect, or gate policy, or changes a model
+//! route. A valid Advanced marker only skips this CUSTOS gate.
+//!
+//! The marker is read on demand. Tests inject a temp marker path with
+//! `require_root_owner=false`; production uses
+//! `/Library/Application Support/VerlinParkCustos/public/advanced.json` and
+//! requires a regular root-owned file that is not group/other writable.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde_json::Value;
+use vp_protocol::custos::{
+    CustosGate, CustosGateDecision, CustosGateReason, CustosTier, ProjectCustosPolicy,
+    ProjectCustosStatusResult, advanced_marker_path, evaluate_applicable, gate_code, gate_matrix,
+    read_advanced_marker,
+};
+use vp_store::Store;
+
+pub const CUSTOS_ADVANCED_REQUIRED: &str = vp_protocol::custos::CUSTOS_ADVANCED_REQUIRED;
+pub const CUSTOS_OBSERVER_ACK_REQUIRED: &str = vp_protocol::custos::CUSTOS_OBSERVER_ACK_REQUIRED;
+/// Reserved for the future Advanced safe-mode surface. This slice never emits
+/// it and never treats it as an allow.
+pub const CUSTOS_SAFE_MODE: &str = vp_protocol::custos::CUSTOS_SAFE_MODE;
+/// Internal scheduler-record code for an unreadable policy/store. It fails
+/// closed but is not a gate decision and never reaches the typed RPC surface.
+pub const CUSTOS_GATE_UNAVAILABLE: &str = "CUSTOS_GATE_UNAVAILABLE";
+
+/// Typed, bounded gate failure. The code is stable; the message is advisory.
+#[derive(Debug, Clone)]
+pub struct CustosGateError {
+    pub code: &'static str,
+    pub gate: CustosGate,
+    pub project_id: String,
+    pub task_count: usize,
+}
+
+impl CustosGateError {
+    pub fn data(&self) -> Value {
+        let hint = match self.code {
+            CUSTOS_ADVANCED_REQUIRED => {
+                "install CUSTOS Advanced; Observer acknowledgement cannot allow high-value work"
+            }
+            CUSTOS_OBSERVER_ACK_REQUIRED => {
+                "install CUSTOS Advanced or explicitly acknowledge CUSTOS Observer for this project"
+            }
+            _ => "inspect the CUSTOS status; no automatic approval is available",
+        };
+        serde_json::json!({
+            "code": self.code,
+            "project_id": self.project_id,
+            "tier": self.gate.tier.as_str(),
+            "reason": self.gate.reason.as_str(),
+            "decision": self.gate.decision.as_str(),
+            "task_count": self.task_count,
+            "retryable": false,
+            "hint": hint,
+        })
+    }
+}
+
+impl std::fmt::Display for CustosGateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "error[{}] {} (project {}, reason {})",
+            self.code,
+            self.gate.message,
+            self.project_id,
+            self.gate.reason.as_str()
+        )
+    }
+}
+
+impl std::error::Error for CustosGateError {}
+
+/// Read-only marker reader plus gate evaluation. Cloning is cheap and reads
+/// the marker file again rather than caching a stale tier.
+#[derive(Debug, Clone)]
+pub struct CustosGuard {
+    marker_path: PathBuf,
+    require_root_owner: bool,
+}
+
+impl Default for CustosGuard {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl CustosGuard {
+    /// Production guard: canonical root-owned marker and root-owner checks.
+    pub fn production() -> Self {
+        Self::at(advanced_marker_path(), true)
+    }
+
+    /// Inject a marker path. Tests pass `require_root_owner=false` for a temp
+    /// file; production callers must keep the root-owner requirement.
+    pub fn at(path: impl Into<PathBuf>, require_root_owner: bool) -> Self {
+        Self {
+            marker_path: path.into(),
+            require_root_owner,
+        }
+    }
+
+    pub fn marker_path(&self) -> &Path {
+        &self.marker_path
+    }
+
+    pub fn require_root_owner(&self) -> bool {
+        self.require_root_owner
+    }
+
+    /// Current tier. A missing or invalid marker is Observer; there is no
+    /// cached tier and no implicit Advanced fallback.
+    pub fn current_tier(&self) -> CustosTier {
+        vp_protocol::custos::detect_tier_at(&self.marker_path, self.require_root_owner)
+    }
+
+    pub fn marker(&self) -> Option<vp_protocol::custos::CustosAdvancedMarker> {
+        read_advanced_marker(&self.marker_path, self.require_root_owner)
+    }
+
+    /// Evaluate one reason for one project policy. Reasons that do not apply
+    /// (a non-high-value project, a plan at/below the threshold) return an
+    /// explicit allow that is not a policy guarantee.
+    pub fn evaluate(
+        &self,
+        project_id: &str,
+        policy: &ProjectCustosPolicy,
+        reason: CustosGateReason,
+        task_count: usize,
+    ) -> Result<CustosGate, CustosGateError> {
+        let gate = self.gate(policy, reason, task_count);
+        if gate.allowed() {
+            return Ok(gate);
+        }
+        let code = gate_code(gate.decision).unwrap_or(CUSTOS_SAFE_MODE);
+        Err(CustosGateError {
+            code,
+            gate,
+            project_id: project_id.to_string(),
+            task_count,
+        })
+    }
+
+    /// Pure gate for status/preview surfaces; never returns an error.
+    pub fn gate(
+        &self,
+        policy: &ProjectCustosPolicy,
+        reason: CustosGateReason,
+        task_count: usize,
+    ) -> CustosGate {
+        let (_, gate) = evaluate_applicable(self.current_tier(), policy, reason, task_count);
+        gate
+    }
+
+    /// Load the project policy and enforce the gate. Missing policy rows use
+    /// the safe default, not an implicit allow.
+    pub fn ensure_project_allowed(
+        &self,
+        store: &Store,
+        project_id: &str,
+        reason: CustosGateReason,
+        task_count: usize,
+    ) -> Result<CustosGate> {
+        let (policy, _) = store.get_project_custos_policy_record(project_id)?;
+        Ok(self.evaluate(project_id, &policy, reason, task_count)?)
+    }
+
+    /// Enforce every reason supplied by one call site. The first blocked reason
+    /// fails the action; no later reason can widen an earlier failure.
+    pub fn ensure_all_allowed(
+        &self,
+        store: &Store,
+        project_id: &str,
+        reasons: &[CustosGateReason],
+        task_count: usize,
+    ) -> Result<()> {
+        let (policy, _) = store.get_project_custos_policy_record(project_id)?;
+        for reason in reasons {
+            self.evaluate(project_id, &policy, *reason, task_count)?;
+        }
+        Ok(())
+    }
+
+    /// Bounded scheduler decision: `SchedulerAutoDispatch` first, then
+    /// `HighValueProject`. The first blocked reason is reported; otherwise the
+    /// final allow is reported. No marker signature or file content is shown.
+    pub fn scheduler_gate(
+        &self,
+        policy: &ProjectCustosPolicy,
+    ) -> vp_protocol::types::SchedulerCustosGate {
+        let tier = self.current_tier();
+        let mut last = None;
+        for reason in [
+            CustosGateReason::SchedulerAutoDispatch,
+            CustosGateReason::HighValueProject,
+        ] {
+            let (_, gate) = evaluate_applicable(tier, policy, reason, 0);
+            let row = vp_protocol::types::SchedulerCustosGate {
+                tier: gate.tier.as_str().to_string(),
+                reason: gate.reason.as_str().to_string(),
+                decision: gate.decision.as_str().to_string(),
+                code: gate_code(gate.decision).map(str::to_string),
+                message: gate.message.clone(),
+            };
+            if !gate.allowed() {
+                return row;
+            }
+            last = Some(row);
+        }
+        last.unwrap_or_else(|| vp_protocol::types::SchedulerCustosGate {
+            tier: tier.as_str().to_string(),
+            reason: CustosGateReason::SchedulerAutoDispatch.as_str().to_string(),
+            decision: CustosGateDecision::Allow.as_str().to_string(),
+            code: None,
+            message: "CUSTOS auto-dispatch gate does not apply.".to_string(),
+        })
+    }
+
+    /// Bounded read-only status for `project.custos.status`.
+    pub fn status(
+        &self,
+        project_id: &str,
+        policy: &ProjectCustosPolicy,
+        policy_updated_at: Option<String>,
+    ) -> ProjectCustosStatusResult {
+        let marker = self.marker();
+        let marker_valid = marker
+            .as_ref()
+            .is_some_and(vp_protocol::custos::CustosAdvancedMarker::is_compatible);
+        let tier = if marker_valid {
+            CustosTier::Advanced
+        } else {
+            CustosTier::Observer
+        };
+        let marker_present = fs::symlink_metadata(&self.marker_path).is_ok();
+        let mut warnings = Vec::new();
+        if marker_present && !marker_valid {
+            warnings.push(
+                "an Advanced marker exists but is not a valid root-owned compatible file"
+                    .to_string(),
+            );
+        }
+        ProjectCustosStatusResult {
+            project_id: project_id.to_string(),
+            tier,
+            tier_label: tier.as_str().to_string(),
+            policy: policy.clone(),
+            policy_updated_at,
+            marker_path: self.marker_path.to_string_lossy().to_string(),
+            marker_require_root_owner: self.require_root_owner,
+            marker_present,
+            marker_valid,
+            marker_install_id: marker.as_ref().map(|marker| marker.install_id.clone()),
+            marker_created_at: marker.as_ref().map(|marker| marker.created_at.clone()),
+            marker_epoch: marker.as_ref().and_then(|marker| marker.epoch),
+            gates: gate_matrix(tier, policy),
+            warnings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use vp_protocol::custos::{ADVANCED_MARKER_SCHEMA, CustosAdvancedMarker};
+    use vp_store::Store;
+
+    fn marker() -> CustosAdvancedMarker {
+        CustosAdvancedMarker {
+            schema: ADVANCED_MARKER_SCHEMA.into(),
+            install_id: "install-test".into(),
+            build_hash: "build-test".into(),
+            charter_hash: "charter-test".into(),
+            root_key_id: "root-key-test".into(),
+            created_at: "2026-11-29T00:00:00Z".into(),
+            tier: Some("advanced".into()),
+            epoch: Some(7),
+            installed_at_unix: Some(1_764_460_800),
+            signature: Some("signature-not-authority".into()),
+        }
+    }
+
+    fn write_marker(path: &Path, value: &CustosAdvancedMarker) {
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&serde_json::to_vec(value).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vp-core-custos-{}-{name}", uuid::Uuid::new_v4()))
+    }
+
+    fn store() -> (tempfile::TempDir, Store, String) {
+        let data = tempfile::TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(data.path().to_str().unwrap(), Some("custos guard"))
+            .unwrap();
+        (data, store, project.id)
+    }
+
+    #[test]
+    fn missing_marker_is_observer_and_requires_ack() {
+        let dir = temp_path("missing");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        assert_eq!(guard.current_tier(), CustosTier::Observer);
+        let error = guard
+            .evaluate(
+                "p1",
+                &ProjectCustosPolicy::default(),
+                CustosGateReason::Unattended,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, CUSTOS_OBSERVER_ACK_REQUIRED);
+        assert!(
+            error
+                .to_string()
+                .contains("error[CUSTOS_OBSERVER_ACK_REQUIRED]")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn advanced_marker_allows_every_reason() {
+        let dir = temp_path("advanced");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("advanced.json");
+        write_marker(&path, &marker());
+        let guard = CustosGuard::at(&path, false);
+        assert_eq!(guard.current_tier(), CustosTier::Advanced);
+        for reason in [
+            CustosGateReason::Unattended,
+            CustosGateReason::SchedulerAutoDispatch,
+            CustosGateReason::LargePlan,
+            CustosGateReason::HighValueProject,
+        ] {
+            let policy = ProjectCustosPolicy {
+                high_value: true,
+                ..ProjectCustosPolicy::default()
+            };
+            let gate = guard.evaluate("p1", &policy, reason, 100).unwrap();
+            assert!(gate.allowed(), "{reason:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn observer_ack_allows_risky_work_but_never_high_value() {
+        let dir = temp_path("ack");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let acknowledged = ProjectCustosPolicy {
+            observer_unattended_ack: true,
+            observer_ack_at: Some("2026-11-29T00:00:00Z".into()),
+            ..ProjectCustosPolicy::default()
+        };
+        for reason in [
+            CustosGateReason::Unattended,
+            CustosGateReason::SchedulerAutoDispatch,
+            CustosGateReason::LargePlan,
+        ] {
+            assert!(
+                guard.evaluate("p1", &acknowledged, reason, 100).is_ok(),
+                "{reason:?}"
+            );
+        }
+        let high_value = ProjectCustosPolicy {
+            high_value: true,
+            ..acknowledged.clone()
+        };
+        let error = guard
+            .evaluate("p1", &high_value, CustosGateReason::HighValueProject, 1)
+            .unwrap_err();
+        assert_eq!(error.code, CUSTOS_ADVANCED_REQUIRED);
+        // The default policy is not high-value, so the same reason is an
+        // explicit non-applicable allow rather than a hidden approval.
+        assert!(
+            guard
+                .evaluate("p1", &acknowledged, CustosGateReason::HighValueProject, 1,)
+                .unwrap()
+                .allowed()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn large_plan_threshold_is_enforced() {
+        let dir = temp_path("large");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let policy = ProjectCustosPolicy::default();
+        assert!(
+            guard
+                .evaluate("p1", &policy, CustosGateReason::LargePlan, 25)
+                .is_ok()
+        );
+        let error = guard
+            .evaluate("p1", &policy, CustosGateReason::LargePlan, 26)
+            .unwrap_err();
+        assert_eq!(error.code, CUSTOS_OBSERVER_ACK_REQUIRED);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_policy_is_loaded_and_missing_project_fails_closed() {
+        let (_data, store, project_id) = store();
+        let dir = temp_path("store");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let error = guard
+            .ensure_project_allowed(&store, &project_id, CustosGateReason::Unattended, 0)
+            .unwrap_err();
+        let typed = error
+            .downcast_ref::<CustosGateError>()
+            .expect("typed gate error");
+        assert_eq!(typed.code, CUSTOS_OBSERVER_ACK_REQUIRED);
+
+        store
+            .set_project_custos_policy(
+                &project_id,
+                &ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    ..ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            guard
+                .ensure_project_allowed(&store, &project_id, CustosGateReason::Unattended, 0)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .ensure_project_allowed(&store, "missing-project", CustosGateReason::Unattended, 0)
+                .is_err()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_reports_bounded_marker_and_matrix() {
+        let dir = temp_path("status");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let policy = ProjectCustosPolicy::default();
+        let status = guard.status("p1", &policy, None);
+        assert_eq!(status.tier, CustosTier::Observer);
+        assert!(!status.marker_present);
+        assert!(!status.marker_valid);
+        assert_eq!(status.gates.len(), 4);
+        assert!(!status.gates[3].applies);
+        assert_eq!(status.gates[3].decision, "allow");
+        assert!(status.gates[3].code.is_none());
+        assert!(status.marker_install_id.is_none());
+
+        let path = dir.join("advanced.json");
+        write_marker(&path, &marker());
+        let guard = CustosGuard::at(&path, false);
+        let status = guard.status("p1", &policy, Some("2026-11-29T00:00:00Z".into()));
+        assert_eq!(status.tier, CustosTier::Advanced);
+        assert!(status.marker_present);
+        assert!(status.marker_valid);
+        assert_eq!(status.marker_install_id.as_deref(), Some("install-test"));
+        assert_eq!(status.marker_epoch, Some(7));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

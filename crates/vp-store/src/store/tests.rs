@@ -19776,6 +19776,83 @@ fn deferred_runs_are_terminal_and_cancellation_is_scoped_to_active_runs() {
 }
 
 #[test]
+fn project_custos_policy_round_trips_manifest_and_legacy_defaults() {
+    let (_data, store, repo) = test_store();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("custos policy"))
+        .unwrap();
+
+    let default = vp_protocol::custos::ProjectCustosPolicy::default();
+    let (stored, updated_at) = store.get_project_custos_policy_record(&project.id).unwrap();
+    assert_eq!(stored, default);
+    assert!(updated_at.is_none());
+    assert_eq!(
+        store.get_project_custos_policy(&project.id).unwrap(),
+        default
+    );
+
+    let invalid = vp_protocol::custos::ProjectCustosPolicy {
+        large_plan_threshold: 0,
+        ..default.clone()
+    };
+    assert!(
+        store
+            .set_project_custos_policy(&project.id, &invalid)
+            .is_err()
+    );
+    assert!(
+        store
+            .get_project_custos_policy_record(&project.id)
+            .unwrap()
+            .1
+            .is_none()
+    );
+
+    let policy = vp_protocol::custos::ProjectCustosPolicy {
+        high_value: true,
+        large_plan_threshold: 12,
+        observer_unattended_ack: true,
+        observer_ack_at: Some("2026-11-29T00:00:00Z".into()),
+    };
+    let saved_at = store
+        .set_project_custos_policy(&project.id, &policy)
+        .unwrap();
+    assert!(!saved_at.is_empty());
+    assert_eq!(
+        store.get_project_custos_policy(&project.id).unwrap(),
+        policy
+    );
+    let (restored, record_updated_at) =
+        store.get_project_custos_policy_record(&project.id).unwrap();
+    assert_eq!(restored, policy);
+    assert_eq!(record_updated_at, Some(saved_at.clone()));
+
+    store.record_project_manifest().unwrap();
+    let snapshot = crate::read_project_manifest(store.data_dir())
+        .unwrap()
+        .into_iter()
+        .find(|snapshot| snapshot.project.id == project.id)
+        .unwrap();
+    assert_eq!(snapshot.custos_policy, Some(policy));
+    assert_eq!(snapshot.custos_policy_updated_at, Some(saved_at));
+
+    let legacy = serde_json::from_value::<crate::ProjectManifestSnapshot>(serde_json::json!({
+        "version": 1,
+        "recorded_at": "2026-11-11T00:00:00Z",
+        "project": snapshot.project,
+        "shell_policy": vp_protocol::types::ShellPolicy::default(),
+        "integration_policy": vp_protocol::types::IntegrationPolicy::default(),
+        "artifact_policy": vp_protocol::types::ArtifactPolicy::default(),
+        "mailbox_policy": vp_protocol::types::MailboxPolicy::default(),
+        "worktree_policy": vp_protocol::types::WorktreeRetentionPolicy::default(),
+        "budget": vp_protocol::types::ProjectBudget::default()
+    }))
+    .unwrap();
+    assert!(legacy.custos_policy.is_none());
+    assert!(legacy.custos_policy_updated_at.is_none());
+}
+
+#[test]
 fn project_run_policy_round_trips_manifest_and_legacy_defaults() {
     let (_data, store, repo) = test_store();
     let project = store

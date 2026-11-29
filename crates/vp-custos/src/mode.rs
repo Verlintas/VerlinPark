@@ -2,58 +2,27 @@
 //!
 //! Observer is the default. Advanced is recognized only from a root-owned
 //! public marker under `/Library/Application Support/VerlinParkCustos/`.
-//! This module is read-only and does not verify the marker signature itself;
-//! the root installation owns that stronger check.
+//! The bounded reader and metadata checks live in `vp-protocol::custos` so the
+//! daemon, CLI, and this binary agree on exactly one rule. This module is
+//! read-only and does not verify the marker signature itself; the root
+//! installation owns that stronger check.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use vp_protocol::custos::{CustosAdvancedMarker, CustosTier};
-
-pub const ADVANCED_STATE_ROOT: &str = "/Library/Application Support/VerlinParkCustos";
-pub const ADVANCED_MARKER_RELATIVE: &str = "public/advanced.json";
-pub const MAX_MARKER_BYTES: u64 = 16 * 1024;
-
-/// Default Advanced marker path.
-pub fn advanced_marker_path() -> PathBuf {
-    Path::new(ADVANCED_STATE_ROOT).join(ADVANCED_MARKER_RELATIVE)
-}
+pub use vp_protocol::custos::{
+    ADVANCED_MARKER_RELATIVE, ADVANCED_STATE_ROOT, CustosAdvancedMarker, CustosTier,
+    MAX_ADVANCED_MARKER_BYTES, advanced_marker_path, detect_tier_at, read_advanced_marker,
+};
 
 /// Detect the active tier from the default root-owned marker path.
 pub fn detect_tier() -> CustosTier {
     detect_tier_at(&advanced_marker_path(), true)
 }
 
-/// Detect the tier from an explicit marker path. `require_root_owner` is true
-/// for production; tests pass false to exercise parsing in a temp directory.
-pub fn detect_tier_at(path: &Path, require_root_owner: bool) -> CustosTier {
-    match read_marker(path, require_root_owner) {
-        Some(marker) if marker.is_compatible() => CustosTier::Advanced,
-        _ => CustosTier::Observer,
-    }
-}
-
 /// Read and validate the bounded marker. A missing, oversized, non-root-owned,
-/// group/other-writable, or malformed marker is treated as absent.
+/// group/other-writable, symlink, or malformed marker is treated as absent.
 pub fn read_marker(path: &Path, require_root_owner: bool) -> Option<CustosAdvancedMarker> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if require_root_owner && metadata.uid() != 0 {
-            return None;
-        }
-        // Root-owned public markers are normally 0644. Refuse group/other
-        // writable files even in tests.
-        if metadata.mode() & 0o022 != 0 {
-            return None;
-        }
-    }
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice::<CustosAdvancedMarker>(&bytes).ok()
+    read_advanced_marker(path, require_root_owner)
 }
 
 #[cfg(test)]
@@ -78,32 +47,46 @@ mod tests {
     }
 
     fn write_marker(path: &Path, value: &CustosAdvancedMarker) {
-        let mut file = fs::File::create(path).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
         file.write_all(&serde_json::to_vec(value).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    fn temp_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("vp-custos-mode-{}", uuid::Uuid::new_v4()))
     }
 
     #[test]
     fn missing_marker_is_observer() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_path();
+        std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
-            detect_tier_at(&dir.path().join("missing.json"), false),
+            detect_tier_at(&dir.join("missing.json"), false),
             CustosTier::Observer
         );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn compatible_marker_is_advanced_in_an_injected_root() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("advanced.json");
+        let dir = temp_path();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("advanced.json");
         write_marker(&path, &marker());
         assert_eq!(detect_tier_at(&path, false), CustosTier::Advanced);
         assert!(read_marker(&path, false).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn incompatible_or_writable_marker_is_observer() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("advanced.json");
+        let dir = temp_path();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("advanced.json");
         let mut broken = marker();
         broken.charter_hash.clear();
         write_marker(&path, &broken);
@@ -113,8 +96,9 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
             assert_eq!(detect_tier_at(&path, false), CustosTier::Observer);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

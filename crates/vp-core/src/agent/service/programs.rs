@@ -114,12 +114,43 @@ impl AgentService {
             .ok()
             .and_then(|config| config.as_ref().cloned())
             .ok_or_else(|| anyhow!("agent provider is not configured"))?;
+        // Read the milestone and its program before claiming: a CUSTOS block
+        // must not leave a claimed milestone or a created session behind.
+        let store = self.engine.store().clone();
+        let milestone_id_owned = milestone_id.to_string();
+        let Some(pre_milestone) = tokio::task::spawn_blocking({
+            let store = store.clone();
+            let milestone_id = milestone_id_owned.clone();
+            move || store.get_program_milestone(&milestone_id)
+        })
+        .await??
+        else {
+            anyhow::bail!("milestone {milestone_id} was not found");
+        };
+        let program_id = pre_milestone.program_id.clone();
+        let Some(pre_program) = tokio::task::spawn_blocking({
+            let store = store.clone();
+            let program_id = program_id.clone();
+            move || store.get_program(&program_id)
+        })
+        .await??
+        else {
+            anyhow::bail!("program {program_id} was not found");
+        };
+        self.engine.custos_guard().ensure_all_allowed(
+            self.engine.store(),
+            &pre_program.project_id,
+            &[
+                vp_protocol::custos::CustosGateReason::SchedulerAutoDispatch,
+                vp_protocol::custos::CustosGateReason::Unattended,
+                vp_protocol::custos::CustosGateReason::HighValueProject,
+            ],
+            1,
+        )?;
         let controller = self.engine.programs();
         let Some(milestone) = controller.claim_start(milestone_id)? else {
             anyhow::bail!("milestone {milestone_id} is not runnable");
         };
-        let store = self.engine.store().clone();
-        let program_id = milestone.program_id.clone();
         let Some(program) = tokio::task::spawn_blocking({
             let store = store.clone();
             let program_id = program_id.clone();

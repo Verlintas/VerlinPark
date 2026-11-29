@@ -530,6 +530,22 @@ pub(crate) fn gate_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse
     internal_error(id, error)
 }
 
+/// Map the stable CUSTOS gate taxonomy to a bounded RPC failure. The typed code
+/// is carried in `data.code`; message text never changes classification.
+pub(crate) fn custos_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
+    if let Some(typed) = error.downcast_ref::<vp_core::custos_guard::CustosGateError>() {
+        let mut data = typed.data();
+        if let Some(object) = data.as_object_mut() {
+            object.insert("message".into(), json!(typed.gate.message));
+        }
+        return RpcResponse::error(
+            id,
+            RpcError::with_data(codes::CONFLICT, typed.gate.message.clone(), data),
+        );
+    }
+    internal_error(id, error)
+}
+
 pub(crate) fn effect_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
     if let Some(blocked) = error.downcast_ref::<vp_core::effect::EffectBlocked>() {
         return RpcResponse::error(
@@ -638,6 +654,12 @@ pub(crate) fn coordination_error(id: Option<Value>, error: anyhow::Error) -> Rpc
 /// and the bounded compatibility report. The message already includes
 /// `error[CODE]`.
 pub(crate) fn runtime_pin_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
+    if error
+        .downcast_ref::<vp_core::custos_guard::CustosGateError>()
+        .is_some()
+    {
+        return custos_error(id, error);
+    }
     if let Some(pin) = error.downcast_ref::<vp_core::runtime_pin::RuntimePinError>() {
         return RpcResponse::error(
             id,

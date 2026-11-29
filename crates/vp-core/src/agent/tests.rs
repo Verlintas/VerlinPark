@@ -33,6 +33,24 @@ where
         .unwrap();
 }
 
+/// Most existing scheduler/intake tests exercise the dispatch path with the
+/// default Observer policy. Acknowledge Observer explicitly so those tests keep
+/// testing dispatch rather than the CUSTOS admission gate; dedicated gate tests
+/// below omit this acknowledgement.
+fn acknowledge_custos_observer(engine: &Engine, project_id: &str) {
+    engine
+        .store()
+        .set_project_custos_policy(
+            project_id,
+            &vp_protocol::custos::ProjectCustosPolicy {
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+        )
+        .unwrap();
+}
+
 fn prices(input: f64, output: f64) -> RolePrices {
     RolePrices {
         input,
@@ -5412,6 +5430,7 @@ async fn cancelled_intake_can_be_dispatched_manually_without_a_separate_retry() 
         ]])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     let task = engine
         .create_intake_task(vp_protocol::types::IntakeCreateParams {
             project_id: project.id.clone(),
@@ -5560,6 +5579,7 @@ async fn deferred_intake_dispatch_reports_not_started_and_retries() {
         responses: Mutex::new(VecDeque::new()),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     engine
         .set_critical_path_policy(
             &project.id,
@@ -9925,6 +9945,7 @@ async fn dispatches_one_ready_plan_task_per_call() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id.clone(), "dispatch tasks".into(), None)
         .await
@@ -10075,6 +10096,7 @@ async fn cancelling_a_dispatched_task_does_not_cancel_the_rest_of_the_plan() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id.clone(), "cancel dispatch".into(), None)
         .await
@@ -12906,6 +12928,7 @@ async fn dispatches_an_intake_task_through_worker_and_verifier() {
     });
     let dir = TempDir::new().unwrap();
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     engine
         .set_task_scheduler_policy(
             &project.id,
@@ -13004,6 +13027,7 @@ async fn cancels_retries_and_deletes_an_intake_task() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     let task = engine
         .create_intake_task(IntakeCreateParams {
             project_id: project.id.clone(),
@@ -16008,6 +16032,7 @@ async fn resume_plan_records_visible_drift_before_other_checks() {
 async fn deferred_continuation_waits_for_active_session_and_delivers_once() {
     let dir = TempDir::new().unwrap();
     let (engine, service, project) = test_service(&dir);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "defer".into(), None)
         .await
@@ -16135,6 +16160,7 @@ async fn deferred_continuation_waits_for_active_session_and_delivers_once() {
 async fn recurring_continuation_delivers_first_run_and_leaves_child_pending() {
     let dir = TempDir::new().unwrap();
     let (engine, service, project) = test_service(&dir);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "recurring deliver".into(), None)
         .await
@@ -16254,6 +16280,7 @@ async fn recurring_continuation_start_failure_does_not_schedule_child() {
         .store()
         .add_project(repo.to_str().unwrap(), Some("recurring failure"))
         .unwrap();
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "recurring failure".into(), None)
         .await
@@ -16331,6 +16358,7 @@ async fn deferred_continuation_start_failures_back_off_and_respect_attempt_cap()
         .store()
         .add_project(repo.to_str().unwrap(), Some("continuation failure"))
         .unwrap();
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id.clone(), "defer failure".into(), None)
         .await
@@ -16517,6 +16545,7 @@ async fn deferred_continuation_deadline_fallback_wakes_without_watched_tasks() {
         .store()
         .add_project(repo.to_str().unwrap(), Some("continuation deadline"))
         .unwrap();
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "defer by deadline".into(), None)
         .await
@@ -16804,6 +16833,7 @@ async fn stall_recovery_waits_for_idle_then_retries_and_resumes_once() {
     });
     let provider_trait: Arc<dyn Provider> = provider;
     let (engine, service, project) = test_service_with_provider(&dir, provider_trait);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "recover".into(), None)
         .await
@@ -16891,6 +16921,7 @@ async fn stall_recovery_completed_before_cancel_is_unnecessary() {
     });
     let provider_trait: Arc<dyn Provider> = provider;
     let (engine, service, project) = test_service_with_provider(&dir, provider_trait);
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "recover".into(), None)
         .await
@@ -17904,6 +17935,7 @@ async fn prompt_operation_failed_can_be_retried_with_the_same_id() {
 async fn program_tick_creates_one_session_and_never_duplicates_it() {
     let dir = TempDir::new().unwrap();
     let (engine, service, project) = test_service(&dir);
+    acknowledge_custos_observer(&engine, &project.id);
     let program = engine
         .create_program(vp_protocol::types::ProgramCreateParams {
             project_id: project.id.clone(),
@@ -17973,6 +18005,7 @@ async fn program_tick_creates_one_session_and_never_duplicates_it() {
 async fn program_tick_splits_the_program_budget_across_parallel_milestones() {
     let dir = TempDir::new().unwrap();
     let (engine, service, project) = test_service(&dir);
+    acknowledge_custos_observer(&engine, &project.id);
     let program = engine
         .create_program(vp_protocol::types::ProgramCreateParams {
             project_id: project.id.clone(),
@@ -18197,6 +18230,7 @@ async fn program_dispatch_deferral_fails_start_instead_of_leaving_running() {
         responses: Mutex::new(VecDeque::new()),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    acknowledge_custos_observer(&engine, &project.id);
     engine
         .set_critical_path_policy(
             &project.id,
@@ -19704,6 +19738,7 @@ async fn two_continuation_reconcilers_deliver_one_child() {
         responses: Mutex::new(VecDeque::new()),
     });
     let (engine, service_a, project) = test_service_with_provider(&dir, provider_a);
+    acknowledge_custos_observer(&engine, &project.id);
     let engine_b = Engine::new(Store::open(dir.path()).unwrap());
     let service_b = configured_service_for_test(engine_b.clone(), provider_b, "queue-b");
     let session = engine
@@ -26828,6 +26863,7 @@ async fn wait_for_gate_tool_defers_and_resumes_through_continuation() {
         responses: Mutex::new(VecDeque::new()),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider.clone());
+    acknowledge_custos_observer(&engine, &project.id);
     let session = engine
         .create_session(project.id, "gate wait".into(), None)
         .await
@@ -29282,4 +29318,1306 @@ async fn advertised_tool_schemas_match_the_role_policy_surface() {
     assert!(!verifier_surface.contains("ask_user"));
     assert!(!verifier_surface.contains("coordinate"));
     assert!(!verifier_surface.contains("remember"));
+}
+
+#[cfg(test)]
+mod custos_gate_enforcement_tests {
+    use super::*;
+    use vp_protocol::custos::{ADVANCED_MARKER_SCHEMA, CustosAdvancedMarker};
+
+    fn plan_with_tasks(goal: &str, task_count: usize) -> TeamPlan {
+        TeamPlan {
+            goal: goal.to_string(),
+            departments: vec![PlanDepartment {
+                name: "impl".into(),
+                manager_title: "Implementation".into(),
+                profile: "coding".into(),
+                objective: "build".into(),
+                token_budget: None,
+                cost_budget_usd: None,
+            }],
+            tasks: (1..=task_count)
+                .map(|ordinal| PlanTask {
+                    id: format!("T{ordinal}"),
+                    department: "impl".into(),
+                    title: format!("Task {ordinal}"),
+                    kind: "coding".into(),
+                    priority: 0,
+                    profile: None,
+                    deps: Vec::new(),
+                    write_scope: vec![format!("src/t{ordinal}.txt")],
+                    acceptance: vec!["done".into()],
+                    token_budget: None,
+                    cost_budget_usd: None,
+                    parent_task_id: None,
+                    fanout_key: None,
+                    fanout_join_for: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn one_task_plan(goal: &str) -> TeamPlan {
+        plan_with_tasks(goal, 1)
+    }
+
+    async fn skipped_plan_session(
+        engine: &Engine,
+        project_id: &str,
+        goal: &str,
+    ) -> (Session, TeamPlan) {
+        skipped_plan_session_with_tasks(engine, project_id, goal, 1).await
+    }
+
+    async fn skipped_plan_session_with_tasks(
+        engine: &Engine,
+        project_id: &str,
+        goal: &str,
+        task_count: usize,
+    ) -> (Session, TeamPlan) {
+        let session = engine
+            .create_session(project_id.to_string(), goal.to_string(), None)
+            .await
+            .unwrap();
+        let plan = plan_with_tasks(goal, task_count);
+        engine.set_team_plan(&session.id, &plan).await.unwrap();
+        engine.scheduler().sync_plan(&session, &plan).await.unwrap();
+        for ordinal in 1..=task_count {
+            engine
+                .store()
+                .skip_plan_task_with_event(&session.id, &format!("T{ordinal}"))
+                .unwrap();
+        }
+        (session, plan)
+    }
+
+    fn observer_guard(dir: &TempDir) -> crate::custos_guard::CustosGuard {
+        crate::custos_guard::CustosGuard::at(dir.path().join("advanced.json"), false)
+    }
+
+    fn advanced_guard(dir: &TempDir) -> crate::custos_guard::CustosGuard {
+        let path = dir.path().join("advanced.json");
+        let marker = CustosAdvancedMarker {
+            schema: ADVANCED_MARKER_SCHEMA.into(),
+            install_id: "gate-test".into(),
+            build_hash: "build".into(),
+            charter_hash: "charter".into(),
+            root_key_id: "key".into(),
+            created_at: "2026-11-29T00:00:00Z".into(),
+            tier: Some("advanced".into()),
+            epoch: Some(1),
+            installed_at_unix: Some(1_764_460_800),
+            signature: None,
+        };
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        crate::custos_guard::CustosGuard::at(&path, false)
+    }
+
+    fn custos_code(error: &anyhow::Error) -> Option<&'static str> {
+        error
+            .downcast_ref::<crate::custos_guard::CustosGateError>()
+            .map(|typed| typed.code)
+    }
+
+    #[tokio::test]
+    async fn resume_plan_is_gated_for_observer_and_allowed_by_ack_or_advanced() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let observer = observer_guard(&dir);
+        let service = service.with_custos_guard(observer.clone());
+        let (session, _plan) = skipped_plan_session(&engine, &project.id, "gated resume").await;
+
+        // High-value is never acknowledged: even an explicit Observer ack
+        // cannot let it run.
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{error:#}"
+        );
+
+        // Clearing high-value + acknowledging Observer passes the CUSTOS gate;
+        // the next deterministic check reports the skipped plan instead.
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+
+        // Advanced skips the CUSTOS gate even for a high-value project.
+        let service = service.with_custos_guard(advanced_guard(&dir));
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_resume_does_not_auto_persist_a_plan_revision() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let session = engine
+            .create_session(project.id.clone(), "blocked auto persist".into(), None)
+            .await
+            .unwrap();
+        engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        let plan: TeamPlan = serde_json::from_value(serde_json::json!({
+            "goal": "blocked auto persist",
+            "departments": [{
+                "name": "impl",
+                "manager_title": "Implementation",
+                "profile": "coding",
+                "objective": "build"
+            }],
+            "tasks": [
+                {
+                    "id": "T1",
+                    "department": "impl",
+                    "title": "Source",
+                    "kind": "coding",
+                    "deps": [],
+                    "acceptance": ["done"],
+                    "write_scope": ["src/t1"],
+                    "token_budget": 5_000
+                },
+                {
+                    "id": "T2",
+                    "department": "impl",
+                    "title": "Target",
+                    "kind": "coding",
+                    "deps": [],
+                    "acceptance": ["done"],
+                    "write_scope": ["src/t2"],
+                    "token_budget": 1_000
+                }
+            ]
+        }))
+        .unwrap();
+        engine.set_team_plan(&session.id, &plan).await.unwrap();
+        let store = engine.store().clone();
+        let seq = store
+            .latest_event_seq(&session.id, "team_plan.submitted")
+            .unwrap();
+        store
+            .claim_plan_tasks_with_events(&session.id, seq, &["T1".to_string()])
+            .unwrap();
+        store
+            .finish_plan_task(&session.id, seq, "T1", "completed", None)
+            .unwrap();
+        store
+            .append_event(
+                &session.id,
+                "plan_task.finished",
+                serde_json::json!({"task_id": "T1", "task_status": "completed", "summary": "done"}),
+            )
+            .unwrap();
+        let mut policy = engine
+            .get_project_run_policy(&project.id)
+            .await
+            .unwrap()
+            .policy;
+        policy.auto_reallocate_envelopes = true;
+        policy.auto_persist_envelopes = true;
+        engine
+            .set_project_run_policy(vp_protocol::types::SetProjectRunPolicyParams {
+                project_id: project.id.clone(),
+                policy,
+            })
+            .await
+            .unwrap();
+        engine
+            .effective_plan_for_budget(&session, &plan, "T2")
+            .await
+            .unwrap()
+            .expect("runtime overlay");
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let before = engine.plan_revisions(&session.id).await.unwrap().len();
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{error:#}"
+        );
+        assert_eq!(
+            engine.plan_revisions(&session.id).await.unwrap().len(),
+            before,
+            "a blocked plan must not write an auto-persisted revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_next_task_requires_scheduler_ack_or_advanced() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let (session, _plan) = skipped_plan_session(&engine, &project.id, "gated dispatch").await;
+
+        let error = service.dispatch_next_task(&session.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.dispatch_next_task(&session.id).await.unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_run_team_plan_tool_requires_observer_ack() {
+        let dir = TempDir::new().unwrap();
+        let provider = tool_provider(
+            "run-plan-unattended",
+            "run_team_plan",
+            serde_json::json!({}),
+        );
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        service
+            .set_approval_mode(vp_protocol::types::ApprovalMode::Unattended)
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "unattended tool plan".into(), None)
+            .await
+            .unwrap();
+        engine
+            .set_team_plan(&session.id, &one_task_plan("unattended tool plan"))
+            .await
+            .unwrap();
+        engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        service.start(&session.id, "run the plan").await.unwrap();
+        let settled = wait_until_idle(&engine, &session).await;
+        assert_eq!(settled.status, "idle");
+        let events = engine
+            .list_events(session.id.clone(), 0, 300)
+            .await
+            .unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "run_team_plan")
+            .expect("run_team_plan tool.finished");
+        assert_eq!(finished.payload["is_error"], true);
+        assert!(
+            finished
+                .payload
+                .to_string()
+                .contains(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{}",
+            finished.payload
+        );
+        assert!(!events.iter().any(|event| event.kind == "plan_task.started"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_dispatch_large_plan_requires_ack_or_advanced() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let (session, plan) =
+            skipped_plan_session_with_tasks(&engine, &project.id, "large scheduler dispatch", 26)
+                .await;
+        assert_eq!(plan.tasks.len(), 26);
+
+        // Observer without an ack cannot dispatch a >threshold plan one task
+        // at a time.
+        let error = service.dispatch_next_task(&session.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
+
+        // The explicit Observer acknowledgement allows the large plan.
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.dispatch_next_task(&session.id).await.unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+
+        // Advanced skips the CUSTOS gate.
+        let advanced_service = service.with_custos_guard(advanced_guard(&dir));
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy::default(),
+            )
+            .unwrap();
+        let error = advanced_service
+            .dispatch_next_task(&session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+    }
+
+    fn tool_provider(id: &str, name: &str, arguments: serde_json::Value) -> Arc<dyn Provider> {
+        Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::from(vec![vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                }),
+                StreamEvent::Done,
+            ]])),
+        })
+    }
+
+    async fn run_leader_tool(
+        dir: &TempDir,
+        provider: Arc<dyn Provider>,
+        policy: vp_protocol::custos::ProjectCustosPolicy,
+        guard: crate::custos_guard::CustosGuard,
+        goal: &str,
+    ) -> (Engine, Session) {
+        let (engine, service, project) = test_service_with_provider(dir, provider);
+        engine
+            .store()
+            .set_project_custos_policy(&project.id, &policy)
+            .unwrap();
+        let service = service.with_custos_guard(guard);
+        let session = engine
+            .create_session(project.id.clone(), goal.to_string(), None)
+            .await
+            .unwrap();
+        engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        service.start(&session.id, goal).await.unwrap();
+        let settled = wait_until_idle(&engine, &session).await;
+        assert_eq!(settled.status, "idle");
+        (engine, session)
+    }
+
+    async fn prepare_continuation(
+        engine: &Engine,
+        project_id: &str,
+        goal: &str,
+    ) -> (Session, String) {
+        let session = engine
+            .create_session(project_id.to_string(), goal.to_string(), None)
+            .await
+            .unwrap();
+        engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        engine
+            .set_team_plan(&session.id, &continuation_test_plan())
+            .await
+            .unwrap();
+        let continuation = engine
+            .defer_session(
+                &session.id,
+                "report the foundation",
+                vec!["T1".into()],
+                Some("all"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .continuation;
+        engine.skip_plan_task(&session.id, "T1").await.unwrap();
+        engine
+            .update_session_status(&session.id, "idle")
+            .await
+            .unwrap();
+        (session, continuation.id)
+    }
+
+    async fn continuation_row(
+        engine: &Engine,
+        session_id: &str,
+    ) -> vp_protocol::types::SessionContinuation {
+        engine
+            .session_continuations(session_id, None, Some(10))
+            .await
+            .unwrap()
+            .continuations
+            .into_iter()
+            .next()
+            .expect("continuation row")
+    }
+
+    #[tokio::test]
+    async fn continuations_are_custos_gated_and_observer_ack_delivers() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let (session, continuation_id) =
+            prepare_continuation(&engine, &project.id, "gated continuation").await;
+
+        assert_eq!(service.reconcile_session_continuations().await.unwrap(), 0);
+        let row = continuation_row(&engine, &session.id).await;
+        assert_eq!(row.id, continuation_id);
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.attempts, 0);
+        assert!(
+            !session_has_continuation_event(&engine, &session.id, "session.continuation.delivered")
+                .await
+        );
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(service.reconcile_session_continuations().await.unwrap(), 1);
+        let _ = wait_until_idle(&engine, &session).await;
+        let row = continuation_row(&engine, &session.id).await;
+        assert_eq!(row.status, "delivered");
+        assert!(
+            session_has_continuation_event(&engine, &session.id, "session.continuation.delivered")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn continuations_high_value_requires_advanced_and_advanced_allows() {
+        let denied_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&denied_dir, provider);
+        let service = service.with_custos_guard(observer_guard(&denied_dir));
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let (session, continuation_id) =
+            prepare_continuation(&engine, &project.id, "high-value continuation").await;
+        let error = engine
+            .custos_guard()
+            .ensure_all_allowed(
+                engine.store(),
+                &project.id,
+                &[
+                    vp_protocol::custos::CustosGateReason::Unattended,
+                    vp_protocol::custos::CustosGateReason::HighValueProject,
+                ],
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{error:#}"
+        );
+        assert_eq!(service.reconcile_session_continuations().await.unwrap(), 0);
+        let row = continuation_row(&engine, &session.id).await;
+        assert_eq!(row.id, continuation_id);
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.attempts, 0);
+
+        let allowed_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&allowed_dir, provider);
+        let service = service.with_custos_guard(advanced_guard(&allowed_dir));
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let (session, _continuation_id) =
+            prepare_continuation(&engine, &project.id, "advanced continuation").await;
+        assert_eq!(service.reconcile_session_continuations().await.unwrap(), 1);
+        let _ = wait_until_idle(&engine, &session).await;
+        assert!(
+            session_has_continuation_event(&engine, &session.id, "session.continuation.delivered")
+                .await
+        );
+    }
+
+    async fn session_has_continuation_event(engine: &Engine, session_id: &str, kind: &str) -> bool {
+        engine
+            .list_events(session_id.to_string(), 0, 500)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == kind)
+    }
+
+    async fn create_program_milestone(
+        engine: &Engine,
+        project_id: &str,
+        goal: &str,
+    ) -> (
+        vp_protocol::types::Program,
+        vp_protocol::types::ProgramMilestone,
+    ) {
+        let program = engine
+            .create_program(vp_protocol::types::ProgramCreateParams {
+                project_id: project_id.to_string(),
+                goal: goal.to_string(),
+                policy: Some(vp_protocol::types::ProgramPolicy {
+                    auto_dispatch: true,
+                    max_attempts: 2,
+                    retry_backoff_secs: 60,
+                    dependency_failure: vp_protocol::types::DependencyFailurePolicy::Block,
+                    token_budget: None,
+                    cost_budget_usd: None,
+                    max_parallel_milestones: 1,
+                }),
+                token_budget: None,
+                cost_budget_usd: None,
+                activate: true,
+            })
+            .await
+            .unwrap();
+        let milestone = engine
+            .create_program_milestone(vp_protocol::types::ProgramMilestoneCreateParams {
+                program_id: program.id.clone(),
+                key: Some("1".into()),
+                title: "CUSTOS milestone".into(),
+                objective: "Do not claim before the CUSTOS gate.".into(),
+                acceptance: vec!["done".into()],
+                deps: Vec::new(),
+                priority: Some(0),
+                max_attempts: Some(2),
+                profile: Some("coding".into()),
+                write_scope: vec!["src".into()],
+                token_budget: None,
+                cost_budget_usd: None,
+            })
+            .await
+            .unwrap();
+        (program, milestone)
+    }
+
+    async fn stored_milestone(
+        engine: &Engine,
+        milestone_id: &str,
+    ) -> vp_protocol::types::ProgramMilestone {
+        engine
+            .store()
+            .get_program_milestone(milestone_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn program_milestones_are_custos_gated_before_claim() {
+        // Observer without an ack: no claim, no session, no status change.
+        let denied_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&denied_dir, provider);
+        let service = service.with_custos_guard(observer_guard(&denied_dir));
+        let (_program, milestone) =
+            create_program_milestone(&engine, &project.id, "gated program").await;
+        let error = service
+            .start_program_milestone(&milestone.id)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
+        let stored = stored_milestone(&engine, &milestone.id).await;
+        assert_eq!(
+            stored.status,
+            vp_protocol::types::ProgramMilestoneStatus::Pending
+        );
+        assert_eq!(stored.attempts, 0);
+        assert!(stored.session_id.is_none());
+        assert!(
+            engine
+                .list_sessions(Some(project.id.clone()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let tick = service.reconcile_programs(Some(&project.id)).await.unwrap();
+        assert_eq!(tick.sessions_started, 0);
+        assert!(
+            engine
+                .list_sessions(Some(project.id.clone()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Observer ack allows a non-high-value milestone.
+        let allowed_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&allowed_dir, provider);
+        acknowledge_custos_observer(&engine, &project.id);
+        let service = service.with_custos_guard(observer_guard(&allowed_dir));
+        let (_program, milestone) =
+            create_program_milestone(&engine, &project.id, "acknowledged program").await;
+        let started = service
+            .start_program_milestone(&milestone.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            started.status,
+            vp_protocol::types::ProgramMilestoneStatus::Running
+        );
+        assert!(started.session_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn program_high_value_requires_advanced_and_advanced_allows() {
+        let denied_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&denied_dir, provider);
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let service = service.with_custos_guard(observer_guard(&denied_dir));
+        let (_program, milestone) =
+            create_program_milestone(&engine, &project.id, "high-value program").await;
+        let error = service
+            .start_program_milestone(&milestone.id)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{error:#}"
+        );
+        let stored = stored_milestone(&engine, &milestone.id).await;
+        assert_eq!(
+            stored.status,
+            vp_protocol::types::ProgramMilestoneStatus::Pending
+        );
+        assert!(stored.session_id.is_none());
+
+        let allowed_dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&allowed_dir, provider);
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let service = service.with_custos_guard(advanced_guard(&allowed_dir));
+        let (_program, milestone) =
+            create_program_milestone(&engine, &project.id, "advanced program").await;
+        let started = service
+            .start_program_milestone(&milestone.id)
+            .await
+            .unwrap();
+        assert!(started.session_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn stall_recovery_is_custos_gated_before_retry() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let session = engine
+            .create_session(project.id.clone(), "gated stall".into(), None)
+            .await
+            .unwrap();
+        engine
+            .update_session_status(&session.id, "running")
+            .await
+            .unwrap();
+        let (plan_seq, task_id) = stage_stalled_task(
+            &engine,
+            &session,
+            vp_protocol::types::StallRecoveryMode::Retry,
+        )
+        .await;
+        engine
+            .store()
+            .finish_plan_task(
+                &session.id,
+                plan_seq,
+                &task_id,
+                "cancelled",
+                Some("cancelled"),
+            )
+            .unwrap();
+        engine
+            .append_event(
+                &session.id,
+                "plan_task.finished",
+                serde_json::json!({"task_id": task_id, "task_status": "cancelled"}),
+            )
+            .await
+            .unwrap();
+        engine
+            .update_session_status(&session.id, "idle")
+            .await
+            .unwrap();
+
+        assert_eq!(service.reconcile_stall_recoveries().await.unwrap(), 0);
+        let events = engine.recent_events(&session.id, 1_000).await.unwrap();
+        assert!(events.iter().all(|event| event.kind != "plan_task.retried"));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != "agent.plan_resume_queued")
+        );
+        let recoveries = engine
+            .orchestration_recoveries(&session.id)
+            .await
+            .unwrap()
+            .recoveries;
+        assert_eq!(recoveries.len(), 1);
+        assert!(!matches!(
+            recoveries[0].status.as_str(),
+            "retried" | "failed"
+        ));
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(service.reconcile_stall_recoveries().await.unwrap(), 1);
+        let events = engine.recent_events(&session.id, 1_000).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "plan_task.retried")
+                .count(),
+            1
+        );
+        service.cancel(&session.id);
+    }
+
+    #[tokio::test]
+    async fn delegate_is_high_value_gated_and_observer_ack_allows_non_high_value() {
+        let denied_dir = TempDir::new().unwrap();
+        let provider = tool_provider(
+            "delegate-manager",
+            "delegate",
+            serde_json::json!({
+                "role": "manager",
+                "title": "Implementation",
+                "objective": "deliver the change"
+            }),
+        );
+        let (engine, session) = run_leader_tool(
+            &denied_dir,
+            provider,
+            vp_protocol::custos::ProjectCustosPolicy {
+                high_value: true,
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+            observer_guard(&denied_dir),
+            "gated delegate",
+        )
+        .await;
+        let events = engine
+            .list_events(session.id.clone(), 0, 300)
+            .await
+            .unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "delegate")
+            .expect("delegate tool.finished");
+        assert_eq!(finished.payload["is_error"], true);
+        assert!(
+            finished
+                .payload
+                .to_string()
+                .contains(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{}",
+            finished.payload
+        );
+        let agents = engine.list_agents(&session.id).await.unwrap();
+        assert!(!agents.iter().any(|agent| agent.role == "manager"));
+
+        let allowed_dir = TempDir::new().unwrap();
+        let provider = tool_provider(
+            "delegate-manager-ack",
+            "delegate",
+            serde_json::json!({
+                "role": "manager",
+                "title": "Implementation",
+                "objective": "deliver the change"
+            }),
+        );
+        let (engine, session) = run_leader_tool(
+            &allowed_dir,
+            provider,
+            vp_protocol::custos::ProjectCustosPolicy {
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+            observer_guard(&allowed_dir),
+            "acknowledged delegate",
+        )
+        .await;
+        let events = engine
+            .list_events(session.id.clone(), 0, 300)
+            .await
+            .unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "delegate")
+            .expect("delegate tool.finished");
+        assert!(
+            !finished
+                .payload
+                .to_string()
+                .contains(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{}",
+            finished.payload
+        );
+        let agents = engine.list_agents(&session.id).await.unwrap();
+        assert!(agents.iter().any(|agent| agent.role == "manager"));
+    }
+
+    #[tokio::test]
+    async fn scout_is_high_value_gated_and_observer_ack_allows_non_high_value() {
+        let denied_dir = TempDir::new().unwrap();
+        let provider = tool_provider(
+            "scout-gated",
+            "scout",
+            serde_json::json!({"objective": "map the readme"}),
+        );
+        let (engine, session) = run_leader_tool(
+            &denied_dir,
+            provider,
+            vp_protocol::custos::ProjectCustosPolicy {
+                high_value: true,
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+            observer_guard(&denied_dir),
+            "gated scout",
+        )
+        .await;
+        let events = engine
+            .list_events(session.id.clone(), 0, 300)
+            .await
+            .unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "scout")
+            .expect("scout tool.finished");
+        assert_eq!(finished.payload["is_error"], true);
+        assert!(
+            finished
+                .payload
+                .to_string()
+                .contains(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{}",
+            finished.payload
+        );
+        assert!(!events.iter().any(|event| event.kind == "scout.completed"));
+
+        let allowed_dir = TempDir::new().unwrap();
+        let provider = tool_provider(
+            "scout-ack",
+            "scout",
+            serde_json::json!({"objective": "map the readme"}),
+        );
+        let (engine, session) = run_leader_tool(
+            &allowed_dir,
+            provider,
+            vp_protocol::custos::ProjectCustosPolicy {
+                observer_unattended_ack: true,
+                observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                ..vp_protocol::custos::ProjectCustosPolicy::default()
+            },
+            observer_guard(&allowed_dir),
+            "acknowledged scout",
+        )
+        .await;
+        let events = engine
+            .list_events(session.id.clone(), 0, 300)
+            .await
+            .unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "scout")
+            .expect("scout tool.finished");
+        assert!(
+            !finished
+                .payload
+                .to_string()
+                .contains(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{}",
+            finished.payload
+        );
+        assert!(events.iter().any(|event| event.kind == "scout.completed"));
+    }
+
+    #[tokio::test]
+    async fn unattended_plan_dispatch_requires_observer_ack() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        // A mid-session switch to Unattended is read from the effective config
+        // at dispatch time, not from the policy row or plan revision.
+        service
+            .set_approval_mode(vp_protocol::types::ApprovalMode::Unattended)
+            .unwrap();
+        let (session, _plan) =
+            skipped_plan_session(&engine, &project.id, "unattended resume").await;
+
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.resume_plan(&session.id).await.unwrap_err();
+        assert_eq!(custos_code(&error), None, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("already complete"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_status_reports_the_bounded_custos_gate() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let status = service
+            .scheduler_status(Some(project.id.clone()))
+            .await
+            .unwrap();
+        let row = status
+            .projects
+            .iter()
+            .find(|row| row.project_id == project.id)
+            .unwrap();
+        let gate = row.custos_gate.as_ref().unwrap();
+        assert_eq!(gate.decision, "require_observer_acknowledgement");
+        assert_eq!(
+            gate.code.as_deref(),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED)
+        );
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let status = service
+            .scheduler_status(Some(project.id.clone()))
+            .await
+            .unwrap();
+        let row = status
+            .projects
+            .iter()
+            .find(|row| row.project_id == project.id)
+            .unwrap();
+        assert_eq!(row.custos_gate.as_ref().unwrap().decision, "allow");
+    }
+
+    #[tokio::test]
+    async fn run_team_plan_tool_is_gated_before_starting_tasks() {
+        let dir = TempDir::new().unwrap();
+        let plan = one_task_plan("gated tool plan");
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "run-gated-plan".into(),
+                        name: "run_team_plan".into(),
+                        arguments: "{}".into(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![
+                    StreamEvent::TextDelta("leader stopped".into()),
+                    StreamEvent::Done,
+                ],
+            ])),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let session = engine
+            .create_session(project.id.clone(), "gated tool plan".into(), None)
+            .await
+            .unwrap();
+        engine.set_team_plan(&session.id, &plan).await.unwrap();
+        engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        service.start(&session.id, "submit and run").await.unwrap();
+        let settled = wait_until_idle(&engine, &session).await;
+        assert_eq!(settled.status, "idle");
+        let events = engine
+            .list_events(session.id.clone(), 0, 500)
+            .await
+            .unwrap();
+        assert!(!events.iter().any(|event| event.kind == "plan_task.started"));
+        let tools = events
+            .iter()
+            .filter(|event| event.kind == "tool.finished")
+            .map(|event| event.payload.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            tools.iter().any(|payload| {
+                payload.contains("run_team_plan")
+                    && payload.contains(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED)
+            }),
+            "tool events: {tools:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn intake_dispatch_is_gated_before_claim() {
+        let dir = TempDir::new().unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+            responses: Mutex::new(VecDeque::new()),
+        });
+        let (engine, service, project) = test_service_with_provider(&dir, provider);
+        let service = service.with_custos_guard(observer_guard(&dir));
+        let task = engine
+            .create_intake_task(vp_protocol::types::IntakeCreateParams {
+                project_id: project.id.clone(),
+                title: "Gated intake".into(),
+                instructions: "Do not claim this task without an ack.".into(),
+                profile: Some("coding".into()),
+                kind: Some("coding".into()),
+                priority: Some(0),
+                write_scope: vec!["src/gated.txt".into()],
+                acceptance: vec!["done".into()],
+                deps: Vec::new(),
+                token_budget: None,
+                cost_budget_usd: None,
+                time_budget_secs: None,
+                max_attempts: Some(2),
+                labels: Vec::new(),
+                origin: Some("test".into()),
+            })
+            .await
+            .unwrap();
+        let error = service.dispatch_intake_task(&task.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
+        let stored = engine
+            .get_intake_task(task.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, "queued");
+        assert_eq!(stored.attempts, 0);
+        assert!(stored.session_id.is_none());
+
+        engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    high_value: true,
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(vp_protocol::now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let error = service.dispatch_intake_task(&task.id).await.unwrap_err();
+        assert_eq!(
+            custos_code(&error),
+            Some(crate::custos_guard::CUSTOS_ADVANCED_REQUIRED),
+            "{error:#}"
+        );
+    }
 }
