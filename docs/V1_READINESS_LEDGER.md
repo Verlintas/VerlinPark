@@ -908,9 +908,9 @@ four-tier path with a deliberately non-human spatial output.
   turn ceiling, task-aware completion-reserve, shell-analysis, clean live
   two-task validation, supervisor-delegated approvals, live 10-task scale/crash
   recovery, contract-cwd/lease-recovery, CUSTOS Observer gate/root-selftest,
-  tool-call schema-hardening, and the CUSTOS admission-gate/SELFTEST-installer
-  changes and reverified; SHA-256
-  `eedea61fda63e7e9bd921bbec74b9601d8fa5a9f58c2c73859274c6e2f65634e`.
+  tool-call schema-hardening, the CUSTOS admission-gate/SELFTEST-installer,
+  L2a RPR-01, and setup-card changes and reverified; SHA-256
+  `7eb553780d45c5c108f7b33289e64797a559b17b32733c9aa34247cdae09baa6`.
   This is not Developer ID signing or notarization.
 - **A bad project entry could not be removed.** `project.remove` /
   `vp project-remove --yes` removes only an empty project (no sessions,
