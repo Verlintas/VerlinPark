@@ -114,6 +114,20 @@ impl CustosGuard {
         &self.marker_path
     }
 
+    /// Public keys published next to the marker by the root action executor:
+    /// `<marker-parent>/keys/install.pub`. Deriving this from the marker path
+    /// keeps test injection and the production `/Library` layout identical.
+    pub fn public_keys_dir(&self) -> PathBuf {
+        self.marker_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("keys")
+    }
+
+    pub fn install_public_key_path(&self) -> PathBuf {
+        self.public_keys_dir().join("install.pub")
+    }
+
     pub fn require_root_owner(&self) -> bool {
         self.require_root_owner
     }

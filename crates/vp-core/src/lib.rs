@@ -148,6 +148,7 @@ pub mod contract;
 pub mod conversation;
 pub mod coordination;
 pub mod critical_path;
+pub mod custos_action;
 pub mod custos_guard;
 pub mod custos_notice;
 pub mod daemon_agent;

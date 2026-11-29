@@ -1,0 +1,396 @@
+//! Daemon-side CUSTOS L2a tests. All state is a temp store; no root install,
+//! sudo, `/Library`, or real daemon is used.
+
+mod custos_action_rpc_tests {
+    use crate::tests::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+    use vp_core::custos_guard::CustosGuard;
+    use vp_protocol::custos::{
+        ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
+        CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
+        CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
+        CustosActionApplyParams, CustosActionAttestation, RuntimeLeaseTarget,
+        action_install_key_id,
+    };
+    use vp_store::store::RuntimeLease;
+
+    const INSTALL_ID: &str = "install-action-test";
+    const EPOCH: u64 = 9;
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+
+    struct Fixture {
+        _temp: TempDir,
+        store: Store,
+        state: AppState,
+        session_id: String,
+        key: Ed25519KeyPair,
+        key_bytes: [u8; 32],
+        marker: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let data = temp.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let store = Store::open(&data).unwrap();
+            let project = store
+                .add_project(data.to_str().unwrap(), Some("custos action"))
+                .unwrap();
+            let session = store.create_session(&project.id, "custos action").unwrap();
+
+            let key = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(key.public_key().as_ref());
+            let keys = temp.path().join("custos/public/keys");
+            std::fs::create_dir_all(&keys).unwrap();
+            write_public_key(&keys.join("install.pub"), &key_bytes);
+            let marker = temp.path().join("custos/public/advanced.json");
+            write_marker(
+                &marker,
+                INSTALL_ID,
+                EPOCH,
+                &action_install_key_id(&key_bytes),
+            );
+
+            let guard = CustosGuard::at(&marker, false);
+            let engine = Engine::new(store.clone()).with_custos_guard(guard);
+            let state = AppState {
+                agent: AgentService::from_env(engine.clone()),
+                engine,
+                token: Arc::new("test-token".into()),
+                data_dir: data,
+                started_at: now_rfc3339(),
+                started: Instant::now(),
+                pid: std::process::id(),
+            };
+            Self {
+                _temp: temp,
+                store,
+                state,
+                session_id: session.id,
+                key,
+                key_bytes,
+                marker,
+            }
+        }
+
+        fn expired_lease(&self, lease_key: &str) -> RuntimeLease {
+            let owner = format!("foreign-instance:{}", dead_pid());
+            self.store
+                .acquire_runtime_lease_at(
+                    lease_key,
+                    &format!("{owner}:nonce"),
+                    &owner,
+                    "session",
+                    Some(&self.session_id),
+                    0,
+                    time::OffsetDateTime::now_utc() - time::Duration::seconds(120),
+                )
+                .unwrap()
+                .lease
+        }
+
+        fn target(&self, lease: &RuntimeLease) -> RuntimeLeaseTarget {
+            RuntimeLeaseTarget {
+                lease_id: lease.lease_key.clone(),
+                session_id: lease.session_id.clone().unwrap(),
+                daemon_id: lease.owner_instance.clone(),
+                generation: lease.fencing_token,
+            }
+        }
+
+        fn attestation(
+            &self,
+            target: &RuntimeLeaseTarget,
+            intent_id: &str,
+            issued: i64,
+            expires: i64,
+        ) -> CustosActionAttestation {
+            let mut attestation = CustosActionAttestation {
+                schema: ACTION_ATTESTATION_SCHEMA.into(),
+                install_id: INSTALL_ID.into(),
+                action_id: CUSTOS_ACTION_RPR_01.into(),
+                intent_id: intent_id.into(),
+                intent_hash: "22".repeat(32),
+                target_hash: target.target_hash().unwrap(),
+                epoch: EPOCH,
+                issued_at_unix: issued,
+                expires_at_unix: expires,
+                key_id: action_install_key_id(&self.key_bytes),
+                signature: None,
+            };
+            let message = attestation.signing_message().unwrap();
+            attestation.signature = Some(BASE64.encode(self.key.sign(&message).as_ref()));
+            attestation
+        }
+
+        fn params(&self, target: &RuntimeLeaseTarget, intent_id: &str) -> CustosActionApplyParams {
+            CustosActionApplyParams {
+                target: target.clone(),
+                attestation: self.attestation(target, intent_id, now_unix() - 1, now_unix() + 60),
+            }
+        }
+    }
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn write_public_key(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).ok();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    fn write_marker(path: &std::path::Path, install_id: &str, epoch: u64, key_id: &str) {
+        let marker = vp_protocol::custos::CustosAdvancedMarker {
+            schema: vp_protocol::custos::ADVANCED_MARKER_SCHEMA.into(),
+            install_id: install_id.into(),
+            build_hash: "build".into(),
+            charter_hash: "charter".into(),
+            root_key_id: key_id.into(),
+            created_at: "2026-11-29T00:00:00Z".into(),
+            tier: Some("advanced".into()),
+            epoch: Some(epoch),
+            installed_at_unix: Some(1_764_460_800),
+            signature: None,
+        };
+        std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    async fn call(state: &AppState, params: Value) -> Result<Value, vp_protocol::rpc::RpcError> {
+        let response = dispatch(
+            state,
+            vp_protocol::rpc::RpcRequest::new(json!(1), "custos.action.apply", params),
+        )
+        .await;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (_, Some(error)) => Err(error),
+            _ => panic!("malformed RPC response"),
+        }
+    }
+
+    fn typed_code(error: &vp_protocol::rpc::RpcError) -> &str {
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn valid_reclaim_is_idempotent_and_leaves_other_leases_alone() {
+        let fixture = Fixture::new();
+        let target_lease = fixture.expired_lease("session:s1");
+        let other = fixture.expired_lease("session:s2");
+        let target = fixture.target(&target_lease);
+        let params = fixture.params(&target, &"11".repeat(16));
+
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("apply");
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["replayed"], false);
+        assert_eq!(result["session_id"], fixture.session_id);
+        assert_eq!(result["generation"], target.generation);
+        assert!(
+            fixture
+                .store
+                .runtime_lease_owner("session:s1")
+                .unwrap()
+                .is_none()
+        );
+        let untouched = fixture
+            .store
+            .runtime_lease_owner("session:s2")
+            .unwrap()
+            .expect("other lease");
+        assert_eq!(untouched.fencing_token, other.fencing_token);
+        let events = fixture
+            .store
+            .list_events(&fixture.session_id, 0, 100)
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "session.lease.released")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "custos.action.applied")
+        );
+
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        let seq_after_replay = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        assert_eq!(seq_after_replay, events.last().unwrap().seq);
+
+        let mut conflict = params;
+        conflict.target = fixture.target(&other);
+        conflict.attestation = fixture.attestation(
+            &conflict.target,
+            &"11".repeat(16),
+            now_unix() - 1,
+            now_unix() + 60,
+        );
+        let error = call(&fixture.state, serde_json::to_value(&conflict).unwrap())
+            .await
+            .expect_err("different target must conflict");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_REPLAYED);
+    }
+
+    #[tokio::test]
+    async fn live_missing_mismatch_and_imported_sessions_are_typed() {
+        let fixture = Fixture::new();
+        let live = fixture
+            .store
+            .acquire_runtime_lease(
+                "session:live",
+                "foreign:1:nonce",
+                &format!("foreign:{}", dead_pid()),
+                "session",
+                Some(&fixture.session_id),
+                60,
+            )
+            .unwrap()
+            .lease;
+        let params = fixture.params(&fixture.target(&live), &"31".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("live");
+        assert_eq!(typed_code(&error), CUSTOS_TARGET_LIVE);
+
+        let missing = RuntimeLeaseTarget {
+            lease_id: "session:missing".into(),
+            session_id: fixture.session_id.clone(),
+            daemon_id: format!("foreign:{}", dead_pid()),
+            generation: 1,
+        };
+        let params = fixture.params(&missing, &"32".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("missing");
+        assert_eq!(typed_code(&error), CUSTOS_TARGET_MISSING);
+
+        let expired = fixture.expired_lease("session:mismatch");
+        let mut target = fixture.target(&expired);
+        target.generation = target.generation.saturating_add(1);
+        let params = fixture.params(&target, &"33".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("mismatch");
+        assert_eq!(typed_code(&error), CUSTOS_TARGET_MISMATCH);
+
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "imported")
+            .unwrap();
+        let expired = fixture.expired_lease("session:imported");
+        let params = fixture.params(&fixture.target(&expired), &"34".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("imported");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_IMPORTED);
+    }
+
+    #[tokio::test]
+    async fn expired_bad_signature_and_wrong_key_are_rejected() {
+        let fixture = Fixture::new();
+        let lease = fixture.expired_lease("session:auth");
+        let target = fixture.target(&lease);
+        let mut params = fixture.params(&target, &"41".repeat(16));
+        params.attestation =
+            fixture.attestation(&target, &"41".repeat(16), now_unix() - 120, now_unix() - 1);
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("expired");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_EXPIRED);
+
+        let mut params = fixture.params(&target, &"42".repeat(16));
+        params.attestation.signature = Some(BASE64.encode([0u8; 64]));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("bad signature");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        let wrong = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
+        let path = fixture.marker.parent().unwrap().join("keys/install.pub");
+        write_public_key(&path, wrong.public_key().as_ref());
+        let params = fixture.params(&target, &"43".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("wrong key");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+    }
+
+    #[tokio::test]
+    async fn marker_identity_epoch_key_and_missing_marker_are_rejected() {
+        let fixture = Fixture::new();
+        let lease = fixture.expired_lease("session:marker");
+        let target = fixture.target(&lease);
+        let key_path = fixture.marker.parent().unwrap().join("keys/install.pub");
+        write_public_key(&key_path, &fixture.key_bytes);
+
+        write_marker(
+            &fixture.marker,
+            "different-install",
+            EPOCH,
+            &action_install_key_id(&fixture.key_bytes),
+        );
+        let params = fixture.params(&target, &"51".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("install");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        write_marker(
+            &fixture.marker,
+            INSTALL_ID,
+            EPOCH + 1,
+            &action_install_key_id(&fixture.key_bytes),
+        );
+        let params = fixture.params(&target, &"52".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("epoch");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        write_marker(&fixture.marker, INSTALL_ID, EPOCH, "ed25519:different");
+        let params = fixture.params(&target, &"53".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("root key");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        std::fs::remove_file(&fixture.marker).unwrap();
+        let params = fixture.params(&target, &"54".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("observer");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
+    }
+}

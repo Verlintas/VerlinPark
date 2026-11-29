@@ -164,8 +164,8 @@ use crate::AppState;
 use crate::backup_status::backup_status;
 use crate::errors::{
     agent_operator_error, approval_error, archive_media_error, budget_error, coordination_error,
-    custos_error, diagnosis_error, effect_error, fanout_error, forge_error, gate_error,
-    identity_error, internal_error, memory_error, operation_error, otel_error,
+    custos_action_error, custos_error, diagnosis_error, effect_error, fanout_error, forge_error,
+    gate_error, identity_error, internal_error, memory_error, operation_error, otel_error,
     remote_bootstrap_error, remote_integration_error, remote_test_error, retrieval_policy_error,
     runtime_pin_error, session_start_error, source_index_error, validation_or_internal,
     workspace_error,
@@ -239,7 +239,7 @@ fn family(method: &str) -> Option<Family> {
         "gui" | "computer" | "console" | "terminal" | "process" => Some(Family::GuiProcess),
         "backup" | "forge" | "git" | "merge_queue" | "update" => Some(Family::BackupForge),
         "approval" | "gate" | "effect" | "runtime" | "preemption" | "tool_bundle"
-        | "test_cache" | "telemetry" | "model" | "question" => Some(Family::Policy),
+        | "test_cache" | "telemetry" | "model" | "question" | "custos" => Some(Family::Policy),
         "server" | "daemon" | "dashboard" | "event" => Some(Family::Daemon),
         _ => None,
     }

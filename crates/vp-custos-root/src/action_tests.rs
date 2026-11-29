@@ -1,0 +1,515 @@
+//! Offline tests for the root-side RPR-01 action path.
+//!
+//! Every test uses temp directories and a fake transport. Nothing calls sudo,
+//! writes `/Library`, starts a daemon, or touches VerlinPark state.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use vp_protocol::custos::{
+    ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_RPR_01,
+    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, RuntimeLeaseTarget,
+    action_install_key_id,
+};
+use vp_protocol::discovery::Discovery;
+use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
+
+use crate::action::{apply_action, parse_target_json, target_helper, verify_action_intent};
+use crate::audit::verify_audit_chain;
+use crate::canonical::sha256_hex;
+use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
+use crate::executor::{RPR_01, RootAction, SELFTEST_01};
+use crate::installer::{
+    INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
+};
+use crate::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent};
+use crate::layout::RootLayout;
+use crate::marker::MarkerKey;
+
+const NOW: i64 = 1_800_000_000;
+const EPOCH: u64 = 7;
+
+struct Fixture {
+    _temp: TempDir,
+    data_dir: PathBuf,
+    layout: RootLayout,
+    uid: u32,
+    record: InstallRecord,
+    core: Ed25519Signer,
+    warden: Ed25519Signer,
+    install_key: MarkerKey,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = RootLayout::new(temp.path().join("VerlinParkCustos")).expect("layout");
+        layout.ensure_directories().expect("directories");
+        let uid = fs::metadata(layout.root()).expect("root metadata").uid();
+        write_private(&layout.epoch_file(), format!("{EPOCH}\n").as_bytes());
+
+        let core = Ed25519Signer::from_seed(Role::Core, [1u8; 32]).expect("core");
+        let warden = Ed25519Signer::from_seed(Role::Warden, [2u8; 32]).expect("warden");
+        let anchor = Ed25519Signer::from_seed(Role::Anchor, [3u8; 32]).expect("anchor");
+        let sentinel = Ed25519Signer::from_seed(Role::Sentinel, [4u8; 32]).expect("sentinel");
+        for (role, signer) in [
+            (Role::Core, &core),
+            (Role::Warden, &warden),
+            (Role::Anchor, &anchor),
+            (Role::Sentinel, &sentinel),
+        ] {
+            crate::marker::write_public_key(
+                &layout.public_key_file(role),
+                &signer.public_key_bytes(),
+            )
+            .expect("role public key");
+        }
+        let install_key = MarkerKey::from_seed([9u8; 32]).expect("install key");
+        crate::marker::write_public_key(
+            &layout.install_key_public(),
+            &install_key.public_key_bytes(),
+        )
+        .expect("install public key");
+        write_private_mode(&layout.install_key_seed(), &[9u8; 32], 0o400);
+
+        let roles = Role::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, role)| InstalledRole {
+                role: *role,
+                user_name: format!("_custos_{role}"),
+                group_name: format!("_custos_{role}"),
+                uid: 450 + index as u32,
+                gid: 460 + index as u32,
+                private_key_path: layout
+                    .root()
+                    .join("roles")
+                    .join(role.as_str())
+                    .join("intent.seed"),
+                public_key_path: layout.public_key_file(*role),
+            })
+            .collect();
+        let record = InstallRecord {
+            schema: INSTALL_RECORD_SCHEMA.to_string(),
+            install_id: "77".repeat(16),
+            epoch: EPOCH,
+            installed_at_unix: NOW,
+            build_hash: "build".into(),
+            charter_hash: sha256_hex(b"charter"),
+            selftest_target_hash: sha256_hex(b"selftest"),
+            install_key_id: install_key.key_id().to_string(),
+            install_key_public: layout.install_key_public(),
+            install_key_seed: layout.install_key_seed(),
+            layout: InstalledLayout {
+                root: layout.root().to_path_buf(),
+                launch_daemons_dir: PathBuf::from(LAUNCH_DAEMONS_DIR),
+                role_state_root: PathBuf::from("/var/db/verlinpark-custos"),
+            },
+            roles,
+            upgraded_from_epoch: None,
+        };
+        write_marker_mode(
+            &layout.install_record(),
+            &serde_json::to_vec_pretty(&record).expect("record JSON"),
+        );
+
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(data_dir.join("run")).expect("data run");
+        write_private(
+            &data_dir.join("run/daemon.json"),
+            &serde_json::to_vec(&Discovery {
+                pid: 1,
+                port: 4242,
+                token: "test-discovery-token".into(),
+                protocol: 1,
+                version: "test".into(),
+                started_at: "2026-11-29T00:00:00Z".into(),
+            })
+            .expect("discovery JSON"),
+        );
+
+        Self {
+            _temp: temp,
+            data_dir,
+            layout,
+            uid,
+            record,
+            core,
+            warden,
+            install_key,
+        }
+    }
+
+    fn target(&self) -> RuntimeLeaseTarget {
+        RuntimeLeaseTarget {
+            lease_id: "session:s1".into(),
+            session_id: "s1".into(),
+            daemon_id: "instance-foreign:4242".into(),
+            generation: 3,
+        }
+    }
+
+    fn signed_intent(&self, target: &RuntimeLeaseTarget) -> SignedIntent {
+        self.signed_intent_with(target, RPR_01, NOW - 10, NOW + 60)
+    }
+
+    fn signed_intent_with(
+        &self,
+        target: &RuntimeLeaseTarget,
+        action: &str,
+        issued: i64,
+        expires: i64,
+    ) -> SignedIntent {
+        let payload = IntentPayload {
+            version: 1,
+            intent_id: "11".repeat(16),
+            action_id: action.into(),
+            epoch: EPOCH,
+            issued_at_unix: issued,
+            expires_at_unix: expires,
+            target_hash: target.target_hash().expect("target hash"),
+            nonce: "22".repeat(16),
+        };
+        let signatures = [&self.core, &self.warden]
+            .iter()
+            .map(|signer| signer.sign_payload(&payload).expect("signature"))
+            .collect();
+        SignedIntent::new(payload, signatures)
+    }
+
+    fn transport(&self, behavior: Behavior) -> FakeTransport {
+        FakeTransport {
+            behavior,
+            install_public: self.install_key.public_key_bytes(),
+            published_install: self.layout.published_install_key_public(),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    write_private_mode(path, bytes, 0o600);
+}
+
+fn write_private_mode(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).expect("write");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+}
+
+fn write_marker_mode(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).expect("write");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("mode");
+}
+
+#[derive(Clone, Debug)]
+enum Behavior {
+    Success,
+    Replayed,
+    TransportError,
+    RpcError(&'static str),
+    WrongReceipt,
+}
+
+#[derive(Clone, Debug)]
+struct SeenRequest {
+    method: String,
+    token: String,
+    target: RuntimeLeaseTarget,
+    attestation: CustosActionAttestation,
+}
+
+struct FakeTransport {
+    behavior: Behavior,
+    install_public: [u8; 32],
+    published_install: PathBuf,
+    seen: Mutex<Vec<SeenRequest>>,
+}
+
+impl DaemonTransport for FakeTransport {
+    fn post_json(&self, request: HttpRequest<'_>) -> Result<HttpResponse, TransportError> {
+        if matches!(self.behavior, Behavior::TransportError) {
+            return Err(TransportError::Timeout);
+        }
+        // The root executor must publish the install key before the RPC.
+        let published = fs::symlink_metadata(&self.published_install)
+            .expect("published install key must exist before the RPC");
+        assert_eq!(published.mode() & 0o777, 0o444);
+        let parsed: RpcRequest = serde_json::from_slice(request.body)
+            .map_err(|_| TransportError::MalformedResponse("request JSON".into()))?;
+        assert_eq!(parsed.method, "custos.action.apply");
+        let params: CustosActionApplyParams = serde_json::from_value(parsed.params)
+            .map_err(|_| TransportError::MalformedResponse("params".into()))?;
+        let signature = params
+            .attestation
+            .signature
+            .as_deref()
+            .and_then(|text| BASE64.decode(text).ok())
+            .filter(|bytes| bytes.len() == 64)
+            .ok_or_else(|| TransportError::MalformedResponse("signature".into()))?;
+        let message = params
+            .attestation
+            .signing_message()
+            .map_err(|_| TransportError::MalformedResponse("signing message".into()))?;
+        UnparsedPublicKey::new(&ED25519, self.install_public)
+            .verify(&message, &signature)
+            .expect("attestation signature");
+        assert_eq!(
+            params.attestation.target_hash,
+            params.target.target_hash().expect("target hash")
+        );
+        assert_eq!(params.attestation.schema, ACTION_ATTESTATION_SCHEMA);
+        assert_eq!(params.attestation.action_id, CUSTOS_ACTION_RPR_01);
+        self.seen.lock().expect("seen").push(SeenRequest {
+            method: parsed.method,
+            token: request.token.to_string(),
+            target: params.target.clone(),
+            attestation: params.attestation.clone(),
+        });
+
+        if let Behavior::RpcError(code) = self.behavior {
+            let body = serde_json::to_vec(&RpcResponse::error(
+                Some(Value::String("custos-action".into())),
+                RpcError::with_data(codes::CONFLICT, "denied", json!({"code": code})),
+            ))
+            .expect("error body");
+            return Ok(HttpResponse { status: 409, body });
+        }
+
+        let mut receipt = CustosActionReceipt::new(
+            &params.target,
+            &params.attestation.target_hash,
+            &params.attestation.intent_id,
+            NOW,
+        );
+        if matches!(self.behavior, Behavior::Replayed) {
+            receipt.replayed = true;
+        }
+        if matches!(self.behavior, Behavior::WrongReceipt) {
+            receipt.generation = receipt.generation.saturating_add(1);
+        }
+        let body = serde_json::to_vec(&RpcResponse::success(
+            Some(Value::String("custos-action".into())),
+            serde_json::to_value(&receipt).expect("receipt"),
+        ))
+        .expect("body");
+        Ok(HttpResponse { status: 200, body })
+    }
+}
+
+#[test]
+fn action_catalog_and_target_helper_are_closed() {
+    assert_eq!(RootAction::from_id(RPR_01), Some(RootAction::Rpr01));
+    assert_eq!(
+        RootAction::from_id(SELFTEST_01),
+        Some(RootAction::Selftest01)
+    );
+    assert_eq!(RootAction::from_id("REBOOT"), None);
+    assert_eq!(RootAction::Rpr01.id(), RPR_01);
+
+    let fixture = Fixture::new();
+    let target = fixture.target();
+    let helper = target_helper(&target).expect("helper");
+    assert_eq!(
+        helper.get("target_hash").and_then(Value::as_str),
+        Some(target.target_hash().expect("hash").as_str())
+    );
+    let parsed = parse_target_json(helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, target);
+    let mut value = helper["target"].as_str().expect("target").to_string();
+    value.insert_str(value.len() - 1, ",\"extra\":1");
+    assert!(parse_target_json(&value).is_err());
+}
+
+#[test]
+fn apply_signs_attestation_publishes_keys_and_appends_audit() {
+    let fixture = Fixture::new();
+    let target = fixture.target();
+    let signed = fixture.signed_intent(&target);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("apply");
+    assert!(outcome.receipt.is_applied());
+    assert_eq!(outcome.attestation.key_id, fixture.install_key.key_id());
+    assert_eq!(
+        outcome.attestation.key_id,
+        action_install_key_id(&fixture.install_key.public_key_bytes())
+    );
+    assert_eq!(outcome.receipt.session_id, target.session_id);
+    assert_eq!(outcome.receipt.generation, target.generation);
+
+    let seen = transport.seen.lock().expect("seen");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "custos.action.apply");
+    assert_eq!(seen[0].token, "test-discovery-token");
+    assert_eq!(seen[0].target, target);
+    assert_eq!(seen[0].attestation.intent_id, signed.payload.intent_id);
+    drop(seen);
+
+    let public = fixture.layout.public_keys_dir();
+    assert!(public.is_dir());
+    assert_eq!(
+        fs::metadata(&public).expect("public mode").mode() & 0o777,
+        0o755
+    );
+    for path in [
+        fixture.layout.published_install_key_public(),
+        fixture.layout.published_role_key(Role::Core),
+        fixture.layout.published_role_key(Role::Sentinel),
+    ] {
+        let metadata = fs::symlink_metadata(&path).expect("published key");
+        assert_eq!(metadata.mode() & 0o777, 0o444);
+        assert!(!metadata.file_type().is_symlink());
+    }
+    let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+    assert_eq!(chain.entries, 1);
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains("\"kind\":\"action.applied\""));
+    assert!(audit.contains(&target.target_hash().expect("hash")));
+    assert!(!audit.contains("test-discovery-token"));
+}
+
+#[test]
+fn replayed_daemon_receipt_is_success_and_audited_as_replay() {
+    let fixture = Fixture::new();
+    let target = fixture.target();
+    let signed = fixture.signed_intent(&target);
+    let transport = fixture.transport(Behavior::Replayed);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("replay");
+    assert!(outcome.receipt.replayed);
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains("\"kind\":\"action.replayed\""));
+}
+
+#[test]
+fn expired_or_wrong_action_intents_fail_before_the_daemon() {
+    let fixture = Fixture::new();
+    let target = fixture.target();
+    let expired = fixture.signed_intent_with(&target, RPR_01, NOW - 120, NOW - 1);
+    let error = verify_action_intent(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &expired,
+        &target,
+        NOW,
+    )
+    .expect_err("expired intent");
+    assert!(error.to_string().contains("expired"));
+
+    let selftest = fixture.signed_intent_with(&target, SELFTEST_01, NOW - 10, NOW + 60);
+    let error = verify_action_intent(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &selftest,
+        &target,
+        NOW,
+    )
+    .expect_err("wrong action");
+    assert!(error.to_string().contains("not the RPR-01"));
+
+    let other = RuntimeLeaseTarget {
+        generation: 4,
+        ..target.clone()
+    };
+    let error = verify_action_intent(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &fixture.signed_intent(&target),
+        &other,
+        NOW,
+    )
+    .expect_err("target mismatch");
+    assert!(error.to_string().contains("target hash"));
+}
+
+#[test]
+fn transport_rpc_and_receipt_failures_fail_closed_without_audit() {
+    for behavior in [
+        Behavior::TransportError,
+        Behavior::RpcError("CUSTOS_TARGET_LIVE"),
+        Behavior::WrongReceipt,
+    ] {
+        let fixture = Fixture::new();
+        let target = fixture.target();
+        let signed = fixture.signed_intent(&target);
+        let transport = fixture.transport(behavior.clone());
+        let error = apply_action(
+            &fixture.layout,
+            fixture.uid,
+            &fixture.record,
+            &signed,
+            &target,
+            &fixture.data_dir,
+            NOW,
+            Duration::from_millis(500),
+            &transport,
+        )
+        .expect_err("must fail");
+        let text = error.to_string();
+        assert!(!text.contains("test-discovery-token"), "{text}");
+        let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+        assert_eq!(chain.entries, 0, "{behavior:?}");
+    }
+}
+
+#[test]
+fn discovery_must_be_private_regular_and_bounded() {
+    let fixture = Fixture::new();
+    let path = fixture.data_dir.join("run/daemon.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+    let error = crate::action::read_discovery(&fixture.data_dir).expect_err("world readable");
+    assert!(error.to_string().contains("group/other"));
+
+    let sentinel = fixture.data_dir.join("run/sentinel");
+    fs::write(&sentinel, b"{}").expect("sentinel");
+    let link = fixture.data_dir.join("run/link.json");
+    std::os::unix::fs::symlink(&sentinel, &link).expect("symlink");
+    fs::rename(&link, &path).expect("replace with symlink");
+    assert!(crate::action::read_discovery(&fixture.data_dir).is_err());
+}
+
+#[test]
+fn receipt_schema_is_the_shared_contract() {
+    let target = RuntimeLeaseTarget {
+        lease_id: "session:s1".into(),
+        session_id: "s1".into(),
+        daemon_id: "instance:1".into(),
+        generation: 1,
+    };
+    let receipt = CustosActionReceipt::new(&target, &target.target_hash().expect("hash"), "11", 1);
+    assert_eq!(receipt.schema, ACTION_RECEIPT_SCHEMA);
+    assert_eq!(receipt.status, "applied");
+    assert!(!receipt.replayed);
+}

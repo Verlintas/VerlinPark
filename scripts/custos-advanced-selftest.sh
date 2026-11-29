@@ -7,10 +7,12 @@
 # and uninstalls. No network, no LLM, no Apple signing.
 #
 # Usage:
-#   sudo ./scripts/custos-advanced-selftest.sh [--purge-users] [--skip-build]
+#   sudo ./scripts/custos-advanced-selftest.sh [--purge-users] [--skip-build] [--keep-installed]
 #
 # --skip-build uses prebuilt target/release/custos-* binaries (copy them from a
-# matching macOS host when the VM has no Rust toolchain).
+# matching macOS host when the VM has no Rust toolchain). --keep-installed
+# skips the final uninstall so a follow-up L2 (RPR-01) drill can use the ring;
+# the cleanup path still uninstalls if SELFTEST-01 fails.
 #
 # The script never touches ~/Library/Application Support/VerlinPark.
 
@@ -60,10 +62,12 @@ if [ -n "$EVIDENCE_OVERRIDE" ]; then
 fi
 PURGE_USERS=0
 SKIP_BUILD="${CUSTOS_SKIP_BUILD:-0}"
+KEEP_INSTALLED=0
 for arg in "$@"; do
   case "$arg" in
     --purge-users) PURGE_USERS=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --keep-installed) KEEP_INSTALLED=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -155,6 +159,11 @@ write_summary() {
     printf '  "install_id": "%s",\n' "$INSTALL_ID"
     printf '  "epoch": "%s",\n' "$EPOCH"
     printf '  "selftest_target": "%s",\n' "$TARGET"
+    if [ "$KEEP_INSTALLED" = 1 ]; then
+      printf '  "kept_installed": true,\n'
+    else
+      printf '  "kept_installed": false,\n'
+    fi
     printf '  "evidence": "%s"\n' "$EVIDENCE"
     printf '}\n'
   } > "$EVIDENCE/summary.json"
@@ -463,27 +472,39 @@ run_fail "$ROOT_DIR/bin/custos-executor" verify --intent "$WRONG_ROLE_ID" --root
 echo "== audit verify after negatives"
 run_ok "$ROOT_DIR/bin/custos-executor" audit-verify --root "$ROOT_DIR"
 
-echo "== uninstall --yes --purge $PURGE_USERS_FLAG"
-"$BIN_DIR/custos-install" uninstall --yes --purge $PURGE_USERS_FLAG \
-  --root "$ROOT_DIR" --launch-daemons "$LAUNCH_DIR" \
-  --role-state-root "$ROLE_ROOT" > "$EVIDENCE/uninstall.out" 2>&1 \
-  || { cat "$EVIDENCE/uninstall.out"; fail "uninstall failed"; }
-INSTALLED=0
-pass
-assert_file "$ROOT_DIR/uninstall-receipt.json" "root wheel 600"
-assert_absent "$ROOT_DIR/install.json"
-assert_absent "$ROOT_DIR/keys"
-assert_absent "$ROOT_DIR/public/advanced.json"
-assert_absent "$ROOT_DIR/public/observations"
-assert_absent "$ROOT_DIR/bin"
-for label in root-monitor root-executor core warden anchor sentinel; do
-  assert_absent "$LAUNCH_DIR/com.verlintas.custos-$label.plist"
-done
-for binary in custos-install custos-monitor custos-executor custos-role; do
-  assert_absent "$ROOT_DIR/bin/$binary"
-done
-if [ "$PURGE_USERS" = 1 ]; then
-  run_fail /usr/bin/dscl . -read /Users/_custos_core
+if [ "$KEEP_INSTALLED" = 1 ]; then
+  echo "== keep installed for a follow-up L2 (RPR-01) drill"
+  INSTALLED=0
+  pass
+  assert_file "$ROOT_DIR/install.json" "root wheel 644"
+  assert_file "$ROOT_DIR/public/advanced.json" "root wheel 644"
+  echo "kept-install-root: $ROOT_DIR"
+  echo "kept-install-id: $INSTALL_ID"
+  echo "kept-epoch: $EPOCH"
+  echo "kept-selftest-target: $TARGET"
+else
+  echo "== uninstall --yes --purge $PURGE_USERS_FLAG"
+  "$BIN_DIR/custos-install" uninstall --yes --purge $PURGE_USERS_FLAG \
+    --root "$ROOT_DIR" --launch-daemons "$LAUNCH_DIR" \
+    --role-state-root "$ROLE_ROOT" > "$EVIDENCE/uninstall.out" 2>&1 \
+    || { cat "$EVIDENCE/uninstall.out"; fail "uninstall failed"; }
+  INSTALLED=0
+  pass
+  assert_file "$ROOT_DIR/uninstall-receipt.json" "root wheel 600"
+  assert_absent "$ROOT_DIR/install.json"
+  assert_absent "$ROOT_DIR/keys"
+  assert_absent "$ROOT_DIR/public/advanced.json"
+  assert_absent "$ROOT_DIR/public/observations"
+  assert_absent "$ROOT_DIR/bin"
+  for label in root-monitor root-executor core warden anchor sentinel; do
+    assert_absent "$LAUNCH_DIR/com.verlintas.custos-$label.plist"
+  done
+  for binary in custos-install custos-monitor custos-executor custos-role; do
+    assert_absent "$ROOT_DIR/bin/$binary"
+  done
+  if [ "$PURGE_USERS" = 1 ]; then
+    run_fail /usr/bin/dscl . -read /Users/_custos_core
+  fi
 fi
 
 echo "== PASS: $CHECKS checks"

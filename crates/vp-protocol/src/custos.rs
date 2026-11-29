@@ -12,6 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -449,6 +451,276 @@ pub struct ProjectCustosStatusResult {
     pub warnings: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Scoped daemon actions (CUSTOS L2a)
+// ---------------------------------------------------------------------------
+
+/// The first scoped action: reclaim exactly one expired runtime lease.
+pub const CUSTOS_ACTION_RPR_01: &str = "RPR-01";
+/// Signed install-key attestation schema.
+pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
+/// Domain separator for action attestation signatures.
+pub const ACTION_ATTESTATION_DOMAIN: &[u8] = b"VP-CUSTOS-ACTION-ATTESTATION-V1\0";
+/// Domain separator for action target commitments.
+pub const ACTION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-RUNTIME-LEASE-TARGET-V1\0";
+/// Daemon receipt schema returned by `custos.action.apply`.
+pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
+/// Maximum accepted attestation lifetime.
+pub const MAX_ACTION_ATTESTATION_TTL_SECS: i64 = 300;
+/// Accepted clock skew for a not-yet-valid attestation.
+pub const MAX_ACTION_CLOCK_SKEW_SECS: i64 = 60;
+/// Hard bound on one target JSON document supplied to the root helper.
+pub const MAX_ACTION_TARGET_JSON_BYTES: usize = 8 * 1024;
+
+/// Stable action status values stored in the daemon receipt table.
+pub const ACTION_STATUS_APPLIED: &str = "applied";
+pub const ACTION_STATUS_POSTCONDITION_FAILED: &str = "postcondition_failed";
+
+/// Stable action/error codes. They are carried in `data.code` on the RPC error
+/// and never inferred from human message text.
+pub const CUSTOS_ACTION_REPLAYED: &str = "CUSTOS_ACTION_REPLAYED";
+pub const CUSTOS_TARGET_LIVE: &str = "CUSTOS_TARGET_LIVE";
+pub const CUSTOS_TARGET_MISSING: &str = "CUSTOS_TARGET_MISSING";
+pub const CUSTOS_TARGET_MISMATCH: &str = "CUSTOS_TARGET_MISMATCH";
+pub const CUSTOS_ATTESTATION_INVALID: &str = "CUSTOS_ATTESTATION_INVALID";
+pub const CUSTOS_ACTION_EXPIRED: &str = "CUSTOS_ACTION_EXPIRED";
+pub const CUSTOS_POSTCONDITION_FAILED: &str = "CUSTOS_POSTCONDITION_FAILED";
+pub const CUSTOS_ACTION_UNAVAILABLE: &str = "CUSTOS_ACTION_UNAVAILABLE";
+/// An imported archive session is read-only and can never be acted on.
+pub const CUSTOS_SESSION_IMPORTED: &str = "CUSTOS_SESSION_IMPORTED";
+
+/// One exact runtime lease target. `lease_id` is the runtime lease key (for
+/// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
+/// (`<daemon-instance>:<pid>`), not the per-run `owner_id` nonce. `generation`
+/// is the row's fencing token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLeaseTarget {
+    pub lease_id: String,
+    pub session_id: String,
+    pub daemon_id: String,
+    pub generation: u64,
+}
+
+impl RuntimeLeaseTarget {
+    /// Bounded shape validation. The daemon still checks every value against
+    /// the stored lease row; this only rejects impossible inputs early.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("lease_id", &self.lease_id, 200)?;
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("daemon_id", &self.daemon_id, 320)?;
+        if self.generation == 0 {
+            return Err("generation must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+
+    /// Canonical JSON used by the root helper and the target hash.
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    /// Action-bound commitment signed by the 2-of-3 intent.
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_target_hash(action_id, self)
+    }
+
+    /// `RPR-01` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_RPR_01)
+    }
+}
+
+fn validate_bounded_text(label: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.is_empty() || value.len() > max || value.trim() != value {
+        return Err(format!("{label} must be 1-{max} non-padded characters"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// Signed install-key attestation produced by the root executor after it has
+/// verified the 2-of-3 intent. The daemon verifies this attestation with the
+/// published install key; it does not independently verify the quorum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosActionAttestation {
+    pub schema: String,
+    pub install_id: String,
+    pub action_id: String,
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub target_hash: String,
+    pub epoch: u64,
+    pub issued_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl CustosActionAttestation {
+    /// Canonical bytes covered by the install-key signature. The `signature`
+    /// field is omitted, so a signer and verifier cannot disagree about it.
+    pub fn signing_message(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut unsigned = self.clone();
+        unsigned.signature = None;
+        let body = canonical_action_json(&unsigned)?;
+        let mut message = Vec::with_capacity(ACTION_ATTESTATION_DOMAIN.len() + body.len());
+        message.extend_from_slice(ACTION_ATTESTATION_DOMAIN);
+        message.extend_from_slice(&body);
+        Ok(message)
+    }
+}
+
+/// Parameters for the single `custos.action.apply` RPC. Unknown fields are
+/// rejected; there is no generic method or arbitrary parameter bag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosActionApplyParams {
+    pub target: RuntimeLeaseTarget,
+    pub attestation: CustosActionAttestation,
+}
+
+/// Bounded daemon receipt. It contains no lease token, daemon discovery token,
+/// install seed, or signature body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosActionReceipt {
+    pub schema: String,
+    pub action_id: String,
+    pub intent_id: String,
+    pub target_hash: String,
+    pub session_id: String,
+    pub lease_id: String,
+    pub generation: u64,
+    pub status: String,
+    pub replayed: bool,
+    pub applied_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at_unix: Option<i64>,
+}
+
+impl CustosActionReceipt {
+    pub fn is_applied(&self) -> bool {
+        self.status == ACTION_STATUS_APPLIED
+    }
+
+    pub fn new(
+        target: &RuntimeLeaseTarget,
+        target_hash: &str,
+        intent_id: &str,
+        applied_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: ACTION_RECEIPT_SCHEMA.to_string(),
+            action_id: CUSTOS_ACTION_RPR_01.to_string(),
+            intent_id: intent_id.to_string(),
+            target_hash: target_hash.to_string(),
+            session_id: target.session_id.clone(),
+            lease_id: target.lease_id.clone(),
+            generation: target.generation,
+            status: ACTION_STATUS_APPLIED.to_string(),
+            replayed: false,
+            applied_at_unix,
+            failed_at_unix: None,
+        }
+    }
+
+    pub fn mark_postcondition_failed(&mut self, failed_at_unix: i64) {
+        self.status = ACTION_STATUS_POSTCONDITION_FAILED.to_string();
+        self.failed_at_unix = Some(failed_at_unix);
+    }
+}
+
+/// Install-key id. This is the same derivation used by the root marker/key code
+/// (`ed25519:` plus the first 32 hex characters of SHA-256).
+pub fn action_install_key_id(public_key: &[u8; 32]) -> String {
+    let digest = Sha256::digest(public_key);
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("ed25519:{}", &hex[..32])
+}
+
+/// Action-bound canonical target hash. Including the action id prevents a target
+/// commitment from being reused by a different action.
+pub fn action_target_hash(
+    action_id: &str,
+    target: &RuntimeLeaseTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    let mut message =
+        Vec::with_capacity(ACTION_TARGET_DOMAIN.len() + action_id.len() + 1 + body.len());
+    message.extend_from_slice(ACTION_TARGET_DOMAIN);
+    message.extend_from_slice(action_id.as_bytes());
+    message.push(0);
+    message.extend_from_slice(&body);
+    Ok(sha256_hex(&message))
+}
+
+/// Deterministic canonical JSON for signatures and commitments: sorted object
+/// keys, no insignificant whitespace, array order preserved.
+pub fn canonical_action_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let value = serde_json::to_value(value)?;
+    let mut out = Vec::new();
+    write_canonical_value(&value, &mut out);
+    Ok(out)
+}
+
+fn write_canonical_value(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(number) => out.extend_from_slice(number.to_string().as_bytes()),
+        Value::String(text) => {
+            if let Ok(encoded) = serde_json::to_string(text) {
+                out.extend_from_slice(encoded.as_bytes());
+            }
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_canonical_value(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            out.push(b'{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded) = serde_json::to_string(key) {
+                    out.extend_from_slice(encoded.as_bytes());
+                }
+                out.push(b':');
+                if let Some(item) = map.get(key) {
+                    write_canonical_value(item, out);
+                }
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +1027,108 @@ mod tests {
         std::fs::create_dir(&symlink).unwrap();
         assert!(read_advanced_marker(&symlink, false).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn lease_target() -> RuntimeLeaseTarget {
+        RuntimeLeaseTarget {
+            lease_id: "session:s1".into(),
+            session_id: "s1".into(),
+            daemon_id: "instance-a:4242".into(),
+            generation: 3,
+        }
+    }
+
+    #[test]
+    fn target_hash_is_canonical_action_bound_and_field_sensitive() {
+        let target = lease_target();
+        let canonical = String::from_utf8(target.canonical_json().unwrap()).unwrap();
+        assert_eq!(
+            canonical,
+            r#"{"daemon_id":"instance-a:4242","generation":3,"lease_id":"session:s1","session_id":"s1"}"#
+        );
+        let hash = target.target_hash().unwrap();
+        assert_eq!(hash.len(), 64);
+        assert_eq!(hash, target.target_hash().unwrap());
+        assert_ne!(hash, target.target_hash_for_action("SELFTEST-01").unwrap());
+
+        let mut changed = target.clone();
+        changed.generation = 4;
+        assert_ne!(hash, changed.target_hash().unwrap());
+        changed = target.clone();
+        changed.daemon_id = "instance-a:4243".into();
+        assert_ne!(hash, changed.target_hash().unwrap());
+    }
+
+    #[test]
+    fn target_validation_rejects_empty_control_and_zero_generation() {
+        let mut target = lease_target();
+        target.lease_id.clear();
+        assert!(target.validate().is_err());
+        target = lease_target();
+        target.session_id = "s1\nother".into();
+        assert!(target.validate().is_err());
+        target = lease_target();
+        target.generation = 0;
+        assert!(target.validate().is_err());
+        assert!(lease_target().validate().is_ok());
+    }
+
+    #[test]
+    fn attestation_signing_message_omits_signature_and_is_key_order_independent() {
+        let mut attestation = CustosActionAttestation {
+            schema: ACTION_ATTESTATION_SCHEMA.into(),
+            install_id: "install".into(),
+            action_id: CUSTOS_ACTION_RPR_01.into(),
+            intent_id: "11".repeat(16),
+            intent_hash: "22".repeat(32),
+            target_hash: lease_target().target_hash().unwrap(),
+            epoch: 7,
+            issued_at_unix: 1_800_000_000,
+            expires_at_unix: 1_800_000_060,
+            key_id: "ed25519:test".into(),
+            signature: None,
+        };
+        let unsigned = attestation.signing_message().unwrap();
+        attestation.signature = Some("c2ln".into());
+        assert_eq!(unsigned, attestation.signing_message().unwrap());
+        assert!(unsigned.starts_with(ACTION_ATTESTATION_DOMAIN));
+        let text = String::from_utf8(unsigned).unwrap();
+        assert!(text.contains("\"install_id\":\"install\""));
+        assert!(!text.contains("signature"));
+    }
+
+    #[test]
+    fn install_key_id_uses_the_root_derivation_shape() {
+        let key = [9u8; 32];
+        let id = action_install_key_id(&key);
+        assert!(id.starts_with("ed25519:"));
+        assert_eq!(id.len(), "ed25519:".len() + 32);
+        assert_ne!(id, action_install_key_id(&[8u8; 32]));
+    }
+
+    #[test]
+    fn apply_params_reject_unknown_fields() {
+        let params = CustosActionApplyParams {
+            target: lease_target(),
+            attestation: CustosActionAttestation {
+                schema: ACTION_ATTESTATION_SCHEMA.into(),
+                install_id: "install".into(),
+                action_id: CUSTOS_ACTION_RPR_01.into(),
+                intent_id: "11".repeat(16),
+                intent_hash: "22".repeat(32),
+                target_hash: lease_target().target_hash().unwrap(),
+                epoch: 7,
+                issued_at_unix: 1_800_000_000,
+                expires_at_unix: 1_800_000_060,
+                key_id: "ed25519:test".into(),
+                signature: None,
+            },
+        };
+        let mut value = serde_json::to_value(&params).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("method".into(), serde_json::json!("other"));
+        assert!(serde_json::from_value::<CustosActionApplyParams>(value).is_err());
     }
 }

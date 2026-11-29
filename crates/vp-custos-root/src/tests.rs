@@ -396,6 +396,21 @@ fn stale_epoch_is_rejected() {
 }
 
 #[test]
+fn rpr_01_is_not_executed_by_the_selftest_executor() {
+    let fixture = Fixture::new();
+    let mut payload = fixture.payload(10);
+    payload.action_id = crate::executor::RPR_01.to_string();
+    let signed = fixture.sign(payload, &[&fixture.core, &fixture.warden]);
+    let error = fixture
+        .execute(&signed)
+        .expect_err("RPR-01 uses the action bridge, not the selftest executor");
+    assert!(
+        matches!(error, ExecuteError::UnsupportedAction(ref action) if action == crate::executor::RPR_01),
+        "{error}"
+    );
+}
+
+#[test]
 fn unknown_action_is_rejected() {
     let fixture = Fixture::new();
     let mut payload = fixture.payload(11);

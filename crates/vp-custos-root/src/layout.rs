@@ -86,6 +86,23 @@ impl RootLayout {
         self.public_dir().join("observations")
     }
 
+    /// Public install/role keys published for the daemon action bridge. This
+    /// directory is created on demand by an explicit action; it is deliberately
+    /// not required by [`Self::validate`] so existing SELFTEST-01 installations
+    /// remain valid without a reinstall.
+    pub fn public_keys_dir(&self) -> PathBuf {
+        self.public_dir().join("keys")
+    }
+
+    pub fn published_install_key_public(&self) -> PathBuf {
+        self.public_keys_dir().join("install.pub")
+    }
+
+    pub fn published_role_key(&self, role: crate::intent::Role) -> PathBuf {
+        self.public_keys_dir()
+            .join(format!("{}.pub", role.as_str()))
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }

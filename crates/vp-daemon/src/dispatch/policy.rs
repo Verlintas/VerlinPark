@@ -1,4 +1,5 @@
 use super::*;
+use vp_protocol::custos::CustosActionApplyParams;
 
 pub(super) async fn handle(
     state: &AppState,
@@ -6,6 +7,13 @@ pub(super) async fn handle(
     request: RpcRequest,
 ) -> RpcResponse {
     match request.method.as_str() {
+        "custos.action.apply" => match parse_params::<CustosActionApplyParams>(request.params) {
+            Ok(params) => match state.engine.custos_action_apply(params).await {
+                Ok(receipt) => RpcResponse::success(id, receipt),
+                Err(error) => custos_action_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "runtime.leases" => match state.engine.list_runtime_leases().await {
             Ok(leases) => {
                 let identity = state.engine.daemon_identity();

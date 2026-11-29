@@ -2,8 +2,10 @@
 //!
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
-//! signed public marker. `daemon` is a minimal root liveness loop and performs
-//! no actions.
+//! signed public marker. `apply --yes` runs the scoped RPR-01 action after
+//! verifying the 2-of-3 intent, publishing the public keys, and calling the
+//! daemon's single `custos.action.apply` method. `daemon` is a minimal root
+//! liveness loop and performs no actions.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -13,12 +15,19 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use vp_custos_root::action::{
+    apply_action, parse_target_json, target_helper, verify_action_intent,
+};
 use vp_custos_root::audit::verify_audit_chain;
-use vp_custos_root::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
+use vp_custos_root::daemon_client::{DEFAULT_ACTION_TIMEOUT, TcpDaemonTransport};
+use vp_custos_root::executor::{
+    ExecutorConfig, MarkerContext, RootAction, RootExecutor, SELFTEST_01,
+};
 use vp_custos_root::installer::read_install_record;
 use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
+use vp_protocol::custos::RuntimeLeaseTarget;
 
 fn main() -> ExitCode {
     match run() {
@@ -39,6 +48,8 @@ fn run() -> Result<(), String> {
     };
     match command.as_str() {
         "verify" => verify(args),
+        "apply" => apply(args),
+        "target" => target(args),
         "audit-verify" => audit_verify(args),
         "status" => status(args),
         "daemon" => daemon(args),
@@ -56,65 +67,175 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
     let execute = take_switch(&mut args, "--execute");
     let yes = take_switch(&mut args, "--yes");
     let layout = parse_root(&mut args)?;
-    reject_leftovers(&args)?;
-    if execute && !yes {
-        return Err("--execute requires --yes".to_string());
-    }
     let record = read_install_record(&layout, 0).map_err(|error| error.to_string())?;
-    let trust = load_trust_store(&layout, 0).map_err(|error| error.to_string())?;
     let signed = match intent_file {
         Some(path) => load_intent_file(&path, 0),
         None => load_intent(&layout, 0, &intent_id),
     }
     .map_err(|error| error.to_string())?;
-    if signed.payload.action_id != SELFTEST_01 {
-        return Err(format!(
-            "executor only accepts {SELFTEST_01}, not {:?}",
+    let action = RootAction::from_id(&signed.payload.action_id).ok_or_else(|| {
+        format!(
+            "action {:?} is not in the root executor catalog",
             signed.payload.action_id
-        ));
-    }
-    let executor = RootExecutor::new(
-        layout.clone(),
-        trust,
-        ExecutorConfig {
-            expected_uid: 0,
-            expected_epoch: record.epoch,
-            expected_target_hash: record.selftest_target_hash.clone(),
-        },
-    )
-    .map_err(|error| error.to_string())?
-    .with_marker(MarkerContext {
-        install_id: record.install_id.clone(),
-        expected_key_id: Some(record.install_key_id.clone()),
-        key_seed_path: layout.install_key_seed(),
-    });
-    let now = unix_now();
-    if execute {
-        let outcome = executor
-            .execute(&signed, now)
-            .map_err(|error| error.to_string())?;
-        println!("executed: true");
-        println!("receipt: {}", outcome.receipt_path.display());
-        println!("receipt-sha256: {}", outcome.receipt_sha256);
-        println!("audit-seq: {}", outcome.audit.entry.seq);
-        println!("audit-hash: {}", outcome.audit.hash);
-        if let Some(marker) = outcome.marker_path {
-            println!("marker: {}", marker.display());
+        )
+    })?;
+    match action {
+        RootAction::Selftest01 => {
+            reject_leftovers(&args)?;
+            if execute && !yes {
+                return Err("--execute requires --yes".to_string());
+            }
+            if signed.payload.action_id != SELFTEST_01 {
+                return Err(format!(
+                    "executor only accepts {SELFTEST_01}, not {:?}",
+                    signed.payload.action_id
+                ));
+            }
+            let trust = load_trust_store(&layout, 0).map_err(|error| error.to_string())?;
+            let executor = RootExecutor::new(
+                layout.clone(),
+                trust,
+                ExecutorConfig {
+                    expected_uid: 0,
+                    expected_epoch: record.epoch,
+                    expected_target_hash: record.selftest_target_hash.clone(),
+                },
+            )
+            .map_err(|error| error.to_string())?
+            .with_marker(MarkerContext {
+                install_id: record.install_id.clone(),
+                expected_key_id: Some(record.install_key_id.clone()),
+                key_seed_path: layout.install_key_seed(),
+            });
+            let now = unix_now();
+            if execute {
+                let outcome = executor
+                    .execute(&signed, now)
+                    .map_err(|error| error.to_string())?;
+                println!("executed: true");
+                println!("receipt: {}", outcome.receipt_path.display());
+                println!("receipt-sha256: {}", outcome.receipt_sha256);
+                println!("audit-seq: {}", outcome.audit.entry.seq);
+                println!("audit-hash: {}", outcome.audit.hash);
+                if let Some(marker) = outcome.marker_path {
+                    println!("marker: {}", marker.display());
+                }
+            } else {
+                let verified = executor
+                    .verify(&signed, now)
+                    .map_err(|error| error.to_string())?;
+                print_verified(&verified);
+            }
         }
-    } else {
-        let verified = executor
-            .verify(&signed, now)
-            .map_err(|error| error.to_string())?;
-        println!("verified: true");
-        println!("action: {}", verified.payload.action_id);
-        println!("intent: {}", verified.payload.intent_id);
-        let roles: Vec<&str> = verified
-            .signer_roles
-            .iter()
-            .map(|role| role.as_str())
-            .collect();
-        println!("signers: {}", roles.join(","));
+        RootAction::Rpr01 => {
+            let target_json = take_required(&mut args, "--target")?;
+            reject_leftovers(&args)?;
+            if execute {
+                return Err("RPR-01 uses `apply`, not `verify --execute`".to_string());
+            }
+            let target = parse_target_json(&target_json).map_err(|error| error.to_string())?;
+            let now = unix_now();
+            let (target_hash, verified) =
+                verify_action_intent(&layout, 0, &record, &signed, &target, now)
+                    .map_err(|error| error.to_string())?;
+            println!("target-hash: {target_hash}");
+            print_verified(&verified);
+        }
     }
+    Ok(())
+}
+
+fn print_verified(verified: &vp_custos_root::intent::VerifiedIntent) {
+    println!("verified: true");
+    println!("action: {}", verified.payload.action_id);
+    println!("intent: {}", verified.payload.intent_id);
+    let roles: Vec<&str> = verified
+        .signer_roles
+        .iter()
+        .map(|role| role.as_str())
+        .collect();
+    println!("signers: {}", roles.join(","));
+}
+
+fn apply(mut args: Vec<String>) -> Result<(), String> {
+    let intent_id = take_required(&mut args, "--intent")?;
+    let intent_file = take_optional(&mut args, "--intent-file").map(PathBuf::from);
+    let target_json = take_required(&mut args, "--target")?;
+    let data_dir = PathBuf::from(take_required(&mut args, "--data-dir")?);
+    let timeout = take_optional(&mut args, "--timeout-secs")
+        .unwrap_or_else(|| DEFAULT_ACTION_TIMEOUT.as_secs().to_string())
+        .parse::<u64>()
+        .map_err(|_| "--timeout-secs must be u64".to_string())?;
+    if !(1..=60).contains(&timeout) {
+        return Err("--timeout-secs must be between 1 and 60".to_string());
+    }
+    let yes = take_switch(&mut args, "--yes");
+    let layout = parse_root(&mut args)?;
+    reject_leftovers(&args)?;
+    if !yes {
+        return Err("apply requires --yes".to_string());
+    }
+    let record = read_install_record(&layout, 0).map_err(|error| error.to_string())?;
+    let signed = match intent_file {
+        Some(path) => load_intent_file(&path, 0),
+        None => load_intent(&layout, 0, &intent_id),
+    }
+    .map_err(|error| error.to_string())?;
+    let target = parse_target_json(&target_json).map_err(|error| error.to_string())?;
+    let outcome = apply_action(
+        &layout,
+        0,
+        &record,
+        &signed,
+        &target,
+        &data_dir,
+        unix_now(),
+        Duration::from_secs(timeout),
+        &TcpDaemonTransport,
+    )
+    .map_err(|error| error.to_string())?;
+    println!("applied: true");
+    println!("status: {}", outcome.receipt.status);
+    println!("replayed: {}", outcome.receipt.replayed);
+    println!("intent: {}", outcome.receipt.intent_id);
+    println!("lease: {}", outcome.receipt.lease_id);
+    println!("generation: {}", outcome.receipt.generation);
+    println!("keys: {}", outcome.published_keys.display());
+    println!("receipt-sha256: {}", outcome.receipt_sha256);
+    println!("audit-seq: {}", outcome.audit.entry.seq);
+    println!("audit-hash: {}", outcome.audit.hash);
+    println!(
+        "receipt: {}",
+        serde_json::to_string(&outcome.receipt).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+fn target(mut args: Vec<String>) -> Result<(), String> {
+    let target = RuntimeLeaseTarget {
+        lease_id: take_required(&mut args, "--lease")?,
+        session_id: take_required(&mut args, "--session")?,
+        daemon_id: take_required(&mut args, "--daemon")?,
+        generation: take_required(&mut args, "--generation")?
+            .parse::<u64>()
+            .map_err(|_| "--generation must be u64".to_string())?,
+    };
+    reject_leftovers(&args)?;
+    let value = target_helper(&target).map_err(|error| error.to_string())?;
+    println!(
+        "target: {}",
+        value
+            .get("target")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+    );
+    println!(
+        "target-hash: {}",
+        value
+            .get("target_hash")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -232,11 +353,15 @@ fn print_help() {
          \n\
          Commands:\n\
            verify --intent HEX [--intent-file FILE] [--execute --yes] [--root DIR]\n\
+           verify --intent HEX --target TARGET_JSON [--root DIR]\n\
+           apply --intent HEX --target TARGET_JSON --data-dir DIR --yes [--root DIR]\n\
+           target --lease LEASE_KEY --session ID --daemon OWNER_INSTANCE --generation N\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
          \n\
-         Only SELFTEST-01 is accepted. --execute requires --yes and writes the\n\
-         receipt, audit entry, and signed public marker. The daemon performs no actions."
+         SELFTEST-01 keeps the original --execute path. RPR-01 requires the\n\
+         root executor to verify the 2-of-3 intent, publish public keys, sign an\n\
+         install-key attestation, and call only custos.action.apply."
     );
 }

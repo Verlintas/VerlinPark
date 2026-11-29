@@ -546,6 +546,35 @@ pub(crate) fn custos_error(id: Option<Value>, error: anyhow::Error) -> RpcRespon
     internal_error(id, error)
 }
 
+/// Map the scoped CUSTOS action taxonomy to a bounded RPC failure. The daemon
+/// verifies only the root install-key attestation; it does not independently
+/// verify the 2-of-3 quorum. Message text never changes classification.
+pub(crate) fn custos_action_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
+    if let Some(typed) = error.downcast_ref::<vp_core::custos_action::CustosActionError>() {
+        use vp_protocol::custos::{
+            CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_UNAVAILABLE,
+            CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED, CUSTOS_SESSION_IMPORTED,
+            CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
+        };
+        let rpc_code = match typed.code {
+            CUSTOS_TARGET_MISSING => codes::NOT_FOUND,
+            CUSTOS_TARGET_LIVE
+            | CUSTOS_ACTION_REPLAYED
+            | CUSTOS_POSTCONDITION_FAILED
+            | CUSTOS_SESSION_IMPORTED
+            | CUSTOS_ACTION_UNAVAILABLE
+            | CUSTOS_ACTION_EXPIRED => codes::CONFLICT,
+            CUSTOS_ATTESTATION_INVALID | CUSTOS_TARGET_MISMATCH => codes::INVALID_PARAMS,
+            _ => codes::INVALID_PARAMS,
+        };
+        return RpcResponse::error(
+            id,
+            RpcError::with_data(rpc_code, typed.to_string(), typed.data()),
+        );
+    }
+    internal_error(id, error)
+}
+
 pub(crate) fn effect_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
     if let Some(blocked) = error.downcast_ref::<vp_core::effect::EffectBlocked>() {
         return RpcResponse::error(

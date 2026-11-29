@@ -26,5 +26,7 @@ vp-protocol = { path = "../vp-protocol" }
 vp-store = { path = "../vp-store" }
 
 [dev-dependencies]
+ring = "0.17"
+time = { workspace = true }
 tempfile = "3"
 zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }

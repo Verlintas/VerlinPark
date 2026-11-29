@@ -1,0 +1,365 @@
+//! Root-side RPR-01 action: verify the 2-of-3 intent, sign a short-lived
+//! install-key attestation, publish the public keys, and call the daemon's
+//! single `custos.action.apply` method.
+//!
+//! The root executor enforces the quorum. The daemon verifies only the
+//! install-key attestation and the Advanced marker; it does not independently
+//! verify the 2-of-3 quorum. That limitation is intentional and documented.
+//!
+//! The local SELFTEST-01 executor path is untouched. This module never opens
+//! the VerlinPark database and never mutates daemon state directly.
+
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+use thiserror::Error;
+
+use vp_protocol::custos::{
+    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_RPR_01, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, MAX_ACTION_TARGET_JSON_BYTES, RuntimeLeaseTarget,
+};
+use vp_protocol::discovery::Discovery;
+
+use crate::audit::{AuditEvent, AuditRecord, append_audit};
+use crate::canonical::{canonical_json, sha256_hex};
+use crate::daemon_client::{ActionClientError, DaemonTransport, call_apply};
+use crate::executor::RootAction;
+use crate::installer::InstallRecord;
+use crate::intent::{IntentPayload, IntentVerifier, SignedIntent, VerifiedIntent};
+use crate::layout::{DIR_ROOT_MODE, LayoutError, RootLayout, validate_existing_dir};
+use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
+use crate::runtime::{RuntimeError, load_trust_store};
+
+/// Short attestation lifetime. It is additionally capped by the intent expiry.
+pub const ACTION_ATTESTATION_TTL_SECS: i64 = 120;
+/// Bound on the daemon discovery file.
+pub const MAX_DISCOVERY_BYTES: u64 = 16 * 1024;
+
+/// Successful root action evidence.
+#[derive(Debug)]
+pub struct ActionOutcome {
+    pub receipt: CustosActionReceipt,
+    pub attestation: CustosActionAttestation,
+    pub audit: AuditRecord,
+    pub published_keys: PathBuf,
+    pub receipt_sha256: String,
+}
+
+/// Parse a bounded target JSON document and reject unknown fields.
+pub fn parse_target_json(text: &str) -> Result<RuntimeLeaseTarget, ActionError> {
+    if text.len() > MAX_ACTION_TARGET_JSON_BYTES {
+        return Err(ActionError::Target("target JSON is too large".into()));
+    }
+    let target: RuntimeLeaseTarget =
+        serde_json::from_str(text).map_err(|error| ActionError::Target(error.to_string()))?;
+    target.validate().map_err(ActionError::Target)?;
+    Ok(target)
+}
+
+/// Verify the signed intent against the exact action target. Returns the
+/// verified payload and target hash; it performs no signing or IO beyond the
+/// root-owned trust store.
+pub fn verify_action_intent(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &RuntimeLeaseTarget,
+    now_unix: i64,
+) -> Result<(String, VerifiedIntent), ActionError> {
+    let action = RootAction::from_id(&signed.payload.action_id)
+        .ok_or_else(|| ActionError::UnsupportedAction(signed.payload.action_id.clone()))?;
+    if action != RootAction::Rpr01 {
+        return Err(ActionError::UnsupportedAction(
+            signed.payload.action_id.clone(),
+        ));
+    }
+    target.validate().map_err(ActionError::Target)?;
+    let target_hash = target
+        .target_hash()
+        .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    let trust = load_trust_store(layout, expected_uid)?;
+    let verifier = IntentVerifier::new(trust, record.epoch, target_hash.clone())?;
+    let verified = verifier.verify(signed, now_unix)?;
+    if verified.payload.action_id != CUSTOS_ACTION_RPR_01 {
+        return Err(ActionError::UnsupportedAction(
+            verified.payload.action_id.clone(),
+        ));
+    }
+    Ok((target_hash, verified))
+}
+
+/// Build and sign the install-key attestation. The seed is read with the
+/// executor's expected uid and 0400 mode and never leaves this function.
+pub fn sign_action_attestation(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    payload: &IntentPayload,
+    target_hash: &str,
+    signed: &SignedIntent,
+    now_unix: i64,
+) -> Result<CustosActionAttestation, ActionError> {
+    let seed = read_seed(&layout.install_key_seed(), expected_uid, 0o400)?;
+    let key = MarkerKey::from_seed(seed)?;
+    if key.key_id() != record.install_key_id {
+        return Err(ActionError::InstallKeyMismatch);
+    }
+    let intent_hash = sha256_hex(&canonical_json(signed)?);
+    let expires_at_unix = now_unix
+        .saturating_add(ACTION_ATTESTATION_TTL_SECS)
+        .min(payload.expires_at_unix);
+    if expires_at_unix <= now_unix {
+        return Err(ActionError::IntentExpired);
+    }
+    let mut attestation = CustosActionAttestation {
+        schema: ACTION_ATTESTATION_SCHEMA.to_string(),
+        install_id: record.install_id.clone(),
+        action_id: CUSTOS_ACTION_RPR_01.to_string(),
+        intent_id: payload.intent_id.clone(),
+        intent_hash,
+        target_hash: target_hash.to_string(),
+        epoch: record.epoch,
+        issued_at_unix: now_unix,
+        expires_at_unix,
+        key_id: key.key_id().to_string(),
+        signature: None,
+    };
+    let message = attestation
+        .signing_message()
+        .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    attestation.signature = Some(key.sign_bytes(&message));
+    Ok(attestation)
+}
+
+/// Publish `keys/<role>.pub` and `keys/install.pub` to
+/// `public/keys/` with a 0755 directory and atomic 0444 files.
+pub fn publish_public_keys(layout: &RootLayout, expected_uid: u32) -> Result<PathBuf, ActionError> {
+    let dir = layout.public_keys_dir();
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(LayoutError::Symlink(dir).into());
+            }
+            validate_existing_dir(&dir, expected_uid, DIR_ROOT_MODE)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_ROOT_MODE)).map_err(
+                |source| ActionError::Io {
+                    path: dir.clone(),
+                    source,
+                },
+            )?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.mode(DIR_ROOT_MODE);
+            builder.create(&dir).map_err(|source| ActionError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_ROOT_MODE)).map_err(
+                |source| ActionError::Io {
+                    path: dir.clone(),
+                    source,
+                },
+            )?;
+        }
+        Err(source) => {
+            return Err(ActionError::Io {
+                path: dir.clone(),
+                source,
+            });
+        }
+    }
+
+    let install = load_public_key(&layout.install_key_public(), expected_uid)?;
+    write_public_key(&layout.published_install_key_public(), &install)?;
+    for role in crate::intent::Role::ALL {
+        let public = load_public_key(&layout.public_key_file(role), expected_uid)?;
+        write_public_key(&layout.published_role_key(role), &public)?;
+    }
+    Ok(dir)
+}
+
+/// Read and validate the daemon discovery file without following symlinks.
+/// The token is returned only to the caller and is never formatted.
+pub fn read_discovery(data_dir: &Path) -> Result<Discovery, ActionError> {
+    let path = data_dir.join("run").join("daemon.json");
+    let metadata = fs::symlink_metadata(&path).map_err(|source| ActionError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(ActionError::Discovery(
+            "discovery path is not a regular file".into(),
+        ));
+    }
+    if metadata.len() > MAX_DISCOVERY_BYTES {
+        return Err(ActionError::Discovery("discovery file is too large".into()));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(ActionError::Discovery(
+            "discovery file is readable by group/other".into(),
+        ));
+    }
+    let bytes = fs::read(&path).map_err(|source| ActionError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let discovery: Discovery = serde_json::from_slice(&bytes)
+        .map_err(|error| ActionError::Discovery(error.to_string()))?;
+    if discovery.token.is_empty() || discovery.port == 0 {
+        return Err(ActionError::Discovery(
+            "discovery is missing a token or port".into(),
+        ));
+    }
+    Ok(discovery)
+}
+
+/// Full root action. The injectable transport keeps tests offline and makes the
+/// exact request/attestation observable.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_action(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &RuntimeLeaseTarget,
+    data_dir: &Path,
+    now_unix: i64,
+    timeout: Duration,
+    transport: &dyn DaemonTransport,
+) -> Result<ActionOutcome, ActionError> {
+    let (target_hash, verified) =
+        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
+    let attestation = sign_action_attestation(
+        layout,
+        expected_uid,
+        record,
+        &verified.payload,
+        &target_hash,
+        signed,
+        now_unix,
+    )?;
+    let published_keys = publish_public_keys(layout, expected_uid)?;
+    let discovery = read_discovery(data_dir)?;
+    let params = CustosActionApplyParams {
+        target: target.clone(),
+        attestation: attestation.clone(),
+    };
+    let receipt = call_apply(transport, &discovery, &params, timeout)?;
+    validate_receipt(&receipt, signed, target, &target_hash)?;
+
+    let receipt_bytes = canonical_json(&receipt)?;
+    let receipt_sha256 = sha256_hex(&receipt_bytes);
+    let kind = if receipt.replayed {
+        "action.replayed"
+    } else {
+        "action.applied"
+    };
+    let audit = append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: kind.to_string(),
+            action_id: CUSTOS_ACTION_RPR_01.to_string(),
+            intent_id: signed.payload.intent_id.clone(),
+            epoch: record.epoch,
+            target_hash: target_hash.clone(),
+            signer_roles: verified.signer_roles.clone(),
+            receipt_file: format!("daemon-rpc:{}", signed.payload.intent_id),
+            receipt_sha256: receipt_sha256.clone(),
+        },
+    )?;
+    Ok(ActionOutcome {
+        receipt,
+        attestation,
+        audit,
+        published_keys,
+        receipt_sha256,
+    })
+}
+
+fn validate_receipt(
+    receipt: &CustosActionReceipt,
+    signed: &SignedIntent,
+    target: &RuntimeLeaseTarget,
+    target_hash: &str,
+) -> Result<(), ActionError> {
+    if receipt.action_id != CUSTOS_ACTION_RPR_01
+        || receipt.intent_id != signed.payload.intent_id
+        || receipt.target_hash != target_hash
+        || receipt.session_id != target.session_id
+        || receipt.lease_id != target.lease_id
+        || receipt.generation != target.generation
+    {
+        return Err(ActionError::ReceiptMismatch);
+    }
+    if !receipt.is_applied() {
+        return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+    }
+    Ok(())
+}
+
+/// Print helper values for `custos-executor target`.
+pub fn target_helper(target: &RuntimeLeaseTarget) -> Result<serde_json::Value, ActionError> {
+    target.validate().map_err(ActionError::Target)?;
+    let json = String::from_utf8(
+        target
+            .canonical_json()
+            .map_err(|error| ActionError::Canonical(error.to_string()))?,
+    )
+    .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    let hash = target
+        .target_hash()
+        .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    Ok(json!({"target": json, "target_hash": hash}))
+}
+
+#[derive(Debug, Error)]
+pub enum ActionError {
+    #[error("action {0:?} is not the RPR-01 action")]
+    UnsupportedAction(String),
+    #[error("invalid target: {0}")]
+    Target(String),
+    #[error("intent has expired before the attestation window")]
+    IntentExpired,
+    #[error("install key id does not match the install record")]
+    InstallKeyMismatch,
+    #[error("daemon receipt does not match the requested action target")]
+    ReceiptMismatch,
+    #[error("daemon receipt status is {0:?}")]
+    ReceiptStatus(String),
+    #[error("daemon discovery is invalid: {0}")]
+    Discovery(String),
+    #[error(transparent)]
+    Client(#[from] ActionClientError),
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(transparent)]
+    Marker(#[from] MarkerError),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Intent(#[from] crate::intent::IntentError),
+    #[error(transparent)]
+    Audit(#[from] crate::audit::AuditError),
+    #[error("canonical JSON: {0}")]
+    Canonical(String),
+    #[error("write {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<crate::canonical::CanonicalError> for ActionError {
+    fn from(error: crate::canonical::CanonicalError) -> Self {
+        Self::Canonical(error.to_string())
+    }
+}

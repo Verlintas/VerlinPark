@@ -9,8 +9,12 @@
 //! - Ed25519 role intents with canonical JSON, domain separation, distinct
 //!   voting roles (`core`, `warden`, `anchor`; `sentinel` has no vote), a
 //!   2-of-3 quorum, expiry, epoch, target-hash, and replay checks;
-//! - one closed action, [`SELFTEST-01`](executor::SELFTEST_01), which writes a
-//!   root-owned-style success receipt and appends a hash-chained audit entry;
+//! - one closed SELFTEST-01 action, [`SELFTEST-01`](executor::SELFTEST_01),
+//!   which writes a root-owned-style success receipt and appends a hash-chained
+//!   audit entry, plus the scoped `RPR-01` action bridge
+//!   ([`action::apply_action`]) that verifies the 2-of-3 intent, signs an
+//!   install-key attestation, publishes public keys, and calls only
+//!   `custos.action.apply`;
 //! - an installer plan plus transactional execution with an explicit
 //!   `--dry-run`/`--yes` contract, safe rollback, and uninstall;
 //! - four argv-only binaries (`custos-install`, `custos-role`,
@@ -20,7 +24,9 @@
 //! no shell) and ownership changes through an injectable [`Ownership`] trait.
 //! Tests use temp directories plus fakes; nothing in this crate requires a
 //! network, language model, Apple signing, or VerlinPark state mutation.
-//! L2–L4 actions are intentionally out of scope; SELFTEST-01 is the only action.
+//! L3–L4 actions are intentionally out of scope. The RPR-01 daemon bridge
+//! verifies the install-key attestation; only the root executor verifies the
+//! 2-of-3 quorum.
 //!
 //! The SELFTEST-01 receipt is evidence that signing, quorum, replay, and audit
 //! plumbing worked. It is not merge evidence, an approval, or a VerlinPark
@@ -28,8 +34,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action;
 pub mod audit;
 pub mod canonical;
+pub mod daemon_client;
 pub mod executor;
 pub mod install;
 pub mod installer;
@@ -41,12 +49,22 @@ pub mod runtime;
 pub mod status;
 
 #[cfg(test)]
+mod action_tests;
+#[cfg(test)]
 mod install_tests;
 #[cfg(test)]
 mod tests;
 
+pub use action::{
+    ActionError, ActionOutcome, apply_action, parse_target_json, publish_public_keys,
+    read_discovery, sign_action_attestation, target_helper, verify_action_intent,
+};
 pub use audit::{
     AuditChain, AuditEntry, AuditEvent, AuditRecord, append_audit, verify_audit_chain,
+};
+pub use daemon_client::{
+    ActionClientError, DaemonTransport, HttpRequest, HttpResponse, TcpDaemonTransport,
+    TransportError, call_apply,
 };
 pub use executor::{
     ExecutionOutcome, ExecutorConfig, MarkerContext, RootAction, RootExecutor, SELFTEST_01,

@@ -229,7 +229,33 @@ fn request_tail_text(request: &ChatRequest) -> String {
 }
 
 async fn run_leader(engine: &Engine, service: &AgentService, session_id: &str, prompt: &str) {
+    let started_before = engine
+        .recent_events_of_kind(session_id, "agent.started", 1_000)
+        .await
+        .unwrap()
+        .len();
     service.start(session_id, prompt).await.unwrap();
+    // `wait_for_idle` alone can observe the previous idle status before the
+    // spawned run flips the session to `running`, making the next start race
+    // with "session is already running". Wait for this run's start signal
+    // (event or status) first; a fast fake-provider run may already be
+    // finished, which is also safe.
+    for _ in 0..300 {
+        let session = engine
+            .store()
+            .get_session(session_id)
+            .unwrap()
+            .expect("session exists");
+        let started_after = engine
+            .recent_events_of_kind(session_id, "agent.started", 1_000)
+            .await
+            .unwrap()
+            .len();
+        if started_after > started_before || session.status == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     wait_for_idle(engine, session_id).await;
 }
 

@@ -2983,9 +2983,9 @@ impl Store {
             "headers",
             "TEXT NOT NULL DEFAULT '{}'",
         )?;
-        // One-time backfill for the agent event index. It is a derived
-        // projection; events remain authoritative.
+        // One-time backfill for the agent event index; events are authoritative.
         super::agent_events::backfill_agent_event_index(&conn)?;
+        super::schema_custos_action::ensure_custos_action_schema(&conn)?;
         let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;
         super::schema_guard::mark_current(&conn, schema_version)?;
 

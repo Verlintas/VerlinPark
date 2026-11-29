@@ -1,10 +1,12 @@
 //! Closed-action executor for the Advanced self-test.
 //!
-//! Only [`SELFTEST_01`] is accepted. The executor verifies the signed intent and
-//! 2-of-3 quorum, reserves the intent id against replay, writes a 0600 success
-//! receipt under the root-owned receipts directory, and appends a hash-chained
-//! audit entry. It never opens the VerlinPark database, event log, RPC socket,
-//! project worktree, or any path outside the supplied [`RootLayout`].
+//! The action catalog also recognizes `RPR-01` for the scoped daemon bridge, but
+//! [`RootExecutor::execute`] still accepts only [`SELFTEST_01`]. The executor
+//! verifies the signed intent and 2-of-3 quorum, reserves the intent id against
+//! replay, writes a 0600 success receipt under the root-owned receipts
+//! directory, and appends a hash-chained audit entry. It never opens the
+//! VerlinPark database, event log, RPC socket, project worktree, or any path
+//! outside the supplied [`RootLayout`].
 //!
 //! Ordering is deliberate:
 //!
@@ -35,19 +37,23 @@ use crate::intent::{
 use crate::layout::{FILE_PRIVATE_MODE, LayoutError, RootLayout};
 use crate::marker::{MarkerError, MarkerKey, new_marker, read_seed, write_marker};
 
-/// The only action authorized by this slice.
+/// The self-test action.
 pub const SELFTEST_01: &str = "SELFTEST-01";
+/// Scoped daemon action: reclaim one expired runtime lease.
+pub const RPR_01: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_01;
 
 /// Closed action catalog for the root executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootAction {
     Selftest01,
+    Rpr01,
 }
 
 impl RootAction {
     pub fn from_id(action_id: &str) -> Option<Self> {
         match action_id {
             SELFTEST_01 => Some(Self::Selftest01),
+            RPR_01 => Some(Self::Rpr01),
             _ => None,
         }
     }
@@ -55,6 +61,7 @@ impl RootAction {
     pub fn id(self) -> &'static str {
         match self {
             Self::Selftest01 => SELFTEST_01,
+            Self::Rpr01 => RPR_01,
         }
     }
 }

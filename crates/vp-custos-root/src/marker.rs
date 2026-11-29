@@ -1,9 +1,11 @@
-//! Ed25519 signing for the public Advanced marker.
+//! Ed25519 signing for the public Advanced marker and the scoped action
+//! attestation.
 //!
 //! The marker is the shared `vp-protocol` `CustosAdvancedMarker`; only the root
 //! executor writes `public/advanced.json`, and only after SELFTEST-01 succeeds.
 //! The signature covers canonical JSON with the `signature` field removed and
-//! uses an explicit domain separator. The public key lives in the root-owned
+//! uses an explicit domain separator. The same install key signs short-lived
+//! RPR-01 action attestations. The public key lives in the root-owned
 //! `keys/install.pub`; the private seed never leaves `keys/install.seed` (0400).
 
 use std::fs::{self, File, OpenOptions};
@@ -80,8 +82,15 @@ impl MarkerKey {
         marker.root_key_id = self.key_id.clone();
         marker.signature = None;
         let message = marker_message(marker)?;
-        marker.signature = Some(BASE64.encode(self.pair.sign(&message).as_ref()));
+        marker.signature = Some(self.sign_bytes(&message));
         Ok(())
+    }
+
+    /// Sign arbitrary domain-separated bytes with the install key. Used by the
+    /// scoped action bridge; the caller owns canonicalization and domain
+    /// separation.
+    pub fn sign_bytes(&self, message: &[u8]) -> String {
+        BASE64.encode(self.pair.sign(message).as_ref())
     }
 }
 

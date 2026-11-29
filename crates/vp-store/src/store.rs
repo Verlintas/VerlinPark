@@ -6769,6 +6769,7 @@ mod runs;
 mod runtime;
 mod scheduler;
 mod schema;
+mod schema_custos_action;
 mod schema_custos_policy;
 mod schema_guard;
 mod schema_run_policy;
@@ -6797,8 +6798,9 @@ pub use coordination::{AGENT_COORDINATION_EVENT_LIMIT, AssignmentMutation};
 pub use gate::{GateTransition, gates_from_events};
 pub use identity_memory::{MemorySupersede, MemorySweep};
 pub use lease::{
-    DaemonIdentity, LeaseLostReason, MAX_RUNTIME_LEASE_TTL_SECS, RuntimeLeaseAcquisition,
-    RuntimeLeaseAuditEntry, RuntimeLeaseError, RuntimeLeaseState, RuntimeLeaseToken,
+    CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError, DaemonIdentity,
+    LeaseLostReason, MAX_RUNTIME_LEASE_TTL_SECS, RuntimeLeaseAcquisition, RuntimeLeaseAuditEntry,
+    RuntimeLeaseError, RuntimeLeaseState, RuntimeLeaseToken,
 };
 
 #[cfg(test)]

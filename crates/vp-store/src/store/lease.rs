@@ -22,7 +22,11 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::Store;
-use super::{RUNTIME_LEASE_COLUMNS, RuntimeLease, now_rfc3339};
+use super::{RUNTIME_LEASE_COLUMNS, RuntimeLease, insert_event_tx, now_rfc3339};
+use vp_protocol::custos::{
+    ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, CUSTOS_ACTION_RPR_01,
+    CustosActionReceipt, RuntimeLeaseTarget,
+};
 
 fn parse_lease_time(value: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(value, &Rfc3339).ok()
@@ -1060,6 +1064,666 @@ impl Store {
             row.get::<_, String>(0)
         })?;
         Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+    }
+}
+
+/// One scoped reclaim requested by the CUSTOS action bridge.
+#[derive(Debug, Clone)]
+pub struct CustosActionReclaimRequest {
+    pub target: RuntimeLeaseTarget,
+    pub action_id: String,
+    pub intent_id: String,
+    pub intent_hash: String,
+    /// The acting daemon's process-scoped owner instance. A target owned by
+    /// this exact process is never reclaimed.
+    pub current_daemon_id: String,
+    pub now_unix: i64,
+}
+
+/// Store-level outcome. Replay is a success that did not touch any lease.
+#[derive(Debug, Clone)]
+pub enum CustosActionReclaimOutcome {
+    Applied {
+        lease: Box<RuntimeLease>,
+        events: Vec<super::Event>,
+        receipt: CustosActionReceipt,
+    },
+    Replayed {
+        receipt: CustosActionReceipt,
+    },
+}
+
+#[derive(Debug)]
+pub enum CustosActionStoreError {
+    TargetMissing,
+    TargetLive { reason: String },
+    TargetMismatch { reason: String },
+    Replayed,
+    SessionImported,
+    SessionUnavailable(String),
+    PostconditionFailed,
+    Internal(anyhow::Error),
+    Database(rusqlite::Error),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for CustosActionStoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TargetMissing => {
+                formatter.write_str("target runtime lease is missing or already released")
+            }
+            Self::TargetLive { reason } => {
+                write!(formatter, "target runtime lease is live: {reason}")
+            }
+            Self::TargetMismatch { reason } => write!(
+                formatter,
+                "target runtime lease does not match the action target: {reason}"
+            ),
+            Self::Replayed => {
+                formatter.write_str("the intent id was already used for a different action target")
+            }
+            Self::SessionImported => {
+                formatter.write_str("imported sessions are read-only archives")
+            }
+            Self::SessionUnavailable(reason) => {
+                write!(formatter, "session is unavailable: {reason}")
+            }
+            Self::PostconditionFailed => {
+                formatter.write_str("postcondition failed: the target lease is still active")
+            }
+            Self::Internal(error) => write!(formatter, "{error}"),
+            Self::Database(error) => write!(formatter, "{error}"),
+            Self::Json(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CustosActionStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Internal(error) => Some(error.as_ref()),
+            Self::Database(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for CustosActionStoreError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Internal(error)
+    }
+}
+
+impl From<rusqlite::Error> for CustosActionStoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<serde_json::Error> for CustosActionStoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+struct StoredCustosActionReceipt {
+    receipt: CustosActionReceipt,
+}
+
+fn load_custos_receipt_tx(
+    tx: &rusqlite::Transaction<'_>,
+    intent_id: &str,
+) -> Result<Option<StoredCustosActionReceipt>> {
+    let row = tx
+        .query_row(
+            "SELECT status, result_json FROM custos_action_receipts WHERE intent_id = ?1",
+            params![intent_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((status, result_json)) = row else {
+        return Ok(None);
+    };
+    let receipt: CustosActionReceipt = serde_json::from_str(&result_json)
+        .with_context(|| "stored CUSTOS action receipt is not valid JSON")?;
+    if receipt.status != status {
+        return Err(anyhow!(
+            "stored CUSTOS action receipt status {status:?} disagrees with its payload"
+        ));
+    }
+    Ok(Some(StoredCustosActionReceipt { receipt }))
+}
+
+fn owner_instance_pid(owner_instance: &str) -> Option<u32> {
+    let (_, pid) = owner_instance.rsplit_once(':')?;
+    pid.parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+impl Store {
+    /// Reclaim exactly one expired runtime lease for `RPR-01`.
+    ///
+    /// This is deliberately not [`Store::clear_expired_runtime_leases_at`]: only
+    /// the exact `(lease_key, owner_instance, generation, session)` target is
+    /// updated. The lease update, audit row, session events, and idempotency
+    /// receipt commit in one transaction.
+    pub fn reclaim_runtime_lease_for_custos_action(
+        &self,
+        request: &CustosActionReclaimRequest,
+    ) -> Result<CustosActionReclaimOutcome, CustosActionStoreError> {
+        if request.action_id != CUSTOS_ACTION_RPR_01 {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "unsupported CUSTOS action {}",
+                request.action_id
+            )));
+        }
+        request
+            .target
+            .validate()
+            .map_err(|reason| CustosActionStoreError::TargetMismatch { reason })?;
+        let target_hash = request
+            .target
+            .target_hash()
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now = OffsetDateTime::from_unix_timestamp(request.now_unix)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(stored) = load_custos_receipt_tx(&tx, &request.intent_id)? {
+            let same = stored.receipt.action_id == request.action_id
+                && stored.receipt.target_hash == target_hash
+                && stored.receipt.session_id == request.target.session_id;
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(CustosActionReclaimOutcome::Replayed {
+                receipt: stored.receipt,
+            });
+        }
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![request.target.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => {
+                return Err(CustosActionStoreError::SessionUnavailable(
+                    "session not found".into(),
+                ));
+            }
+            Some("imported") => return Err(CustosActionStoreError::SessionImported),
+            Some(_) => {}
+        }
+
+        let Some(row) = query_lease_row_tx(&tx, &request.target.lease_id)? else {
+            return Err(CustosActionStoreError::TargetMissing);
+        };
+        if row.lease.released_at.is_some() {
+            return Err(CustosActionStoreError::TargetMissing);
+        }
+        if row.lease.session_id.as_deref() != Some(request.target.session_id.as_str()) {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "session id differs from the stored lease".into(),
+            });
+        }
+        if row.lease.owner_instance != request.target.daemon_id {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "daemon id differs from the stored lease".into(),
+            });
+        }
+        if row.lease.fencing_token != request.target.generation {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "generation differs from the stored lease".into(),
+            });
+        }
+        if row.lease.owner_instance == request.current_daemon_id {
+            return Err(CustosActionStoreError::TargetLive {
+                reason: "the lease is owned by the acting daemon".into(),
+            });
+        }
+        if row.lease.is_live_at(now) {
+            return Err(CustosActionStoreError::TargetLive {
+                reason: "the lease expiry has not elapsed".into(),
+            });
+        }
+        let Some(owner_pid) = owner_instance_pid(&row.lease.owner_instance) else {
+            return Err(CustosActionStoreError::TargetLive {
+                reason: "the recorded owner has no verifiable pid".into(),
+            });
+        };
+        if process_alive(owner_pid) {
+            return Err(CustosActionStoreError::TargetLive {
+                reason: format!("the recorded owner pid {owner_pid} is still alive"),
+            });
+        }
+
+        let changed = tx.execute(
+            "UPDATE runtime_leases
+             SET released_at = ?1, heartbeat_at = ?1, expires_at = ?1
+             WHERE lease_key = ?2 AND owner_instance = ?3 AND fencing_token = ?4
+               AND session_id = ?5 AND released_at IS NULL
+               AND julianday(expires_at) <= julianday(?1)",
+            params![
+                now_text,
+                request.target.lease_id,
+                request.target.daemon_id,
+                request.target.generation as i64,
+                request.target.session_id
+            ],
+        )?;
+        if changed != 1 {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "the lease changed before the scoped update".into(),
+            });
+        }
+        let released = query_lease_row_tx(&tx, &request.target.lease_id)?
+            .ok_or_else(|| anyhow!("runtime lease disappeared during scoped reclaim"))?;
+        insert_audit_tx(
+            &tx,
+            &released.lease.lease_key,
+            &released.lease.kind,
+            "reclaimed",
+            &released.lease.owner_id,
+            &released.lease.owner_instance,
+            released.lease.fencing_token,
+            Some(&format!(
+                "custos action {} intent {}",
+                request.action_id, request.intent_id
+            )),
+            &now_text,
+        )?;
+        let released_event = insert_event_tx(
+            &tx,
+            &request.target.session_id,
+            "session.lease.released",
+            serde_json::json!({
+                "lease_key": released.lease.lease_key,
+                "owner_id": released.lease.owner_id,
+                "owner_instance": released.lease.owner_instance,
+                "fencing_token": released.lease.fencing_token,
+                "lease_lost": false,
+                "reclaimed": true,
+                "reason": "custos.action:RPR-01",
+            }),
+        )?;
+        let receipt = CustosActionReceipt::new(
+            &request.target,
+            &target_hash,
+            &request.intent_id,
+            request.now_unix,
+        );
+        let applied_event = insert_event_tx(
+            &tx,
+            &request.target.session_id,
+            "custos.action.applied",
+            serde_json::json!({
+                "action_id": request.action_id,
+                "intent_id": request.intent_id,
+                "intent_hash": request.intent_hash,
+                "target_hash": target_hash,
+                "lease_id": request.target.lease_id,
+                "generation": request.target.generation,
+                "status": receipt.status,
+            }),
+        )?;
+        tx.execute(
+            "INSERT INTO custos_action_receipts
+             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request.intent_id,
+                request.action_id,
+                receipt.target_hash,
+                receipt.session_id,
+                receipt.status,
+                serde_json::to_string(&receipt)?,
+                now_text
+            ],
+        )?;
+        tx.commit()?;
+        let events = vec![released_event, applied_event];
+        for event in &events {
+            if let Err(error) = self.append_event_mirror(event) {
+                tracing::warn!(%error, "failed to append CUSTOS action event mirror");
+            }
+        }
+        Ok(CustosActionReclaimOutcome::Applied {
+            lease: Box::new(released.lease),
+            events,
+            receipt,
+        })
+    }
+
+    /// Re-read the target after commit. A newer generation or a released row is
+    /// success; a still-active exact generation records `postcondition_failed`
+    /// and fails closed.
+    pub fn finalize_custos_reclaim_postcondition(
+        &self,
+        intent_id: &str,
+        target: &RuntimeLeaseTarget,
+        now_unix: i64,
+    ) -> Result<CustosActionReceipt, CustosActionStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(stored) = load_custos_receipt_tx(&tx, intent_id)? else {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "CUSTOS action receipt is missing"
+            )));
+        };
+        let target_hash = target
+            .target_hash()
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        if stored.receipt.target_hash != target_hash
+            || stored.receipt.session_id != target.session_id
+        {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "postcondition target differs from the recorded receipt".into(),
+            });
+        }
+        if stored.receipt.status != ACTION_STATUS_APPLIED {
+            return Err(CustosActionStoreError::PostconditionFailed);
+        }
+        let active = match query_lease_row_tx(&tx, &target.lease_id)? {
+            Some(row) => {
+                row.lease.released_at.is_none() && row.lease.fencing_token == target.generation
+            }
+            None => false,
+        };
+        if !active {
+            tx.commit()?;
+            return Ok(stored.receipt);
+        }
+        let mut receipt = stored.receipt;
+        receipt.mark_postcondition_failed(now_unix);
+        tx.execute(
+            "UPDATE custos_action_receipts
+             SET status = ?1, result_json = ?2
+             WHERE intent_id = ?3",
+            params![
+                ACTION_STATUS_POSTCONDITION_FAILED,
+                serde_json::to_string(&receipt)?,
+                intent_id
+            ],
+        )?;
+        let failed_event = insert_event_tx(
+            &tx,
+            &target.session_id,
+            "custos.action.postcondition_failed",
+            serde_json::json!({
+                "action_id": CUSTOS_ACTION_RPR_01,
+                "intent_id": intent_id,
+                "lease_id": target.lease_id,
+                "generation": target.generation,
+                "status": ACTION_STATUS_POSTCONDITION_FAILED,
+            }),
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.append_event_mirror(&failed_event) {
+            tracing::warn!(%error, "failed to append CUSTOS postcondition failure mirror");
+        }
+        Err(CustosActionStoreError::PostconditionFailed)
+    }
+
+    /// Read one stored action receipt (test/diagnostic surface).
+    pub fn custos_action_receipt(&self, intent_id: &str) -> Result<Option<CustosActionReceipt>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT result_json FROM custos_action_receipts WHERE intent_id = ?1",
+                params![intent_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        row.map(|raw| serde_json::from_str::<CustosActionReceipt>(&raw))
+            .transpose()
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod custos_action_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Store, String) {
+        let data = tempfile::TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(data.path().to_str().unwrap(), Some("custos action"))
+            .unwrap();
+        let session = store.create_session(&project.id, "custos action").unwrap();
+        (data, store, session.id)
+    }
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn expired_lease(
+        store: &Store,
+        session_id: &str,
+        lease_key: &str,
+        owner_instance: &str,
+    ) -> RuntimeLease {
+        store
+            .acquire_runtime_lease_at(
+                lease_key,
+                &format!("{owner_instance}:nonce"),
+                owner_instance,
+                "session",
+                Some(session_id),
+                0,
+                OffsetDateTime::now_utc() - time::Duration::seconds(120),
+            )
+            .unwrap()
+            .lease
+    }
+
+    fn target(lease: &RuntimeLease) -> RuntimeLeaseTarget {
+        RuntimeLeaseTarget {
+            lease_id: lease.lease_key.clone(),
+            session_id: lease.session_id.clone().unwrap(),
+            daemon_id: lease.owner_instance.clone(),
+            generation: lease.fencing_token,
+        }
+    }
+
+    fn request(target: RuntimeLeaseTarget, intent_id: &str) -> CustosActionReclaimRequest {
+        CustosActionReclaimRequest {
+            target,
+            action_id: CUSTOS_ACTION_RPR_01.into(),
+            intent_id: intent_id.into(),
+            intent_hash: "22".repeat(32),
+            current_daemon_id: "acting-instance:1".into(),
+            now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+
+    #[test]
+    fn scoped_reclaim_updates_only_the_target_and_replays_idempotently() {
+        let (_data, store, session_id) = fixture();
+        let owner = format!("foreign-instance:{}", dead_pid());
+        let lease = expired_lease(&store, &session_id, "session:s1", &owner);
+        let other = expired_lease(&store, &session_id, "session:s2", &owner);
+        let request = request(target(&lease), &"11".repeat(16));
+
+        let outcome = store
+            .reclaim_runtime_lease_for_custos_action(&request)
+            .unwrap();
+        let CustosActionReclaimOutcome::Applied {
+            lease: released,
+            events,
+            receipt,
+        } = outcome
+        else {
+            panic!("expected applied");
+        };
+        assert_eq!(released.lease_key, "session:s1");
+        assert!(released.released_at.is_some());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "session.lease.released");
+        assert_eq!(events[1].kind, "custos.action.applied");
+        assert!(receipt.is_applied());
+        assert_eq!(receipt.generation, lease.fencing_token);
+
+        let stored = store
+            .custos_action_receipt(&request.intent_id)
+            .unwrap()
+            .expect("receipt");
+        assert_eq!(stored.target_hash, receipt.target_hash);
+        assert!(store.runtime_lease_owner("session:s1").unwrap().is_none());
+        let untouched = store
+            .runtime_lease_owner("session:s2")
+            .unwrap()
+            .expect("other");
+        assert_eq!(untouched.fencing_token, other.fencing_token);
+        assert!(untouched.released_at.is_none());
+
+        let events_before = store.latest_session_seq(&session_id).unwrap();
+        let replay = store
+            .reclaim_runtime_lease_for_custos_action(&request)
+            .unwrap();
+        let CustosActionReclaimOutcome::Replayed { receipt: replayed } = replay else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.intent_id, request.intent_id);
+        assert_eq!(
+            store.latest_session_seq(&session_id).unwrap(),
+            events_before,
+            "replay must not append events"
+        );
+
+        let mut different = request.clone();
+        different.target.generation = different.target.generation.saturating_add(1);
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&different),
+            Err(CustosActionStoreError::Replayed)
+        ));
+    }
+
+    #[test]
+    fn live_missing_mismatch_current_daemon_and_imported_fail_typed() {
+        let (_data, store, session_id) = fixture();
+        let owner = format!("foreign-instance:{}", dead_pid());
+        let live = store
+            .acquire_runtime_lease(
+                "session:live",
+                &format!("{owner}:nonce"),
+                &owner,
+                "session",
+                Some(&session_id),
+                60,
+            )
+            .unwrap()
+            .lease;
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&request(target(&live), "11")),
+            Err(CustosActionStoreError::TargetLive { .. })
+        ));
+
+        let missing = RuntimeLeaseTarget {
+            lease_id: "session:missing".into(),
+            session_id: session_id.clone(),
+            daemon_id: owner.clone(),
+            generation: 1,
+        };
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&request(missing, "12")),
+            Err(CustosActionStoreError::TargetMissing)
+        ));
+
+        let lease = expired_lease(&store, &session_id, "session:mismatch", &owner);
+        let mut wrong = target(&lease);
+        wrong.generation = wrong.generation.saturating_add(1);
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&request(wrong, "13")),
+            Err(CustosActionStoreError::TargetMismatch { .. })
+        ));
+
+        let lease = expired_lease(&store, &session_id, "session:own", &owner);
+        let mut own = request(target(&lease), "14");
+        own.current_daemon_id = owner.clone();
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&own),
+            Err(CustosActionStoreError::TargetLive { .. })
+        ));
+
+        store
+            .update_session_status(&session_id, "imported")
+            .unwrap();
+        let lease = expired_lease(&store, &session_id, "session:imported", &owner);
+        assert!(matches!(
+            store.reclaim_runtime_lease_for_custos_action(&request(target(&lease), "15")),
+            Err(CustosActionStoreError::SessionImported)
+        ));
+    }
+
+    #[test]
+    fn alive_owner_pid_is_never_reclaimed() {
+        let (_data, store, session_id) = fixture();
+        let owner = format!("foreign-instance:{}", std::process::id());
+        let lease = expired_lease(&store, &session_id, "session:alive", &owner);
+        let error = store
+            .reclaim_runtime_lease_for_custos_action(&request(target(&lease), "16"))
+            .unwrap_err();
+        assert!(matches!(error, CustosActionStoreError::TargetLive { .. }));
+        assert!(
+            store
+                .runtime_lease_owner("session:alive")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn postcondition_failure_is_recorded_and_fails_closed() {
+        let (_data, store, session_id) = fixture();
+        let owner = format!("foreign-instance:{}", dead_pid());
+        let lease = expired_lease(&store, &session_id, "session:post", &owner);
+        let target = target(&lease);
+        let request = request(target.clone(), &"11".repeat(16));
+        store
+            .reclaim_runtime_lease_for_custos_action(&request)
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE runtime_leases
+                 SET released_at = NULL, expires_at = '2999-01-01T00:00:00Z'
+                 WHERE lease_key = ?1 AND fencing_token = ?2",
+                params![target.lease_id, target.generation as i64],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store.finalize_custos_reclaim_postcondition(
+                &request.intent_id,
+                &target,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ),
+            Err(CustosActionStoreError::PostconditionFailed)
+        ));
+        let stored = store
+            .custos_action_receipt(&request.intent_id)
+            .unwrap()
+            .expect("receipt");
+        assert_eq!(stored.status, ACTION_STATUS_POSTCONDITION_FAILED);
+        assert!(stored.failed_at_unix.is_some());
+        let events = store.list_events(&session_id, 0, 100).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "custos.action.postcondition_failed")
+        );
     }
 }
 
