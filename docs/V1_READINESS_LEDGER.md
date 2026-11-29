@@ -436,13 +436,15 @@ listed below; Phase 0/2 live and scale evidence is still required.
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
 Observer remains the default and no Advanced protection is claimed. The
-admission gate, Manage Dash setup card, root SELFTEST-01 installer, and L2a
-RPR-01 bridge are implemented. A disposable macOS 15 arm64 VM on 2026-11-29
-installed the ring (97 checks), kept it installed for the L2a drill (82 checks),
-live-applied RPR-01 (`applied` then `replayed: true`, lease released,
-receipt/events/root audit), and uninstalled it. No primary-machine install was
-performed; the rest of L2, L3–L4, safe mode, root-owned vault/anchor, and
-daemon-side quorum verification remain open.
+admission gate, Manage Dash setup card, root SELFTEST-01 installer, L2a RPR-01
+bridge, and L3a CTN-01/CTN-02 cooperative pause/preempt are implemented. A
+disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
+for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
+`replayed: true`, lease released, receipt/events/root audit), live-paused one
+running session and preempted another, and uninstalled it. No primary-machine
+install was performed; the rest of L2, the remaining L3 (process stop, GUI
+lease/input suspension, quarantine, safe mode), L4, root-owned vault/anchor,
+and daemon-side quorum verification remain open.
 
 Direction:
 
@@ -491,7 +493,7 @@ Phase 1 backend slice implemented now:
   expiry/epoch/target/replay, atomic symlink-safe writes, a closed executor
   with receipt and hash-chained audit, a signed Advanced marker, six root
   LaunchDaemons, monitor/role liveness, allowlisted uninstall with
-  record-fenced `--purge-users`, and a disposable-VM drill script. 67 lib + 2
+  record-fenced `--purge-users`, and a disposable-VM drill script. 72 lib + 2
   bin tests pass without root/sudo;
 - L2a adds `RPR-01` through a closed daemon bridge: the root executor verifies
   the 2-of-3 intent, signs a short-lived install-key attestation, publishes the
@@ -500,27 +502,39 @@ Phase 1 backend slice implemented now:
   reclaims exactly one expired runtime lease with a receipt/replay and
   postcondition, and never uses the global sweep. The daemon verifies the root
   install-key attestation, not the 2-of-3 quorum independently;
+- L3a adds cooperative `CTN-01` pause and `CTN-02` preempt through the same
+  bridge: the root executor signs the session-target attestation after
+  verifying the 2-of-3 intent; the daemon verifies the action/target pairing
+  (separate session-target domain), requires a live same-daemon run, calls the
+  existing pause/preempt run-control paths, and writes an honest `requested`
+  receipt + `custos.action.applied`. `agent.paused`/`session.preempted` are
+  appended when the run loop observes the boundary. It never kills a process,
+  never waits indefinitely, and replay returns the stored receipt;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
-  installed (82 checks) and live-applied RPR-01 (`applied` then `replayed:
+  installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
-  `custos.action.applied`, root audit 4 entries); the lease row was later
-  removed by the daemon's expired-lease sweep, with the events/receipt as
-  evidence. No primary-machine install was performed.
+  `custos.action.applied`), and live-paused/preempted two sessions with a local
+  fake OpenAI-compatible provider (`agent.paused` + `session.preempted`,
+  requested receipts, root audit 4 entries); the lease row was later removed by
+  the daemon's expired-lease sweep, with the events/receipt as evidence. No
+  primary-machine install was performed.
 
-Still open: the rest of L2 (other actions and broader containment), L3–L4
-actions, safe mode, root-owned vault/anchor wiring, a primary-machine install
-(not recommended), daemon-side marker signature verification, independent
-daemon verification of the 2-of-3 quorum, receipt bundle/replay/`db-rebuild`
+Still open: the rest of L2 (other actions and broader containment), the
+remaining L3 (process stop, GUI lease/input suspension, quarantine, safe mode),
+L4 actions, root-owned vault/anchor wiring, a primary-machine install (not
+recommended), daemon-side marker signature verification, independent daemon
+verification of the 2-of-3 quorum, receipt bundle/replay/`db-rebuild`
 projection, action-specific fault injection, and a live tool-call success-rate
-measurement. These are not claimed as implemented.
+measurement. CTN-01/CTN-02 are cooperative same-daemon actions, not process
+kills or distributed containment. These are not claimed as implemented.
 
-Verification: `cargo test --workspace` 4,987 passed / 0 failed / 6 ignored;
-`vp-core` 2,798 lib; `vp-protocol` 322; `vp-store` 442; `vp-daemon` 69;
+Verification: `cargo test --workspace` 4,999 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 324; `vp-store` 444; `vp-daemon` 74;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 67 lib + 2 bin; workspace clippy and fmt pass. The full app
-suite passed 704 tests (572 app + 132 helper). The SELFTEST-01 and L2a drills
-above were executed in a disposable macOS 15 arm64 VM; no primary-machine
-install was performed.
+`vp-custos-root` 72 lib + 2 bin; workspace clippy and fmt pass. The full app
+suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
+drills above were executed in a disposable macOS 15 arm64 VM; no
+primary-machine install was performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -909,7 +923,7 @@ four-tier path with a deliberately non-human spatial output.
   two-task validation, supervisor-delegated approvals, live 10-task scale/crash
   recovery, contract-cwd/lease-recovery, CUSTOS Observer gate/root-selftest,
   tool-call schema-hardening, the CUSTOS admission-gate/SELFTEST-installer,
-  L2a RPR-01, and setup-card changes and reverified; SHA-256
+  L2a RPR-01, L3a CTN-01/CTN-02, and setup-card changes and reverified; SHA-256
   `7eb553780d45c5c108f7b33289e64797a559b17b32733c9aa34247cdae09baa6`.
   This is not Developer ID signing or notarization.
 - **A bad project entry could not be removed.** `project.remove` /
@@ -950,21 +964,22 @@ scale/soak evidence.
 | `cargo test -p vp-core --test secret_redaction` | 3 passed |
 | `cargo test -p vp-bench` | 160 passed / 1 ignored |
 | `cargo test -p vp-cli` | unit + integration suites passed |
-| `cargo test -p vp-daemon` | 69 passed plus module governance |
-| `cargo test -p vp-protocol` | 322 passed |
-| `cargo test -p vp-store` | 442 passed plus module governance |
+| `cargo test -p vp-daemon` | 74 passed plus module governance |
+| `cargo test -p vp-protocol` | 324 passed |
+| `cargo test -p vp-store` | 444 passed plus module governance |
 | `cargo test -p vp-custos` | 73 passed |
-| `cargo test -p vp-custos-root` | 67 lib + 2 bin passed |
+| `cargo test -p vp-custos-root` | 72 lib + 2 bin passed |
 | `just backup-drill` | v1 ZIP plus signed/encrypted repository restore passed |
 | `vp bench scale` | PASS, 100/100 tasks, 10 batches, peak 10 |
 | `vp bench fault` | PASS, 5/5 cases, 3 real fake-provider runtime cases |
-| CUSTOS SELFTEST + L2a archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `f49fc781852a9b3d445afb3325e55624fbcea1d1de510fdaae7ac341b4ed4448`); macOS 14.0 target; `--keep-installed` |
+| CUSTOS SELFTEST + L2a + L3a archive | `dist/custos-advanced-selftest-0.1.0-dev-arm64.tar.gz` (SHA-256 `ce08fe17b576ebc5401b0f938ca2782f9d85a2ae863c3ceedede4203b03c9660`); macOS 14.0 target; `--keep-installed` |
 | CUSTOS SELFTEST-01 VM drill | PASS 97 checks / 0 failed in a disposable macOS 15 arm64 VM; installed and uninstalled; evidence `dist/custos-selftest-evidence.tgz` (SHA-256 `27698572c90f5897210baf46dd73861e07acc923f91949e537e985b62cc7cac7`); no primary-machine install |
 | CUSTOS L2a RPR-01 VM drill | ring kept installed (82 checks), then live `applied` + `replayed: true`, lease released, events `session.lease.released` + `custos.action.applied`, root audit 4 entries; evidence `dist/custos-l2-evidence.tgz` (SHA-256 `07fef1ccde334719df0b64da6639d18a3f7c815066a69d3fa3873a20bfd93b5e`); no primary-machine install |
+| CUSTOS L3a CTN-01/CTN-02 VM drill | ring kept installed (82 checks), local fake OpenAI-compatible provider kept two sessions live; `CTN-01` paused one (`agent.paused`) and `CTN-02` preempted the other (`session.preempted`), both receipts `requested`, root audit 4 entries; evidence `dist/custos-l3-evidence.tgz` (SHA-256 `2f56bd4bf65754fdfa07983e663cc813063075505cad9d67cdb28adb986b38c4`); no primary-machine install |
 | `cargo clippy ... -D warnings` | passed |
 | `swiftformat --lint` | passed |
-| `just release-preflight full` | passed after the CUSTOS L2a/setup-card batch (4,987 Rust; 572 app + 132 helper Swift) |
-| `cargo test --workspace` | 4,987 passed / 0 failed / 6 ignored |
+| `just release-preflight full` | passed after the CUSTOS L3a batch (4,999 Rust; 572 app + 132 helper Swift) |
+| `cargo test --workspace` | 4,999 passed / 0 failed / 6 ignored |
 | `xcodebuild test` | 572 app + 132 helper passed |
 | `scripts/package-release.sh` | DMG created (universal, ad-hoc signed) |
 | `just verify-dmg` | checksum, image, helpers, layout, signature passed |

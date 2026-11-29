@@ -56,7 +56,7 @@ first-run still needs a real-machine pass; and release signing/notarization plus
 a real CUSTOS ring install remain open.
 
 Repeated clean `just release-preflight full` runs on 2026-11-29 (final counts after the CUSTOS gate and installer batch):
-4,987 Rust passed / 0 failed / 6 ignored; 572 app + 132 helper Swift tests
+4,999 Rust passed / 0 failed / 6 ignored; 572 app + 132 helper Swift tests
 passed; backup/restore drill, `vp bench scale`, `vp bench fault`, and release
 binaries passed.
 
@@ -209,7 +209,7 @@ product surfaces:
   atomic symlink-safe writes, a closed executor with receipt and hash-chained
   audit, a signed Advanced marker, six root LaunchDaemons, monitor/role
   liveness, allowlisted uninstall with record-fenced `--purge-users`, and a
-  disposable-VM drill script. 67 lib + 2 bin tests pass without root.
+  disposable-VM drill script. 72 lib + 2 bin tests pass without root.
 - Manage Dash → Policies has a project CUSTOS setup card: tier, policy
   (high-value, bounded large-plan threshold, Observer acknowledgement), gate
   matrix, and an operator-run install command copy. It never auto-elevates,
@@ -221,19 +221,28 @@ product surfaces:
   one expired runtime lease with an idempotency receipt and postcondition, and
   never uses the global sweep. The daemon verifies the root install-key
   attestation, not the 2-of-3 quorum independently.
+- L3a adds cooperative `CTN-01` pause and `CTN-02` preempt through the same
+  bridge: the daemon verifies the session target/attestation, requires a live
+  same-daemon run, calls the existing pause/preempt run-control paths, records
+  an honest `requested` receipt plus `custos.action.applied`, and appends
+  `agent.paused`/`session.preempted` when the run loop observes them. It never
+  kills a process. A local fake provider kept two sessions live; one paused
+  and one was cancelled, with a four-entry root audit.
 - The runtime remains Observer by default. The SELFTEST-01 ring was installed
   and verified in a disposable macOS 15 arm64 VM (97 checks), kept installed
-  for the L2a drill (82 checks) and live RPR-01 (`applied` then `replayed:
-  true`, lease released, receipt/events/root audit), then uninstalled; no
-  primary-machine install. The rest of L2, L3–L4, safe mode, root-owned
-  vault/anchor, and daemon-side quorum verification remain open.
+  for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
+  `replayed: true`), live-paused one session and preempted another (requested
+  receipts, `agent.paused` + `session.preempted`), then uninstalled; no
+  primary-machine install. The rest of L2, the remaining L3 (process stop, GUI
+  lease/input suspension, quarantine, safe mode), L4, root-owned vault/anchor,
+  and daemon-side quorum verification remain open.
 
-Evidence: `cargo test --workspace` 4,987 passed / 0 failed / 6 ignored;
-`vp-core` 2,798 lib; `vp-protocol` 322; `vp-store` 442; `vp-daemon` 69;
+Evidence: `cargo test --workspace` 4,999 passed / 0 failed / 6 ignored;
+`vp-core` 2,798 lib; `vp-protocol` 324; `vp-store` 444; `vp-daemon` 74;
 `vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 67 lib + 2 bin; workspace clippy and fmt pass. The full app
-suite passed **704 tests (572 app + 132 helper)**. The SELFTEST-01 and L2a VM
-drills above are the only root installs; no primary-machine install was
+`vp-custos-root` 72 lib + 2 bin; workspace clippy and fmt pass. The full app
+suite passed **704 tests (572 app + 132 helper)**. The SELFTEST-01, L2a and
+L3a VM drills above are the only root installs; no primary-machine install was
 performed.
 
 ## 2026-11-29 CUSTOS L2a, setup card, and live VM action drill
@@ -252,8 +261,27 @@ performed.
   primary-machine install was performed.
 - The daemon verifies the root install-key attestation, not the 2-of-3 quorum
   independently; receipts are operational SQLite state, not bundle/replay/
-  `db-rebuild` projections. The rest of L2, L3–L4, safe mode, and root-owned
+  `db-rebuild` projections. The rest of L2, the remaining L3 (process stop,
+  GUI lease/input suspension, quarantine, safe mode), L4, and root-owned
   vault/anchor remain open.
+
+## 2026-11-30 CUSTOS L3a cooperative pause/preempt and live VM containment
+
+- L3a adds `CTN-01` pause and `CTN-02` preempt through the same closed bridge.
+  The daemon verifies the session target/attestation, requires a live
+  same-daemon run, calls the existing pause/preempt run-control paths, records
+  an honest `requested` receipt and `custos.action.applied`, and appends
+  `agent.paused`/`session.preempted` when observed; it never kills a process.
+- A disposable macOS 15 arm64 VM used a local fake OpenAI-compatible provider
+  to keep two sessions live. `CTN-01` paused one (`agent.paused`) and
+  `CTN-02` preempted the other (`session.preempted`); both receipts were
+  `requested`, and the root audit had four entries. The daemon listed sessions
+  newest-first, so the script's S1/S2 goal labels were reversed relative to
+  the actions; the receipts/events/session ids are the evidence. No
+  primary-machine install was performed.
+- The daemon verifies the root install-key attestation, not the 2-of-3 quorum
+  independently. Pause/preempt are cooperative and same-daemon; process stop,
+  GUI lease/input suspension, quarantine, safe mode, and L4 remain.
 
 ## 2026-11-29 Tool-call reliability hardening
 

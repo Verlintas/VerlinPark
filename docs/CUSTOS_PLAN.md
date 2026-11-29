@@ -1,15 +1,18 @@
 # ◇ CUSTOS — deterministic integrity and repair supervisor
 
-Status: **Observer foundation, admission gate, setup card, SELFTEST-01 and
-L2a implemented** (ADR-0235 / ADR-0247); **v2 direction accepted**: CUSTOS
+Status: **Observer foundation, admission gate, setup card, SELFTEST-01, L2a
+and L3a implemented** (ADR-0235 / ADR-0247); **v2 direction accepted**: CUSTOS
 Observer by default and CUSTOS Advanced as a one-time, local-only root guardian
 with L2–L4. The admission gate is enforced in the daemon; Manage Dash → Policies
 has a project setup card; `vp-custos-root` has an executable SELFTEST-01
-installer and the L2a RPR-01 bridge. A disposable macOS 15 arm64 VM installed
-the ring (97 checks), kept it installed (82 checks), live-applied RPR-01
-(`applied` then `replayed: true`), and uninstalled it; no primary-machine
-install. The rest of L2, L3–L4, safe mode, root-owned vault/anchor wiring,
-daemon-side quorum verification, and release signing remain open.
+installer, the L2a RPR-01 bridge, and cooperative L3a CTN-01/CTN-02 session
+pause/preempt. A disposable macOS 15 arm64 VM installed the ring (97 checks),
+kept it installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
+true`), live-paused one session and preempted another (requested receipts), and
+uninstalled it; no primary-machine install. The rest of L2, the remaining L3
+(process stop, GUI lease/input suspension, quarantine, safe mode), L4,
+root-owned vault/anchor wiring, daemon-side quorum verification, and release
+signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
@@ -60,12 +63,13 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 4,987 passed / 0 failed / 6 ignored
+- Rust workspace tests: 4,999 passed / 0 failed / 6 ignored
 - Swift tests: 572 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
 Recent commits:
 
+- `98935ff` — cooperative CUSTOS L3a CTN-01/CTN-02 containment
 - `c7e4a10` — scoped CUSTOS L2a RPR-01 daemon action bridge
 - `3107d15` — CUSTOS Observer/Advanced setup card
 - `16ae5c7` — CUSTOS admission gates across daemon/orchestration + docs

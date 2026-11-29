@@ -63,10 +63,14 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   security anchor is optional, cannot send actions, cannot widen policy, and
   has no inbound control plane.
 - Observer remains the default. The admission gate, Manage Dash setup card,
-  SELFTEST-01 installer, and L2a RPR-01 bridge are implemented; the ring was
-  drilled in a disposable macOS 15 arm64 VM (97 checks, then kept installed for
-  a live RPR-01 action) and uninstalled. The rest of L2 and L3–L4 actions
-  remain unimplemented until their fault-injection/shadow/rollback gates pass.
+  SELFTEST-01 installer, L2a RPR-01 bridge, and L3a CTN-01/CTN-02 cooperative
+  session pause/preempt are implemented; the ring was drilled in a disposable
+  macOS 15 arm64 VM (97 checks, then kept installed for a live RPR-01 action,
+  one live pause, and one live preempt) and uninstalled. L3a calls the existing
+  pause/preempt run-control paths and never kills a process. The remaining L3
+  actions (process stop, GUI lease/input suspension, quarantine, safe mode) and
+  L4 remain unimplemented until their fault-injection/shadow/rollback gates
+  pass.
 
 ## Article 1 — Mission and protected assets
 
