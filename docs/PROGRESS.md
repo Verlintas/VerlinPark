@@ -55,10 +55,11 @@ multi-Worker/merge-conflict/daemon-restart/soak evidence; Keychain/TCC
 first-run still needs a real-machine pass; and release signing/notarization plus
 a real CUSTOS ring install remain open.
 
-Repeated clean `just release-preflight full` runs on 2026-11-29 (final counts after the CUSTOS gate and installer batch):
-4,999 Rust passed / 0 failed / 6 ignored; 572 app + 132 helper Swift tests
-passed; backup/restore drill, `vp bench scale`, `vp bench fault`, and release
-binaries passed.
+A clean `just release-preflight` passed on 2026-11-30 (final counts after the
+CUSTOS L3a batch): 4,999 Rust passed / 0 failed / 6 ignored; 572 app + 132
+helper Swift tests passed; backup/restore drill, `vp bench scale`, `vp bench
+fault`, and release binaries passed. The ad-hoc DMG was rebuilt and verified
+(SHA-256 `56adbecac848e91a341d6812d5de05d362d3a630793313cc80056845b523f852`).
 
 Live DeepSeek validation on 2026-11-27 (environment-only key, never written to
 the repository): `vp provider-test --tools` returned `tool_calling=true` /

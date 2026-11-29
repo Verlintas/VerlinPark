@@ -431,7 +431,7 @@ Tests: **4,686 Rust passed / 0 failed / 6 ignored**; `vp-store` 436; Swift
 659; clippy/fmt/SwiftFormat/xcodebuild pass. Remaining carried groups are
 listed below; Phase 0/2 live and scale evidence is still required.
 
-## CUSTOS v2 direction and Phase 1 (2026-11-29)
+## CUSTOS v2 direction and Phase 1 (2026-11-30 update)
 
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
@@ -924,7 +924,7 @@ four-tier path with a deliberately non-human spatial output.
   recovery, contract-cwd/lease-recovery, CUSTOS Observer gate/root-selftest,
   tool-call schema-hardening, the CUSTOS admission-gate/SELFTEST-installer,
   L2a RPR-01, L3a CTN-01/CTN-02, and setup-card changes and reverified; SHA-256
-  `7eb553780d45c5c108f7b33289e64797a559b17b32733c9aa34247cdae09baa6`.
+  `56adbecac848e91a341d6812d5de05d362d3a630793313cc80056845b523f852`.
   This is not Developer ID signing or notarization.
 - **A bad project entry could not be removed.** `project.remove` /
   `vp project-remove --yes` removes only an empty project (no sessions,
@@ -956,7 +956,7 @@ harness does not replace live multi-Worker, merge-conflict, daemon restart, or
 72-hour soak evidence. The live DeepSeek run is one small session, not that
 scale/soak evidence.
 
-### Evidence run (2026-11-29)
+### Evidence run (2026-11-29/30)
 
 | Check | Result |
 |---|---|
