@@ -885,6 +885,39 @@ actor CoreClient {
         .decode(ProjectRunPolicyResultView.self)
     }
 
+    /// Read-only project CUSTOS tier, policy, marker state, and gate matrix.
+    func projectCustosStatus(projectID: String) async throws -> ProjectCustosStatusView {
+        try await request(
+            method: "project.custos.status",
+            params: ["project_id": .string(projectID)]
+        )
+        .decode(ProjectCustosStatusView.self)
+    }
+
+    func projectCustosPolicy(projectID: String) async throws -> ProjectCustosPolicyResultView {
+        try await request(
+            method: "project.custos_policy.get",
+            params: ["project_id": .string(projectID)]
+        )
+        .decode(ProjectCustosPolicyResultView.self)
+    }
+
+    /// Explicit operator save. The app never relaxes the gate locally; it
+    /// refreshes the daemon-reported status after this call.
+    func setProjectCustosPolicy(
+        projectID: String,
+        policy: ProjectCustosPolicyView
+    ) async throws -> ProjectCustosPolicyResultView {
+        try await request(
+            method: "project.custos_policy.set",
+            params: [
+                "project_id": .string(projectID),
+                "policy": jsonValue(policy),
+            ]
+        )
+        .decode(ProjectCustosPolicyResultView.self)
+    }
+
     func checkpointSession(sessionID: String, label: String?) async throws -> SessionCheckpoint {
         try await request(
             method: "session.checkpoint",

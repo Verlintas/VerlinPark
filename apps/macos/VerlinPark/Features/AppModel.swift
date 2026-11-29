@@ -230,6 +230,18 @@ final class AppModel {
     var projectRunPolicyBusy = false
     var projectRunPolicyError: BudgetValidationIssue?
     var projectRunPolicyStatus: String?
+    // Project CUSTOS setup. Observer is reported exactly as the daemon says;
+    // Advanced is only displayed with a valid root-owned marker. All saves are
+    // explicit and a failed refresh never inherits the saved tier.
+    var custosStatus: ProjectCustosStatusView?
+    var custosStatusProjectID: String?
+    var custosStatusBusy = false
+    var custosStatusError: CustosSetupIssue?
+    var custosStatusMessage: String?
+    var custosDraft = CustosPolicyDraft()
+    var custosSaveBusy = false
+    var custosSaveError: CustosSetupIssue?
+    var custosSaveNotice: String?
     // Resource-pause banner state. The banner itself is derived from events;
     // these only carry the explicit resume request outcome.
     var resourcePauseBusy = false
@@ -815,6 +827,7 @@ final class AppModel {
     private let core: CoreClient
     private let budgetRPC: any BudgetRPC
     private let collabAgentRPC: any CollabAgentRPC
+    private let custosSetupRPC: any CustosSetupRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
     private let secretStore: any SecretStore
@@ -826,6 +839,7 @@ final class AppModel {
     private var started = false
     private var selectionGeneration = 0
     private var projectRunPolicyGeneration = 0
+    private var custosSetupGeneration = 0
     private var searchGeneration = 0
     private var lastEventSequences: [String: UInt64] = [:]
     private var lastGlobalResyncAt = Date.distantPast
@@ -862,7 +876,8 @@ final class AppModel {
         secretStore: any SecretStore = KeychainSecretStore(),
         secretAccount: String = "provider.apiKey",
         budgetRPC: (any BudgetRPC)? = nil,
-        collabAgentRPC: (any CollabAgentRPC)? = nil
+        collabAgentRPC: (any CollabAgentRPC)? = nil,
+        custosSetupRPC: (any CustosSetupRPC)? = nil
     ) {
         let core = CoreClient()
         self.core = core
@@ -872,6 +887,7 @@ final class AppModel {
             self.budgetRPC = core
         }
         self.collabAgentRPC = collabAgentRPC ?? core
+        self.custosSetupRPC = custosSetupRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
     }
@@ -1149,6 +1165,19 @@ final class AppModel {
         projectRunPolicyBusy = false
         projectRunPolicyError = nil
         projectRunPolicyStatus = nil
+    }
+
+    private func resetCustosSetupState() {
+        custosSetupGeneration &+= 1
+        custosStatus = nil
+        custosStatusProjectID = nil
+        custosStatusBusy = false
+        custosStatusError = nil
+        custosStatusMessage = nil
+        custosDraft = CustosPolicyDraft()
+        custosSaveBusy = false
+        custosSaveError = nil
+        custosSaveNotice = nil
     }
 
     private func resetLongTaskState() {
@@ -1502,6 +1531,7 @@ final class AppModel {
             projectBudgetStatus = nil
             resetProjectAutoBudgetState()
             resetProjectRunPolicyState()
+            resetCustosSetupState()
             projectUsage = nil
             projectUsageStatus = nil
             teamPlan = nil
@@ -1588,6 +1618,7 @@ final class AppModel {
         projectBudgetStatus = nil
         resetProjectAutoBudgetState()
         resetProjectRunPolicyState()
+        resetCustosSetupState()
         projectUsage = nil
         projectUsageStatus = nil
         memories = []
@@ -5757,6 +5788,212 @@ final class AppModel {
         projectRunPolicyStatus = result.isExplicit
             ? nil
             : "Using built-in defaults; no explicit project RunPolicy is saved."
+    }
+
+    // MARK: - Project CUSTOS setup
+
+    var canSaveCustosPolicy: Bool {
+        guard let projectID = selectedProjectID,
+              custosStatusProjectID == projectID,
+              let status = custosStatus,
+              status.projectID == projectID,
+              status.policy != nil,
+              !custosStatusBusy,
+              !custosSaveBusy
+        else {
+            return false
+        }
+        return custosDraft.validationIssue == nil && custosDraft.hasChanges
+    }
+
+    var custosAcknowledgementStatusLine: String {
+        guard let policy = custosStatus?.policy else {
+            return "Policy unavailable from the daemon."
+        }
+        if custosDraft.observerUnattendedAck {
+            if custosDraft.acknowledgementWillRecordNewTimestamp {
+                return "A new acknowledgement timestamp will be recorded when you save."
+            }
+            return policy.observerAcknowledgementLabel
+        }
+        if policy.observerUnattendedAck {
+            return "Saving will clear the recorded acknowledgement."
+        }
+        return "Observer is not acknowledged for this project."
+    }
+
+    /// Read-only daemon status. A failure clears the tier rather than showing a
+    /// stale Advanced/Observer claim from a previous response.
+    func loadCustosStatus(force: Bool = false) async {
+        guard let projectID = selectedProjectID else {
+            resetCustosSetupState()
+            return
+        }
+        if !force,
+           custosStatusProjectID == projectID,
+           custosStatus != nil,
+           custosStatusError == nil
+        {
+            return
+        }
+        guard !custosStatusBusy else { return }
+        let generation = custosSetupGeneration
+        custosStatusBusy = true
+        defer {
+            if generation == custosSetupGeneration {
+                custosStatusBusy = false
+            }
+        }
+        do {
+            let result = try await custosSetupRPC.projectCustosStatus(projectID: projectID)
+            guard selectedProjectID == projectID, generation == custosSetupGeneration else {
+                return
+            }
+            guard result.projectID == projectID else {
+                custosStatus = nil
+                custosStatusProjectID = projectID
+                custosStatusError = CustosSetupIssue(
+                    code: "INVALID_CUSTOS_RESPONSE",
+                    message: "The daemon returned CUSTOS status for a different project; no tier or policy was applied."
+                )
+                custosStatusMessage = custosStatusError?.displayText
+                return
+            }
+            applyCustosStatus(result)
+        } catch {
+            guard selectedProjectID == projectID, generation == custosSetupGeneration else {
+                return
+            }
+            custosStatus = nil
+            custosStatusProjectID = projectID
+            custosStatusError = CustosSetupIssue.from(error)
+            custosStatusMessage = custosStatusError?.displayText
+        }
+    }
+
+    func reloadCustosStatus() async {
+        await loadCustosStatus(force: true)
+    }
+
+    private func applyCustosStatus(_ status: ProjectCustosStatusView) {
+        custosStatus = status
+        custosStatusProjectID = status.projectID
+        custosStatusError = nil
+        custosStatusMessage = nil
+        custosDraft = CustosPolicyDraft(policy: status.policy)
+    }
+
+    /// Clears stale save feedback when the operator edits the draft.
+    func clearCustosSaveFeedback() {
+        custosSaveError = nil
+        custosSaveNotice = nil
+    }
+
+    /// Explicit save. The draft is validated locally, the daemon is the
+    /// authority, and the gate matrix is refreshed from daemon status. A save
+    /// that succeeds but cannot refresh status says exactly that.
+    @discardableResult
+    func saveCustosPolicy() async -> Bool {
+        guard !custosSaveBusy else { return false }
+        guard let projectID = selectedProjectID else {
+            custosSaveError = CustosSetupIssue(
+                code: "CUSTOS_PROJECT_REQUIRED",
+                message: "Select a project before saving a CUSTOS policy."
+            )
+            custosSaveNotice = nil
+            return false
+        }
+        guard custosStatusProjectID == projectID,
+              let status = custosStatus,
+              status.projectID == projectID,
+              status.policy != nil
+        else {
+            custosSaveError = CustosSetupIssue(
+                code: "CUSTOS_POLICY_NOT_LOADED",
+                message: "CUSTOS status is not loaded for this project; refresh before saving."
+            )
+            custosSaveNotice = nil
+            return false
+        }
+        if let issue = custosDraft.validationIssue {
+            custosSaveError = issue
+            custosSaveNotice = nil
+            return false
+        }
+        guard custosDraft.hasChanges else {
+            custosSaveError = nil
+            custosSaveNotice = "No CUSTOS policy changes to save."
+            return true
+        }
+        guard let policy = custosDraft.makePolicy(now: CustosTimestamp.now()) else {
+            custosSaveError = CustosSetupIssue(
+                code: "CUSTOS_THRESHOLD_INVALID",
+                message: "The CUSTOS policy draft is not valid."
+            )
+            custosSaveNotice = nil
+            return false
+        }
+
+        let generation = custosSetupGeneration
+        custosSaveBusy = true
+        custosSaveError = nil
+        custosSaveNotice = nil
+        defer {
+            if generation == custosSetupGeneration {
+                custosSaveBusy = false
+            }
+        }
+        do {
+            let result = try await custosSetupRPC.setProjectCustosPolicy(
+                projectID: projectID,
+                policy: policy
+            )
+            guard selectedProjectID == projectID, generation == custosSetupGeneration else {
+                return false
+            }
+            guard result.projectID == projectID else {
+                custosSaveError = CustosSetupIssue(
+                    code: "INVALID_CUSTOS_RESPONSE",
+                    message: "The daemon returned a CUSTOS policy for a different project; no local policy was updated."
+                )
+                return false
+            }
+            custosStatus = status.replacingPolicy(result.policy, updatedAt: result.updatedAt)
+            custosStatusProjectID = projectID
+            custosDraft = CustosPolicyDraft(policy: result.policy)
+            custosSaveNotice = "Policy saved. Refreshing status…"
+
+            await loadCustosStatus(force: true)
+            guard selectedProjectID == projectID, generation == custosSetupGeneration else {
+                return false
+            }
+            if let error = custosStatusError {
+                custosSaveNotice = "Policy saved. The daemon accepted the new CUSTOS policy."
+                custosStatusMessage = "Policy saved, but status refresh failed: \(error.displayText)"
+                return true
+            }
+            guard let refreshed = custosStatus else {
+                custosSaveNotice = "Policy saved. The daemon accepted the new CUSTOS policy."
+                custosStatusMessage =
+                    "Policy saved, but the daemon did not return refreshed CUSTOS status."
+                return true
+            }
+            custosStatusMessage = nil
+            custosSaveNotice = "Policy saved. Gate matrix refreshed from the daemon."
+            showToast(
+                "CUSTOS policy saved",
+                detail: "\(refreshed.tierDisplayLabel) · high-value \(result.policy.highValue ? "on" : "off") · \(result.policy.thresholdLabel) · \(result.policy.observerUnattendedAck ? "Observer acknowledged" : "Observer not acknowledged")",
+                kind: .success
+            )
+            return true
+        } catch {
+            guard selectedProjectID == projectID, generation == custosSetupGeneration else {
+                return false
+            }
+            custosSaveError = CustosSetupIssue.from(error)
+            custosSaveNotice = nil
+            return false
+        }
     }
 
     func loadMailboxPolicy() async {
