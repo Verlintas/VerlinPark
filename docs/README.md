@@ -1,6 +1,6 @@
 # VerlinPark 文档索引
 
-> 最后更新：2026-11-26
+> 最后更新：2026-11-30
 > 仓库：<https://github.com/Verlintas/VerlinPark>
 
 文档分成三类，避免把“设计目标”误读成“已经实现”：
@@ -21,6 +21,7 @@
 | **Reference** | [DECISIONS.md](DECISIONS.md) | Accepted ADR 索引；改架构先加 ADR |
 | **Reference** | [RESEARCH.md](RESEARCH.md) | 2026-10 的竞品/技术调研；历史背景，不是当前状态 |
 | **Reference** | [AGENT_ORCHESTRATION_AND_CACHE_RESEARCH.md](AGENT_ORCHESTRATION_AND_CACHE_RESEARCH.md) | Prompt/KV cache 命中率、Codex/Claude Code/OpenHands/Aider/Magentic-One 等架构对比与 VerlinPark 改进建议 |
+| **Reference** | [AGENT_PROMPT_RESEARCH.md](AGENT_PROMPT_RESEARCH.md) | 主流编码 Agent 系统提示词调研：OpenCode/Codex/Claude Code/Gemini CLI/Cline/Aider/Cursor/Devin 的组装方式、共同模式、差异与证据边界（2026-11-30，附 3 份源码级详细报告） |
 | **Current** | [EFFICIENCY_PLAYBOOK.md](EFFICIENCY_PLAYBOOK.md) | OpenCode + Orca 效率研究的本地基线、E1–E8 实现清单、验收与并行边界；防止上下文压缩丢失计划 |
 | **Current** | [LONG_TASK_RUNTIME_PLAN.md](LONG_TASK_RUNTIME_PLAN.md) | R1–R4 长任务 runtime 计划与实现记录：durable run journal、remote workspace、program/milestone、native computer；已完成 +42k 行验收 |
 | **Current** | [CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md](CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md) | C1–C4 长任务第二轮计划与实现记录：tool-output paging/compaction、cross-process fencing、hybrid memory、cost-per-solved-task harness；已完成 +38k 行验收 |
