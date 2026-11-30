@@ -101,9 +101,11 @@
   successful plan records `passed: true`, and a deferred plan records
   `finalized: false`. Plans with no declared write scope are advisory/research
   work and are not merge-gated. `session.delivery` now returns the latest gate
-  (additive `delivery_gate`), the CLI renders `NOT PASSED` plus reasons, and the
-  macOS delivery card shows the same warning. This is audit plus one bounded
-  internal retry, not a new pause/status or operator-approval gate. Tests cover
+  (additive `delivery_gate`), the CLI renders `NOT PASSED` plus reasons, the
+  macOS delivery card shows the same warning, and a failed gate also creates a
+  Session notification (`pending` or `not passed`) and refreshes the card.
+  This is audit plus one bounded internal retry, not a new pause/status or
+  operator-approval gate. Tests cover
   no-plan/pending-plan detection, terminal-block behavior through the plan
   suite, the one-nudge final, and delivery RPC/CLI decoding; a fake plan emits
   `passed: true` with `merge: merged`.

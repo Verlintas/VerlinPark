@@ -12513,6 +12513,13 @@ final class AppModel {
             }
         }
 
+        if event.sessionId == selectedSessionID, event.type == "session.delivery_gate" {
+            Task {
+                await self.loadSessionDelivery(silent: true)
+                await self.loadSessionResources(silent: true)
+            }
+        }
+
         if event.sessionId == selectedSessionID,
            ["session.checkpoint", "session.checkpoint.deleted"].contains(event.type)
         {
@@ -12723,6 +12730,30 @@ final class AppModel {
                 kind: "session",
                 title: "Session \(status)",
                 detail: goal,
+                createdAt: event.createdAt
+            )
+        case "session.delivery_gate":
+            let payload = event.payload.objectValue
+            guard payload?["passed"]?.boolValue == false else { return }
+            let finalized = payload?["finalized"]?.boolValue ?? false
+            let reasons = (payload?["reasons"]?.arrayValue ?? [])
+                .compactMap(\.stringValue)
+            let remaining = (payload?["remaining_tasks"]?.arrayValue ?? [])
+                .compactMap(\.stringValue)
+            let detail = (reasons.isEmpty ? remaining : reasons)
+                .prefix(3)
+                .joined(separator: "; ")
+            addNotice(
+                id: "delivery-\(event.sessionId)-\(event.seq)",
+                event: event,
+                projectId: directory?.projectId ?? fallbackProject,
+                kind: "session",
+                title: finalized
+                    ? "Delivery gate not passed · \(goal)"
+                    : "Delivery gate pending · \(goal)",
+                detail: detail.isEmpty
+                    ? "The runtime has not observed a completed, merged delivery."
+                    : detail,
                 createdAt: event.createdAt
             )
         default:
