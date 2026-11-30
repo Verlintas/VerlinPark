@@ -7,10 +7,13 @@
   scope**. The higher-level/future direction is the separate **VP Advanced**
   concept. CUSTOS is therefore not a post-V1 side project, and public-market
   validation is not a V1 requirement.
-- Naming note: the two "Advanced" words are different. "CUSTOS Advanced" is the
-  opt-in root guardian in this repository and is V1 work; "VP Advanced" is the
-  future private product/fork. The V1 plan/DoD should use distinct names (for
-  example CUSTOS Guardian vs VP Advanced).
+- Terminology is strict:
+  - **CUSTOS Advanced** is the opt-in root guardian in this repository and is
+    V1 work.
+  - **VP Advanced** is the future private product/fork and is not V1.
+  - Do not use "CUSTOS Guardian" as an alias in normative text; write the
+    exact tier name. Do not shorten "CUSTOS Advanced" to "Advanced" where the
+    other concept is in scope.
 
 ## Verdict
 
@@ -77,7 +80,7 @@ V1, not a preview-only slice:
 - Observer: four-role user LaunchAgent ring, read-only socket/status/health/
   charter/ping, diagnostics, notices, vault, sealed read-only GUI, and the
   admission gate.
-- CUSTOS Advanced/Guardian (root): SELFTEST-01, role users/keys, 2-of-3 signed
+- CUSTOS Advanced (root): SELFTEST-01, role users/keys, 2-of-3 signed
   intents, signed marker, root audit, L2 safe repairs, L3 containment
   (process stop, GUI lease/input suspension, quarantine, dispatch freeze,
   safe mode), L4 recovery (daemon restart, verified restore, safe mode),
@@ -151,14 +154,15 @@ first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
   "universal" wording (Rust binaries are arm64-only), `custos bench` claimed but
   absent, CUSTOS charter status, ledger date, and the V1 plan omitting CUSTOS.
 - V1 §13 says "No Advanced/VATL/Lab code"; `vp-custos-root` is CUSTOS Advanced
-  in the base. Rename one "Advanced" concept before freezing the DoD.
+  in the base. The DoD must say "No VP Advanced/VATL/Lab code" and add
+  CUSTOS Advanced as an explicit V1 deliverable.
 
 ## Recommended sequence
 
 Stop adding unrelated features. Freeze the resolved V1 scope, then close evidence in this order:
 
 1. Amend the V1 plan/DoD to name CUSTOS and the full current design as V1;
-   distinguish "CUSTOS Advanced/Guardian" from "VP Advanced"; remove public
+   keep "CUSTOS Advanced" and "VP Advanced" strictly separate; remove public
    market/release gates from the personal V1 critical path.
 2. Choose the real target project; write the Phase 0 profile and acceptance
    scripts; record three baseline tasks with latency/tokens/cost.

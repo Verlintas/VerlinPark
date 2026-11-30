@@ -92,6 +92,11 @@ V1 must complete the coding loop:
 12. The macOS app can drive the workflow on the owner's real machine.
 13. The operator can inspect any Agent from the Collab team graph and open a
     direct operator channel to that Agent, not only to the Leader.
+14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
+    root guardian (the current CUSTOS design, including the remaining L2/L3/L4
+    actions, safe mode, root vault/anchor, and quorum/marker verification).
+    "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
+    product/fork and is out of V1 scope.
 
 V1 is complete when the owner can use this loop on a real project without
 requiring the operator to hand-edit database rows, manually repair Git state,
@@ -625,6 +630,15 @@ Decisions to confirm before Phase 0:
 3. The real target repository and its acceptance tasks.
 4. Whether the public binary release ships with V1 or follows it.
 
+## 12b. Terminology (2026-11-30)
+
+- **CUSTOS Observer** — default, no-admin, read-only CUSTOS tier; V1.
+- **CUSTOS Advanced** — opt-in root guardian tier in CUSTOS; V1. It includes
+  the current designed L2–L4/safe-mode/vault/anchor/quorum work and must not
+  be deferred as "future Advanced".
+- **VP Advanced** — the future private product/fork with higher-level
+  capabilities; explicitly out of V1.
+
 ## 13. Definition of done
 
 V1 is done only when all are true:
@@ -641,5 +655,9 @@ V1 is done only when all are true:
 - [ ] Architecture, protocol, schema, migration, recovery, and known-limitations
       docs are current.
 - [ ] V1 source tag and source archive exist.
+- [ ] CUSTOS Observer is installed and accepted on the owner's machine;
+      CUSTOS Advanced is implemented to the current design and drilled in the
+      approved disposable VM/host environment.
 - [ ] The owner has used V1 on the real project continuously and accepts it.
-- [ ] No Advanced/VATL/Lab code has entered the V1 base.
+- [ ] No VP Advanced/VATL/Lab code has entered the V1 base; CUSTOS
+      Observer and CUSTOS Advanced are V1 deliverables, not VP Advanced.
