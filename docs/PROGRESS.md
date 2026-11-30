@@ -1,10 +1,37 @@
 # VerlinPark 进度
 
-> 最后更新：2026-11-30
+> 最后更新：2026-12-01
 > 当前阶段：M2 四层 runtime + M2.5 硬化 + Merge Queue/Integrator/Retry/Conflict Resolve + Opt-in Auto-Resolve + Global Session Queue/Scope Locks + Global Worker/Labour Capacity + Per-role Models/USD/Time Budgets + Per-call Usage Ledger + Task/Department Budgets + Mailbox Retention + Content-Addressed Artifacts + Typed Mailbox/Binary Artifacts/GC + Landing/PR + Session 协作式 Pause/Resume + Shell 沙箱/Policy + Black Crystal Glass UI + EN/CN-S localization + Workspace Shell 硬化 + 多智能体编排控制器/重试策略/持久协调投影/计划修订/会话租约 + 默认开启的 standalone task inbox/autopilot + 懒加载文件树/内容搜索 + 项目知识源/引用 + 项目 skill packs + artifact versions/idempotent publication + deterministic agent tooling (atomic patch/project task/git/code intelligence/process/local HTTP) + optional LSP/web search/PDF/image/office-document/data readers/runtime introspection + sandboxed WKWebView browser/ComputerLease + cache-aware long-task telemetry/stable prompt prefix + operator steering/task progress ledger + policy-gated stall recovery/deferred continuations + evidence-backed project memory v2/long-task operator console + memory conflict review/health/verifier capture + daemon Prometheus metrics/recurring continuations/Gitea-Forgejo PR/rich artifact preview/backup-restore + efficiency playbook E1-E4/cache telemetry/read-only Scout/idempotent operations + durable run journal/crash resume/remote SSH workspaces/project programs/native macOS computer control + tool-output paging/compaction budget/cross-process lease fencing/hybrid memory/cost-per-solved-task bench + context checkpoint/restore/ACP HTTP-WS/IVF ANN memory/encrypted incremental backup + cache-first prompt sections/TTL/warm-plan-audit + unified GUI lease/queue/snapshot generations/stale refs + uniform tool errors/recipes/activity + LSP-first code intelligence + deterministic Worker/Labour scaling + durable process supervisor + semantic project-source index + remote bundle integration + critical-path budget governor + approval templates/dedup/attention + test-result cache/impact map + precise preemption/deadlines + multi-path budget fairness + signed/rotatable backups + source ANN/rerank/expansion + safe archives/media + Bitbucket Cloud forge + backup revocation/rekey/portable anchor + LaunchAgent boot persistence/GUI retention + remote helper bootstrap/test evidence + cache-lossless instruction store/append-only/tool bundles/epochs/benchmark + task contracts/intent authorization/MCP schema pins + effect receipts/postconditions + external gates/durable waits + runtime pinning/controller replay + reliability/OTel + project-scoped identities S1–S8 + failure attribution/cascade + production hardening rounds 1–3 (ADR-0213/0214/0215) + C7 bounded fan-out (ADR-0216) + C8 tool search v2 (ADR-0217) + C9 MCP async tasks (ADR-0218) + C10 Code Mode (ADR-0219) + C11 loopback A2A (ADR-0221) + C12 advisory progress ledger (ADR-0220) + M3.1 store split 已跑通 + Run Contract R3a allocation preview/R3b runtime envelope reallocation/explicit envelope persistence/R4a trade-off preview + opt-in one-shot auto rescue
 > 审计与优先级：[AUDIT.md](AUDIT.md)<br>
 > Agent 工具路线：[TOOLING_ROADMAP.md](TOOLING_ROADMAP.md)<br>
 > 文档索引：[README.md](README.md)
+
+---
+
+## 2026-12-01 CUSTOS Advanced L2b: stale claim and projection repair
+
+- Added CUSTOS Advanced `RPR-02` (release one exact stale plan-task claim) and
+  `RPR-04` (replay/repair covered projections of one quiescent session).
+  Both are root-originated, install-key-attested, idempotent actions served
+  only by `custos.action.apply` (ADR-0248).
+- `RPR-02` uses a new `plan_task_claim` target (`session_id`, `plan_seq`,
+  `task_id`, observed `status`, `attempts`, optional `started_at`). It refuses a
+  live session, agent, run, or runtime lease; requires the claim to be at least
+  600s old; and returns exactly that row to `pending` without resetting
+  attempts. The row update, `plan_task.retried`, `custos.action.applied`, and
+  receipt commit in one transaction.
+- `RPR-04` reuses the session target. It refuses active/imported sessions,
+  runs the existing `replay_session`/`repair_session` path, verifies a second
+  replay, records `projections_consistent` or `projections_repaired`, and
+  records `postcondition_failed` plus a typed error when the covered path does
+  not clear drift.
+- Receipts gained optional `target_kind`/`target_ref` fields (older receipts
+  still deserialize). The root executor catalog, role signing allowlist, CLI
+  target builder, daemon-client receipt check, and charter action view include
+  both actions. Remaining L2 (RPR-03, RPR-05–RPR-07) and L3/L4 work is still
+  open; no primary-machine install or new VM drill was performed.
+- Tests: **5,019 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged (no Swift edits).
 
 ---
 

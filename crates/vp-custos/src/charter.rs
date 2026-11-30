@@ -53,6 +53,9 @@ pub struct ActionSpec {
     pub class: ActionClass,
     pub summary: &'static str,
     pub mutates: bool,
+    /// Whether this repository has an executable path for the action. The
+    /// charter lists the closed catalog, not only the implemented subset.
+    pub implemented: bool,
 }
 
 /// Closed v0 action catalog. `observe_only` permits only the OBS rows.
@@ -62,66 +65,84 @@ pub const ACTIONS: &[ActionSpec] = &[
         class: ActionClass::Observe,
         summary: "probe daemon discovery and database",
         mutates: false,
+        implemented: true,
     },
     ActionSpec {
         id: "OBS-02",
         class: ActionClass::Observe,
         summary: "probe sessions, runs, leases, queues, effects",
         mutates: false,
+        implemented: true,
     },
     ActionSpec {
         id: "OBS-03",
         class: ActionClass::Observe,
         summary: "probe known processes and heartbeat",
         mutates: false,
+        implemented: true,
     },
     ActionSpec {
         id: "NTC-01",
         class: ActionClass::Notify,
         summary: "send a sealed one-way custos.notice",
         mutates: false,
+        implemented: true,
     },
     ActionSpec {
         id: "RPR-01",
         class: ActionClass::SafeRepair,
         summary: "reclaim an expired runtime lease",
         mutates: true,
+        implemented: true,
     },
     ActionSpec {
         id: "RPR-02",
         class: ActionClass::SafeRepair,
         summary: "release a stale queue claim",
         mutates: true,
+        implemented: true,
     },
     ActionSpec {
         id: "RPR-03",
         class: ActionClass::SafeRepair,
         summary: "reattach an interrupted run",
         mutates: true,
+        implemented: false,
+    },
+    ActionSpec {
+        id: "RPR-04",
+        class: ActionClass::SafeRepair,
+        summary: "replay and repair covered session projections",
+        mutates: true,
+        implemented: true,
     },
     ActionSpec {
         id: "CTN-01",
         class: ActionClass::Containment,
-        summary: "pause or cancel a stuck session",
+        summary: "cooperatively pause a live session",
         mutates: true,
+        implemented: true,
     },
     ActionSpec {
         id: "CTN-02",
         class: ActionClass::Containment,
-        summary: "stop a known process group",
+        summary: "cooperatively preempt a live session",
         mutates: true,
+        implemented: true,
     },
     ActionSpec {
         id: "REC-01",
         class: ActionClass::Recovery,
         summary: "restart the daemon after a verified hang",
         mutates: true,
+        implemented: false,
     },
     ActionSpec {
         id: "REC-02",
         class: ActionClass::Recovery,
         summary: "restore a verified backup",
         mutates: true,
+        implemented: false,
     },
 ];
 
@@ -131,6 +152,7 @@ pub struct ActionView {
     pub class: String,
     pub summary: String,
     pub mutates: bool,
+    pub implemented: bool,
     pub enabled: bool,
 }
 
@@ -165,6 +187,7 @@ pub fn view(observe_only: bool) -> CharterView {
                 class: action.class.as_str().to_string(),
                 summary: action.summary.to_string(),
                 mutates: action.mutates,
+                implemented: action.implemented,
                 enabled: enabled(action, observe_only),
             })
             .collect(),
@@ -182,7 +205,7 @@ fn enabled(action: &ActionSpec, observe_only: bool) -> bool {
     if observe_only {
         action.class == ActionClass::Observe
     } else {
-        action.class != ActionClass::Prohibited
+        action.class != ActionClass::Prohibited && action.implemented
     }
 }
 
@@ -220,13 +243,22 @@ mod tests {
     #[test]
     fn non_observe_mode_still_has_no_prohibited_action() {
         assert!(allows("RPR-01", false));
+        assert!(allows("RPR-02", false));
+        assert!(allows("RPR-04", false));
         assert!(allows("CTN-02", false));
+        assert!(!allows("RPR-03", false));
+        assert!(!allows("REC-02", false));
         assert_eq!(
             ACTIONS
                 .iter()
                 .filter(|action| action.class == ActionClass::Prohibited)
                 .count(),
             0
+        );
+        assert!(
+            ACTIONS
+                .iter()
+                .any(|action| action.id == "RPR-04" && action.implemented)
         );
     }
 

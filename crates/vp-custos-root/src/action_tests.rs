@@ -17,8 +17,10 @@ use tempfile::TempDir;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-    CUSTOS_ACTION_RPR_01, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
-    CustosActionTarget, RuntimeLeaseTarget, SessionTarget, action_install_key_id,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, RuntimeLeaseTarget, SessionTarget,
+    TASK_POSTCONDITION_PENDING, action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -27,7 +29,7 @@ use crate::action::{apply_action, parse_target_json, target_helper, verify_actio
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
-use crate::executor::{RPR_01, RootAction, SELFTEST_01};
+use crate::executor::{RPR_01, RPR_02, RPR_04, RootAction, SELFTEST_01};
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
 };
@@ -166,6 +168,17 @@ impl Fixture {
         CustosActionTarget::Session(SessionTarget {
             session_id: "s1".into(),
             expected_status: Some("running".into()),
+        })
+    }
+
+    fn plan_task(&self) -> CustosActionTarget {
+        CustosActionTarget::PlanTask(PlanTaskClaimTarget {
+            session_id: "s1".into(),
+            plan_seq: 1,
+            task_id: "T1".into(),
+            status: "running".into(),
+            attempts: 2,
+            started_at: Some("2026-11-30T00:00:00Z".into()),
         })
     }
 
@@ -332,6 +345,27 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::PlanTask(target), CUSTOS_ACTION_RPR_02) => {
+                CustosActionReceipt::new_plan_task(
+                    target,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    TASK_POSTCONDITION_PENDING,
+                    NOW,
+                )
+            }
+            (CustosActionTarget::Session(target), CUSTOS_ACTION_RPR_04) => {
+                CustosActionReceipt::new_session(
+                    target,
+                    CUSTOS_ACTION_RPR_04,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    PROJECTION_POSTCONDITION_REPAIRED,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -356,6 +390,8 @@ impl DaemonTransport for FakeTransport {
 #[test]
 fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(RPR_01), Some(RootAction::Rpr01));
+    assert_eq!(RootAction::from_id(RPR_02), Some(RootAction::Rpr02));
+    assert_eq!(RootAction::from_id(RPR_04), Some(RootAction::Rpr04));
     assert_eq!(RootAction::from_id("CTN-01"), Some(RootAction::Ctn01));
     assert_eq!(RootAction::from_id("CTN-02"), Some(RootAction::Ctn02));
     assert_eq!(
@@ -395,6 +431,17 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(parsed, session);
     assert!(target_helper("RPR-01", &session).is_err());
     assert!(target_helper("CTN-01", &lease).is_err());
+
+    let claim = fixture.plan_task();
+    let helper = target_helper(RPR_02, &claim).expect("claim helper");
+    let parsed = parse_target_json(helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, claim);
+    assert!(target_helper("RPR-04", &claim).is_err());
+    assert!(target_helper("RPR-02", &session).is_err());
+    assert_eq!(RootAction::Rpr02.id(), RPR_02);
+    assert_eq!(RootAction::Rpr04.id(), RPR_04);
+    assert!(RootAction::Rpr02.is_daemon_action());
+    assert!(RootAction::Rpr04.is_daemon_action());
 }
 
 #[test]
@@ -498,6 +545,69 @@ fn ctn_actions_sign_and_apply_session_targets_without_lease_fields() {
         assert!(audit.contains(&format!("\"action_id\":\"{action}\"")));
         assert!(audit.contains(&target.target_hash_for_action(action).expect("hash")));
     }
+}
+
+#[test]
+fn rpr_02_and_rpr_04_receipts_are_target_bound_and_audited() {
+    let fixture = Fixture::new();
+    let claim = fixture.plan_task();
+    let signed = fixture.signed_intent_with(&claim, RPR_02, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &claim,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("claim release");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_RPR_02);
+    assert_eq!(
+        outcome.receipt.target_kind.as_deref(),
+        Some("plan_task_claim")
+    );
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("T1"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(TASK_POSTCONDITION_PENDING)
+    );
+    assert!(outcome.receipt.lease_id.is_empty());
+    let seen = transport.seen.lock().expect("seen");
+    assert_eq!(seen[0].target, claim);
+    drop(seen);
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains("\"kind\":\"action.applied\""));
+    assert!(audit.contains(&format!("\"action_id\":\"{RPR_02}\"")));
+
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let signed = fixture.signed_intent_with(&session, RPR_04, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &session,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("projection repair");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_RPR_04);
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("session"));
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("s1"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(PROJECTION_POSTCONDITION_REPAIRED)
+    );
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains(&format!("\"action_id\":\"{RPR_04}\"")));
 }
 
 #[test]

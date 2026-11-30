@@ -22,10 +22,12 @@ mod custos_session_action_rpc_tests {
     use vp_core::tools::ToolRegistry;
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_UNAVAILABLE,
-        CUSTOS_ATTESTATION_INVALID, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
+        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_04,
+        CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
+        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
         CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CustosActionApplyParams,
-        CustosActionAttestation, CustosActionTarget, RuntimeLeaseTarget, SessionTarget,
+        CustosActionAttestation, CustosActionTarget, PROJECTION_POSTCONDITION_CONSISTENT,
+        PROJECTION_POSTCONDITION_REPAIRED, RuntimeLeaseTarget, SessionTarget,
         action_install_key_id,
     };
     use vp_protocol::types::{ApprovalMode, RoleModels};
@@ -569,6 +571,86 @@ mod custos_session_action_rpc_tests {
             .await
             .expect_err("observer");
         assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn rpr_04_repairs_covered_projection_drift_and_replays() {
+        let fixture = Fixture::new().await;
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "failed")
+            .unwrap();
+        assert_eq!(session_status(&fixture), "failed");
+
+        let target = fixture.session_target(Some("failed"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_04, &"a1".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("repair");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_RPR_04);
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["postcondition"], PROJECTION_POSTCONDITION_REPAIRED);
+        assert_eq!(result["target_kind"], "session");
+        assert_eq!(result["target_ref"], fixture.session_id);
+        assert_eq!(result["replayed"], false);
+        assert_eq!(session_status(&fixture), "draft");
+
+        let events = session_events(&fixture);
+        assert!(
+            events.iter().any(|event| event.kind == "session.repaired"),
+            "the covered repair event must be recorded"
+        );
+        assert!(events.iter().any(|event| {
+            event.kind == "custos.action.applied"
+                && event.payload["action_id"] == CUSTOS_ACTION_RPR_04
+        }));
+
+        let seq = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            fixture
+                .store
+                .latest_session_seq(&fixture.session_id)
+                .unwrap(),
+            seq
+        );
+
+        let target = fixture.session_target(Some("draft"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_04, &"a2".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("consistent");
+        assert_eq!(result["postcondition"], PROJECTION_POSTCONDITION_CONSISTENT);
+    }
+
+    #[tokio::test]
+    async fn rpr_04_rejects_active_and_imported_sessions() {
+        let fixture = Fixture::new().await;
+        fixture.start_blocked_run().await;
+        let target = fixture.session_target(Some("running"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_04, &"b1".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("active");
+        assert_eq!(typed_code(&error), CUSTOS_PROJECTION_REPAIR_UNAVAILABLE);
+        fixture.finish_run().await;
+
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "imported")
+            .unwrap();
+        let target = fixture.session_target(Some("imported"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_04, &"b2".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("imported");
+        assert_eq!(typed_code(&error), CUSTOS_SESSION_IMPORTED);
     }
 
     #[tokio::test]

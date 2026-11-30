@@ -18,7 +18,7 @@ use serde_json::Value;
 use thiserror::Error;
 use vp_protocol::custos::{
     ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
-    CustosActionApplyParams, CustosActionReceipt,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CustosActionApplyParams, CustosActionReceipt,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcRequest, RpcResponse};
@@ -159,7 +159,11 @@ pub fn call_apply(
     if receipt.schema != ACTION_RECEIPT_SCHEMA
         || !matches!(
             receipt.action_id.as_str(),
-            CUSTOS_ACTION_RPR_01 | CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+            CUSTOS_ACTION_RPR_01
+                | CUSTOS_ACTION_RPR_02
+                | CUSTOS_ACTION_RPR_04
+                | CUSTOS_ACTION_CTN_01
+                | CUSTOS_ACTION_CTN_02
         )
     {
         return Err(ActionClientError::InvalidReceipt);

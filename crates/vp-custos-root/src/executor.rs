@@ -1,8 +1,8 @@
 //! Closed-action executor for the Advanced self-test.
 //!
-//! The action catalog also recognizes `RPR-01`, `CTN-01`, and `CTN-02` for the
-//! scoped daemon bridge, but [`RootExecutor::execute`] still accepts only
-//! [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
+//! The action catalog also recognizes `RPR-01`, `RPR-02`, `RPR-04`, `CTN-01`,
+//! and `CTN-02` for the scoped daemon bridge, but [`RootExecutor::execute`]
+//! still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
 //! reserves the intent id against replay, writes a 0600 success receipt under
 //! the root-owned receipts directory, and appends a hash-chained audit entry.
 //! It never opens the VerlinPark database, event log, RPC socket, project
@@ -41,6 +41,10 @@ use crate::marker::{MarkerError, MarkerKey, new_marker, read_seed, write_marker}
 pub const SELFTEST_01: &str = "SELFTEST-01";
 /// Scoped daemon action: reclaim one expired runtime lease.
 pub const RPR_01: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_01;
+/// Scoped daemon action: release one stale plan-task claim.
+pub const RPR_02: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_02;
+/// Scoped daemon action: replay/repair one quiescent session's projections.
+pub const RPR_04: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_04;
 /// Scoped daemon action: cooperatively pause one live session.
 pub const CTN_01: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_01;
 /// Scoped daemon action: cooperatively preempt one live session.
@@ -51,6 +55,8 @@ pub const CTN_02: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_02;
 pub enum RootAction {
     Selftest01,
     Rpr01,
+    Rpr02,
+    Rpr04,
     Ctn01,
     Ctn02,
 }
@@ -60,6 +66,8 @@ impl RootAction {
         match action_id {
             SELFTEST_01 => Some(Self::Selftest01),
             RPR_01 => Some(Self::Rpr01),
+            RPR_02 => Some(Self::Rpr02),
+            RPR_04 => Some(Self::Rpr04),
             CTN_01 => Some(Self::Ctn01),
             CTN_02 => Some(Self::Ctn02),
             _ => None,
@@ -70,6 +78,8 @@ impl RootAction {
         match self {
             Self::Selftest01 => SELFTEST_01,
             Self::Rpr01 => RPR_01,
+            Self::Rpr02 => RPR_02,
+            Self::Rpr04 => RPR_04,
             Self::Ctn01 => CTN_01,
             Self::Ctn02 => CTN_02,
         }
@@ -77,11 +87,15 @@ impl RootAction {
 
     /// Whether this action is served by the scoped daemon bridge.
     pub fn is_daemon_action(self) -> bool {
-        matches!(self, Self::Rpr01 | Self::Ctn01 | Self::Ctn02)
+        matches!(
+            self,
+            Self::Rpr01 | Self::Rpr02 | Self::Rpr04 | Self::Ctn01 | Self::Ctn02
+        )
     }
 
-    /// Closed target pairing. A lease target is only valid for RPR-01 and a
-    /// session target only for CTN-01/CTN-02.
+    /// Closed target pairing. A lease target is only valid for RPR-01, a plan
+    /// task target only for RPR-02, and a session target only for RPR-04 or
+    /// CTN-01/CTN-02.
     pub fn accepts_target(self, target: &vp_protocol::custos::CustosActionTarget) -> bool {
         target.matches_action(self.id())
     }

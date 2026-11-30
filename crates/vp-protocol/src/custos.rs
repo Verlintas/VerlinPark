@@ -457,6 +457,14 @@ pub struct ProjectCustosStatusResult {
 
 /// The first scoped action: reclaim exactly one expired runtime lease.
 pub const CUSTOS_ACTION_RPR_01: &str = "RPR-01";
+/// Release one stale plan-task claim after its queue owner is dead and the
+/// claim age has passed the fixed stale threshold. The task returns to
+/// `pending`; no attempt budget or session/project cap is widened.
+pub const CUSTOS_ACTION_RPR_02: &str = "RPR-02";
+/// Replay and repair the covered projections of one quiescent session. The
+/// action only runs the existing replay/repair path; it cannot rebuild an
+/// active session or repair projections outside the covered set.
+pub const CUSTOS_ACTION_RPR_04: &str = "RPR-04";
 /// Cooperative session containment: request a pause at the next turn/tool
 /// boundary. This never kills a process and never claims the run stopped before
 /// the run loop observes the pause flag.
@@ -473,6 +481,8 @@ pub const ACTION_ATTESTATION_DOMAIN: &[u8] = b"VP-CUSTOS-ACTION-ATTESTATION-V1\0
 pub const ACTION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-RUNTIME-LEASE-TARGET-V1\0";
 /// Domain separator for cooperative session containment commitments.
 pub const ACTION_SESSION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-TARGET-V1\0";
+/// Domain separator for stale plan-task claim commitments.
+pub const ACTION_PLAN_TASK_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -492,6 +502,16 @@ pub const ACTION_STATUS_POSTCONDITION_FAILED: &str = "postcondition_failed";
 pub const SESSION_POSTCONDITION_PAUSE_REQUESTED: &str = "pause_requested";
 pub const SESSION_POSTCONDITION_PREEMPT_REQUESTED: &str = "preempt_requested";
 pub const SESSION_POSTCONDITION_PREEMPTED: &str = "preempted";
+/// The stale task claim was reset to `pending`.
+pub const TASK_POSTCONDITION_PENDING: &str = "task_pending";
+/// The session projections were already consistent; no repair was needed.
+pub const PROJECTION_POSTCONDITION_CONSISTENT: &str = "projections_consistent";
+/// The session projections were repaired and the follow-up replay is clean.
+pub const PROJECTION_POSTCONDITION_REPAIRED: &str = "projections_repaired";
+
+/// Fixed stale-claim threshold for RPR-02. A claim younger than this is never
+/// treated as abandoned, even when the session is quiescent.
+pub const STALE_TASK_CLAIM_SECS: i64 = 600;
 
 /// Stable action/error codes. They are carried in `data.code` on the RPC error
 /// and never inferred from human message text.
@@ -512,6 +532,16 @@ pub const CUSTOS_SESSION_STATUS_MISMATCH: &str = "CUSTOS_SESSION_STATUS_MISMATCH
 /// A run is present but the existing operator path cannot pause/preempt it in
 /// its current state. The action never falls back to a process kill.
 pub const CUSTOS_SESSION_ACTION_UNAVAILABLE: &str = "CUSTOS_SESSION_ACTION_UNAVAILABLE";
+/// The exact plan-task claim target no longer exists or was re-claimed.
+pub const CUSTOS_TASK_CLAIM_MISSING: &str = "CUSTOS_TASK_CLAIM_MISSING";
+/// A live session, agent, run, or lease still owns the task claim.
+pub const CUSTOS_TASK_CLAIM_LIVE: &str = "CUSTOS_TASK_CLAIM_LIVE";
+/// The claim exists but is younger than the fixed stale threshold.
+pub const CUSTOS_TASK_CLAIM_NOT_STALE: &str = "CUSTOS_TASK_CLAIM_NOT_STALE";
+/// The session projections were not repaired by the covered replay path.
+pub const CUSTOS_PROJECTION_REPAIR_INCOMPLETE: &str = "CUSTOS_PROJECTION_REPAIR_INCOMPLETE";
+/// The session is active or otherwise cannot be repaired right now.
+pub const CUSTOS_PROJECTION_REPAIR_UNAVAILABLE: &str = "CUSTOS_PROJECTION_REPAIR_UNAVAILABLE";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -593,13 +623,62 @@ impl SessionTarget {
     }
 }
 
+/// One exact stale plan-task claim. `attempts` and `started_at` identify the
+/// claim that was observed; if the task is re-claimed before the action runs,
+/// the target no longer matches and the action fails closed. The fixed
+/// [`STALE_TASK_CLAIM_SECS`] threshold is evaluated by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTaskClaimTarget {
+    pub session_id: String,
+    pub plan_seq: u64,
+    pub task_id: String,
+    /// Observed claim status: `running` or `claimed`.
+    pub status: String,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+impl PlanTaskClaimTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("task_id", &self.task_id, 128)?;
+        if self.plan_seq == 0 {
+            return Err("plan_seq must be greater than zero".to_string());
+        }
+        if !matches!(self.status.as_str(), "running" | "claimed") {
+            return Err("status must be running or claimed".to_string());
+        }
+        if let Some(started_at) = &self.started_at {
+            validate_bounded_text("started_at", started_at, 64)?;
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_plan_task_target_hash(action_id, self)
+    }
+
+    /// `RPR-02` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_RPR_02)
+    }
+}
+
 /// Closed action target envelope. Runtime leases retain the original bare JSON
 /// shape so existing `RPR-01` intents and attestations keep the same
-/// `target_hash` semantics. Session targets carry an explicit `kind` tag.
+/// `target_hash` semantics. Session targets carry an explicit `kind` tag;
+/// plan-task claims use `kind: "plan_task_claim"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustosActionTarget {
     RuntimeLease(RuntimeLeaseTarget),
     Session(SessionTarget),
+    PlanTask(PlanTaskClaimTarget),
 }
 
 impl CustosActionTarget {
@@ -607,6 +686,7 @@ impl CustosActionTarget {
         match self {
             Self::RuntimeLease(target) => target.validate(),
             Self::Session(target) => target.validate(),
+            Self::PlanTask(target) => target.validate(),
         }
     }
 
@@ -614,6 +694,7 @@ impl CustosActionTarget {
         match self {
             Self::RuntimeLease(target) => &target.session_id,
             Self::Session(target) => &target.session_id,
+            Self::PlanTask(target) => &target.session_id,
         }
     }
 
@@ -625,6 +706,7 @@ impl CustosActionTarget {
         match self {
             Self::RuntimeLease(target) => action_target_hash(action_id, target),
             Self::Session(target) => action_session_target_hash(action_id, target),
+            Self::PlanTask(target) => action_plan_task_target_hash(action_id, target),
         }
     }
 
@@ -634,8 +716,9 @@ impl CustosActionTarget {
             (Self::RuntimeLease(_), CUSTOS_ACTION_RPR_01)
                 | (
                     Self::Session(_),
-                    CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+                    CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 | CUSTOS_ACTION_RPR_04
                 )
+                | (Self::PlanTask(_), CUSTOS_ACTION_RPR_02)
         )
     }
 }
@@ -651,6 +734,16 @@ impl Serialize for CustosActionTarget {
                 let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
                 if let Some(object) = value.as_object_mut() {
                     object.insert("kind".to_string(), Value::String("session".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::PlanTask(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "kind".to_string(),
+                        Value::String("plan_task_claim".to_string()),
+                    );
                 }
                 value.serialize(serializer)
             }
@@ -677,6 +770,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::Session(target))
+            }
+            Some("plan_task_claim") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: PlanTaskClaimTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::PlanTask(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -767,6 +868,12 @@ pub struct CustosActionReceipt {
     pub intent_id: String,
     pub target_hash: String,
     pub session_id: String,
+    /// Exact target kind for non-lease actions. Older receipts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    /// Exact target reference for non-lease actions (task id or session id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
     pub lease_id: String,
     pub generation: u64,
     pub status: String,
@@ -799,6 +906,8 @@ impl CustosActionReceipt {
             intent_id: intent_id.to_string(),
             target_hash: target_hash.to_string(),
             session_id: target.session_id.clone(),
+            target_kind: None,
+            target_ref: None,
             lease_id: target.lease_id.clone(),
             generation: target.generation,
             status: ACTION_STATUS_APPLIED.to_string(),
@@ -828,6 +937,35 @@ impl CustosActionReceipt {
             intent_id: intent_id.to_string(),
             target_hash: target_hash.to_string(),
             session_id: target.session_id.clone(),
+            target_kind: Some("session".to_string()),
+            target_ref: Some(target.session_id.clone()),
+            lease_id: String::new(),
+            generation: 0,
+            status: status.to_string(),
+            replayed: false,
+            applied_at_unix,
+            failed_at_unix: None,
+            postcondition: Some(postcondition.to_string()),
+        }
+    }
+
+    /// Build an `RPR-02` receipt for one released stale plan-task claim.
+    pub fn new_plan_task(
+        target: &PlanTaskClaimTarget,
+        target_hash: &str,
+        intent_id: &str,
+        status: &str,
+        postcondition: &str,
+        applied_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: ACTION_RECEIPT_SCHEMA.to_string(),
+            action_id: CUSTOS_ACTION_RPR_02.to_string(),
+            intent_id: intent_id.to_string(),
+            target_hash: target_hash.to_string(),
+            session_id: target.session_id.clone(),
+            target_kind: Some("plan_task_claim".to_string()),
+            target_ref: Some(target.task_id.clone()),
             lease_id: String::new(),
             generation: 0,
             status: status.to_string(),
@@ -879,6 +1017,20 @@ pub fn action_session_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_SESSION_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for an exact stale plan-task claim. The claim
+/// domain is distinct from both the runtime-lease and session domains.
+pub fn action_plan_task_target_hash(
+    action_id: &str,
+    target: &PlanTaskClaimTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_PLAN_TASK_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -1322,7 +1474,9 @@ mod tests {
         assert_eq!(parsed, CustosActionTarget::Session(target.clone()));
         assert!(parsed.matches_action(CUSTOS_ACTION_CTN_01));
         assert!(parsed.matches_action(CUSTOS_ACTION_CTN_02));
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_04));
         assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_01));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_02));
         assert_eq!(parsed.session_id(), "s1");
         let pause_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap();
         let preempt_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_02).unwrap();
@@ -1354,6 +1508,56 @@ mod tests {
 
         let mut invalid = target;
         invalid.expected_status = Some("running\nother".into());
+        assert!(invalid.validate().is_err());
+    }
+
+    fn plan_task_target() -> PlanTaskClaimTarget {
+        PlanTaskClaimTarget {
+            session_id: "s1".into(),
+            plan_seq: 2,
+            task_id: "T1".into(),
+            status: "running".into(),
+            attempts: 1,
+            started_at: Some("2026-11-30T00:00:00Z".into()),
+        }
+    }
+
+    #[test]
+    fn plan_task_target_is_tagged_bounded_and_action_bound() {
+        let target = plan_task_target();
+        let wrapped = CustosActionTarget::PlanTask(target.clone());
+        let value = serde_json::to_value(&wrapped).unwrap();
+        assert_eq!(value["kind"], "plan_task_claim");
+        assert_eq!(value["plan_seq"], 2);
+        assert_eq!(value["attempts"], 1);
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, wrapped);
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_02));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_01));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_01));
+        let hash = parsed.target_hash_for_action(CUSTOS_ACTION_RPR_02).unwrap();
+        assert_eq!(hash.len(), 64);
+        assert_ne!(
+            hash,
+            parsed.target_hash_for_action(CUSTOS_ACTION_RPR_04).unwrap()
+        );
+        assert_ne!(
+            hash,
+            CustosActionTarget::Session(session_target())
+                .target_hash_for_action(CUSTOS_ACTION_RPR_02)
+                .unwrap()
+        );
+
+        let mut changed = target.clone();
+        changed.attempts = 2;
+        assert_ne!(
+            hash,
+            changed
+                .target_hash_for_action(CUSTOS_ACTION_RPR_02)
+                .unwrap()
+        );
+        let mut invalid = target;
+        invalid.status = "pending".into();
         assert!(invalid.validate().is_err());
     }
 
@@ -1423,6 +1627,19 @@ mod tests {
         assert!(id.starts_with("ed25519:"));
         assert_eq!(id.len(), "ed25519:".len() + 32);
         assert_ne!(id, action_install_key_id(&[8u8; 32]));
+    }
+
+    #[test]
+    fn older_receipts_without_target_fields_still_deserialize() {
+        let target = lease_target();
+        let receipt =
+            CustosActionReceipt::new(&target, &target.target_hash().unwrap(), &"11".repeat(16), 1);
+        let mut value = serde_json::to_value(receipt).unwrap();
+        value.as_object_mut().unwrap().remove("target_kind");
+        value.as_object_mut().unwrap().remove("target_ref");
+        let parsed: CustosActionReceipt = serde_json::from_value(value).unwrap();
+        assert!(parsed.target_kind.is_none());
+        assert!(parsed.target_ref.is_none());
     }
 
     #[test]

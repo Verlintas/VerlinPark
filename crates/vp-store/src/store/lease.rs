@@ -22,11 +22,15 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::Store;
-use super::{RUNTIME_LEASE_COLUMNS, RuntimeLease, insert_event_tx, now_rfc3339};
+use super::{
+    RUNTIME_LEASE_COLUMNS, RuntimeLease, ScheduledTask, insert_event_tx, map_scheduled_task,
+    now_rfc3339,
+};
 use vp_protocol::custos::{
     ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, ACTION_STATUS_REQUESTED,
-    CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01, CustosActionReceipt,
-    RuntimeLeaseTarget, SessionTarget,
+    CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
+    CustosActionReceipt, PlanTaskClaimTarget, RuntimeLeaseTarget, STALE_TASK_CLAIM_SECS,
+    SessionTarget, TASK_POSTCONDITION_PENDING,
 };
 
 fn parse_lease_time(value: &str) -> Option<OffsetDateTime> {
@@ -1121,11 +1125,37 @@ pub enum CustosSessionActionOutcome {
     },
 }
 
+/// One exact stale plan-task claim release (`RPR-02`). The daemon has already
+/// verified the root install-key attestation and the target commitment.
+#[derive(Debug, Clone)]
+pub struct CustosTaskClaimReleaseRequest {
+    pub target: PlanTaskClaimTarget,
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub target_hash: String,
+    pub now_unix: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum CustosTaskClaimReleaseOutcome {
+    Applied {
+        task: Box<ScheduledTask>,
+        events: Vec<super::Event>,
+        receipt: CustosActionReceipt,
+    },
+    Replayed {
+        receipt: CustosActionReceipt,
+    },
+}
+
 #[derive(Debug)]
 pub enum CustosActionStoreError {
     TargetMissing,
     TargetLive { reason: String },
     TargetMismatch { reason: String },
+    TaskClaimMissing,
+    TaskClaimLive { reason: String },
+    TaskClaimNotStale { age_secs: i64, required_secs: i64 },
     Replayed,
     SessionImported,
     SessionUnavailable(String),
@@ -1144,9 +1174,21 @@ impl std::fmt::Display for CustosActionStoreError {
             Self::TargetLive { reason } => {
                 write!(formatter, "target runtime lease is live: {reason}")
             }
-            Self::TargetMismatch { reason } => write!(
+            Self::TargetMismatch { reason } => {
+                write!(formatter, "the action target does not match: {reason}")
+            }
+            Self::TaskClaimMissing => {
+                formatter.write_str("the plan-task claim is missing or was re-claimed")
+            }
+            Self::TaskClaimLive { reason } => {
+                write!(formatter, "the plan-task claim is still live: {reason}")
+            }
+            Self::TaskClaimNotStale {
+                age_secs,
+                required_secs,
+            } => write!(
                 formatter,
-                "target runtime lease does not match the action target: {reason}"
+                "the plan-task claim is {age_secs}s old; {required_secs}s is required"
             ),
             Self::Replayed => {
                 formatter.write_str("the intent id was already used for a different action target")
@@ -1499,6 +1541,278 @@ impl Store {
         Err(CustosActionStoreError::PostconditionFailed)
     }
 
+    /// Release one exact stale plan-task claim for `RPR-02`.
+    ///
+    /// The target must still match the stored claim (`status`, `attempts`,
+    /// `started_at`), the session must be quiescent, no live agent/run/lease may
+    /// still own the claim, and the claim must be older than
+    /// [`STALE_TASK_CLAIM_SECS`]. Only then does the row return to `pending`.
+    /// The task update, both events, and the idempotency receipt commit in one
+    /// transaction. Attempts are intentionally not reset.
+    pub fn release_stale_plan_task_for_custos_action(
+        &self,
+        request: &CustosTaskClaimReleaseRequest,
+    ) -> Result<CustosTaskClaimReleaseOutcome, CustosActionStoreError> {
+        request
+            .target
+            .validate()
+            .map_err(|reason| CustosActionStoreError::TargetMismatch { reason })?;
+        let target_hash = request
+            .target
+            .target_hash()
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        if request.target_hash != target_hash {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target hash does not match the supplied claim target".into(),
+            });
+        }
+        let now = OffsetDateTime::from_unix_timestamp(request.now_unix)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(stored) = load_custos_receipt_tx(&tx, &request.intent_id)? {
+            let same = stored.receipt.action_id == CUSTOS_ACTION_RPR_02
+                && stored.receipt.target_hash == target_hash
+                && stored.receipt.session_id == request.target.session_id
+                && stored.receipt.target_ref.as_deref() == Some(request.target.task_id.as_str());
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(CustosTaskClaimReleaseOutcome::Replayed {
+                receipt: stored.receipt,
+            });
+        }
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![request.target.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => {
+                return Err(CustosActionStoreError::SessionUnavailable(
+                    "session not found".into(),
+                ));
+            }
+            Some("imported") => return Err(CustosActionStoreError::SessionImported),
+            Some("idle" | "failed" | "cancelled" | "landed" | "interrupted" | "draft") => {}
+            Some(other) => {
+                return Err(CustosActionStoreError::TaskClaimLive {
+                    reason: format!("the session is {other:?}"),
+                });
+            }
+        }
+
+        let row: Option<(String, i64, u32, Option<String>, String)> = tx
+            .query_row(
+                "SELECT status, plan_seq, attempts, started_at, updated_at
+                 FROM plan_tasks
+                 WHERE session_id = ?1 AND plan_seq = ?2 AND task_id = ?3",
+                params![
+                    request.target.session_id,
+                    request.target.plan_seq as i64,
+                    request.target.task_id
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u32,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row_status, row_plan_seq, row_attempts, row_started_at, row_updated_at)) = row
+        else {
+            return Err(CustosActionStoreError::TaskClaimMissing);
+        };
+        if row_plan_seq.max(0) as u64 != request.target.plan_seq
+            || row_status != request.target.status
+            || row_attempts != request.target.attempts
+            || row_started_at != request.target.started_at
+        {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "the stored plan-task claim differs from the target".into(),
+            });
+        }
+        if !matches!(row_status.as_str(), "running" | "claimed") {
+            return Err(CustosActionStoreError::TaskClaimMissing);
+        }
+
+        let live_agent: bool = tx
+            .query_row(
+                "SELECT 1 FROM agents
+                 WHERE session_id = ?1 AND task_id = ?2
+                   AND status IN ('running', 'waiting_input', 'active')
+                 LIMIT 1",
+                params![request.target.session_id, request.target.task_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if live_agent {
+            return Err(CustosActionStoreError::TaskClaimLive {
+                reason: "an active agent still owns the task".into(),
+            });
+        }
+        let live_run: bool = tx
+            .query_row(
+                "SELECT 1 FROM session_runs
+                 WHERE session_id = ?1 AND task_id = ?2 AND status = 'running'
+                 LIMIT 1",
+                params![request.target.session_id, request.target.task_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if live_run {
+            return Err(CustosActionStoreError::TaskClaimLive {
+                reason: "a running session run still owns the task".into(),
+            });
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "SELECT owner_instance FROM runtime_leases
+                 WHERE session_id = ?1 AND released_at IS NULL",
+            )?;
+            let owners = stmt
+                .query_map(params![request.target.session_id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for owner in owners {
+                let Some(pid) = owner_instance_pid(&owner) else {
+                    return Err(CustosActionStoreError::TaskClaimLive {
+                        reason: "a runtime lease owner has no verifiable pid".into(),
+                    });
+                };
+                if process_alive(pid) {
+                    return Err(CustosActionStoreError::TaskClaimLive {
+                        reason: format!("runtime lease owner pid {pid} is still alive"),
+                    });
+                }
+            }
+        }
+
+        let reference = row_started_at.as_deref().unwrap_or(&row_updated_at);
+        let reference =
+            parse_lease_time(reference).ok_or_else(|| CustosActionStoreError::TargetMismatch {
+                reason: "the stored claim time is not RFC3339".into(),
+            })?;
+        let age_secs = (now - reference).whole_seconds().max(0);
+        if age_secs < STALE_TASK_CLAIM_SECS {
+            return Err(CustosActionStoreError::TaskClaimNotStale {
+                age_secs,
+                required_secs: STALE_TASK_CLAIM_SECS,
+            });
+        }
+
+        let changed = tx.execute(
+            "UPDATE plan_tasks
+             SET status = 'pending', finished_at = NULL,
+                 last_error = 'stale claim released by custos.action:RPR-02',
+                 next_attempt_at = NULL, updated_at = ?1
+             WHERE session_id = ?2 AND plan_seq = ?3 AND task_id = ?4
+               AND status = ?5 AND attempts = ?6
+               AND COALESCE(started_at, '') = ?7",
+            params![
+                now_text,
+                request.target.session_id,
+                request.target.plan_seq as i64,
+                request.target.task_id,
+                request.target.status,
+                request.target.attempts as i64,
+                request.target.started_at.clone().unwrap_or_default(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "the plan-task claim changed before the scoped update".into(),
+            });
+        }
+        let task = tx.query_row(
+            "SELECT session_id, project_id, plan_seq, task_id, department, title, priority,
+                    status, deps, write_scope, attempts, enqueued_at, started_at, finished_at,
+                    last_error, next_attempt_at
+             FROM plan_tasks WHERE session_id = ?1 AND plan_seq = ?2 AND task_id = ?3",
+            params![
+                request.target.session_id,
+                request.target.plan_seq as i64,
+                request.target.task_id
+            ],
+            map_scheduled_task,
+        )?;
+        let retried_event = insert_event_tx(
+            &tx,
+            &request.target.session_id,
+            "plan_task.retried",
+            serde_json::json!({
+                "task_id": request.target.task_id,
+                "task_status": "pending",
+                "retry_reason": "custos.action:RPR-02",
+                "claim_age_secs": age_secs,
+            }),
+        )?;
+        let receipt = CustosActionReceipt::new_plan_task(
+            &request.target,
+            &target_hash,
+            &request.intent_id,
+            ACTION_STATUS_APPLIED,
+            TASK_POSTCONDITION_PENDING,
+            request.now_unix,
+        );
+        let applied_event = insert_event_tx(
+            &tx,
+            &request.target.session_id,
+            "custos.action.applied",
+            serde_json::json!({
+                "action_id": CUSTOS_ACTION_RPR_02,
+                "intent_id": request.intent_id,
+                "intent_hash": request.intent_hash,
+                "target_hash": target_hash,
+                "plan_seq": request.target.plan_seq,
+                "task_id": request.target.task_id,
+                "status": receipt.status,
+                "postcondition": TASK_POSTCONDITION_PENDING,
+                "claim_age_secs": age_secs,
+            }),
+        )?;
+        tx.execute(
+            "INSERT INTO custos_action_receipts
+             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request.intent_id,
+                CUSTOS_ACTION_RPR_02,
+                receipt.target_hash,
+                receipt.session_id,
+                receipt.status,
+                serde_json::to_string(&receipt)?,
+                now_text
+            ],
+        )?;
+        tx.commit()?;
+        let events = vec![retried_event, applied_event];
+        for event in &events {
+            if let Err(error) = self.append_event_mirror(event) {
+                tracing::warn!(%error, "failed to append CUSTOS claim release event mirror");
+            }
+        }
+        Ok(CustosTaskClaimReleaseOutcome::Applied {
+            task: Box::new(task),
+            events,
+            receipt,
+        })
+    }
+
     /// Read one stored action receipt (test/diagnostic surface).
     pub fn custos_action_receipt(&self, intent_id: &str) -> Result<Option<CustosActionReceipt>> {
         let conn = self.lock()?;
@@ -1524,17 +1838,26 @@ impl Store {
     ) -> Result<CustosSessionActionOutcome, CustosActionStoreError> {
         if !matches!(
             request.action_id.as_str(),
-            CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02
+            CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 | vp_protocol::custos::CUSTOS_ACTION_RPR_04
         ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "unsupported CUSTOS session action {}",
                 request.action_id
             )));
         }
-        if !matches!(
-            request.status.as_str(),
-            ACTION_STATUS_REQUESTED | ACTION_STATUS_APPLIED
-        ) {
+        let valid_status = match request.action_id.as_str() {
+            CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 => {
+                matches!(
+                    request.status.as_str(),
+                    ACTION_STATUS_REQUESTED | ACTION_STATUS_APPLIED
+                )
+            }
+            _ => matches!(
+                request.status.as_str(),
+                ACTION_STATUS_APPLIED | ACTION_STATUS_POSTCONDITION_FAILED
+            ),
+        };
+        if !valid_status {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "invalid CUSTOS session action status {}",
                 request.status
@@ -1597,7 +1920,7 @@ impl Store {
             Some(_) => {}
         }
 
-        let receipt = CustosActionReceipt::new_session(
+        let mut receipt = CustosActionReceipt::new_session(
             &request.target,
             &request.action_id,
             &request.target_hash,
@@ -1606,10 +1929,16 @@ impl Store {
             &request.postcondition,
             request.now_unix,
         );
+        let event_kind = if request.status == ACTION_STATUS_POSTCONDITION_FAILED {
+            receipt.mark_postcondition_failed(request.now_unix);
+            "custos.action.postcondition_failed"
+        } else {
+            "custos.action.applied"
+        };
         let event = insert_event_tx(
             &tx,
             &request.target.session_id,
-            "custos.action.applied",
+            event_kind,
             serde_json::json!({
                 "action_id": request.action_id,
                 "intent_id": request.intent_id,
@@ -1950,6 +2279,177 @@ mod custos_action_tests {
         assert!(matches!(
             store.record_custos_session_action(&conflict),
             Err(CustosActionStoreError::Replayed)
+        ));
+    }
+
+    fn insert_claim(
+        store: &Store,
+        session_id: &str,
+        plan_seq: u64,
+        task_id: &str,
+        status: &str,
+        attempts: u32,
+        started_at: &str,
+    ) -> PlanTaskClaimTarget {
+        let project_id = store
+            .get_session(session_id)
+            .unwrap()
+            .expect("session")
+            .project_id;
+        let updated_at = started_at;
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO plan_tasks
+                 (session_id, plan_seq, task_id, project_id, department, title, priority,
+                  status, deps, write_scope, attempts, enqueued_at, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'impl', ?3, 0, ?5, '[]', '[]', ?6, ?7, ?8, ?9)",
+                params![
+                    session_id,
+                    plan_seq as i64,
+                    task_id,
+                    project_id,
+                    status,
+                    attempts as i64,
+                    started_at,
+                    started_at,
+                    updated_at
+                ],
+            )
+            .unwrap();
+        }
+        PlanTaskClaimTarget {
+            session_id: session_id.to_string(),
+            plan_seq,
+            task_id: task_id.to_string(),
+            status: status.to_string(),
+            attempts,
+            started_at: Some(started_at.to_string()),
+        }
+    }
+
+    fn claim_request(
+        target: PlanTaskClaimTarget,
+        intent_id: &str,
+    ) -> CustosTaskClaimReleaseRequest {
+        CustosTaskClaimReleaseRequest {
+            target_hash: target.target_hash().unwrap(),
+            target,
+            intent_id: intent_id.into(),
+            intent_hash: "22".repeat(32),
+            now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+
+    #[test]
+    fn stale_claim_release_is_exact_idempotent_and_keeps_attempts() {
+        let (_data, store, session_id) = fixture();
+        let started = (OffsetDateTime::now_utc()
+            - time::Duration::seconds(STALE_TASK_CLAIM_SECS + 60))
+        .format(&Rfc3339)
+        .unwrap();
+        let target = insert_claim(&store, &session_id, 1, "T1", "running", 1, &started);
+        let request = claim_request(target.clone(), &"61".repeat(16));
+
+        let CustosTaskClaimReleaseOutcome::Applied {
+            task,
+            events,
+            receipt,
+        } = store
+            .release_stale_plan_task_for_custos_action(&request)
+            .unwrap()
+        else {
+            panic!("expected applied");
+        };
+        assert_eq!(task.status, "pending");
+        assert_eq!(task.attempts, 1);
+        assert_eq!(
+            task.last_error.as_deref(),
+            Some("stale claim released by custos.action:RPR-02")
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "plan_task.retried");
+        assert_eq!(events[1].kind, "custos.action.applied");
+        assert!(receipt.is_applied());
+        assert_eq!(receipt.action_id, CUSTOS_ACTION_RPR_02);
+        assert_eq!(receipt.target_ref.as_deref(), Some("T1"));
+        assert_eq!(
+            receipt.postcondition.as_deref(),
+            Some(TASK_POSTCONDITION_PENDING)
+        );
+
+        let seq = store.latest_session_seq(&session_id).unwrap();
+        let CustosTaskClaimReleaseOutcome::Replayed { receipt: replayed } = store
+            .release_stale_plan_task_for_custos_action(&request)
+            .unwrap()
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.intent_id, request.intent_id);
+        assert_eq!(store.latest_session_seq(&session_id).unwrap(), seq);
+
+        let mut conflict = request.clone();
+        conflict.target.task_id = "T2".into();
+        conflict.target_hash = conflict.target.target_hash().unwrap();
+        assert!(matches!(
+            store.release_stale_plan_task_for_custos_action(&conflict),
+            Err(CustosActionStoreError::Replayed)
+        ));
+    }
+
+    #[test]
+    fn fresh_live_and_mismatched_claims_fail_closed() {
+        let (_data, store, session_id) = fixture();
+        let fresh = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        let target = insert_claim(&store, &session_id, 1, "T1", "running", 1, &fresh);
+        assert!(matches!(
+            store.release_stale_plan_task_for_custos_action(&claim_request(
+                target.clone(),
+                &"62".repeat(16)
+            )),
+            Err(CustosActionStoreError::TaskClaimNotStale { .. })
+        ));
+
+        let mut wrong = target.clone();
+        wrong.attempts = 2;
+        assert!(matches!(
+            store
+                .release_stale_plan_task_for_custos_action(&claim_request(wrong, &"63".repeat(16))),
+            Err(CustosActionStoreError::TargetMismatch { .. })
+        ));
+
+        let started = (OffsetDateTime::now_utc()
+            - time::Duration::seconds(STALE_TASK_CLAIM_SECS + 60))
+        .format(&Rfc3339)
+        .unwrap();
+        let target = insert_claim(&store, &session_id, 1, "T2", "running", 1, &started);
+        store.update_session_status(&session_id, "running").unwrap();
+        assert!(matches!(
+            store.release_stale_plan_task_for_custos_action(&claim_request(
+                target,
+                &"64".repeat(16)
+            )),
+            Err(CustosActionStoreError::TaskClaimLive { .. })
+        ));
+        store.update_session_status(&session_id, "idle").unwrap();
+
+        let target = insert_claim(&store, &session_id, 1, "T3", "running", 1, &started);
+        store
+            .acquire_runtime_lease(
+                "session:live-claim",
+                "foreign:1:nonce",
+                &format!("foreign:{}", std::process::id()),
+                "session",
+                Some(&session_id),
+                60,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.release_stale_plan_task_for_custos_action(&claim_request(
+                target,
+                &"65".repeat(16)
+            )),
+            Err(CustosActionStoreError::TaskClaimLive { .. })
         ));
     }
 

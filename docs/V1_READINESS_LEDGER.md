@@ -510,6 +510,17 @@ Phase 1 backend slice implemented now:
   receipt + `custos.action.applied`. `agent.paused`/`session.preempted` are
   appended when the run loop observes the boundary. It never kills a process,
   never waits indefinitely, and replay returns the stored receipt;
+- L2b adds `RPR-02` and `RPR-04` (ADR-0248, implemented and test-covered, not
+  VM-drilled): `RPR-02` releases exactly one stale `plan_task_claim` target
+  back to `pending` only when the session is quiescent, no agent/run/lease
+  still owns the task, and the claim is at least 600s old; attempts are not
+  reset, and the row update, `plan_task.retried`, `custos.action.applied`, and
+  idempotency receipt commit together. `RPR-04` replays a quiescent session,
+  runs the existing covered repair only on drift, requires a clean follow-up
+  replay, and records `projections_consistent`/`projections_repaired` or
+  `postcondition_failed`. Receipts now carry optional `target_kind`/
+  `target_ref`; the root catalog, role signing allowlist, CLI target builder,
+  daemon-client receipt check, and charter action view include both actions;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -519,22 +530,23 @@ Phase 1 backend slice implemented now:
   the daemon's expired-lease sweep, with the events/receipt as evidence. No
   primary-machine install was performed.
 
-Still open: the rest of L2 (other actions and broader containment), the
-remaining L3 (process stop, GUI lease/input suspension, quarantine, safe mode),
-L4 actions, root-owned vault/anchor wiring, a primary-machine install (not
-recommended), daemon-side marker signature verification, independent daemon
-verification of the 2-of-3 quorum, receipt bundle/replay/`db-rebuild`
-projection, action-specific fault injection, and a live tool-call success-rate
-measurement. CTN-01/CTN-02 are cooperative same-daemon actions, not process
+Still open: the rest of L2 (RPR-03, RPR-05–RPR-07), the remaining L3 (process
+stop, GUI lease/input suspension, quarantine, safe mode), L4 actions,
+root-owned vault/anchor wiring, a primary-machine install (not recommended),
+daemon-side marker signature verification, independent daemon verification of
+the 2-of-3 quorum, receipt bundle/replay/`db-rebuild` projection, action-specific
+fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02 are cooperative same-daemon actions, not process
 kills or distributed containment. These are not claimed as implemented.
 
-Verification: `cargo test --workspace` 4,999 passed / 0 failed / 6 ignored;
-`vp-core` 2,798 lib; `vp-protocol` 324; `vp-store` 444; `vp-daemon` 74;
-`vp-cli` 199 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 72 lib + 2 bin; workspace clippy and fmt pass. The full app
+Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
+5,019 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,805 lib
+(2 ignored); `vp-protocol` 326; `vp-store` 446; `vp-daemon` 76; `vp-cli` 200
++ 10 backup integration + 1 module governance; `vp-custos` 73;
+`vp-custos-root` 71 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
-drills above were executed in a disposable macOS 15 arm64 VM; no
-primary-machine install was performed.
+drills above were executed in a disposable macOS 15 arm64 VM; the L2b actions
+are test-covered only, not VM-drilled, and no primary-machine install was
+performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -986,6 +998,26 @@ scale/soak evidence.
 | live DeepSeek smoke | provider probe + `tool_calling=true`; full E2E idle; 93.85% cache hit |
 | live GUI smoke | wizard probe/tool calling, hardened trust, write_file idle, denied host-state shell |
 | live multi-agent plan | T2 merged via Verifier/Integrator; T1 verified but blocked by effect receipts; cache fixes added |
+
+### Evidence run (2026-12-01, CUSTOS L2b)
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,019 passed / 0 failed / 6 ignored (79 test binaries) |
+| `vp-core` lib | 2,805 passed / 2 ignored |
+| `vp-protocol` | 326 passed |
+| `vp-store` | 446 passed plus module governance |
+| `vp-daemon` | 76 passed plus module governance |
+| `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
+| `vp-custos` | 73 passed |
+| `vp-custos-root` | 71 lib + 2 bin passed |
+| CUSTOS L2b | `RPR-02` and `RPR-04` implemented and test-covered; no VM drill, no primary-machine install |
+| `cargo fmt --check` / full clippy | passed |
+
+The first parallel run of this batch hit a pre-existing timing flake in
+`tool_output_prune_dry_run_preserves_rows_and_blobs`; the test passed when rerun
+alone and the clean full rerun above passed. No production behavior was
+changed for that flake.
 
 The first preflight run exposed one load-sensitive ACP WebSocket timeout
 (20s) and two locale-dependent Swift assertions. The timeout was raised to 60s

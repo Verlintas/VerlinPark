@@ -12,10 +12,11 @@ mod custos_action_rpc_tests {
     use vp_core::custos_guard::CustosGuard;
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
-        CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
-        CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
-        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget, RuntimeLeaseTarget,
-        action_install_key_id,
+        CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_UNAVAILABLE,
+        CUSTOS_ATTESTATION_INVALID, CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE,
+        CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_MISSING,
+        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget, PlanTaskClaimTarget,
+        RuntimeLeaseTarget, action_install_key_id,
     };
     use vp_store::store::RuntimeLease;
 
@@ -326,6 +327,33 @@ mod custos_action_rpc_tests {
             .await
             .expect_err("imported");
         assert_eq!(typed_code(&error), CUSTOS_SESSION_IMPORTED);
+    }
+
+    #[tokio::test]
+    async fn rpr_02_target_is_routed_and_missing_claims_fail_typed() {
+        let fixture = Fixture::new();
+        let target = CustosActionTarget::PlanTask(PlanTaskClaimTarget {
+            session_id: fixture.session_id.clone(),
+            plan_seq: 1,
+            task_id: "T1".into(),
+            status: "running".into(),
+            attempts: 1,
+            started_at: Some("2026-11-30T00:00:00Z".into()),
+        });
+        let params = CustosActionApplyParams {
+            target: target.clone(),
+            attestation: fixture.attestation(
+                &target,
+                CUSTOS_ACTION_RPR_02,
+                &"61".repeat(16),
+                now_unix() - 1,
+                now_unix() + 60,
+            ),
+        };
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("missing claim");
+        assert_eq!(typed_code(&error), CUSTOS_TASK_CLAIM_MISSING);
     }
 
     #[tokio::test]

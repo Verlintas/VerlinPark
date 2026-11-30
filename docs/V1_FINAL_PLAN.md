@@ -488,7 +488,10 @@ MCP, destructive) stay with the operator. Per-run turn ceilings are
 now operator-owned (default none), with budgets/no-progress/approvals/cancel as
 the normal bounds. The completion reserve is task-aware: running tasks can finish,
 pending critical-path p90 estimates drive the reserve, and missing estimates
-fall back to the proportional guard (ADR-0237). Native computer/Code Mode remain open S1 items, the live run is not a
+fall back to the proportional guard (ADR-0237). On 2026-12-01, CUSTOS Advanced
+L2b added `RPR-02` stale plan-task claim release and `RPR-04` covered
+projection repair; both are test-covered but not VM-drilled (ADR-0248).
+Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

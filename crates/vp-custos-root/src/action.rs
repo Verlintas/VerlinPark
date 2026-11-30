@@ -2,9 +2,11 @@
 //! short-lived install-key attestation, publish the public keys, and call the
 //! daemon's single `custos.action.apply` method.
 //!
-//! L2a `RPR-01` reclaims one expired runtime lease. L3a `CTN-01`/`CTN-02`
-//! request cooperative session pause/preempt through the existing operator
-//! paths. The root executor enforces the quorum. The daemon verifies only the
+//! L2a `RPR-01` reclaims one expired runtime lease. L2b `RPR-02` releases one
+//! exact stale plan-task claim and `RPR-04` replays/repairs covered projections
+//! of one quiescent session. L3a `CTN-01`/`CTN-02` request cooperative session
+//! pause/preempt through the existing operator paths. The root executor
+//! enforces the quorum. The daemon verifies only the
 //! install-key attestation and the Advanced marker; it does not independently
 //! verify the 2-of-3 quorum. That limitation is intentional and documented.
 //!
@@ -21,10 +23,12 @@ use serde_json::json;
 use thiserror::Error;
 
 use vp_protocol::custos::{
-    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, CustosActionTarget, MAX_ACTION_TARGET_JSON_BYTES,
+    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CustosActionApplyParams, CustosActionAttestation,
+    CustosActionReceipt, CustosActionTarget, MAX_ACTION_TARGET_JSON_BYTES,
+    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
     SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPTED,
+    SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING,
 };
 use vp_protocol::discovery::Discovery;
 
@@ -88,7 +92,8 @@ pub fn verify_action_intent(
             action.id(),
             match action {
                 RootAction::Rpr01 => "runtime lease",
-                RootAction::Ctn01 | RootAction::Ctn02 => "session",
+                RootAction::Rpr02 => "plan-task claim",
+                RootAction::Rpr04 | RootAction::Ctn01 | RootAction::Ctn02 => "session",
                 RootAction::Selftest01 => "self-test",
             }
         )));
@@ -316,11 +321,33 @@ fn validate_receipt(
     }
     match target {
         CustosActionTarget::RuntimeLease(target) => {
+            if receipt.action_id != CUSTOS_ACTION_RPR_01 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
             if receipt.lease_id != target.lease_id || receipt.generation != target.generation {
                 return Err(ActionError::ReceiptMismatch);
             }
             if !receipt.is_applied() {
                 return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+            }
+        }
+        CustosActionTarget::PlanTask(target) => {
+            if receipt.action_id != CUSTOS_ACTION_RPR_02 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("plan_task_claim")
+                || receipt.target_ref.as_deref() != Some(target.task_id.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied() {
+                return Err(ActionError::ReceiptStatus(receipt.status.clone()));
+            }
+            if receipt.postcondition.as_deref() != Some(TASK_POSTCONDITION_PENDING) {
+                return Err(ActionError::ReceiptMismatch);
             }
         }
         CustosActionTarget::Session(_) => {
@@ -343,6 +370,13 @@ fn validate_receipt(
                         postcondition,
                         "idle" | "failed" | "cancelled" | "landed" | "interrupted"
                     )
+                }
+                CUSTOS_ACTION_RPR_04 => {
+                    receipt.is_applied()
+                        && matches!(
+                            postcondition,
+                            PROJECTION_POSTCONDITION_CONSISTENT | PROJECTION_POSTCONDITION_REPAIRED
+                        )
                 }
                 _ => false,
             };
