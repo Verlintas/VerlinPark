@@ -55,6 +55,7 @@ pub(in crate::agent) async fn run_loop_body(
     let mut citations = CitationRegistry::default();
     let mut active_skill: Option<Skill> = None;
     let mut deferred_wait: Option<DeferredWait> = None;
+    let mut delivery_nudge_sent = false;
     let mut last_lease_heartbeat = Instant::now();
     const RUN_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
     let task_priority = if let Some(task_id) = &spec.task_id {
@@ -1932,6 +1933,50 @@ pub(in crate::agent) async fn run_loop_body(
                     .await?
                 {
                     return Ok(LoopOutcome::Cancelled);
+                }
+            }
+            if owns_turns {
+                match delivery_gate_status(engine, session, spec).await {
+                    Ok(gate) if gate.has_plan => {
+                        emit(
+                            engine,
+                            &session.id,
+                            spec,
+                            vp_protocol::types::SESSION_DELIVERY_GATE_EVENT,
+                            serde_json::json!({
+                                "schema": "verlinpark.delivery_gate/v1",
+                                "passed": gate.passed,
+                                "attempt": if delivery_nudge_sent { 2 } else { 1 },
+                                "finalized": gate.passed || delivery_nudge_sent,
+                                "plan_revision": gate.plan_revision,
+                                "remaining_tasks": gate.remaining_tasks,
+                                "readiness_level": gate.readiness_level,
+                                "merge": gate.merge,
+                                "reasons": &gate.reasons,
+                            }),
+                        )
+                        .await?;
+                        if !gate.passed && gate.can_retry && !delivery_nudge_sent {
+                            delivery_nudge_sent = true;
+                            conversation.push(ChatMessage::system(format!(
+                                "DELIVERY GATE: this session has a stored TeamPlan that is not \
+                                 fully delivered. {}. Do not claim completion or present the work \
+                                 as delivered. Continue the plan (retry, verify, merge) or report \
+                                 blocked/partial with the exact remaining tasks and evidence. \
+                                 This is a runtime check.",
+                                gate.reasons.join("; ")
+                            )));
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            session_id = %session.id,
+                            "delivery gate check failed; allowing the final response"
+                        );
+                    }
                 }
             }
             return Ok(LoopOutcome::Final(text));

@@ -92,13 +92,28 @@
   baseline was regenerated; leader `core/charter` is now 5,697 bytes / ~1,425
   tokens (was 4,399 / 1,100) and still passes the Worker 12k stable-prefix
   guard.
-- Verification: `cargo test --workspace -- --test-threads=4` 5,006 passed /
-  0 failed / 6 ignored; `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 168
-  passed / 1 ignored; prompt-audit 2 and targeted role-contract/all-role
-  evidence tests pass; clippy `-D warnings`, fmt, and the prompt-audit baseline
-  comparison pass. The 4-thread setting avoids the known load-sensitive
-  `vp-remote` cancellation flake; the fake `bugfix-failing-test` run is 1/1.
-  Two pre-existing `needless_bool` lints were rewritten equivalently.
+- Runtime delivery gate: a top-level Leader final and each `resume_plan` Done
+  now compute persisted plan-task status plus readiness (`merged`, no remaining
+  work/blockers) and emit `session.delivery_gate`. An incomplete plan gets one
+  internal system nudge when it can progress (pending/running/missing task or a
+  commit awaiting merge); terminal failed/blocked plans record `finalized`
+  without another provider call. A second final records the exact reasons; a
+  successful plan records `passed: true`, and a deferred plan records
+  `finalized: false`. Plans with no declared write scope are advisory/research
+  work and are not merge-gated. This is audit plus one bounded internal retry,
+  not a new pause/status or operator-approval gate. Tests cover
+  no-plan/pending-plan detection, terminal-block behavior through the plan
+  suite, and the one-nudge final; a fake plan emits `passed: true` with
+  `merge: merged`.
+- Verification: `cargo test --workspace -- --test-threads=2` 5,008 passed /
+  0 failed / 6 ignored; `vp-core` lib 2,803 passed / 2 ignored; `vp-bench` 168
+  passed / 1 ignored; delivery-gate 2, prompt-audit 2, and targeted
+  role-contract/all-role evidence tests pass; clippy `-D warnings`, fmt, and
+  the prompt-audit baseline comparison pass. The 2-thread setting avoids the
+  known load-sensitive `vp-remote`/identity event flakes; the fake
+  `bugfix-failing-test` run is 1/1 and a successful fake plan emits
+  `session.delivery_gate` `passed: true` with `merge: merged`. Two pre-existing
+  `needless_bool` lints were rewritten equivalently.
 
 ## 2026-11-27 V1 release hardening batch
 

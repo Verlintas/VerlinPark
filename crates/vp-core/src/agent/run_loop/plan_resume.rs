@@ -167,9 +167,43 @@ pub(in crate::agent) async fn run_plan_resume(
     )
     .await;
     match result? {
-        PlanRunResult::Done(summary) => {
+        PlanRunResult::Done(mut summary) => {
             if let Some(agent_id) = &leader_id {
                 engine.update_agent_status(agent_id, "idle").await?;
+            }
+            match delivery_gate_status(&engine, &session, &spec).await {
+                Ok(gate) if gate.has_plan => {
+                    emit(
+                        &engine,
+                        session_id,
+                        &spec,
+                        vp_protocol::types::SESSION_DELIVERY_GATE_EVENT,
+                        serde_json::json!({
+                            "schema": "verlinpark.delivery_gate/v1",
+                            "passed": gate.passed,
+                            "attempt": 1,
+                            "finalized": true,
+                            "plan_revision": gate.plan_revision,
+                            "remaining_tasks": gate.remaining_tasks,
+                            "readiness_level": gate.readiness_level,
+                            "merge": gate.merge,
+                            "reasons": &gate.reasons,
+                        }),
+                    )
+                    .await?;
+                    if !gate.passed {
+                        summary.push_str("\n\nDELIVERY GATE: not delivered. ");
+                        summary.push_str(&gate.reasons.join("; "));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        session_id,
+                        "plan delivery gate check failed; allowing the final summary"
+                    );
+                }
             }
             emit(
                 &engine,
@@ -227,6 +261,28 @@ pub(in crate::agent) async fn run_plan_resume(
         PlanRunResult::Deferred(wait) => {
             if let Some(agent_id) = &leader_id {
                 engine.update_agent_status(agent_id, "idle").await?;
+            }
+            if let Ok(gate) = delivery_gate_status(&engine, &session, &spec).await
+                && gate.has_plan
+            {
+                emit(
+                    &engine,
+                    session_id,
+                    &spec,
+                    vp_protocol::types::SESSION_DELIVERY_GATE_EVENT,
+                    serde_json::json!({
+                        "schema": "verlinpark.delivery_gate/v1",
+                        "passed": false,
+                        "attempt": 1,
+                        "finalized": false,
+                        "plan_revision": gate.plan_revision,
+                        "remaining_tasks": gate.remaining_tasks,
+                        "readiness_level": gate.readiness_level,
+                        "merge": gate.merge,
+                        "reasons": &gate.reasons,
+                    }),
+                )
+                .await?;
             }
             emit(
                 &engine,

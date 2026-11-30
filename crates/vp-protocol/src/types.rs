@@ -3889,6 +3889,9 @@ pub const SESSION_RESOURCE_DECISION_EVENT: &str = "session.resource.decision";
 /// Event-only explicit partial-delivery record. Replay and import carry it
 /// with the rest of the session event stream; there is no projection table.
 pub const SESSION_PARTIAL_DELIVERY_EVENT: &str = "session.partial_delivery";
+/// Runtime delivery-gate observation for a session with a stored TeamPlan.
+/// It records what the runtime observed, not an agent's prose claim.
+pub const SESSION_DELIVERY_GATE_EVENT: &str = "session.delivery_gate";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionResourcesParams {

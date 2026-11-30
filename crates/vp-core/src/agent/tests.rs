@@ -27547,6 +27547,90 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
 }
 
 #[tokio::test]
+async fn delivery_gate_allows_no_plan_and_rejects_an_incomplete_plan() {
+    let dir = TempDir::new().unwrap();
+    let (engine, _service, project) = test_service(&dir);
+    let session = engine
+        .create_session(project.id.clone(), "delivery gate".into(), None)
+        .await
+        .unwrap();
+    let leader = help_spec(AgentRole::Leader, AgentProfile::Generic);
+    let no_plan = super::run_loop::delivery_gate_status(&engine, &session, &leader)
+        .await
+        .unwrap();
+    assert!(no_plan.passed);
+    assert!(!no_plan.has_plan);
+
+    engine
+        .set_team_plan(&session.id, &continuation_test_plan())
+        .await
+        .unwrap();
+    let pending = super::run_loop::delivery_gate_status(&engine, &session, &leader)
+        .await
+        .unwrap();
+    assert!(pending.has_plan);
+    assert!(!pending.passed);
+    assert!(
+        pending
+            .remaining_tasks
+            .iter()
+            .any(|task| task.starts_with("T1=")),
+        "{pending:?}"
+    );
+    assert!(!pending.reasons.is_empty());
+}
+
+#[tokio::test]
+async fn delivery_gate_nudges_an_incomplete_plan_once_and_records_failure() {
+    let dir = TempDir::new().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        responses: Mutex::new(VecDeque::from(vec![
+            vec![StreamEvent::TextDelta("finished".into()), StreamEvent::Done],
+            vec![
+                StreamEvent::TextDelta("still finished".into()),
+                StreamEvent::Done,
+            ],
+        ])),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session(project.id, "delivery gate nudge".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    engine
+        .set_team_plan(&session.id, &continuation_test_plan())
+        .await
+        .unwrap();
+    service.start(&session.id, "work").await.unwrap();
+    let current = wait_until_idle(&engine, &session).await;
+    assert_eq!(current.status, "idle");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let events = engine
+        .list_events(session.id.clone(), 0, 400)
+        .await
+        .unwrap();
+    let gates = events
+        .iter()
+        .filter(|event| event.kind == "session.delivery_gate")
+        .collect::<Vec<_>>();
+    assert!(!gates.is_empty(), "delivery gate event missing");
+    assert_eq!(gates[0].payload["passed"], false);
+    assert_eq!(gates[0].payload["finalized"], false);
+    assert!(gates.iter().any(|event| event.payload["finalized"] == true));
+    assert!(
+        gates
+            .iter()
+            .any(|event| event.payload["reasons"].to_string().contains("T1"))
+    );
+}
+
+#[tokio::test]
 async fn every_role_prompt_includes_the_evidence_and_instruction_precedence_contract() {
     let dir = TempDir::new().unwrap();
     let (engine, _service, project) = test_service(&dir);
