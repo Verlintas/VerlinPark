@@ -31,6 +31,7 @@ JSON is the machine source of truth.
 |---|---|---|
 | `baseline-single-session` | Leader edits directly in a session worktree | exact file bytes |
 | `plan-worker-chain` | stored TeamPlan → Worker → Verifier → Integrator | bytes + approving verdict + merged commit |
+| `bugfix-failing-test` | stored plan fixes a failing unittest; test file must stay unchanged | test suite exit 0 + protected test bytes + approving verdict + merged commit |
 | `read-only-scout` | Leader calls the read-only Scout tool | Scout completed, no writes, clean worktree |
 | `tool-output-paging-off` | Leader reads a large fixture output before editing | exact file bytes |
 | `tool-output-paging-on` | C1 paged-output path (8 KiB threshold) | available; requires a spill event |
@@ -200,6 +201,11 @@ comparison is 2, and an unsolved side is 1.
 - Fake-provider usage is simulated. It is useful for runtime mechanics and
   regression comparisons, not model quality.
 - Tool-output spill metrics require an observed `tool.output_spilled` event; paging-off records 0 and paging-on requires at least one.
+- `bugfix-failing-test` acceptance runs `python3 -m unittest -q` in the
+  worktree with `PYTHONDONTWRITEBYTECODE=1`; it also requires the fixture test
+  file to remain byte-identical. The command is bounded scenario data and runs
+  outside the agent's control, but this is a harness check, not a general shell
+  sandbox.
 - Peak Worker parallelism is measured from overlapping Worker provider streams,
   not from eager plan-task creation.
 - One host, one model, and one fixture set are not a universal ranking. No

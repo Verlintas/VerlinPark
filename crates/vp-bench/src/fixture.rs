@@ -60,9 +60,61 @@ impl ExpectedFile {
     }
 }
 
-/// Deterministic acceptance criteria. The current harness expresses them as
-/// byte checks and a clean-worktree check; no arbitrary commands are accepted
-/// from a scenario.
+/// One harness-owned command check. The command is scenario data, not agent
+/// input; it runs with the same isolated HOME/TMPDIR and a minimal PATH as the
+/// rest of acceptance. Programs are PATH names rather than absolute paths, and
+/// every argument is shell-quoted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceCommand {
+    pub label: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub expected_exit: i32,
+}
+
+impl AcceptanceCommand {
+    pub fn new(label: impl Into<String>, program: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            program: program.into(),
+            args: Vec::new(),
+            expected_exit: 0,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn expect_exit(mut self, expected_exit: i32) -> Self {
+        self.expected_exit = expected_exit;
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_command_label(&self.label)?;
+        validate_program(&self.program)?;
+        if self.args.len() > 64 {
+            bail!("acceptance command '{}' has too many arguments", self.label);
+        }
+        for arg in &self.args {
+            validate_arg(arg, &self.label)?;
+        }
+        if !(0..=255).contains(&self.expected_exit) {
+            bail!(
+                "acceptance command '{}' expected_exit must be 0-255",
+                self.label
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic acceptance criteria. Byte checks and clean-worktree checks are
+/// data; commands are bounded, harness-owned checks such as a test runner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptanceSpec {
     #[serde(default)]
@@ -71,6 +123,8 @@ pub struct AcceptanceSpec {
     pub absent_paths: Vec<String>,
     #[serde(default)]
     pub require_clean_git: bool,
+    #[serde(default)]
+    pub commands: Vec<AcceptanceCommand>,
 }
 
 impl AcceptanceSpec {
@@ -93,12 +147,20 @@ impl AcceptanceSpec {
         self
     }
 
+    pub fn command(mut self, command: AcceptanceCommand) -> Self {
+        self.commands.push(command);
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.expected_files.len() > 100 {
             bail!("acceptance may check at most 100 files");
         }
         if self.absent_paths.len() > 100 {
             bail!("acceptance may check at most 100 absent paths");
+        }
+        if self.commands.len() > 32 {
+            bail!("acceptance may run at most 32 commands");
         }
         for file in &self.expected_files {
             validate_relative_path(&file.path, "acceptance expected path")?;
@@ -111,6 +173,9 @@ impl AcceptanceSpec {
         }
         for path in &self.absent_paths {
             validate_relative_path(path, "acceptance absent path")?;
+        }
+        for command in &self.commands {
+            command.validate()?;
         }
         Ok(())
     }
@@ -133,6 +198,15 @@ impl AcceptanceSpec {
         }
         for path in &self.absent_paths {
             canonical.push_str(&format!("absent|{path}\n"));
+        }
+        for command in &self.commands {
+            canonical.push_str(&format!(
+                "command|{}|{}|{}|{}\n",
+                command.label,
+                command.program,
+                command.args.join("\u{1f}"),
+                command.expected_exit
+            ));
         }
         sha256_hex(canonical.as_bytes())
     }
@@ -229,6 +303,8 @@ impl AcceptanceHarness {
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONUNBUFFERED", "1")
             .env("BENCH_WORKTREE", worktree)
             .env("BENCH_EXPECTED", &self.expected_dir)
             .env(
@@ -440,6 +516,20 @@ pub fn materialize_acceptance(
             "if [ -e \"$BENCH_WORKTREE/{path}\" ]; then echo 'unexpected path: {path}' >&2; exit 1; fi\n"
         ));
     }
+    for command in &plan.acceptance.commands {
+        let program = shell_quote(&command.program);
+        let args = command
+            .args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        script.push_str(&format!(
+            "set +e\n( cd \"$BENCH_WORKTREE\" && {program} {args} )\nstatus=$?\nset -e\nif [ \"$status\" -ne {} ]; then echo 'acceptance command failed:' {} >&2; exit 1; fi\n",
+            command.expected_exit,
+            shell_quote(&command.label)
+        ));
+    }
     if plan.acceptance.require_clean_git {
         script.push_str(
             "status=$(git -C \"$BENCH_WORKTREE\" status --porcelain)\n\
@@ -512,6 +602,50 @@ pub fn validate_relative_path(path: &str, label: &str) -> Result<()> {
         bail!("{label} cannot end with '/'");
     }
     Ok(())
+}
+
+fn validate_command_label(label: &str) -> Result<()> {
+    if label.trim().is_empty() || label.len() > 120 {
+        bail!("acceptance command label must be 1-120 bytes");
+    }
+    if label.chars().any(char::is_control) {
+        bail!("acceptance command label cannot contain control characters");
+    }
+    Ok(())
+}
+
+fn validate_program(program: &str) -> Result<()> {
+    if program.is_empty() || program.len() > 200 {
+        bail!("acceptance command program must be 1-200 bytes");
+    }
+    if !program
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+    {
+        bail!("acceptance command program must be a PATH name without shell metacharacters");
+    }
+    Ok(())
+}
+
+fn validate_arg(arg: &str, label: &str) -> Result<()> {
+    if arg.len() > 500 {
+        bail!("acceptance command '{label}' argument exceeds 500 bytes");
+    }
+    if arg.chars().any(char::is_control) {
+        bail!("acceptance command '{label}' argument cannot contain control characters");
+    }
+    Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '_' | '-' | '.' | '/' | ':' | '=' | ',')
+    }) {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 fn output_preview(bytes: &[u8]) -> String {
@@ -633,6 +767,44 @@ mod tests {
         let large = FixturePlan::new(FixtureKind::SingleSession)
             .file("big.txt", "x".repeat(1024 * 1024 + 1));
         assert!(large.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn acceptance_commands_run_in_the_worktree() {
+        let workspace = BenchWorkspace::create().unwrap();
+        let good = FixturePlan::new(FixtureKind::SingleSession)
+            .file("README.md", "fixture\n")
+            .acceptance(
+                AcceptanceSpec::new().command(
+                    AcceptanceCommand::new("readme exists", "sh")
+                        .arg("-c")
+                        .arg("test -f README.md"),
+                ),
+            );
+        let harness = prepare_fixture(&good, &workspace).unwrap();
+        let passed = harness
+            .run(workspace.repo(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(passed.passed, "command acceptance failed: {passed:?}");
+
+        let bad_workspace = BenchWorkspace::create().unwrap();
+        let bad = FixturePlan::new(FixtureKind::SingleSession)
+            .file("README.md", "fixture\n")
+            .acceptance(
+                AcceptanceSpec::new().command(
+                    AcceptanceCommand::new("failing check", "sh")
+                        .arg("-c")
+                        .arg("exit 7"),
+                ),
+            );
+        let harness = prepare_fixture(&bad, &bad_workspace).unwrap();
+        let failed = harness
+            .run(workspace.repo(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!failed.passed);
+        assert_eq!(failed.exit_code, Some(1));
     }
 
     #[tokio::test]

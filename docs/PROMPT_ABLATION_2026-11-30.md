@@ -61,6 +61,33 @@ Per-trial spread was large in both arms (baseline tokens 151k–278k; current
   iteration should add proportional verification ("smallest sufficient checked
   evidence") rather than removing the evidence/verifier-independence rules.
 
+## Follow-up: bugfix-failing-test 3+3
+
+The scenario `bugfix-failing-test` adds a real failing `unittest` suite. The
+fixture test file must remain byte-identical, the harness runs
+`python3 -m unittest -q` in the worktree, and the normal Verifier/Integrator
+gates still apply. Same baseline/current setup, same DeepSeek model and
+pricing profile, 3 trials per arm.
+
+| Metric | Baseline | Current | Delta |
+|---|---:|---:|---:|
+| Solved | 3/3 | 3/3 | 0 |
+| Verifier approved | 3/3 | 3/3 | 0 |
+| Merged | 3/3 | 3/3 | 0 |
+| Retries | 0 | 0 | 0 |
+| Mean tokens | 388,082.3 | 368,416.0 | **−5.1%** |
+| Mean illustrative cost | $0.291443 | $0.276871 | **−5.0%** |
+| Median cache read | 96.8% | 97.0% | ~0 |
+| Mean wall clock | 68.5 s | 57.8 s | **−15.5%** |
+| Mean provider calls | 26.7 | 25.7 | −3.7% |
+| Mean tool calls | 36.3 | 33.7 | −7.1% |
+
+Both arms protected `test_calc.py` and passed the harness-run test suite.
+Current was slightly cheaper and faster on average, but per-trial spread is
+large (baseline 319k–504k tokens; current 274k–481k), so this is descriptive,
+not a significance claim. The task is still easy for both variants; a harder
+bug or a fault-injected misleading shortcut is needed to separate them.
+
 ## Harness findings
 
 - The first live plan attempt failed because the fixture acceptance did not

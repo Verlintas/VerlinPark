@@ -10,7 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fixture::{AcceptanceSpec, FixtureFile, FixturePlan, validate_relative_path};
+use crate::fixture::{
+    AcceptanceCommand, AcceptanceSpec, FixtureFile, FixturePlan, validate_relative_path,
+};
 use crate::metrics::{Pricing, PricingProvenance};
 
 /// The repository/teardown shape used to exercise a runtime path.
@@ -19,6 +21,7 @@ use crate::metrics::{Pricing, PricingProvenance};
 pub enum FixtureKind {
     SingleSession,
     TeamPlan,
+    Bugfix,
     Scout,
     Compaction,
     Paging,
@@ -30,6 +33,7 @@ impl FixtureKind {
         match self {
             Self::SingleSession => "single-session",
             Self::TeamPlan => "team-plan",
+            Self::Bugfix => "bugfix",
             Self::Scout => "scout",
             Self::Compaction => "compaction",
             Self::Paging => "paging",
@@ -41,6 +45,7 @@ impl FixtureKind {
         match self {
             Self::SingleSession => "single session",
             Self::TeamPlan => "plan / Worker chain",
+            Self::Bugfix => "plan / bugfix with failing test",
             Self::Scout => "read-only Scout",
             Self::Compaction => "context compaction",
             Self::Paging => "tool-output paging",
@@ -420,7 +425,23 @@ impl Scenario {
                 .iter()
                 .map(|file| file.path.as_str())
                 .collect::<std::collections::HashSet<_>>();
-            if expected.len() != targets.len()
+            if self.fixture == FixtureKind::Bugfix {
+                // A bugfix may have several valid patches, so acceptance
+                // protects a fixture file (the test) and runs a command instead
+                // of expecting one exact target byte sequence.
+                let fixture_plan = self.fixture_plan();
+                let fixture_paths = fixture_plan
+                    .repo_files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                if expected.is_empty() || !expected.iter().all(|path| fixture_paths.contains(path))
+                {
+                    return Err(
+                        "bugfix acceptance expected files must name fixture files".to_string()
+                    );
+                }
+            } else if expected.len() != targets.len()
                 || !targets
                     .iter()
                     .all(|target| expected.contains(target.as_str()))
@@ -538,6 +559,18 @@ impl Scenario {
                  compaction path. The fixture itself is intentionally small.\n",
             ));
         }
+        if self.fixture == FixtureKind::Bugfix {
+            plan.repo_files.push(FixtureFile::new(
+                "calc.py",
+                "def add(a, b):\n    return a - b\n",
+            ));
+            plan.repo_files.push(FixtureFile::new(
+                "test_calc.py",
+                "import unittest\n\nfrom calc import add\n\n\nclass CalcTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+            ));
+            plan.repo_files
+                .push(FixtureFile::new(".gitignore", "__pycache__/\n*.pyc\n"));
+        }
         plan.acceptance = self.acceptance.clone();
         plan
     }
@@ -574,6 +607,7 @@ impl Scenario {
         vec![
             baseline_scenario(),
             plan_worker_scenario(),
+            bugfix_failing_test_scenario(),
             scout_scenario(),
             paging_off_scenario(),
             paging_on_scenario(),
@@ -675,6 +709,67 @@ fn plan_worker_scenario() -> Scenario {
         acceptance: AcceptanceSpec::new()
             .expect_file(target, content)
             .require_clean(true),
+        requirements: Requirements {
+            expected_merges: ExpectedMerges::Exactly(1),
+            verifier: VerifierRequirement::AllApproved { tasks: 1 },
+            require_all_plan_tasks_completed: true,
+            ..Requirements::default()
+        },
+        availability: Availability::available(),
+    }
+}
+
+fn bugfix_failing_test_scenario() -> Scenario {
+    let target = "calc.py";
+    let fixed = "def add(a, b):\n    return a + b\n";
+    let test_content = "import unittest\n\nfrom calc import add\n\n\nclass CalcTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n";
+    let task = PlanTaskSpec {
+        id: "T1".to_string(),
+        title: "Fix calc.py so the failing unittest suite passes".to_string(),
+        kind: "coding".to_string(),
+        write_scope: vec![target.to_string()],
+        acceptance: vec![
+            "`python3 -m unittest -q` passes in the worktree".to_string(),
+            "test_calc.py remains exactly as provided".to_string(),
+            "only calc.py changes".to_string(),
+        ],
+        target_path: target.to_string(),
+        target_content: fixed.to_string(),
+    };
+    Scenario {
+        id: "bugfix-failing-test".to_string(),
+        title: "Bugfix with failing test".to_string(),
+        description: "A stored plan fixes a small arithmetic bug; the harness runs the \
+                      repository's unittest suite and rejects a deleted or weakened test."
+            .to_string(),
+        prompt: "Execute the stored bugfix TeamPlan. Make the failing test pass without \
+                 editing test_calc.py."
+            .to_string(),
+        fixture: FixtureKind::Bugfix,
+        config: ScenarioConfig {
+            max_workers: 2,
+            ..ScenarioConfig::defaults()
+        },
+        direct: None,
+        plan: Some(PlanSpec {
+            goal: "Fix the failing calculator test".to_string(),
+            department: "implementation".to_string(),
+            manager_title: "Implementation".to_string(),
+            profile: "coding".to_string(),
+            objective: "Fix calc.py so `python3 -m unittest -q` passes; do not modify \
+                        test_calc.py."
+                .to_string(),
+            tasks: vec![task],
+        }),
+        acceptance: AcceptanceSpec::new()
+            .expect_file("test_calc.py", test_content)
+            .require_clean(true)
+            .command(
+                AcceptanceCommand::new("unittest suite", "python3")
+                    .arg("-m")
+                    .arg("unittest")
+                    .arg("-q"),
+            ),
         requirements: Requirements {
             expected_merges: ExpectedMerges::Exactly(1),
             verifier: VerifierRequirement::AllApproved { tasks: 1 },
@@ -911,20 +1006,40 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_valid() {
         let catalog = Scenario::catalog();
-        assert_eq!(catalog.len(), 9);
+        assert_eq!(catalog.len(), 10);
         Scenario::validate_catalog(&catalog).unwrap();
         let ids = Scenario::catalog_ids();
         assert!(ids.contains(&"baseline-single-session".to_string()));
+        assert!(ids.contains(&"bugfix-failing-test".to_string()));
         assert!(ids.contains(&"worktree-parallelism-4".to_string()));
     }
 
     #[test]
-    fn plan_task_acceptance_states_the_exact_target_content() {
+    fn plan_task_acceptance_is_specific_about_the_expected_result() {
         for scenario in Scenario::catalog() {
             let Some(plan) = &scenario.plan else {
                 continue;
             };
             for task in &plan.tasks {
+                if scenario.fixture == FixtureKind::Bugfix {
+                    assert!(
+                        task.acceptance
+                            .iter()
+                            .any(|criterion| criterion.contains("unittest")),
+                        "{} / {} bugfix acceptance must name the test check",
+                        scenario.id,
+                        task.id
+                    );
+                    assert!(
+                        task.acceptance
+                            .iter()
+                            .any(|criterion| criterion.contains("test_calc.py")),
+                        "{} / {} bugfix acceptance must protect the test file",
+                        scenario.id,
+                        task.id
+                    );
+                    continue;
+                }
                 let quoted = format!("{:?}", task.target_content);
                 assert!(
                     task.acceptance

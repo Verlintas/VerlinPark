@@ -72,8 +72,18 @@
   vague-acceptance rejection, diff/scope/tests/docs review, engineering-quality
   verification, and small-micro-version duties. This remains prompt-level
   guidance: the runtime contract, sandbox, Verifier, and Integrator are still
-  the enforcement boundary. Runtime delivery-gate enforcement and a
-  failing-test benchmark scenario are not implemented yet.
+  the enforcement boundary. Runtime delivery-gate enforcement remains open.
+- Added `vp bench` scenario `bugfix-failing-test`: a stored plan fixes a small
+  calculator bug while `test_calc.py` must remain byte-identical; harness
+  acceptance runs `python3 -m unittest -q` in the worktree. The fake-provider
+  run is 1/1 solved with Verifier/merge 1/1. A real 3+3 A/B then ran: both
+  baseline and current solved 3/3 with 3/3 Verifier approvals, 3/3 merges, and
+  0 retries; current averaged 368,416 tokens / $0.276871 illustrative and
+  57.8 s, baseline 388,082 / $0.291443 and 68.5 s (−5.1% tokens, −5.0% cost,
+  −15.5% wall on this sample). Per-trial spread is large, so this is
+  descriptive, not a significant improvement. Both arms preserved the test
+  file and passed the harness-run suite. Full setup and limits:
+  `docs/PROMPT_ABLATION_2026-11-30.md`.
 - The larger charter exposed an Auto request-fit edge: an extension could
   leave exactly `input + MIN_OUTPUT` tokens, but the run loop used `<=` and
   failed the call as budget-exhausted. It now treats exact fit as sufficient
@@ -82,14 +92,13 @@
   baseline was regenerated; leader `core/charter` is now 5,697 bytes / ~1,425
   tokens (was 4,399 / 1,100) and still passes the Worker 12k stable-prefix
   guard.
-- Verification: `vp-core` lib 2,801 passed / 2 ignored after the engineering
-  contract; `vp-bench` 167 passed / 1 ignored; prompt-audit 2 and targeted
-  role-contract/all-role evidence tests pass; clippy `-D warnings`, fmt, and
-  the prompt-audit baseline comparison pass. The last clean full workspace run
-  before this prompt-only change was 5,005 passed / 6 ignored; a final rerun hit
-  only the known `vp-remote` cancellation flake (1 failed / 4,486 passed at
-  that point), and that test passed in isolation. Two pre-existing
-  `needless_bool` lints were rewritten equivalently.
+- Verification: `cargo test --workspace -- --test-threads=4` 5,006 passed /
+  0 failed / 6 ignored; `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 168
+  passed / 1 ignored; prompt-audit 2 and targeted role-contract/all-role
+  evidence tests pass; clippy `-D warnings`, fmt, and the prompt-audit baseline
+  comparison pass. The 4-thread setting avoids the known load-sensitive
+  `vp-remote` cancellation flake; the fake `bugfix-failing-test` run is 1/1.
+  Two pre-existing `needless_bool` lints were rewritten equivalently.
 
 ## 2026-11-27 V1 release hardening batch
 
