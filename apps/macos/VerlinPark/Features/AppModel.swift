@@ -982,6 +982,10 @@ final class AppModel {
         return selectedSessionDelivery?.partialRecord(for: sessionID)
     }
 
+    var selectedDeliveryGate: DeliveryGateView? {
+        selectedSessionDelivery?.deliveryGate
+    }
+
     /// The read-only rescue status for the selected session. A status for a
     /// different session is never shown as current, and no grant is inferred
     /// from local state.

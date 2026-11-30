@@ -105,6 +105,9 @@ struct StageResourceCard: View {
                     readinessCompactLine(readiness)
                 }
             }
+            if let gate = model.selectedDeliveryGate, !gate.passed {
+                deliveryGateRow(gate)
+            }
             if let partial = model.selectedPartialDelivery {
                 partialDeliveryRow(partial)
             }
@@ -826,6 +829,42 @@ struct StageResourceCard: View {
                 .strokeBorder(VPTheme.warning.opacity(0.17), lineWidth: 1)
         }
         .help(record.truthfulCaveat)
+    }
+
+    private func deliveryGateRow(_ gate: DeliveryGateView) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Label(gate.failedLabel, systemImage: "exclamationmark.octagon.fill")
+                    .font(VPTheme.mono(6.6, weight: .semibold))
+                    .foregroundStyle(VPTheme.warning)
+                Spacer(minLength: 4)
+                Text(gate.finalized ? "FINALIZED" : "PENDING")
+                    .font(VPTheme.mono(6.2, weight: .semibold))
+                    .foregroundStyle(VPTheme.textTertiary)
+            }
+            Text(gate.reasonPreview)
+                .font(VPTheme.mono(6.6))
+                .foregroundStyle(VPTheme.textSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            if gate.reasons.count > 1 {
+                Text(gate.reasons.dropFirst().joined(separator: " · "))
+                    .font(VPTheme.mono(6.2))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            VPTheme.warning.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(VPTheme.warning.opacity(0.17), lineWidth: 1)
+        }
+        .help("The runtime has not observed a completed, merged delivery. This is not completion.")
     }
 
     private var partialDeliveryActionRow: some View {

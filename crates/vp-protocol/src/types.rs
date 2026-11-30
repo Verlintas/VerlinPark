@@ -3892,6 +3892,8 @@ pub const SESSION_PARTIAL_DELIVERY_EVENT: &str = "session.partial_delivery";
 /// Runtime delivery-gate observation for a session with a stored TeamPlan.
 /// It records what the runtime observed, not an agent's prose claim.
 pub const SESSION_DELIVERY_GATE_EVENT: &str = "session.delivery_gate";
+/// Schema marker for [`DeliveryGateRecord`].
+pub const DELIVERY_GATE_SCHEMA: &str = "verlinpark.delivery_gate/v1";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionResourcesParams {
@@ -3930,11 +3932,42 @@ pub struct SessionDeliveryParams {
     pub session_id: String,
 }
 
+/// Newest runtime delivery-gate observation. A missing record means no gate
+/// has run (no stored write-scope plan); a failed record must not be presented
+/// as a completed delivery.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeliveryGateRecord {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub finalized: bool,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub plan_revision: u64,
+    #[serde(default)]
+    pub remaining_tasks: Vec<String>,
+    #[serde(default)]
+    pub readiness_level: Option<String>,
+    #[serde(default)]
+    pub merge: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub recorded_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDeliveryResult {
     pub session_id: String,
     #[serde(default)]
     pub partial: Option<PartialDeliveryRecord>,
+    /// Newest `session.delivery_gate`, when one exists. Older clients ignore
+    /// the additive field.
+    #[serde(default)]
+    pub delivery_gate: Option<DeliveryGateRecord>,
     pub readiness: ReadinessSnapshot,
 }
 
@@ -28187,6 +28220,7 @@ mod partial_delivery_protocol_tests {
         let delivery = SessionDeliveryResult {
             session_id: "ses-1".into(),
             partial: None,
+            delivery_gate: None,
             readiness: readiness(),
         };
         let decoded: SessionDeliveryResult =

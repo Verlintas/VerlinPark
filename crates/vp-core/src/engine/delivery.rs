@@ -9,7 +9,8 @@
 use super::*;
 
 use vp_protocol::types::{
-    PARTIAL_DELIVERY_SCHEMA, PartialDeliveryParams, PartialDeliveryRecord, PartialDeliveryResult,
+    DELIVERY_GATE_SCHEMA, DeliveryGateRecord, PARTIAL_DELIVERY_SCHEMA, PartialDeliveryParams,
+    PartialDeliveryRecord, PartialDeliveryResult, SESSION_DELIVERY_GATE_EVENT,
     SESSION_PARTIAL_DELIVERY_EVENT, SessionDeliveryParams, SessionDeliveryResult,
 };
 
@@ -222,6 +223,29 @@ impl Engine {
         })
     }
 
+    /// Newest delivery-gate observation. A malformed payload is treated as
+    /// absent rather than crashing delivery/readiness reads; the raw event stays
+    /// in the audit stream.
+    pub(crate) async fn latest_delivery_gate(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<DeliveryGateRecord>> {
+        let Some(event) = self
+            .latest_event_of_kind(session_id, SESSION_DELIVERY_GATE_EVENT)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut record) = serde_json::from_value::<DeliveryGateRecord>(event.payload) else {
+            return Ok(None);
+        };
+        if record.schema != DELIVERY_GATE_SCHEMA {
+            return Ok(None);
+        }
+        record.recorded_at = event.created_at;
+        Ok(Some(record))
+    }
+
     /// Latest delivery status for a session. Imported archives are readable;
     /// only recording a new partial delivery is refused.
     pub async fn session_delivery(
@@ -229,9 +253,11 @@ impl Engine {
         params: SessionDeliveryParams,
     ) -> Result<SessionDeliveryResult> {
         let readiness = self.session_readiness(&params.session_id).await?;
+        let delivery_gate = self.latest_delivery_gate(&params.session_id).await?;
         Ok(SessionDeliveryResult {
             session_id: params.session_id,
             partial: readiness.partial_delivery.clone(),
+            delivery_gate,
             readiness,
         })
     }
@@ -475,6 +501,41 @@ mod tests {
             .await
             .expect_err("blank summary and no remaining items");
         assert_eq!(code(&empty), Some(partial_delivery_codes::DELIVERY_EMPTY));
+    }
+
+    #[tokio::test]
+    async fn session_delivery_exposes_the_latest_gate() {
+        let (_data, _repo, engine, session) = fixture().await;
+        engine
+            .append_event(
+                &session.id,
+                SESSION_DELIVERY_GATE_EVENT,
+                json!({
+                    "schema": DELIVERY_GATE_SCHEMA,
+                    "passed": false,
+                    "finalized": true,
+                    "attempt": 2,
+                    "plan_revision": 3,
+                    "remaining_tasks": ["T1=pending"],
+                    "readiness_level": "committed",
+                    "merge": "none",
+                    "reasons": ["plan tasks are not completed: T1=pending"],
+                }),
+            )
+            .await
+            .unwrap();
+        let delivery = engine
+            .session_delivery(SessionDeliveryParams {
+                session_id: session.id.clone(),
+            })
+            .await
+            .unwrap();
+        let gate = delivery.delivery_gate.expect("delivery gate");
+        assert_eq!(gate.schema, DELIVERY_GATE_SCHEMA);
+        assert!(!gate.passed);
+        assert!(gate.finalized);
+        assert_eq!(gate.remaining_tasks, vec!["T1=pending"]);
+        assert!(!gate.recorded_at.is_empty());
     }
 
     #[tokio::test]

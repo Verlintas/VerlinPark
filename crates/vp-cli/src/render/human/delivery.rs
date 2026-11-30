@@ -4,7 +4,7 @@ use super::*;
 
 /// Render one of the two delivery result shapes:
 ///
-/// - `SessionDeliveryResult { session_id, partial, readiness }`
+/// - `SessionDeliveryResult { session_id, partial, delivery_gate, readiness }`
 /// - `PartialDeliveryResult { session_id, record, readiness }`
 ///
 /// Returns `None` for unrelated JSON so the shared renderer can keep trying.
@@ -32,6 +32,9 @@ pub(crate) fn delivery_lines(value: &Value) -> Option<Vec<String>> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
         ));
+        if let Some(gate) = value.get("delivery_gate").filter(|gate| gate.is_object()) {
+            push_gate_lines(&mut lines, gate);
+        }
         return Some(lines);
     }
     if !partial.is_object() {
@@ -42,7 +45,32 @@ pub(crate) fn delivery_lines(value: &Value) -> Option<Vec<String>> {
         partial.get("id").and_then(Value::as_str).unwrap_or("?")
     )];
     push_record_lines(&mut lines, partial);
+    if let Some(gate) = value.get("delivery_gate").filter(|gate| gate.is_object()) {
+        push_gate_lines(&mut lines, gate);
+    }
     Some(lines)
+}
+
+fn push_gate_lines(lines: &mut Vec<String>, gate: &Value) {
+    let passed = gate.get("passed").and_then(Value::as_bool).unwrap_or(false);
+    if passed {
+        lines.push("  delivery gate: passed".to_string());
+        return;
+    }
+    lines.push(format!(
+        "  delivery gate: NOT PASSED (finalized={})",
+        gate.get("finalized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    ));
+    if let Some(level) = gate.get("readiness_level").and_then(Value::as_str) {
+        lines.push(format!("    readiness_level: {level}"));
+    }
+    if let Some(merge) = gate.get("merge").and_then(Value::as_str) {
+        lines.push(format!("    merge: {merge}"));
+    }
+    push_list(lines, "remaining_tasks", gate.get("remaining_tasks"));
+    push_list(lines, "reasons", gate.get("reasons"));
 }
 
 fn push_record_lines(lines: &mut Vec<String>, record: &Value) {
@@ -133,6 +161,34 @@ mod tests {
         let rendered = delivery_lines(&value).unwrap().join("\n");
         assert!(rendered.contains("no partial delivery recorded"));
         assert!(rendered.contains("level=committed"));
+    }
+
+    #[test]
+    fn delivery_gate_is_rendered_as_not_passed() {
+        let value = json!({
+            "session_id": "ses-1",
+            "partial": null,
+            "delivery_gate": {
+                "schema": "verlinpark.delivery_gate/v1",
+                "passed": false,
+                "finalized": true,
+                "reasons": ["plan tasks are not completed: T1=pending"],
+                "remaining_tasks": ["T1=pending"],
+                "readiness_level": "committed",
+                "merge": "none"
+            },
+            "readiness": {
+                "session_id": "ses-1",
+                "level": "committed",
+                "shippable": false,
+                "mergeable": false,
+                "generated_at": "2026-11-24T00:00:00Z"
+            }
+        });
+        let rendered = delivery_lines(&value).unwrap().join("\n");
+        assert!(rendered.contains("delivery gate: NOT PASSED"));
+        assert!(rendered.contains("T1=pending"));
+        assert!(rendered.contains("readiness_level: committed"));
     }
 
     #[test]

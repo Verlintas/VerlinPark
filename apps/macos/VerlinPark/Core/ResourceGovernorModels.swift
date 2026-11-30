@@ -418,25 +418,79 @@ struct PartialDeliveryRecordView: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Newest runtime delivery-gate observation from `session.delivery`.
+struct DeliveryGateView: Codable, Sendable, Equatable {
+    let schema: String
+    let passed: Bool
+    let finalized: Bool
+    let attempt: Int
+    let planRevision: UInt64
+    let remainingTasks: [String]
+    let readinessLevel: String?
+    let merge: String?
+    let reasons: [String]
+    let recordedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case schema, passed, finalized, attempt, merge, reasons
+        case planRevision = "plan_revision"
+        case remainingTasks = "remaining_tasks"
+        case readinessLevel = "readiness_level"
+        case recordedAt = "recorded_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try container.decodeIfPresent(String.self, forKey: .schema) ?? ""
+        passed = try container.decodeIfPresent(Bool.self, forKey: .passed) ?? false
+        finalized = try container.decodeIfPresent(Bool.self, forKey: .finalized) ?? false
+        attempt = try container.decodeIfPresent(Int.self, forKey: .attempt) ?? 0
+        planRevision = try container.decodeIfPresent(UInt64.self, forKey: .planRevision) ?? 0
+        remainingTasks = try container.decodeIfPresent([String].self, forKey: .remainingTasks) ?? []
+        readinessLevel = try container.decodeIfPresent(String.self, forKey: .readinessLevel)
+        merge = try container.decodeIfPresent(String.self, forKey: .merge)
+        reasons = try container.decodeIfPresent([String].self, forKey: .reasons) ?? []
+        recordedAt = try container.decodeIfPresent(String.self, forKey: .recordedAt) ?? ""
+    }
+
+    var failedLabel: String {
+        "DELIVERY GATE · NOT PASSED"
+    }
+
+    var reasonPreview: String {
+        if let first = reasons.first, !first.isEmpty {
+            return first
+        }
+        if let first = remainingTasks.first, !first.isEmpty {
+            return "remaining: \(first)"
+        }
+        return "The runtime has not observed a completed, merged delivery."
+    }
+}
+
 /// Result of `session.delivery`. `partial` is nil when the daemon has no
 /// recorded partial delivery; that must never be presented as completion.
 struct SessionDeliveryResultView: Codable, Sendable, Equatable {
     let sessionID: String
     let partial: PartialDeliveryRecordView?
+    let deliveryGate: DeliveryGateView?
     let readiness: ReadinessSnapshotView
 
     enum CodingKeys: String, CodingKey {
         case partial, readiness
         case sessionID = "session_id"
+        case deliveryGate = "delivery_gate"
     }
 
     init(
         sessionID: String,
         partial: PartialDeliveryRecordView?,
+        deliveryGate: DeliveryGateView? = nil,
         readiness: ReadinessSnapshotView
     ) {
         self.sessionID = sessionID
         self.partial = partial
+        self.deliveryGate = deliveryGate
         self.readiness = readiness
     }
 
@@ -444,6 +498,7 @@ struct SessionDeliveryResultView: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
         partial = try container.decodeIfPresent(PartialDeliveryRecordView.self, forKey: .partial)
+        deliveryGate = try container.decodeIfPresent(DeliveryGateView.self, forKey: .deliveryGate)
         readiness = try container.decode(ReadinessSnapshotView.self, forKey: .readiness)
     }
 
