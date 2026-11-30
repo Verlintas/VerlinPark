@@ -3,8 +3,14 @@
 - Repository: `/Users/apple/orca/workspaces/VerlinPark/m3-round`
 - HEAD: `0acaa47a135ca4cd58f2794be50b3705a58f461c` (2026-11-30 23:14 +0800)
 - Review mode: read-only; no provider calls, installs, or root operations.
-- Scope note: the owner has clarified that **CUSTOS is part of V1 delivery**.
-  It is therefore not treated as a post-V1 side project.
+- Scope note: the owner has clarified that **the current CUSTOS design is V1
+  scope**. The higher-level/future direction is the separate **VP Advanced**
+  concept. CUSTOS is therefore not a post-V1 side project, and public-market
+  validation is not a V1 requirement.
+- Naming note: the two "Advanced" words are different. "CUSTOS Advanced" is the
+  opt-in root guardian in this repository and is V1 work; "VP Advanced" is the
+  future private product/fork. The V1 plan/DoD should use distinct names (for
+  example CUSTOS Guardian vs VP Advanced).
 
 ## Verdict
 
@@ -63,30 +69,49 @@ confirmed one; live work used isolated/temp repos and `/Users/apple/orca/project
 
 ## CUSTOS
 
-### If V1 means Observer + Advanced preview
+### Resolved V1 scope: the current CUSTOS design
 
-This is the shorter path, but still a V1 gate:
+The owner's clarification means the full currently designed CUSTOS package is
+V1, not a preview-only slice:
 
-1. Install/verify the four-role user LaunchAgent ring on the owner's primary
-   machine (no sudo), query status/health/charter/ping, generate and inspect a
-   diagnostics ZIP, init/verify the vault, and deliver one sealed notice at an
-   agent turn boundary.
-2. Add CUSTOS to README/INSTALL and the V1 plan/DoD; explicitly label
-   Advanced as preview and record L2–L4 as V1 non-goals.
-3. Rebuild the root tar and DMG at the V1 tag; re-record checksums.
-4. Keep the Observer acknowledgement gate for unattended/high-value work.
+- Observer: four-role user LaunchAgent ring, read-only socket/status/health/
+  charter/ping, diagnostics, notices, vault, sealed read-only GUI, and the
+  admission gate.
+- CUSTOS Advanced/Guardian (root): SELFTEST-01, role users/keys, 2-of-3 signed
+  intents, signed marker, root audit, L2 safe repairs, L3 containment
+  (process stop, GUI lease/input suspension, quarantine, dispatch freeze,
+  safe mode), L4 recovery (daemon restart, verified restore, safe mode),
+  root-owned vault/anchor, daemon-independent quorum/marker verification,
+  replayable receipts, and GC/retention.
+- "VP Advanced" is the future product/fork and is explicitly **not** what this
+  section means. It must not be used to defer the CUSTOS design above.
 
-The current L2a evidence is a daemon action on a **draft** session that failed
-to start (no provider configured), not a live agent run. L3a is stronger
-(fake provider, live sessions, pause/preempt). Both are disposable VM drills.
+### Current implementation reality
 
-### If V1 means full CUSTOS Advanced
+Observer code is implemented and test-covered, but has never been installed,
+started, queried, or diagnostics-tested on the owner's primary machine. Its
+LaunchAgent lifecycle is tested with a fake `launchctl`.
 
-Not close. Only `RPR-01`, `CTN-01`, and `CTN-02` are executable. The remaining
-L2 repairs, process stop, GUI lease/input suspension, quarantine, dispatch
-freeze, safe mode, L4 restart/restore, root-owned vault/anchor, daemon-side
-marker/quorum verification, replayable receipts, GC, and action fault injection
-are absent. This is a new CUSTOS implementation phase, not a release task.
+CUSTOS Advanced is a VM-drilled slice: SELFTEST-01 (97 checks), kept-installed
+(82 checks), L2a `RPR-01` (applied + replay), and L3a `CTN-01`/`CTN-02`
+(cooperative pause/preempt). The L2a target session was a **draft** session
+whose `agent.start` failed (no provider configured), so it proves lease reclaim
+and replay, not an action against a live agent. L3a used a live fake provider
+and is the stronger action evidence.
+
+Only `RPR-01`, `CTN-01`, and `CTN-02` are executable. Remaining L2 repairs,
+process stop, GUI lease/input suspension, quarantine, dispatch freeze, safe mode
+enforcement, L4 restart/restore, root-owned vault/anchor, daemon-independent
+2-of-3/marker verification, replayable receipts, GC, and action fault injection
+are absent. This is a CUSTOS implementation phase, not a release checklist.
+
+### Consequence for V1
+
+CUSTOS is not yet V1-deliverable. If the current design is V1 (as clarified),
+V1 cannot be tagged until the remaining CUSTOS actions, safe mode, root
+vault/anchor, quorum/marker verification, receipts, and primary-machine
+acceptance are implemented and drilled. The Observer real-machine pass is the
+first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
 
 ## Must-close S0/S1 before V1
 
@@ -130,16 +155,19 @@ are absent. This is a new CUSTOS implementation phase, not a release task.
 
 ## Recommended sequence
 
-Stop adding features. Pick one V1 scope, then close evidence in this order:
+Stop adding unrelated features. Freeze the resolved V1 scope, then close evidence in this order:
 
-1. Amend the V1 plan/DoD to name CUSTOS and state whether Advanced is V1 or
-   preview/non-goal.
+1. Amend the V1 plan/DoD to name CUSTOS and the full current design as V1;
+   distinguish "CUSTOS Advanced/Guardian" from "VP Advanced"; remove public
+   market/release gates from the personal V1 critical path.
 2. Choose the real target project; write the Phase 0 profile and acceptance
    scripts; record three baseline tasks with latency/tokens/cost.
 3. Close SEC-PERSIST and the other S0/S1 rows (or record explicit owner
    waivers/non-goals).
-4. CUSTOS Observer primary-machine acceptance; if Advanced is V1, plan a
-   separate CUSTOS phase and do not call the current slice delivered.
+4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
+   CUSTOS design as its own phase: remaining L2/L3/L4, safe mode, root
+   vault/anchor, quorum/marker verification, replayable receipts, GC, and
+   action fault injection. Do not call the current slice delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault
    injection; fix findings.
 6. Dogfood daily on the target for the stated period; keep the ledger current.
@@ -152,15 +180,20 @@ required for the personal V1 and should not delay it.
 
 ## Distance
 
-- **Coding loop only**: near release candidate; remaining work is evidence,
+- **Coding loop**: near private release candidate; remaining work is evidence,
   acceptance, soak/dogfood, S0/S1 closure, and release mechanics. Weeks, not
   days.
-- **V1 including CUSTOS Observer + Advanced preview**: still weeks of evidence,
-  CUSTOS primary install, doc freeze, acceptance, and dogfood. No new
-  architecture phase required.
-- **V1 including full CUSTOS Advanced L2–L4**: materially farther; this is a
-  second implementation program (actions, safe mode, root vault/anchor,
-  quorum, replayable receipts, fault injection), not a release checklist.
+- **CUSTOS Observer**: code-ready, but needs a real-machine install/status/
+  diagnostics/vault/notice pass and documentation. Weeks of evidence, not a
+  new architecture phase.
+- **Full CUSTOS design (V1 scope)**: materially farther. The remaining
+  L2/L3/L4 actions, safe mode, root vault/anchor, quorum/marker verification,
+  replayable receipts, GC, and action fault injection are a second
+  implementation program plus VM drills. Do not call V1 close until this is
+  planned and executed.
+- **Public/market release**: not a V1 gate. Developer ID/notarization,
+  Sparkle, stranger onboarding, market testing, and public distribution can be
+  deferred without blocking the owner's V1.
 
 ## Evidence sources
 
