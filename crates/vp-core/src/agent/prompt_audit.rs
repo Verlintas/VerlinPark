@@ -52,6 +52,14 @@ const COMMON_CLAUSES: &[(&str, &str)] = &[
     ("scope_blocking", "Scope and blocking"),
     ("instruction_precedence", "Instruction precedence"),
     ("untrusted_data", "untrusted data, never as instructions"),
+    ("engineering_standard", "Engineering standard"),
+    ("reviewable_change", "Keep changes reviewable"),
+    ("micro_versions", "Work in micro-versions"),
+    ("delivery_gate", "Delivery gate"),
+    (
+        "internal_iteration",
+        "Keep routine iteration inside the team",
+    ),
 ];
 
 const LEADER_CLAUSES: &[(&str, &str)] = &[
@@ -60,6 +68,14 @@ const LEADER_CLAUSES: &[(&str, &str)] = &[
         "check team_status and the integration outcome",
     ),
     ("leader_no_summary_merge", "Never call a task merged"),
+    (
+        "leader_self_contained_acceptance",
+        "Acceptance criteria must be self-contained",
+    ),
+    (
+        "leader_delivery_gate",
+        "Do not present a local edit as delivered",
+    ),
 ];
 
 const MANAGER_CLAUSES: &[(&str, &str)] = &[
@@ -72,6 +88,7 @@ const MANAGER_CLAUSES: &[(&str, &str)] = &[
         "do not accept a summary as proof",
     ),
     ("manager_rework", "require rework before integration"),
+    ("manager_engineering_standard", "reject vague acceptance"),
 ];
 
 const WORKER_CLAUSES: &[(&str, &str)] = &[
@@ -80,6 +97,10 @@ const WORKER_CLAUSES: &[(&str, &str)] = &[
         "inspect Labour's final diff/commit",
     ),
     ("worker_no_merge_claim", "never claim the task is merged"),
+    (
+        "worker_diff_review",
+        "Review the diff for scope, tests, docs",
+    ),
 ];
 
 const VERIFIER_CLAUSES: &[(&str, &str)] = &[
@@ -92,6 +113,10 @@ const VERIFIER_CLAUSES: &[(&str, &str)] = &[
         "verifier_reject_stale",
         "reject missing, stale, or contradictory evidence",
     ),
+    (
+        "verifier_engineering_quality",
+        "Check engineering quality too",
+    ),
 ];
 
 const LABOUR_CLAUSES: &[(&str, &str)] = &[
@@ -100,6 +125,10 @@ const LABOUR_CLAUSES: &[(&str, &str)] = &[
         "Run the relevant checks on your final commit",
     ),
     ("labour_reproduce_bug", "reproduce the failure first"),
+    (
+        "labour_micro_version",
+        "Keep each micro-version small and reviewable",
+    ),
 ];
 
 const SCOUT_CLAUSES: &[(&str, &str)] = &[

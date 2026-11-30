@@ -657,10 +657,25 @@ async fn auto_extension_records_event_and_updates_the_live_limit() {
 
     assert_eq!(harness.provider.calls(), 2);
     let events = session_events(&harness.engine, &session.id).await;
-    let extension = events
+    // The prompt can legitimately make a later request need another
+    // request-fit extension. Assert the monotonic event sequence instead of a
+    // hard-coded extension count.
+    let extensions = events
         .iter()
-        .find(|event| event.kind == "session.budget.auto_extended")
-        .expect("auto extension event");
+        .filter(|event| event.kind == "session.budget.auto_extended")
+        .collect::<Vec<_>>();
+    assert!(
+        !extensions.is_empty(),
+        "auto request-fit must extend at least once"
+    );
+    for (index, extension) in extensions.iter().enumerate() {
+        assert_eq!(
+            extension.payload["extensions"],
+            index + 1,
+            "extension events must be monotonic"
+        );
+    }
+    let extension = extensions.last().expect("auto extension event");
     let new_budget = extension.payload["new"]["token_budget"]
         .as_u64()
         .expect("extended token budget");
@@ -668,7 +683,6 @@ async fn auto_extension_records_event_and_updates_the_live_limit() {
         new_budget > 11_000 && new_budget <= 100_000,
         "extension must widen the live allowance within the hard cap: {new_budget}"
     );
-    assert_eq!(extension.payload["extensions"], 1);
 
     let record = harness
         .engine
@@ -676,7 +690,7 @@ async fn auto_extension_records_event_and_updates_the_live_limit() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(record.state.extensions, 1);
+    assert_eq!(record.state.extensions as usize, extensions.len());
     assert_eq!(record.state.total_turns, 3);
     assert!(
         record.state.elapsed_secs >= 7,

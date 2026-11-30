@@ -1,6 +1,6 @@
 {
   "caveat": "Structural prompt-contract audit only; it does not measure model quality, verifier pass rate, retries, unknown effects, or cost. Live A/B requires real-provider runs and separate reporting.",
-  "generated_at": "2026-11-29T19:32:53.198681Z",
+  "generated_at": "2026-11-30T10:22:04.111494Z",
   "roles": [
     {
       "clauses": [
@@ -33,18 +33,46 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "leader_integration_state",
           "present": true
         },
         {
           "id": "leader_no_summary_merge",
           "present": true
+        },
+        {
+          "id": "leader_self_contained_acceptance",
+          "present": true
+        },
+        {
+          "id": "leader_delivery_gate",
+          "present": true
         }
       ],
-      "core_bytes": 6805,
-      "core_charter_bytes": 4399,
-      "core_charter_estimated_tokens": 1100,
-      "core_charter_sha256": "c67311c7ab38d916667cf75ef43a42a25b7cf4588008209275c3891e92b2e0f9",
+      "core_bytes": 8103,
+      "core_charter_bytes": 5697,
+      "core_charter_estimated_tokens": 1425,
+      "core_charter_sha256": "b84169c6559c86e6f1b46e7983134ede1f0e08300ff7de000d2579bfc1c85aeb",
       "missing_clauses": [],
       "passed": true,
       "profile": "coding",
@@ -83,6 +111,26 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "manager_commit_evidence",
           "present": true
         },
@@ -93,12 +141,16 @@
         {
           "id": "manager_rework",
           "present": true
+        },
+        {
+          "id": "manager_engineering_standard",
+          "present": true
         }
       ],
-      "core_bytes": 5652,
-      "core_charter_bytes": 3862,
-      "core_charter_estimated_tokens": 966,
-      "core_charter_sha256": "8793b4da4b75685f077c908cdd17f1bdecf9d4875437e8d495d461160535b551",
+      "core_bytes": 6803,
+      "core_charter_bytes": 5013,
+      "core_charter_estimated_tokens": 1254,
+      "core_charter_sha256": "8abe69e0c903819492fe9122cf2e2c5875f7cfb372a1326a5eff8fd09001c4ae",
       "missing_clauses": [],
       "passed": true,
       "profile": "generic",
@@ -137,18 +189,42 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "worker_inspect_labour",
           "present": true
         },
         {
           "id": "worker_no_merge_claim",
           "present": true
+        },
+        {
+          "id": "worker_diff_review",
+          "present": true
         }
       ],
-      "core_bytes": 6212,
-      "core_charter_bytes": 3806,
-      "core_charter_estimated_tokens": 952,
-      "core_charter_sha256": "a34495c3b069a564030bdd08e4424637bb03b9479d224b263f2159c4ce5f01ba",
+      "core_bytes": 7336,
+      "core_charter_bytes": 4930,
+      "core_charter_estimated_tokens": 1233,
+      "core_charter_sha256": "53bd10792842b093af4a6d7bdcd3ee3be2eb2dc21714e176fb35be844d3b8d20",
       "missing_clauses": [],
       "passed": true,
       "profile": "coding",
@@ -187,18 +263,42 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "labour_final_checks",
           "present": true
         },
         {
           "id": "labour_reproduce_bug",
           "present": true
+        },
+        {
+          "id": "labour_micro_version",
+          "present": true
         }
       ],
-      "core_bytes": 5736,
-      "core_charter_bytes": 3332,
-      "core_charter_estimated_tokens": 833,
-      "core_charter_sha256": "42c97a3f9c61de48da8ce8db8c8d1618190c48716ef857cc0cc844ba547e5fe8",
+      "core_bytes": 6889,
+      "core_charter_bytes": 4485,
+      "core_charter_estimated_tokens": 1122,
+      "core_charter_sha256": "f023767d6174a85bfd44e1dfa828efc96246af47019fee18b949927935eaddde",
       "missing_clauses": [],
       "passed": true,
       "profile": "coding",
@@ -237,6 +337,26 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "verifier_no_worker_summary",
           "present": true
         },
@@ -247,12 +367,16 @@
         {
           "id": "verifier_reject_stale",
           "present": true
+        },
+        {
+          "id": "verifier_engineering_quality",
+          "present": true
         }
       ],
-      "core_bytes": 4936,
-      "core_charter_bytes": 3135,
-      "core_charter_estimated_tokens": 784,
-      "core_charter_sha256": "40fec47f0d54bc08e97c82d6cd614532bb896d3cfe47ff4c91b007ffe5dccce3",
+      "core_bytes": 6069,
+      "core_charter_bytes": 4268,
+      "core_charter_estimated_tokens": 1067,
+      "core_charter_sha256": "42bce61f133969a8acdd07ca6cdd25038c7617b3287e48b2fea2ba9b7dd253e3",
       "missing_clauses": [],
       "passed": true,
       "profile": "verification",
@@ -291,6 +415,26 @@
           "present": true
         },
         {
+          "id": "engineering_standard",
+          "present": true
+        },
+        {
+          "id": "reviewable_change",
+          "present": true
+        },
+        {
+          "id": "micro_versions",
+          "present": true
+        },
+        {
+          "id": "delivery_gate",
+          "present": true
+        },
+        {
+          "id": "internal_iteration",
+          "present": true
+        },
+        {
           "id": "scout_citation",
           "present": true
         },
@@ -299,10 +443,10 @@
           "present": true
         }
       ],
-      "core_bytes": 4223,
-      "core_charter_bytes": 3205,
-      "core_charter_estimated_tokens": 802,
-      "core_charter_sha256": "520ec08ded16ecaa96f147da72ea68bcb20f12f278c6e2cc19a7ecbe4ec194af",
+      "core_bytes": 5256,
+      "core_charter_bytes": 4238,
+      "core_charter_estimated_tokens": 1060,
+      "core_charter_sha256": "8e3bdfdd748140788e6a8d1b06f60c161429867d7c835f985a47db4da84551d9",
       "missing_clauses": [],
       "passed": true,
       "profile": "research",

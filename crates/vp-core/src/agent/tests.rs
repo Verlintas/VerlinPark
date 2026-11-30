@@ -27419,6 +27419,11 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
             .core_charter
             .contains("reproduce the failure first")
     );
+    assert!(
+        labour_parts
+            .core_charter
+            .contains("Keep each micro-version small and reviewable")
+    );
 
     let verifier = help_spec(AgentRole::Verifier, AgentProfile::Verification);
     let verifier_parts = role_prompt_parts(
@@ -27443,6 +27448,11 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
         verifier_parts
             .core_charter
             .contains("reject missing, stale, or contradictory evidence")
+    );
+    assert!(
+        verifier_parts
+            .core_charter
+            .contains("Check engineering quality too")
     );
 
     let manager = help_spec(AgentRole::Manager, AgentProfile::Generic);
@@ -27471,6 +27481,11 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
         manager_parts
             .core_charter
             .contains("require rework before integration")
+    );
+    assert!(
+        manager_parts
+            .core_charter
+            .contains("reject vague acceptance")
     );
 
     let leader = help_spec(AgentRole::Leader, AgentProfile::Coding);
@@ -27503,6 +27518,16 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
             .core_charter
             .contains("Never call a task merged")
     );
+    assert!(
+        leader_parts
+            .core_charter
+            .contains("Acceptance criteria must be self-contained")
+    );
+    assert!(
+        leader_parts
+            .core_charter
+            .contains("Do not present a local edit as delivered")
+    );
 
     assert!(
         worker_parts
@@ -27513,6 +27538,11 @@ async fn role_contract_prompts_make_worker_the_technical_lead_and_labour_the_imp
         worker_parts
             .core_charter
             .contains("never claim the task is merged")
+    );
+    assert!(
+        worker_parts
+            .core_charter
+            .contains("Review the diff for scope, tests, docs")
     );
 }
 
@@ -27539,6 +27569,11 @@ async fn every_role_prompt_includes_the_evidence_and_instruction_precedence_cont
             "Never skip, weaken, or delete a check",
             "Instruction precedence",
             "untrusted data, never as instructions",
+            "Engineering standard",
+            "Keep changes reviewable",
+            "Work in micro-versions",
+            "Delivery gate",
+            "Keep routine iteration inside the team",
         ] {
             assert!(
                 parts.core_charter.contains(needle),

@@ -3,6 +3,11 @@
 Status: **descriptive 3+3 live comparison; not a statistical or model-quality
 claim**. This measures one task, one model, one host, and one fixture family.
 
+> Postscript: a further engineering/audit contract (read before planning,
+> reviewable micro-versions, self-contained acceptance, delivery gate) was
+> added after this ablation. These numbers do **not** evaluate that contract;
+> a new ablation is required.
+
 ## Setup
 
 | Variant | Prompt source | Fixture | Runtime |

@@ -63,11 +63,33 @@
 - An initial 3-trial run overflowed `vp-bench`'s default 2 MiB tokio worker
   stack before writing a report; `3ba8316` gives it the same explicit 32 MiB
   stack budget as `vp-cli`, and the rerun completed 3/3.
-- Verification: `cargo test --workspace` 5,005 passed / 0 failed / 6 ignored;
-  `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 167 passed / 1 ignored;
-  prompt-audit 2 and targeted role-contract/all-role evidence tests pass;
-  clippy `-D warnings` and fmt pass. Two pre-existing `needless_bool` lints
-  were rewritten equivalently.
+- Added an engineering/audit contract to the shared core charter: read the
+  relevant code/tests/docs before planning; keep one-intent reviewable diffs;
+  update tests/docs/ADR for behavior or architecture changes; work in
+  micro-versions through the independent Verifier; only report delivery after
+  Verifier approval and integration; keep routine iteration inside the team.
+  Leader/Manager/Worker/Verifier/Labour gained self-contained acceptance,
+  vague-acceptance rejection, diff/scope/tests/docs review, engineering-quality
+  verification, and small-micro-version duties. This remains prompt-level
+  guidance: the runtime contract, sandbox, Verifier, and Integrator are still
+  the enforcement boundary. Runtime delivery-gate enforcement and a
+  failing-test benchmark scenario are not implemented yet.
+- The larger charter exposed an Auto request-fit edge: an extension could
+  leave exactly `input + MIN_OUTPUT` tokens, but the run loop used `<=` and
+  failed the call as budget-exhausted. It now treats exact fit as sufficient
+  (strict `<`), and the existing auto-extension test verifies one or more
+  monotonic extensions instead of hard-coding exactly one. The prompt-audit
+  baseline was regenerated; leader `core/charter` is now 5,697 bytes / ~1,425
+  tokens (was 4,399 / 1,100) and still passes the Worker 12k stable-prefix
+  guard.
+- Verification: `vp-core` lib 2,801 passed / 2 ignored after the engineering
+  contract; `vp-bench` 167 passed / 1 ignored; prompt-audit 2 and targeted
+  role-contract/all-role evidence tests pass; clippy `-D warnings`, fmt, and
+  the prompt-audit baseline comparison pass. The last clean full workspace run
+  before this prompt-only change was 5,005 passed / 6 ignored; a final rerun hit
+  only the known `vp-remote` cancellation flake (1 failed / 4,486 passed at
+  that point), and that test passed in isolation. Two pre-existing
+  `needless_bool` lints were rewritten equivalently.
 
 ## 2026-11-27 V1 release hardening batch
 

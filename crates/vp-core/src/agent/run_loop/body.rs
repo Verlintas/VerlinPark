@@ -1248,7 +1248,10 @@ pub(in crate::agent) async fn run_loop_body(
         }
         let mut desired_output = if !budget.is_unlimited() && budget.token_limit().is_some() {
             let mut remaining = budget.available_tokens().unwrap_or(0);
-            if remaining <= input_estimate.saturating_add(MIN_OUTPUT_TOKENS)
+            // Exact fit is sufficient. Auto request-fit may extend the budget
+            // to exactly input + the minimum output reserve; treating equality
+            // as exhaustion would fail a request that still fits.
+            if remaining < input_estimate.saturating_add(MIN_OUTPUT_TOKENS)
                 && let Some(runtime) = auto_budget.as_mut()
             {
                 // Parallel Workers can reserve headroom between the earlier
@@ -1271,7 +1274,7 @@ pub(in crate::agent) async fn run_loop_body(
                 }
                 remaining = budget.available_tokens().unwrap_or(0);
             }
-            if remaining <= input_estimate.saturating_add(MIN_OUTPUT_TOKENS) {
+            if remaining < input_estimate.saturating_add(MIN_OUTPUT_TOKENS) {
                 return Ok(LoopOutcome::BudgetExceeded(BudgetStop::session_tokens(
                     budget,
                 )));
