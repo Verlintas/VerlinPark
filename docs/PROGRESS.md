@@ -51,8 +51,20 @@
   acceptance did not state the exact target content and `max_turns` was 8;
   `vp-bench` now states exact content and uses 24 turns, with a regression
   test.
-- Verification: `cargo test --workspace` 5,004 passed / 0 failed / 6 ignored;
-  `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 166 passed / 1 ignored;
+- 3+3 prompt ablation on `plan-worker-chain` (baseline `4f42740` + the same
+  fixture/stack fixes vs current `3ba8316`): both variants solved 3/3 with
+  3/3 Verifier approvals and 3/3 merges, 0 retries. Current used 293,525 mean
+  tokens / $0.188617 illustrative per solved task and 97.2% cache; baseline
+  used 212,716.7 / $0.176613 and 91.7%. The current prompt therefore did not
+  improve pass rate on this trivial one-file task and cost roughly 38% more
+  tokens (6.8% more illustrative cost). Treat this as descriptive, not proof;
+  the task does not exercise failing tests or stale evidence. Full setup,
+  per-trial ranges, and limits: `docs/PROMPT_ABLATION_2026-11-30.md`.
+- An initial 3-trial run overflowed `vp-bench`'s default 2 MiB tokio worker
+  stack before writing a report; `3ba8316` gives it the same explicit 32 MiB
+  stack budget as `vp-cli`, and the rerun completed 3/3.
+- Verification: `cargo test --workspace` 5,005 passed / 0 failed / 6 ignored;
+  `vp-core` lib 2,801 passed / 2 ignored; `vp-bench` 167 passed / 1 ignored;
   prompt-audit 2 and targeted role-contract/all-role evidence tests pass;
   clippy `-D warnings` and fmt pass. Two pre-existing `needless_bool` lints
   were rewritten equivalently.
