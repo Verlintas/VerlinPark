@@ -8,6 +8,22 @@
 
 ---
 
+## 2026-12-01 CUSTOS Advanced L3d: project dispatch freeze
+
+- Added `CTN-06` (ADR-0253) and `custos_project_containments`.
+- A `project_dispatch` target freezes new admission. `CustosGuard`
+  `ensure_dispatch_allowed` is checked by the policy gates, new prompt starts,
+  and durable run resumes; failures return `CUSTOS_PROJECT_DISPATCH_FROZEN`.
+- Existing in-flight runs are not killed. Merge containment remains CTN-04/05.
+- Added `custos.project_containment.list/clear` and
+  `vp custos-project-containments` /
+  `vp custos-project-containment-clear --project ... --yes`.
+- Remaining L3 is safe mode; L4/root hardening remain.
+- Tests: **5,042 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L3c: persistent quarantine
 
 - Added `CTN-04`/`CTN-05` (ADR-0252) and the project-scoped

@@ -476,7 +476,7 @@ fn classify_lost(
     }
 }
 
-fn format_time(value: OffsetDateTime) -> Result<String> {
+pub(super) fn format_time(value: OffsetDateTime) -> Result<String> {
     value
         .format(&Rfc3339)
         .map_err(|error| anyhow!("formatting lease timestamp: {error}"))
@@ -1254,11 +1254,11 @@ impl From<serde_json::Error> for CustosActionStoreError {
     }
 }
 
-struct StoredCustosActionReceipt {
-    receipt: CustosActionReceipt,
+pub(super) struct StoredCustosActionReceipt {
+    pub(super) receipt: CustosActionReceipt,
 }
 
-fn load_custos_receipt_tx(
+pub(super) fn load_custos_receipt_tx(
     tx: &rusqlite::Transaction<'_>,
     intent_id: &str,
 ) -> Result<Option<StoredCustosActionReceipt>> {

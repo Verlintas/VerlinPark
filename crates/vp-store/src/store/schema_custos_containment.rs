@@ -25,7 +25,22 @@ pub(super) fn ensure_custos_containment_schema(conn: &Connection) -> Result<()> 
             ON custos_containments(project_id, kind, target)
             WHERE status = 'active';
         CREATE INDEX IF NOT EXISTS idx_custos_containments_project
-            ON custos_containments(project_id, status, created_at);",
+            ON custos_containments(project_id, status, created_at);
+
+        CREATE TABLE IF NOT EXISTS custos_project_containments (
+            id          TEXT PRIMARY KEY,
+            project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            reason      TEXT NOT NULL,
+            status      TEXT NOT NULL,
+            intent_id   TEXT,
+            created_at  TEXT NOT NULL,
+            cleared_at  TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custos_project_containments_active
+            ON custos_project_containments(project_id)
+            WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_custos_project_containments_project
+            ON custos_project_containments(project_id, status, created_at);",
     )?;
     Ok(())
 }

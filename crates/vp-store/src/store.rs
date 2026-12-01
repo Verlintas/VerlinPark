@@ -6784,6 +6784,7 @@ mod worktrees;
 mod continuation_lease;
 mod coordination;
 mod custos_containment;
+mod custos_project_action;
 pub mod employment;
 mod gate;
 pub mod identity_memory;
@@ -6797,6 +6798,7 @@ pub use continuation_lease::{
     SessionContinuationClaim, SessionContinuationClaimStatus,
 };
 pub use coordination::{AGENT_COORDINATION_EVENT_LIMIT, AssignmentMutation};
+pub use custos_project_action::{CustosProjectActionOutcome, CustosProjectActionRequest};
 pub use gate::{GateTransition, gates_from_events};
 pub use identity_memory::{MemorySupersede, MemorySweep};
 pub use lease::{

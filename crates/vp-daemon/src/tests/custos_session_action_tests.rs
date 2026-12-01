@@ -18,23 +18,24 @@ mod custos_session_action_rpc_tests {
     use tempfile::TempDir;
     use tokio::sync::Semaphore;
     use vp_core::agent::{AgentConfig, AgentService, CapacityController, ScopeLocks};
-    use vp_core::custos_guard::CustosGuard;
+    use vp_core::custos_guard::{CUSTOS_PROJECT_DISPATCH_FROZEN, CustosGuard};
     use vp_core::process_supervisor::StartSpec;
     use vp_core::tools::{ToolContext, ToolRegistry};
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE,
         CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04,
-        CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
-        CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
-        CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
-        CUSTOS_GUI_LEASE_LIVE, CUSTOS_MERGE_QUARANTINED, CUSTOS_PROCESS_POLICY_OFF,
-        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED,
-        CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
-        CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams, CustosActionAttestation,
-        CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
+        CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED,
+        CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
+        CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
+        CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_MERGE_QUARANTINED,
+        CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF,
+        CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH,
+        CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams,
+        CustosActionAttestation, CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
         MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
-        PROCESS_POSTCONDITION_STOPPED, PROJECTION_POSTCONDITION_CONSISTENT,
-        PROJECTION_POSTCONDITION_REPAIRED, PlanTaskRetryTarget, RuntimeLeaseTarget,
+        PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
+        PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget,
         SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
         SessionTarget, SupervisedProcessTarget, WORKTREE_POSTCONDITION_QUARANTINED,
         WorktreeQuarantineTarget, action_install_key_id,
@@ -1120,6 +1121,61 @@ mod custos_session_action_rpc_tests {
             .ensure_custos_merge_allowed(&fixture.session_id, &branch, Some(&entry.id))
             .await
             .expect("clear unblocks");
+    }
+
+    #[tokio::test]
+    async fn ctn_06_freezes_project_dispatch_until_cleared() {
+        let fixture = Fixture::new().await;
+        let session = fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session");
+        let target = CustosActionTarget::ProjectDispatch(ProjectDispatchTarget {
+            project_id: session.project_id.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_06, &"a6".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("freeze project");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_06);
+        assert_eq!(result["session_id"], "");
+        assert_eq!(result["target_kind"], "project_dispatch");
+        assert_eq!(
+            result["postcondition"],
+            PROJECT_POSTCONDITION_DISPATCH_FROZEN
+        );
+        assert!(
+            fixture
+                .store
+                .active_custos_project_containment(&session.project_id)
+                .unwrap()
+                .is_some()
+        );
+        let error = fixture
+            .state
+            .agent
+            .start(&fixture.session_id, "should be frozen")
+            .await
+            .expect_err("dispatch frozen");
+        assert!(format!("{error}").contains(CUSTOS_PROJECT_DISPATCH_FROZEN));
+
+        fixture
+            .store
+            .clear_custos_project_containment(
+                &session.project_id,
+                &vp_protocol::now_rfc3339(),
+                "health check",
+            )
+            .unwrap()
+            .expect("cleared");
+        assert!(
+            fixture
+                .store
+                .active_custos_project_containment(&session.project_id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

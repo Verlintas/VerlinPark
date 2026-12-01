@@ -1,7 +1,9 @@
 use super::*;
 use vp_protocol::custos::{
     CustosActionApplyParams, CustosContainmentClearParams, CustosContainmentClearResult,
-    CustosContainmentListParams, CustosContainmentListResult,
+    CustosContainmentListParams, CustosContainmentListResult, CustosProjectContainmentClearParams,
+    CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
+    CustosProjectContainmentListResult,
 };
 
 pub(super) async fn handle(
@@ -72,6 +74,66 @@ pub(super) async fn handle(
                         Ok(Ok(containment)) => {
                             RpcResponse::success(id, CustosContainmentClearResult { containment })
                         }
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.project_containment.list" => {
+            match parse_params::<CustosProjectContainmentListParams>(request.params) {
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.list_custos_project_containments(
+                            params.project_id.as_deref(),
+                            params.active_only,
+                            params.limit,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containments)) => RpcResponse::success(
+                            id,
+                            CustosProjectContainmentListResult { containments },
+                        ),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.project_containment.clear" => {
+            match parse_params::<CustosProjectContainmentClearParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.project_containment.clear requires explicit confirmation",
+                        json!({"code": "CUSTOS_PROJECT_CONTAINMENT_CLEAR_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let reason = params
+                        .reason
+                        .filter(|reason| !reason.trim().is_empty())
+                        .unwrap_or_else(|| "operator health check".to_string());
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.clear_custos_project_containment(
+                            &params.project_id,
+                            &vp_protocol::now_rfc3339(),
+                            &reason,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containment)) => RpcResponse::success(
+                            id,
+                            CustosProjectContainmentClearResult { containment },
+                        ),
                         Ok(Err(error)) => internal_error(id, error),
                         Err(error) => internal_error(id, error.into()),
                     }

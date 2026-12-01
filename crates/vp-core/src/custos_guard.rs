@@ -26,6 +26,8 @@ use vp_store::Store;
 
 pub const CUSTOS_ADVANCED_REQUIRED: &str = vp_protocol::custos::CUSTOS_ADVANCED_REQUIRED;
 pub const CUSTOS_OBSERVER_ACK_REQUIRED: &str = vp_protocol::custos::CUSTOS_OBSERVER_ACK_REQUIRED;
+pub const CUSTOS_PROJECT_DISPATCH_FROZEN: &str =
+    vp_protocol::custos::CUSTOS_PROJECT_DISPATCH_FROZEN;
 /// Reserved for the future Advanced safe-mode surface. This slice never emits
 /// it and never treats it as an allow.
 pub const CUSTOS_SAFE_MODE: &str = vp_protocol::custos::CUSTOS_SAFE_MODE;
@@ -176,6 +178,29 @@ impl CustosGuard {
         gate
     }
 
+    /// Project dispatch/admission is frozen by an active CUSTOS containment.
+    /// This is checked independently of the tier/policy matrix.
+    pub fn ensure_dispatch_allowed(&self, store: &Store, project_id: &str) -> Result<()> {
+        let Some(block) = store.active_custos_project_containment(project_id)? else {
+            return Ok(());
+        };
+        Err(self.dispatch_frozen_error(project_id, &block.reason).into())
+    }
+
+    fn dispatch_frozen_error(&self, project_id: &str, reason: &str) -> CustosGateError {
+        CustosGateError {
+            code: CUSTOS_PROJECT_DISPATCH_FROZEN,
+            gate: CustosGate {
+                decision: CustosGateDecision::Deny,
+                tier: self.current_tier(),
+                reason: CustosGateReason::SchedulerAutoDispatch,
+                message: format!("project dispatch is frozen by CUSTOS: {reason}"),
+            },
+            project_id: project_id.to_string(),
+            task_count: 0,
+        }
+    }
+
     /// Load the project policy and enforce the gate. Missing policy rows use
     /// the safe default, not an implicit allow.
     pub fn ensure_project_allowed(
@@ -185,6 +210,7 @@ impl CustosGuard {
         reason: CustosGateReason,
         task_count: usize,
     ) -> Result<CustosGate> {
+        self.ensure_dispatch_allowed(store, project_id)?;
         let (policy, _) = store.get_project_custos_policy_record(project_id)?;
         Ok(self.evaluate(project_id, &policy, reason, task_count)?)
     }
@@ -198,6 +224,7 @@ impl CustosGuard {
         reasons: &[CustosGateReason],
         task_count: usize,
     ) -> Result<()> {
+        self.ensure_dispatch_allowed(store, project_id)?;
         let (policy, _) = store.get_project_custos_policy_record(project_id)?;
         for reason in reasons {
             self.evaluate(project_id, &policy, *reason, task_count)?;

@@ -2398,6 +2398,32 @@ pub(crate) enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// List project-level CUSTOS dispatch freezes.
+    #[command(name = "custos-project-containments")]
+    CustosProjectContainments {
+        /// Project id. Omit to list across projects.
+        #[arg(long)]
+        project: Option<String>,
+        /// Include cleared rows.
+        #[arg(long)]
+        all: bool,
+        /// Maximum rows.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Clear one project CUSTOS dispatch freeze after a health check.
+    #[command(name = "custos-project-containment-clear")]
+    CustosProjectContainmentClear {
+        /// Project id.
+        #[arg(long)]
+        project: String,
+        /// Explicit confirmation.
+        #[arg(long)]
+        yes: bool,
+        /// Health-check reason recorded on the clear.
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

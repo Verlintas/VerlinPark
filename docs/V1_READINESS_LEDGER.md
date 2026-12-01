@@ -439,14 +439,15 @@ Observer remains the default and no Advanced protection is claimed. The
 admission gate, Manage Dash setup card, root SELFTEST-01 installer, the full
 L2 catalog (L2a `RPR-01`, L2b `RPR-02`/`RPR-04`, L2c `RPR-06`/`RPR-07`, L2d
 `RPR-03`/`RPR-05`), L3a CTN-01/CTN-02 cooperative pause/preempt, L3b
-CTN-03/CTN-07 process stop + expired GUI-lease release, and L3c persistent
-worktree/merge-entry quarantine are implemented. A
+CTN-03/CTN-07 process stop + expired GUI-lease release, L3c persistent
+worktree/merge-entry quarantine, and L3d project dispatch freeze are
+implemented. A
 disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
-install was performed; the remaining L3 (project dispatch freeze, safe mode),
-L4, root-owned vault/anchor, and daemon-side quorum verification remain open.
+install was performed; the remaining L3 safe mode, L4, root-owned vault/anchor,
+and daemon-side quorum verification remain open.
 
 Direction:
 
@@ -564,6 +565,14 @@ Phase 1 backend slice implemented now:
   `vp custos-containment-clear --yes` provide bounded inspection and explicit
   operator clearing. Containment rows are operational SQLite state, not
   `db-rebuild` projections;
+- L3d adds `CTN-06` (ADR-0253, implemented and test-covered, not VM-drilled)
+  and `custos_project_containments`. The `project_dispatch` target freezes new
+  admission: `CustosGuard` gates, new prompt starts, and durable run resumes
+  return `CUSTOS_PROJECT_DISPATCH_FROZEN`. `custos.project_containment.list/clear`
+  and `vp custos-project-containments` /
+  `vp custos-project-containment-clear --project ... --yes` provide bounded
+  inspection and explicit clearing. Existing in-flight runs are not killed;
+  use CTN-01/02/03 for containment;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -573,7 +582,7 @@ Phase 1 backend slice implemented now:
   the daemon's expired-lease sweep, with the events/receipt as evidence. No
   primary-machine install was performed.
 
-Still open: the remaining L3 (project dispatch freeze, safe mode), L4 actions,
+Still open: the remaining L3 safe mode, L4 actions,
 root-owned vault/anchor wiring, a primary-machine install (not recommended),
 daemon-side marker signature verification, independent daemon verification of
 the 2-of-3 quorum, receipt bundle/replay/`db-rebuild` projection, action-specific
@@ -581,12 +590,12 @@ fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02 ar
 kills or distributed containment. These are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,039 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
-(2 ignored); `vp-protocol` 330; `vp-store` 448; `vp-daemon` 85; `vp-cli` 200
+5,042 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
+(2 ignored); `vp-protocol` 331; `vp-store` 448; `vp-daemon` 86; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 75 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 76 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
-drills above were executed in a disposable macOS 15 arm64 VM; the L2b–L3c
+drills above were executed in a disposable macOS 15 arm64 VM; the L2b–L3d
 actions are test-covered only, not VM-drilled, and no primary-machine install
 was performed.
 
@@ -1045,15 +1054,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,039 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,042 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,806 passed / 2 ignored |
-| `vp-protocol` | 330 passed |
+| `vp-protocol` | 331 passed |
 | `vp-store` | 448 passed plus module governance |
-| `vp-daemon` | 85 passed plus module governance |
+| `vp-daemon` | 86 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 73 passed |
-| `vp-custos-root` | 75 lib + 2 bin passed |
-| CUSTOS L2b–L3c | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-05`, `CTN-07` implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 76 lib + 2 bin passed |
+| CUSTOS L2b–L3d | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07` implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 The first parallel run of this batch hit a pre-existing timing flake in

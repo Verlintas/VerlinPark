@@ -87,6 +87,9 @@ impl AgentService {
         if session.status == "landed" {
             anyhow::bail!("landed sessions are final; create a new session or fork to continue");
         }
+        self.engine
+            .custos_guard()
+            .ensure_dispatch_allowed(self.engine.store(), &session.project_id)?;
 
         let control = Arc::new(RunControl::new());
         let preemption_policy = self
@@ -325,6 +328,9 @@ impl AgentService {
             })?;
         let store = self.engine.store().clone();
         let (session, _project) = load_session_project(store.clone(), session_id).await?;
+        self.engine
+            .custos_guard()
+            .ensure_dispatch_allowed(self.engine.store(), &session.project_id)?;
         let run = if let Some(run_id) = run_id {
             let store = store.clone();
             let requested = run_id.to_string();

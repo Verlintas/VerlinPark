@@ -17,17 +17,18 @@ use tempfile::TempDir;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-    CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07,
-    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
-    CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
-    GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
+    CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06,
+    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
+    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    MergeEntryQuarantineTarget, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
     PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
-    RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
-    SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
-    TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget,
-    action_install_key_id,
+    ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
+    SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
+    WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget, action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -37,7 +38,7 @@ use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
-    CTN_03, CTN_04, CTN_05, CTN_07, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07,
+    CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07,
     RootAction, SELFTEST_01,
 };
 use crate::installer::{
@@ -241,6 +242,12 @@ impl Fixture {
         CustosActionTarget::MergeEntry(MergeEntryQuarantineTarget {
             session_id: "s1".into(),
             entry_id: "entry-1".into(),
+        })
+    }
+
+    fn project_dispatch(&self) -> CustosActionTarget {
+        CustosActionTarget::ProjectDispatch(ProjectDispatchTarget {
+            project_id: "p1".into(),
         })
     }
 
@@ -527,6 +534,19 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::ProjectDispatch(target), CUSTOS_ACTION_CTN_06) => {
+                CustosActionReceipt::new_scoped(
+                    "",
+                    "project_dispatch",
+                    Some(&target.project_id),
+                    CUSTOS_ACTION_CTN_06,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -562,6 +582,7 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(CTN_03), Some(RootAction::Ctn03));
     assert_eq!(RootAction::from_id(CTN_04), Some(RootAction::Ctn04));
     assert_eq!(RootAction::from_id(CTN_05), Some(RootAction::Ctn05));
+    assert_eq!(RootAction::from_id(CTN_06), Some(RootAction::Ctn06));
     assert_eq!(RootAction::from_id(CTN_07), Some(RootAction::Ctn07));
     assert_eq!(
         RootAction::from_id(SELFTEST_01),
@@ -616,6 +637,7 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::Ctn03.id(), CTN_03);
     assert_eq!(RootAction::Ctn04.id(), CTN_04);
     assert_eq!(RootAction::Ctn05.id(), CTN_05);
+    assert_eq!(RootAction::Ctn06.id(), CTN_06);
     assert_eq!(RootAction::Ctn07.id(), CTN_07);
     assert!(RootAction::Rpr02.is_daemon_action());
     assert!(RootAction::Rpr04.is_daemon_action());
@@ -669,6 +691,13 @@ fn action_catalog_and_target_helper_are_closed() {
         parse_target_json(entry_helper["target"].as_str().expect("target")).expect("parse");
     assert_eq!(parsed, entry);
     assert!(target_helper(CTN_05, &worktree).is_err());
+
+    let project = fixture.project_dispatch();
+    let project_helper = target_helper(CTN_06, &project).expect("project helper");
+    let parsed =
+        parse_target_json(project_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, project);
+    assert!(target_helper(CTN_06, &fixture.session()).is_err());
 }
 
 #[test]
@@ -1053,6 +1082,37 @@ fn ctn_04_and_ctn_05_receipts_are_target_bound_and_audited() {
     );
     let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
     assert!(audit.contains(&format!("\"action_id\":\"{CTN_05}\"")));
+}
+
+#[test]
+fn ctn_06_project_dispatch_receipt_has_no_session_fields() {
+    let fixture = Fixture::new();
+    let project = fixture.project_dispatch();
+    let signed = fixture.signed_intent_with(&project, CTN_06, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &project,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("dispatch freeze");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_CTN_06);
+    assert!(outcome.receipt.session_id.is_empty());
+    assert_eq!(
+        outcome.receipt.target_kind.as_deref(),
+        Some("project_dispatch")
+    );
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("p1"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(PROJECT_POSTCONDITION_DISPATCH_FROZEN)
+    );
 }
 
 #[test]

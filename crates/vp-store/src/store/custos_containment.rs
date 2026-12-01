@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{Store, insert_event_tx};
 use vp_protocol::custos::{
     CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE, CONTAINMENT_STATUS_ACTIVE,
-    CustosContainment,
+    CustosContainment, CustosProjectContainment,
 };
 
 const MAX_REASON_CHARS: usize = 512;
@@ -30,6 +30,17 @@ fn map_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosContainmen
         intent_id: row.get(7)?,
         created_at: row.get(8)?,
         cleared_at: row.get(9)?,
+    })
+}
+
+fn map_project_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosProjectContainment> {
+    Ok(CustosProjectContainment {
+        project_id: row.get(0)?,
+        reason: row.get(1)?,
+        status: row.get(2)?,
+        intent_id: row.get(3)?,
+        created_at: row.get(4)?,
+        cleared_at: row.get(5)?,
     })
 }
 
@@ -258,6 +269,142 @@ fn active_containment_tx(
     .map_err(Into::into)
 }
 
+impl Store {
+    /// Freeze new dispatch/admission for one project. Existing active rows are
+    /// returned unchanged; the project must exist.
+    pub fn set_custos_project_containment(
+        &self,
+        project_id: &str,
+        reason: &str,
+        intent_id: Option<&str>,
+        now: &str,
+    ) -> Result<CustosProjectContainment> {
+        if reason.is_empty()
+            || reason.len() > MAX_REASON_CHARS
+            || reason.chars().any(char::is_control)
+        {
+            bail!("project containment reason is empty, oversized, or contains control characters");
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+                 FROM custos_project_containments
+                 WHERE project_id = ?1 AND status = ?2",
+                params![project_id, CONTAINMENT_STATUS_ACTIVE],
+                map_project_containment,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(existing);
+        }
+        if tx
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1",
+                params![project_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .is_none()
+        {
+            bail!("project not found: {project_id}");
+        }
+        let row = CustosProjectContainment {
+            project_id: project_id.to_string(),
+            reason: reason.to_string(),
+            status: CONTAINMENT_STATUS_ACTIVE.to_string(),
+            intent_id: intent_id.map(str::to_string),
+            created_at: now.to_string(),
+            cleared_at: None,
+        };
+        tx.execute(
+            "INSERT INTO custos_project_containments
+             (id, project_id, reason, status, intent_id, created_at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                Uuid::now_v7().to_string(),
+                row.project_id,
+                row.reason,
+                row.status,
+                row.intent_id,
+                row.created_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn active_custos_project_containment(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<CustosProjectContainment>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+             FROM custos_project_containments
+             WHERE project_id = ?1 AND status = ?2",
+            params![project_id, CONTAINMENT_STATUS_ACTIVE],
+            map_project_containment,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_custos_project_containments(
+        &self,
+        project_id: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> Result<Vec<CustosProjectContainment>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+             FROM custos_project_containments
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND (?2 = 0 OR status = 'active')
+             ORDER BY created_at DESC, project_id ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                i64::from(active_only),
+                i64::from(limit.clamp(1, 500))
+            ],
+            map_project_containment,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_custos_project_containment(
+        &self,
+        project_id: &str,
+        now: &str,
+        reason: &str,
+    ) -> Result<Option<CustosProjectContainment>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE custos_project_containments
+             SET status = 'cleared', cleared_at = ?1, reason = ?2
+             WHERE project_id = ?3 AND status = 'active'",
+            params![now, reason, project_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(conn.query_row(
+            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+             FROM custos_project_containments
+             WHERE project_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![project_id],
+            map_project_containment,
+        )?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +476,29 @@ mod tests {
                 .unwrap()[0]
                 .status,
             CONTAINMENT_STATUS_CLEARED
+        );
+
+        let block = store
+            .set_custos_project_containment(&project.id, "dispatch freeze", Some("intent-2"), &now)
+            .unwrap();
+        assert_eq!(block.status, CONTAINMENT_STATUS_ACTIVE);
+        assert!(
+            store
+                .active_custos_project_containment(&project.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .clear_custos_project_containment(&project.id, &now, "health check")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .active_custos_project_containment(&project.id)
+                .unwrap()
+                .is_none()
         );
     }
 }

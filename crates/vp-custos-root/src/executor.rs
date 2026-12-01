@@ -1,7 +1,7 @@
 //! Closed-action executor for the Advanced self-test.
 //!
-//! The action catalog also recognizes `RPR-01`–`RPR-07`, `CTN-01`–`CTN-05`,
-//! and `CTN-07` for the scoped daemon bridge, but [`RootExecutor::execute`]
+//! The action catalog also recognizes `RPR-01`–`RPR-07` and `CTN-01`–`CTN-07`
+//! for the scoped daemon bridge, but [`RootExecutor::execute`]
 //! still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
 //! reserves the intent id against replay, writes a 0600 success receipt under
 //! the root-owned receipts directory, and appends a hash-chained audit entry.
@@ -63,6 +63,8 @@ pub const CTN_03: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_03;
 pub const CTN_04: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_04;
 /// Scoped daemon action: quarantine one merge-queue entry.
 pub const CTN_05: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_05;
+/// Scoped daemon action: freeze all new dispatch/admission for one project.
+pub const CTN_06: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_06;
 /// Scoped daemon action: release one expired GUI lease.
 pub const CTN_07: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_07;
 
@@ -82,6 +84,7 @@ pub enum RootAction {
     Ctn03,
     Ctn04,
     Ctn05,
+    Ctn06,
     Ctn07,
 }
 
@@ -101,6 +104,7 @@ impl RootAction {
             CTN_03 => Some(Self::Ctn03),
             CTN_04 => Some(Self::Ctn04),
             CTN_05 => Some(Self::Ctn05),
+            CTN_06 => Some(Self::Ctn06),
             CTN_07 => Some(Self::Ctn07),
             _ => None,
         }
@@ -121,6 +125,7 @@ impl RootAction {
             Self::Ctn03 => CTN_03,
             Self::Ctn04 => CTN_04,
             Self::Ctn05 => CTN_05,
+            Self::Ctn06 => CTN_06,
             Self::Ctn07 => CTN_07,
         }
     }
@@ -141,6 +146,7 @@ impl RootAction {
                 | Self::Ctn03
                 | Self::Ctn04
                 | Self::Ctn05
+                | Self::Ctn06
                 | Self::Ctn07
         )
     }
@@ -148,8 +154,9 @@ impl RootAction {
     /// Closed target pairing. A lease target is only valid for RPR-01, a plan
     /// task claim only for RPR-02, a plan-task retry only for RPR-05, a session
     /// run only for RPR-03, a process target only for RPR-07/CTN-03, a worktree
-    /// only for CTN-04, a merge entry only for CTN-05, a GUI lease only for
-    /// CTN-07, and a session target only for RPR-04/RPR-06 or CTN-01/CTN-02.
+    /// only for CTN-04, a merge entry only for CTN-05, a project dispatch
+    /// target only for CTN-06, a GUI lease only for CTN-07, and a session
+    /// target only for RPR-04/RPR-06 or CTN-01/CTN-02.
     pub fn accepts_target(self, target: &vp_protocol::custos::CustosActionTarget) -> bool {
         target.matches_action(self.id())
     }

@@ -58,6 +58,8 @@ pub enum CustosGateDecision {
     Allow,
     RequireObserverAcknowledgement,
     RequireAdvanced,
+    /// A hard containment block that no tier/acknowledgement can bypass.
+    Deny,
 }
 
 impl CustosGateDecision {
@@ -66,6 +68,7 @@ impl CustosGateDecision {
             Self::Allow => "allow",
             Self::RequireObserverAcknowledgement => "require_observer_acknowledgement",
             Self::RequireAdvanced => "require_advanced",
+            Self::Deny => "deny",
         }
     }
 }
@@ -195,6 +198,7 @@ pub fn gate_code(decision: CustosGateDecision) -> Option<&'static str> {
         CustosGateDecision::Allow => None,
         CustosGateDecision::RequireObserverAcknowledgement => Some(CUSTOS_OBSERVER_ACK_REQUIRED),
         CustosGateDecision::RequireAdvanced => Some(CUSTOS_ADVANCED_REQUIRED),
+        CustosGateDecision::Deny => Some(CUSTOS_PROJECT_DISPATCH_FROZEN),
     }
 }
 
@@ -493,6 +497,8 @@ pub const CUSTOS_ACTION_CTN_03: &str = "CTN-03";
 pub const CUSTOS_ACTION_CTN_04: &str = "CTN-04";
 /// Quarantine one merge-queue entry from integration and retry.
 pub const CUSTOS_ACTION_CTN_05: &str = "CTN-05";
+/// Freeze all new dispatch/admission for one project until explicitly cleared.
+pub const CUSTOS_ACTION_CTN_06: &str = "CTN-06";
 /// Release one expired GUI lease. The action never releases a live lease.
 pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 /// Signed install-key attestation schema.
@@ -517,6 +523,8 @@ pub const ACTION_GUI_LEASE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-GUI-LEASE-TARGET-V
 pub const ACTION_WORKTREE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-WORKTREE-TARGET-V1\0";
 /// Domain separator for merge-entry quarantine targets.
 pub const ACTION_MERGE_ENTRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-MERGE-ENTRY-TARGET-V1\0";
+/// Domain separator for project dispatch-freeze targets.
+pub const ACTION_PROJECT_DISPATCH_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROJECT-DISPATCH-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -561,6 +569,8 @@ pub const GUI_POSTCONDITION_RELEASED: &str = "gui_lease_released";
 pub const WORKTREE_POSTCONDITION_QUARANTINED: &str = "worktree_quarantined";
 /// The merge-queue entry is now quarantined from integration/retry.
 pub const MERGE_ENTRY_POSTCONDITION_QUARANTINED: &str = "merge_entry_quarantined";
+/// The project now rejects new dispatch/admission until explicitly cleared.
+pub const PROJECT_POSTCONDITION_DISPATCH_FROZEN: &str = "project_dispatch_frozen";
 
 /// Containment kinds stored by the CUSTOS containment registry.
 pub const CONTAINMENT_KIND_WORKTREE: &str = "worktree";
@@ -652,6 +662,8 @@ pub const CUSTOS_QUARANTINE_TARGET_MISSING: &str = "CUSTOS_QUARANTINE_TARGET_MIS
 pub const CUSTOS_CONTAINMENT_NOT_FOUND: &str = "CUSTOS_CONTAINMENT_NOT_FOUND";
 /// A merge/integration attempt was blocked by an active containment.
 pub const CUSTOS_MERGE_QUARANTINED: &str = "CUSTOS_MERGE_QUARANTINED";
+/// New dispatch/admission was blocked by a project dispatch freeze.
+pub const CUSTOS_PROJECT_DISPATCH_FROZEN: &str = "CUSTOS_PROJECT_DISPATCH_FROZEN";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -982,6 +994,75 @@ impl WorktreeQuarantineTarget {
     }
 }
 
+/// One exact project dispatch-freeze target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDispatchTarget {
+    pub project_id: String,
+}
+
+impl ProjectDispatchTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("project_id", &self.project_id, 128)
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        Ok(hash_action_target_body(
+            ACTION_PROJECT_DISPATCH_TARGET_DOMAIN,
+            action_id,
+            &body,
+        ))
+    }
+}
+
+/// One project-scoped dispatch-freeze row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustosProjectContainment {
+    pub project_id: String,
+    pub reason: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CustosProjectContainmentListParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default = "default_containment_active_only")]
+    pub active_only: bool,
+    #[serde(default = "default_containment_limit")]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosProjectContainmentListResult {
+    pub containments: Vec<CustosProjectContainment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosProjectContainmentClearParams {
+    pub project_id: String,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosProjectContainmentClearResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<CustosProjectContainment>,
+}
+
 /// One exact merge-queue entry quarantine target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1087,6 +1168,7 @@ pub enum CustosActionTarget {
     GuiLease(GuiLeaseTarget),
     Worktree(WorktreeQuarantineTarget),
     MergeEntry(MergeEntryQuarantineTarget),
+    ProjectDispatch(ProjectDispatchTarget),
 }
 
 impl CustosActionTarget {
@@ -1101,6 +1183,7 @@ impl CustosActionTarget {
             Self::GuiLease(target) => target.validate(),
             Self::Worktree(target) => target.validate(),
             Self::MergeEntry(target) => target.validate(),
+            Self::ProjectDispatch(target) => target.validate(),
         }
     }
 
@@ -1115,6 +1198,7 @@ impl CustosActionTarget {
             Self::GuiLease(target) => &target.session_id,
             Self::Worktree(target) => &target.session_id,
             Self::MergeEntry(target) => &target.session_id,
+            Self::ProjectDispatch(_) => "",
         }
     }
 
@@ -1133,6 +1217,7 @@ impl CustosActionTarget {
             Self::GuiLease(target) => action_gui_lease_target_hash(action_id, target),
             Self::Worktree(target) => target.target_hash_for_action(action_id),
             Self::MergeEntry(target) => target.target_hash_for_action(action_id),
+            Self::ProjectDispatch(target) => target.target_hash_for_action(action_id),
         }
     }
 
@@ -1157,6 +1242,7 @@ impl CustosActionTarget {
                 | (Self::GuiLease(_), CUSTOS_ACTION_CTN_07)
                 | (Self::Worktree(_), CUSTOS_ACTION_CTN_04)
                 | (Self::MergeEntry(_), CUSTOS_ACTION_CTN_05)
+                | (Self::ProjectDispatch(_), CUSTOS_ACTION_CTN_06)
         )
     }
 }
@@ -1230,6 +1316,16 @@ impl Serialize for CustosActionTarget {
                 let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
                 if let Some(object) = value.as_object_mut() {
                     object.insert("kind".to_string(), Value::String("merge_entry".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::ProjectDispatch(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "kind".to_string(),
+                        Value::String("project_dispatch".to_string()),
+                    );
                 }
                 value.serialize(serializer)
             }
@@ -1314,6 +1410,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                         .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::MergeEntry(target))
+            }
+            Some("project_dispatch") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: ProjectDispatchTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::ProjectDispatch(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -1698,6 +1802,19 @@ pub fn action_merge_entry_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_MERGE_ENTRY_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact project dispatch freeze.
+pub fn action_project_dispatch_target_hash(
+    action_id: &str,
+    target: &ProjectDispatchTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_PROJECT_DISPATCH_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -2374,6 +2491,27 @@ mod tests {
             worktree
                 .target_hash_for_action(CUSTOS_ACTION_CTN_04)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn project_dispatch_target_is_tagged_and_action_bound() {
+        let target = CustosActionTarget::ProjectDispatch(ProjectDispatchTarget {
+            project_id: "p1".into(),
+        });
+        let value = serde_json::to_value(&target).unwrap();
+        assert_eq!(value["kind"], "project_dispatch");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, target);
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_06));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_04));
+        assert_eq!(parsed.session_id(), "");
+        assert_eq!(
+            parsed
+                .target_hash_for_action(CUSTOS_ACTION_CTN_06)
+                .unwrap()
+                .len(),
+            64
         );
     }
 

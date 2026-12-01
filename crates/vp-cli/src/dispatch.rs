@@ -135,6 +135,8 @@ pub(crate) async fn run_command(
         | Command::CustosStatus { .. }
         | Command::CustosContainments { .. }
         | Command::CustosContainmentClear { .. }
+        | Command::CustosProjectContainments { .. }
+        | Command::CustosProjectContainmentClear { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }
         | Command::GovernorPreview { .. }
