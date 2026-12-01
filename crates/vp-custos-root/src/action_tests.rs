@@ -17,10 +17,11 @@ use tempfile::TempDir;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, RuntimeLeaseTarget, SessionTarget,
-    TASK_POSTCONDITION_PENDING, action_install_key_id,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_06,
+    CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
+    CustosActionTarget, PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_REPAIRED,
+    PlanTaskClaimTarget, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_CLEANED, SessionTarget,
+    SupervisedProcessTarget, TASK_POSTCONDITION_PENDING, action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -29,7 +30,7 @@ use crate::action::{apply_action, parse_target_json, target_helper, verify_actio
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
-use crate::executor::{RPR_01, RPR_02, RPR_04, RootAction, SELFTEST_01};
+use crate::executor::{RPR_01, RPR_02, RPR_04, RPR_06, RPR_07, RootAction, SELFTEST_01};
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
 };
@@ -179,6 +180,15 @@ impl Fixture {
             status: "running".into(),
             attempts: 2,
             started_at: Some("2026-11-30T00:00:00Z".into()),
+        })
+    }
+
+    fn process(&self) -> CustosActionTarget {
+        CustosActionTarget::Process(SupervisedProcessTarget {
+            session_id: "s1".into(),
+            process_id: "proc-1".into(),
+            state: "lost".into(),
+            command_hash: "33".repeat(32),
         })
     }
 
@@ -366,6 +376,27 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::Session(target), CUSTOS_ACTION_RPR_06) => {
+                CustosActionReceipt::new_session(
+                    target,
+                    CUSTOS_ACTION_RPR_06,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    SCRATCH_POSTCONDITION_CLEANED,
+                    NOW,
+                )
+            }
+            (CustosActionTarget::Process(target), CUSTOS_ACTION_RPR_07) => {
+                CustosActionReceipt::new_process(
+                    target,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -392,6 +423,8 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(RPR_01), Some(RootAction::Rpr01));
     assert_eq!(RootAction::from_id(RPR_02), Some(RootAction::Rpr02));
     assert_eq!(RootAction::from_id(RPR_04), Some(RootAction::Rpr04));
+    assert_eq!(RootAction::from_id(RPR_06), Some(RootAction::Rpr06));
+    assert_eq!(RootAction::from_id(RPR_07), Some(RootAction::Rpr07));
     assert_eq!(RootAction::from_id("CTN-01"), Some(RootAction::Ctn01));
     assert_eq!(RootAction::from_id("CTN-02"), Some(RootAction::Ctn02));
     assert_eq!(
@@ -440,8 +473,24 @@ fn action_catalog_and_target_helper_are_closed() {
     assert!(target_helper("RPR-02", &session).is_err());
     assert_eq!(RootAction::Rpr02.id(), RPR_02);
     assert_eq!(RootAction::Rpr04.id(), RPR_04);
+    assert_eq!(RootAction::Rpr06.id(), RPR_06);
+    assert_eq!(RootAction::Rpr07.id(), RPR_07);
     assert!(RootAction::Rpr02.is_daemon_action());
     assert!(RootAction::Rpr04.is_daemon_action());
+    assert!(RootAction::Rpr06.is_daemon_action());
+    assert!(RootAction::Rpr07.is_daemon_action());
+
+    let scratch_helper = target_helper(RPR_06, &fixture.session()).expect("scratch helper");
+    let parsed =
+        parse_target_json(scratch_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, fixture.session());
+    let process_target = fixture.process();
+    let process_helper = target_helper(RPR_07, &process_target).expect("process helper");
+    let parsed =
+        parse_target_json(process_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, process_target);
+    assert!(target_helper("RPR-07", &fixture.session()).is_err());
+    assert!(target_helper("RPR-06", &process_target).is_err());
 }
 
 #[test]
@@ -608,6 +657,61 @@ fn rpr_02_and_rpr_04_receipts_are_target_bound_and_audited() {
     );
     let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
     assert!(audit.contains(&format!("\"action_id\":\"{RPR_04}\"")));
+}
+
+#[test]
+fn rpr_06_and_rpr_07_receipts_are_target_bound_and_audited() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let signed = fixture.signed_intent_with(&session, RPR_06, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &session,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("scratch cleanup");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_RPR_06);
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("session"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(SCRATCH_POSTCONDITION_CLEANED)
+    );
+
+    let fixture = Fixture::new();
+    let process = fixture.process();
+    let signed = fixture.signed_intent_with(&process, RPR_07, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &process,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("process restart");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_RPR_07);
+    assert_eq!(
+        outcome.receipt.target_kind.as_deref(),
+        Some("supervised_process")
+    );
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("proc-1"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(PROCESS_POSTCONDITION_RESTART_SCHEDULED)
+    );
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains(&format!("\"action_id\":\"{RPR_07}\"")));
 }
 
 #[test]

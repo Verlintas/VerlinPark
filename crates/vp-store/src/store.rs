@@ -6799,10 +6799,10 @@ pub use gate::{GateTransition, gates_from_events};
 pub use identity_memory::{MemorySupersede, MemorySweep};
 pub use lease::{
     CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError,
-    CustosSessionActionOutcome, CustosSessionActionRequest, CustosTaskClaimReleaseOutcome,
-    CustosTaskClaimReleaseRequest, DaemonIdentity, LeaseLostReason, MAX_RUNTIME_LEASE_TTL_SECS,
-    RuntimeLeaseAcquisition, RuntimeLeaseAuditEntry, RuntimeLeaseError, RuntimeLeaseState,
-    RuntimeLeaseToken,
+    CustosScopedActionRequest, CustosSessionActionOutcome, CustosSessionActionRequest,
+    CustosTaskClaimReleaseOutcome, CustosTaskClaimReleaseRequest, DaemonIdentity, LeaseLostReason,
+    MAX_RUNTIME_LEASE_TTL_SECS, RuntimeLeaseAcquisition, RuntimeLeaseAuditEntry, RuntimeLeaseError,
+    RuntimeLeaseState, RuntimeLeaseToken,
 };
 
 #[cfg(test)]

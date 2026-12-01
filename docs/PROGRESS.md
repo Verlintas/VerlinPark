@@ -8,6 +8,31 @@
 
 ---
 
+## 2026-12-01 CUSTOS Advanced L2c: scratch cleanup and process restart
+
+- Added `RPR-06` and `RPR-07` through the same root-originated,
+  install-key-attested `custos.action.apply` bridge (ADR-0249).
+- `RPR-06` removes only `data_dir/sandbox/<session>` after the session is
+  terminal, no supervised process remains, a maintenance `session:<id>` lease
+  blocks a concurrent run, warm computer/browser helpers are stopped, the
+  sandbox root and session path are regular directories, the directory mtime is
+  at least 3,600s old, and traversal stays under 100k entries / 20 GiB.
+  Missing scratch records `scratch_absent`; success records
+  `session.scratch.cleaned` plus a receipt with `scratch_cleaned`.
+- `RPR-07` uses an exact `supervised_process` target (session, process id,
+  observed state, command hash). It requires the project `restart_on_boot`
+  policy, refuses live/ambiguous rows, never resets the attempt counter, and
+  goes through the existing bounded `schedule_boot_restart` path. It records
+  honest `restart_scheduled` only after scheduling succeeds.
+- Added the generic scoped-action receipt recorder, root catalog/role/CLI/
+  daemon-client coverage, charter entries, and typed errors. Remaining L2 is
+  `RPR-03` and `RPR-05`; L3/L4 remain open. No VM drill or primary-machine
+  install was performed.
+- Tests: **5,025 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L2b: stale claim and projection repair
 
 - Added CUSTOS Advanced `RPR-02` (release one exact stale plan-task claim) and
@@ -28,10 +53,11 @@
 - Receipts gained optional `target_kind`/`target_ref` fields (older receipts
   still deserialize). The root executor catalog, role signing allowlist, CLI
   target builder, daemon-client receipt check, and charter action view include
-  both actions. Remaining L2 (RPR-03, RPR-05–RPR-07) and L3/L4 work is still
-  open; no primary-machine install or new VM drill was performed.
-- Tests: **5,019 Rust passed / 0 failed / 6 ignored** (79 test binaries);
-  `cargo fmt --check` and full clippy pass. Swift unchanged (no Swift edits).
+  both actions. After this batch, the remaining L2 was RPR-03 and RPR-05–RPR-07
+  (L2c later covered RPR-06/RPR-07); L3/L4 work is still open. No
+  primary-machine install or new VM drill was performed.
+- Tests: **5,019 Rust passed / 0 failed / 6 ignored** (79 test binaries) at
+  that point; `cargo fmt --check` and full clippy pass. Swift unchanged.
 
 ---
 

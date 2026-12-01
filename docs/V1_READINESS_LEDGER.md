@@ -436,15 +436,16 @@ listed below; Phase 0/2 live and scale evidence is still required.
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
 Observer remains the default and no Advanced protection is claimed. The
-admission gate, Manage Dash setup card, root SELFTEST-01 installer, L2a RPR-01
-bridge, and L3a CTN-01/CTN-02 cooperative pause/preempt are implemented. A
+admission gate, Manage Dash setup card, root SELFTEST-01 installer, L2a
+RPR-01 bridge, L2b RPR-02/RPR-04, L2c RPR-06/RPR-07, and L3a CTN-01/CTN-02
+cooperative pause/preempt are implemented. A
 disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
-install was performed; the rest of L2, the remaining L3 (process stop, GUI
-lease/input suspension, quarantine, safe mode), L4, root-owned vault/anchor,
-and daemon-side quorum verification remain open.
+install was performed; the rest of L2 (RPR-03, RPR-05), the remaining L3
+(process stop, GUI lease/input suspension, quarantine, safe mode), L4,
+root-owned vault/anchor, and daemon-side quorum verification remain open.
 
 Direction:
 
@@ -521,6 +522,19 @@ Phase 1 backend slice implemented now:
   `postcondition_failed`. Receipts now carry optional `target_kind`/
   `target_ref`; the root catalog, role signing allowlist, CLI target builder,
   daemon-client receipt check, and charter action view include both actions;
+- L2c adds `RPR-06` and `RPR-07` (ADR-0249, implemented and test-covered, not
+  VM-drilled). `RPR-06` removes only `data_dir/sandbox/<session>` after the
+  session is terminal, no supervised process remains, a maintenance
+  `session:<id>` lease blocks a concurrent run, warm computer/browser helpers
+  are stopped, the sandbox root/path are regular directories, the mtime is at
+  least 3,600s old, and traversal stays under 100k entries/20 GiB; missing
+  scratch records `scratch_absent`. `RPR-07` uses an exact
+  `supervised_process` target (`session`, process id, state, command hash),
+  requires `restart_on_boot`, refuses live/ambiguous rows, never resets the
+  attempt counter, and records honest `restart_scheduled` only after the
+  existing bounded restart path accepts the request. The root catalog, role
+  allowlist, CLI target builder, daemon-client receipt check, and charter view
+  include both;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -530,7 +544,7 @@ Phase 1 backend slice implemented now:
   the daemon's expired-lease sweep, with the events/receipt as evidence. No
   primary-machine install was performed.
 
-Still open: the rest of L2 (RPR-03, RPR-05–RPR-07), the remaining L3 (process
+Still open: the rest of L2 (RPR-03, RPR-05), the remaining L3 (process
 stop, GUI lease/input suspension, quarantine, safe mode), L4 actions,
 root-owned vault/anchor wiring, a primary-machine install (not recommended),
 daemon-side marker signature verification, independent daemon verification of
@@ -539,14 +553,14 @@ fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02 ar
 kills or distributed containment. These are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,019 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,805 lib
-(2 ignored); `vp-protocol` 326; `vp-store` 446; `vp-daemon` 76; `vp-cli` 200
+5,025 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
+(2 ignored); `vp-protocol` 327; `vp-store` 447; `vp-daemon` 78; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 71 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 72 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
-drills above were executed in a disposable macOS 15 arm64 VM; the L2b actions
-are test-covered only, not VM-drilled, and no primary-machine install was
-performed.
+drills above were executed in a disposable macOS 15 arm64 VM; the L2b/L2c
+actions are test-covered only, not VM-drilled, and no primary-machine install
+was performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -999,19 +1013,19 @@ scale/soak evidence.
 | live GUI smoke | wizard probe/tool calling, hardened trust, write_file idle, denied host-state shell |
 | live multi-agent plan | T2 merged via Verifier/Integrator; T1 verified but blocked by effect receipts; cache fixes added |
 
-### Evidence run (2026-12-01, CUSTOS L2b)
+### Evidence run (2026-12-01, CUSTOS L2b/L2c)
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,019 passed / 0 failed / 6 ignored (79 test binaries) |
-| `vp-core` lib | 2,805 passed / 2 ignored |
-| `vp-protocol` | 326 passed |
-| `vp-store` | 446 passed plus module governance |
-| `vp-daemon` | 76 passed plus module governance |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,025 passed / 0 failed / 6 ignored (79 test binaries) |
+| `vp-core` lib | 2,806 passed / 2 ignored |
+| `vp-protocol` | 327 passed |
+| `vp-store` | 447 passed plus module governance |
+| `vp-daemon` | 78 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 73 passed |
-| `vp-custos-root` | 71 lib + 2 bin passed |
-| CUSTOS L2b | `RPR-02` and `RPR-04` implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 72 lib + 2 bin passed |
+| CUSTOS L2b/L2c | `RPR-02`/`RPR-04`/`RPR-06`/`RPR-07` implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 The first parallel run of this batch hit a pre-existing timing flake in

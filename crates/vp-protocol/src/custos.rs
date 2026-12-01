@@ -465,6 +465,12 @@ pub const CUSTOS_ACTION_RPR_02: &str = "RPR-02";
 /// action only runs the existing replay/repair path; it cannot rebuild an
 /// active session or repair projections outside the covered set.
 pub const CUSTOS_ACTION_RPR_04: &str = "RPR-04";
+/// Remove one daemon-owned session scratch directory after the session is
+/// quiescent and the directory has been idle beyond the fixed age threshold.
+pub const CUSTOS_ACTION_RPR_06: &str = "RPR-06";
+/// Restart one known supervised process only when the project's process policy
+/// explicitly enables `restart_on_boot` and the exact process identity matches.
+pub const CUSTOS_ACTION_RPR_07: &str = "RPR-07";
 /// Cooperative session containment: request a pause at the next turn/tool
 /// boundary. This never kills a process and never claims the run stopped before
 /// the run loop observes the pause flag.
@@ -483,6 +489,8 @@ pub const ACTION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-RUNTIME-LEASE-TARGET-V1\0";
 pub const ACTION_SESSION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-TARGET-V1\0";
 /// Domain separator for stale plan-task claim commitments.
 pub const ACTION_PLAN_TASK_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-TARGET-V1\0";
+/// Domain separator for supervised-process targets.
+pub const ACTION_PROCESS_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROCESS-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -508,10 +516,22 @@ pub const TASK_POSTCONDITION_PENDING: &str = "task_pending";
 pub const PROJECTION_POSTCONDITION_CONSISTENT: &str = "projections_consistent";
 /// The session projections were repaired and the follow-up replay is clean.
 pub const PROJECTION_POSTCONDITION_REPAIRED: &str = "projections_repaired";
+/// The daemon-owned session scratch directory was removed.
+pub const SCRATCH_POSTCONDITION_CLEANED: &str = "scratch_cleaned";
+/// The daemon-owned session scratch directory was already absent.
+pub const SCRATCH_POSTCONDITION_ABSENT: &str = "scratch_absent";
+/// The supervised process restart was scheduled through the bounded restart
+/// path; it does not claim the process is already running again.
+pub const PROCESS_POSTCONDITION_RESTART_SCHEDULED: &str = "restart_scheduled";
 
 /// Fixed stale-claim threshold for RPR-02. A claim younger than this is never
 /// treated as abandoned, even when the session is quiescent.
 pub const STALE_TASK_CLAIM_SECS: i64 = 600;
+/// Fixed idle-age threshold for RPR-06. Scratch mtime must be older than this.
+pub const STALE_SCRATCH_SECS: i64 = 3_600;
+/// Maximum entries and bytes RPR-06 will traverse/remove in one action.
+pub const MAX_SCRATCH_CLEANUP_ENTRIES: usize = 100_000;
+pub const MAX_SCRATCH_CLEANUP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Stable action/error codes. They are carried in `data.code` on the RPC error
 /// and never inferred from human message text.
@@ -542,6 +562,20 @@ pub const CUSTOS_TASK_CLAIM_NOT_STALE: &str = "CUSTOS_TASK_CLAIM_NOT_STALE";
 pub const CUSTOS_PROJECTION_REPAIR_INCOMPLETE: &str = "CUSTOS_PROJECTION_REPAIR_INCOMPLETE";
 /// The session is active or otherwise cannot be repaired right now.
 pub const CUSTOS_PROJECTION_REPAIR_UNAVAILABLE: &str = "CUSTOS_PROJECTION_REPAIR_UNAVAILABLE";
+/// The session scratch directory is missing, not a directory, or unsafe.
+pub const CUSTOS_SCRATCH_UNAVAILABLE: &str = "CUSTOS_SCRATCH_UNAVAILABLE";
+/// The scratch directory is younger than the fixed idle threshold.
+pub const CUSTOS_SCRATCH_NOT_STALE: &str = "CUSTOS_SCRATCH_NOT_STALE";
+/// The scratch directory changed after the target was signed.
+pub const CUSTOS_SCRATCH_TARGET_MISMATCH: &str = "CUSTOS_SCRATCH_TARGET_MISMATCH";
+/// The supervised process target no longer exists or changed.
+pub const CUSTOS_PROCESS_TARGET_MISSING: &str = "CUSTOS_PROCESS_TARGET_MISSING";
+/// The process is still live or its identity evidence is ambiguous.
+pub const CUSTOS_PROCESS_TARGET_LIVE: &str = "CUSTOS_PROCESS_TARGET_LIVE";
+/// The project process policy does not enable `restart_on_boot`.
+pub const CUSTOS_PROCESS_POLICY_OFF: &str = "CUSTOS_PROCESS_POLICY_OFF";
+/// The bounded restart path blocked the request.
+pub const CUSTOS_PROCESS_RESTART_BLOCKED: &str = "CUSTOS_PROCESS_RESTART_BLOCKED";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -670,15 +704,71 @@ impl PlanTaskClaimTarget {
     }
 }
 
+/// One exact supervised process. `state` and `command_hash` bind the observed
+/// row; a restart or re-spawn changes them and makes the target stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisedProcessTarget {
+    pub session_id: String,
+    pub process_id: String,
+    pub state: String,
+    pub command_hash: String,
+}
+
+impl SupervisedProcessTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("process_id", &self.process_id, 128)?;
+        validate_bounded_text("state", &self.state, 32)?;
+        if !matches!(
+            self.state.as_str(),
+            "starting"
+                | "running"
+                | "restarting"
+                | "exited"
+                | "stopped"
+                | "lost"
+                | "unknown"
+                | "blocked"
+        ) {
+            return Err("state is not a supervised-process state".to_string());
+        }
+        if self.command_hash.len() != 64
+            || !self
+                .command_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("command_hash must be 64 hex characters".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_process_target_hash(action_id, self)
+    }
+
+    /// `RPR-07` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_RPR_07)
+    }
+}
+
 /// Closed action target envelope. Runtime leases retain the original bare JSON
 /// shape so existing `RPR-01` intents and attestations keep the same
 /// `target_hash` semantics. Session targets carry an explicit `kind` tag;
-/// plan-task claims use `kind: "plan_task_claim"`.
+/// plan-task claims use `kind: "plan_task_claim"`, and supervised processes use
+/// `kind: "supervised_process"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustosActionTarget {
     RuntimeLease(RuntimeLeaseTarget),
     Session(SessionTarget),
     PlanTask(PlanTaskClaimTarget),
+    Process(SupervisedProcessTarget),
 }
 
 impl CustosActionTarget {
@@ -687,6 +777,7 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => target.validate(),
             Self::Session(target) => target.validate(),
             Self::PlanTask(target) => target.validate(),
+            Self::Process(target) => target.validate(),
         }
     }
 
@@ -695,6 +786,7 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => &target.session_id,
             Self::Session(target) => &target.session_id,
             Self::PlanTask(target) => &target.session_id,
+            Self::Process(target) => &target.session_id,
         }
     }
 
@@ -707,6 +799,7 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => action_target_hash(action_id, target),
             Self::Session(target) => action_session_target_hash(action_id, target),
             Self::PlanTask(target) => action_plan_task_target_hash(action_id, target),
+            Self::Process(target) => action_process_target_hash(action_id, target),
         }
     }
 
@@ -716,9 +809,13 @@ impl CustosActionTarget {
             (Self::RuntimeLease(_), CUSTOS_ACTION_RPR_01)
                 | (
                     Self::Session(_),
-                    CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 | CUSTOS_ACTION_RPR_04
+                    CUSTOS_ACTION_CTN_01
+                        | CUSTOS_ACTION_CTN_02
+                        | CUSTOS_ACTION_RPR_04
+                        | CUSTOS_ACTION_RPR_06
                 )
                 | (Self::PlanTask(_), CUSTOS_ACTION_RPR_02)
+                | (Self::Process(_), CUSTOS_ACTION_RPR_07)
         )
     }
 }
@@ -743,6 +840,16 @@ impl Serialize for CustosActionTarget {
                     object.insert(
                         "kind".to_string(),
                         Value::String("plan_task_claim".to_string()),
+                    );
+                }
+                value.serialize(serializer)
+            }
+            Self::Process(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "kind".to_string(),
+                        Value::String("supervised_process".to_string()),
                     );
                 }
                 value.serialize(serializer)
@@ -778,6 +885,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::PlanTask(target))
+            }
+            Some("supervised_process") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: SupervisedProcessTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::Process(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -976,6 +1091,59 @@ impl CustosActionReceipt {
         }
     }
 
+    /// Build a receipt for any non-lease action with explicit target metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scoped(
+        session_id: &str,
+        target_kind: &str,
+        target_ref: Option<&str>,
+        action_id: &str,
+        target_hash: &str,
+        intent_id: &str,
+        status: &str,
+        postcondition: &str,
+        applied_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: ACTION_RECEIPT_SCHEMA.to_string(),
+            action_id: action_id.to_string(),
+            intent_id: intent_id.to_string(),
+            target_hash: target_hash.to_string(),
+            session_id: session_id.to_string(),
+            target_kind: Some(target_kind.to_string()),
+            target_ref: target_ref.map(str::to_string),
+            lease_id: String::new(),
+            generation: 0,
+            status: status.to_string(),
+            replayed: false,
+            applied_at_unix,
+            failed_at_unix: None,
+            postcondition: Some(postcondition.to_string()),
+        }
+    }
+
+    /// Build an `RPR-07` receipt for one supervised process restart request.
+    pub fn new_process(
+        target: &SupervisedProcessTarget,
+        target_hash: &str,
+        intent_id: &str,
+        status: &str,
+        postcondition: &str,
+        applied_at_unix: i64,
+    ) -> Self {
+        Self::new_scoped(
+            &target.session_id,
+            "supervised_process",
+            Some(&target.process_id),
+            CUSTOS_ACTION_RPR_07,
+            target_hash,
+            intent_id,
+            status,
+            postcondition,
+            applied_at_unix,
+        )
+    }
+
     pub fn mark_postcondition_failed(&mut self, failed_at_unix: i64) {
         self.status = ACTION_STATUS_POSTCONDITION_FAILED.to_string();
         self.failed_at_unix = Some(failed_at_unix);
@@ -1031,6 +1199,19 @@ pub fn action_plan_task_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_PLAN_TASK_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact supervised process.
+pub fn action_process_target_hash(
+    action_id: &str,
+    target: &SupervisedProcessTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_PROCESS_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -1475,8 +1656,10 @@ mod tests {
         assert!(parsed.matches_action(CUSTOS_ACTION_CTN_01));
         assert!(parsed.matches_action(CUSTOS_ACTION_CTN_02));
         assert!(parsed.matches_action(CUSTOS_ACTION_RPR_04));
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_06));
         assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_01));
         assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_02));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_07));
         assert_eq!(parsed.session_id(), "s1");
         let pause_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_01).unwrap();
         let preempt_hash = parsed.target_hash_for_action(CUSTOS_ACTION_CTN_02).unwrap();
@@ -1558,6 +1741,45 @@ mod tests {
         );
         let mut invalid = target;
         invalid.status = "pending".into();
+        assert!(invalid.validate().is_err());
+    }
+
+    fn process_target() -> SupervisedProcessTarget {
+        SupervisedProcessTarget {
+            session_id: "s1".into(),
+            process_id: "proc-1".into(),
+            state: "lost".into(),
+            command_hash: "33".repeat(32),
+        }
+    }
+
+    #[test]
+    fn process_target_is_tagged_bounded_and_action_bound() {
+        let target = process_target();
+        let wrapped = CustosActionTarget::Process(target.clone());
+        let value = serde_json::to_value(&wrapped).unwrap();
+        assert_eq!(value["kind"], "supervised_process");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, wrapped);
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_07));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_06));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_01));
+        let hash = parsed.target_hash_for_action(CUSTOS_ACTION_RPR_07).unwrap();
+        assert_eq!(hash.len(), 64);
+        assert_ne!(
+            hash,
+            parsed.target_hash_for_action(CUSTOS_ACTION_RPR_06).unwrap()
+        );
+        let mut changed = target.clone();
+        changed.command_hash = "44".repeat(32);
+        assert_ne!(
+            hash,
+            changed
+                .target_hash_for_action(CUSTOS_ACTION_RPR_07)
+                .unwrap()
+        );
+        let mut invalid = target;
+        invalid.state = "sleeping".into();
         assert!(invalid.validate().is_err());
     }
 

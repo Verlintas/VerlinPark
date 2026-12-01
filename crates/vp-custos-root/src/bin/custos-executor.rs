@@ -29,6 +29,7 @@ use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
     CustosActionTarget, PlanTaskClaimTarget, RuntimeLeaseTarget, SessionTarget,
+    SupervisedProcessTarget,
 };
 
 fn main() -> ExitCode {
@@ -132,6 +133,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         RootAction::Rpr01
         | RootAction::Rpr02
         | RootAction::Rpr04
+        | RootAction::Rpr06
+        | RootAction::Rpr07
         | RootAction::Ctn01
         | RootAction::Ctn02 => {
             let target_json = take_required(&mut args, "--target")?;
@@ -268,12 +271,21 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::PlanTask(target)
         }
-        RootAction::Rpr04 | RootAction::Ctn01 | RootAction::Ctn02 => {
+        RootAction::Rpr04 | RootAction::Rpr06 | RootAction::Ctn01 | RootAction::Ctn02 => {
             let target = SessionTarget {
                 session_id: take_required(&mut args, "--session")?,
                 expected_status: take_optional(&mut args, "--expected-status"),
             };
             CustosActionTarget::Session(target)
+        }
+        RootAction::Rpr07 => {
+            let target = SupervisedProcessTarget {
+                session_id: take_required(&mut args, "--session")?,
+                process_id: take_required(&mut args, "--process")?,
+                state: take_required(&mut args, "--state")?,
+                command_hash: take_required(&mut args, "--command-hash")?,
+            };
+            CustosActionTarget::Process(target)
         }
     };
     reject_leftovers(&args)?;
@@ -414,17 +426,21 @@ fn print_help() {
            target [--action RPR-01] --lease LEASE_KEY --session ID --daemon OWNER_INSTANCE --generation N\n\
            target --action RPR-02 --session ID --plan-seq N --task TASK_ID [--status running|claimed] [--attempts N] [--started-at RFC3339]\n\
            target --action RPR-04 --session ID [--expected-status STATUS]\n\
+           target --action RPR-06 --session ID [--expected-status STATUS]\n\
+           target --action RPR-07 --session ID --process ID --state STATE --command-hash SHA256\n\
            target --action <CTN-01|CTN-02> --session ID [--expected-status STATUS]\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
          \n\
          SELFTEST-01 keeps the original --execute path. RPR-01, RPR-02,\n\
-         RPR-04, CTN-01, and CTN-02 require the root executor to verify the\n\
-         2-of-3 intent, publish public keys, sign an install-key attestation,\n\
-         and call only custos.action.apply. RPR-02 releases exactly one stale\n\
-         plan-task claim. RPR-04 replays/repairs only covered projections of a\n\
-         quiescent session. CTN-01/CTN-02 are cooperative session pause/preempt\n\
-         requests, not process kills."
+         RPR-04, RPR-06, RPR-07, CTN-01, and CTN-02 require the root executor\n\
+         to verify the 2-of-3 intent, publish public keys, sign an install-key\n\
+         attestation, and call only custos.action.apply. RPR-02 releases exactly\n\
+         one stale plan-task claim. RPR-04 replays/repairs only covered\n\
+         projections of a quiescent session. RPR-06 removes one stale\n\
+         daemon-owned session scratch. RPR-07 restarts one supervised process\n\
+         only when restart_on_boot is enabled. CTN-01/CTN-02 are cooperative\n\
+         session pause/preempt requests, not process kills."
     );
 }

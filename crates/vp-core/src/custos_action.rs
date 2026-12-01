@@ -6,6 +6,8 @@
 //! - `RPR-01`: reclaim one expired runtime lease (L2a);
 //! - `RPR-02`: release one exact stale plan-task claim (L2b);
 //! - `RPR-04`: replay/repair covered projections of one quiescent session (L2b);
+//! - `RPR-06`: remove one stale daemon-owned session scratch (L2c);
+//! - `RPR-07`: restart one policy-enabled supervised process (L2c);
 //! - `CTN-01`: cooperatively pause one live session (L3a);
 //! - `CTN-02`: cooperatively preempt one live session (L3a).
 //!
@@ -31,6 +33,8 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -41,23 +45,27 @@ use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED,
     ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_EXPIRED,
     CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04,
-    CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED,
+    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
+    CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
+    CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING,
     CUSTOS_PROJECTION_REPAIR_INCOMPLETE, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
+    CUSTOS_SCRATCH_NOT_STALE, CUSTOS_SCRATCH_TARGET_MISMATCH, CUSTOS_SCRATCH_UNAVAILABLE,
     CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
     CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH,
     CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_LIVE, CUSTOS_TASK_CLAIM_MISSING,
     CUSTOS_TASK_CLAIM_NOT_STALE, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, MAX_ACTION_ATTESTATION_TTL_SECS,
-    MAX_ACTION_CLOCK_SKEW_SECS, PROJECTION_POSTCONDITION_CONSISTENT,
-    PROJECTION_POSTCONDITION_REPAIRED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, SessionTarget,
-    action_install_key_id,
+    MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_CONSISTENT,
+    PROJECTION_POSTCONDITION_REPAIRED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS, SessionTarget, action_install_key_id,
 };
 use vp_protocol::types::Session;
 use vp_store::store::{
     CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError,
-    CustosSessionActionOutcome, CustosSessionActionRequest, CustosTaskClaimReleaseOutcome,
-    CustosTaskClaimReleaseRequest,
+    CustosScopedActionRequest, CustosSessionActionOutcome, CustosSessionActionRequest,
+    CustosTaskClaimReleaseOutcome, CustosTaskClaimReleaseRequest,
 };
 
 use crate::Engine;
@@ -239,6 +247,78 @@ fn projection_repair_incomplete() -> CustosActionError {
     )
 }
 
+fn scratch_unavailable(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SCRATCH_UNAVAILABLE,
+        format!(
+            "the session scratch cleanup is unavailable: {}",
+            reason.into()
+        ),
+        true,
+        "inspect the session state and daemon-owned sandbox/session directory",
+    )
+}
+
+fn scratch_not_stale(age_secs: i64) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SCRATCH_NOT_STALE,
+        format!("the scratch directory is only {age_secs}s old; {STALE_SCRATCH_SECS}s is required"),
+        true,
+        "wait for the fixed scratch idle threshold before requesting RPR-06",
+    )
+}
+
+fn scratch_target_mismatch(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_SCRATCH_TARGET_MISMATCH,
+        format!("the scratch directory changed: {}", reason.into()),
+        false,
+        "re-read the session scratch state and sign a fresh intent",
+    )
+}
+
+fn process_target_missing() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_TARGET_MISSING,
+        "the supervised process target no longer exists",
+        true,
+        "re-read process.list and sign a fresh intent for the current row",
+    )
+}
+
+fn process_target_live(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_TARGET_LIVE,
+        format!(
+            "the supervised process is still live or ambiguous: {}",
+            reason.into()
+        ),
+        true,
+        "inspect process.status; a live or ambiguous process is never restarted by CUSTOS",
+    )
+}
+
+fn process_policy_off() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_POLICY_OFF,
+        "the project process policy does not enable restart_on_boot",
+        false,
+        "enable restart_on_boot explicitly or restart the process through the operator path",
+    )
+}
+
+fn process_restart_blocked(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_RESTART_BLOCKED,
+        format!(
+            "the bounded restart path blocked the request: {}",
+            reason.into()
+        ),
+        false,
+        "inspect process.status and the project restart policy; do not retry blindly",
+    )
+}
+
 fn map_store_error(error: CustosActionStoreError) -> CustosActionError {
     match error {
         CustosActionStoreError::TargetMissing => target_missing(),
@@ -308,6 +388,8 @@ fn validate_attestation_shape(
         CUSTOS_ACTION_RPR_01
             | CUSTOS_ACTION_RPR_02
             | CUSTOS_ACTION_RPR_04
+            | CUSTOS_ACTION_RPR_06
+            | CUSTOS_ACTION_RPR_07
             | CUSTOS_ACTION_CTN_01
             | CUSTOS_ACTION_CTN_02
     ) {
@@ -974,6 +1056,446 @@ async fn apply_projection_repair(
     }
 }
 
+struct ScratchPlan {
+    path: PathBuf,
+    bytes: u64,
+    entries: usize,
+    age_secs: i64,
+    absent: bool,
+}
+
+fn is_terminal_scratch_session(status: &str) -> bool {
+    matches!(
+        status,
+        "idle" | "failed" | "cancelled" | "landed" | "interrupted"
+    )
+}
+
+fn scan_scratch_tree(
+    path: &Path,
+    entries: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), CustosActionError> {
+    let read = fs::read_dir(path)
+        .map_err(|error| scratch_unavailable(format!("read {}: {error}", path.display())))?;
+    for entry in read {
+        let entry = entry.map_err(|error| scratch_unavailable(format!("read entry: {error}")))?;
+        *entries = entries.saturating_add(1);
+        if *entries > MAX_SCRATCH_CLEANUP_ENTRIES {
+            return Err(scratch_unavailable(format!(
+                "scratch has more than {MAX_SCRATCH_CLEANUP_ENTRIES} entries"
+            )));
+        }
+        let metadata = fs::symlink_metadata(entry.path())
+            .map_err(|error| scratch_unavailable(format!("metadata entry: {error}")))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            scan_scratch_tree(&entry.path(), entries, bytes)?;
+        } else if file_type.is_file() {
+            *bytes = bytes.saturating_add(metadata.len());
+            if *bytes > MAX_SCRATCH_CLEANUP_BYTES {
+                return Err(scratch_unavailable(format!(
+                    "scratch has more than {MAX_SCRATCH_CLEANUP_BYTES} bytes"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_scratch_cleanup(
+    store: &vp_store::Store,
+    target: &SessionTarget,
+    now_unix: i64,
+) -> Result<ScratchPlan, CustosActionError> {
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| scratch_unavailable(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| scratch_unavailable("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    if let Some(expected) = &target.expected_status
+        && session.status != *expected
+    {
+        return Err(session_status_mismatch(expected, &session.status));
+    }
+    if !is_terminal_scratch_session(&session.status) {
+        return Err(scratch_unavailable(format!(
+            "the session is {:?}, not terminal",
+            session.status
+        )));
+    }
+    let live = store
+        .list_supervised_processes(&target.session_id, false, 500)
+        .map_err(|error| scratch_unavailable(format!("process lookup failed: {error}")))?;
+    if !live.is_empty() {
+        return Err(scratch_unavailable(
+            "a supervised process still belongs to this session",
+        ));
+    }
+
+    let sandbox_root = store.data_dir().join("sandbox");
+    match fs::symlink_metadata(&sandbox_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+            return Err(scratch_unavailable(
+                "the daemon sandbox root is not a regular directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(scratch_unavailable(format!(
+                "metadata {}: {error}",
+                sandbox_root.display()
+            )));
+        }
+    }
+    let path = sandbox_root.join(&target.session_id);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ScratchPlan {
+                path,
+                bytes: 0,
+                entries: 0,
+                age_secs: 0,
+                absent: true,
+            });
+        }
+        Err(error) => {
+            return Err(scratch_unavailable(format!(
+                "metadata {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(scratch_unavailable(
+            "the session scratch path is not a regular directory",
+        ));
+    }
+    let modified = metadata
+        .modified()
+        .map_err(|error| scratch_unavailable(format!("scratch mtime is unavailable: {error}")))?;
+    let modified_unix = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let age_secs = now_unix.saturating_sub(modified_unix).max(0);
+    if age_secs < STALE_SCRATCH_SECS {
+        return Err(scratch_not_stale(age_secs));
+    }
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    scan_scratch_tree(&path, &mut entries, &mut bytes)?;
+    Ok(ScratchPlan {
+        path,
+        bytes,
+        entries,
+        age_secs,
+        absent: false,
+    })
+}
+
+fn remove_scratch(path: &Path) -> Result<(), CustosActionError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| scratch_unavailable(format!("metadata {}: {error}", path.display())))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(scratch_target_mismatch(
+            "the path is no longer a regular directory",
+        ));
+    }
+    fs::remove_dir_all(path)
+        .map_err(|error| scratch_unavailable(format!("remove {}: {error}", path.display())))?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(scratch_target_mismatch(
+            "the scratch path still exists after removal",
+        )),
+        Err(error) => Err(scratch_unavailable(format!(
+            "post-remove metadata failed: {error}"
+        ))),
+    }
+}
+
+async fn record_custos_scoped_action(
+    engine: &Engine,
+    request: CustosScopedActionRequest,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    let store = engine.store().clone();
+    let outcome = tokio::task::spawn_blocking(move || store.record_custos_scoped_action(&request))
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action recording task failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the task runtime is healthy",
+            )
+        })?
+        .map_err(map_session_store_error)?;
+    match outcome {
+        CustosSessionActionOutcome::Applied { receipt, .. } => Ok(receipt),
+        CustosSessionActionOutcome::Replayed { mut receipt } => {
+            receipt.replayed = true;
+            Ok(receipt)
+        }
+    }
+}
+
+async fn apply_scratch_cleanup(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Session(target) = &params.target else {
+        return Err(target_mismatch("RPR-06 requires a session target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_RPR_06)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_RPR_06,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+
+    let session_id = target.session_id.clone();
+
+    let guard = engine
+        .acquire_runtime_lease("session", &session_id, std::time::Duration::from_secs(120))
+        .await
+        .map_err(|error| {
+            scratch_unavailable(format!(
+                "could not acquire the maintenance lease: {error:#}"
+            ))
+        })?;
+    // A terminal session can still have a warm computer/browser helper. Stop
+    // and release those helpers before their scratch is removed.
+    engine.stop_session_computers(&session_id).await;
+    let session_id_owned = session_id.clone();
+    let target_for_recheck = target.clone();
+    let store_for_recheck = store.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_scratch_cleanup(&store_for_recheck, &target_for_recheck, now_unix)
+    })
+    .await
+    .map_err(|error| scratch_unavailable(format!("scratch recheck task failed: {error}")))?;
+    let prepared = match prepared {
+        Ok(plan) => plan,
+        Err(error) => {
+            guard.release().await;
+            return Err(error);
+        }
+    };
+    if prepared.path.file_name().and_then(|name| name.to_str()) != Some(session_id_owned.as_str()) {
+        guard.release().await;
+        return Err(scratch_target_mismatch("scratch path changed"));
+    }
+
+    if !prepared.absent {
+        let path = prepared.path.clone();
+        let removed = tokio::task::spawn_blocking(move || remove_scratch(&path))
+            .await
+            .map_err(|error| {
+                scratch_unavailable(format!("scratch removal task failed: {error}"))
+            })?;
+        if let Err(error) = removed {
+            guard.release().await;
+            return Err(error);
+        }
+    }
+    let absent = prepared.absent;
+    if !absent
+        && let Err(error) = engine
+            .append_event(
+                &session_id,
+                "session.scratch.cleaned",
+                json!({
+                    "session_id": session_id.clone(),
+                    "bytes_freed": prepared.bytes,
+                    "entries": prepared.entries,
+                    "age_secs": prepared.age_secs,
+                    "action_id": CUSTOS_ACTION_RPR_06,
+                }),
+            )
+            .await
+    {
+        guard.release().await;
+        return Err(scratch_unavailable(format!(
+            "scratch was removed but its event could not be recorded: {error:#}"
+        )));
+    }
+    let postcondition = if absent {
+        SCRATCH_POSTCONDITION_ABSENT
+    } else {
+        SCRATCH_POSTCONDITION_CLEANED
+    };
+    let request = CustosScopedActionRequest {
+        session_id: session_id.clone(),
+        target_kind: "session".to_string(),
+        target_ref: Some(session_id),
+        action_id: CUSTOS_ACTION_RPR_06.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: postcondition.to_string(),
+        now_unix,
+    };
+    let outcome = record_custos_scoped_action(engine, request).await;
+    guard.release().await;
+    outcome
+}
+
+fn map_process_restart_error(error: anyhow::Error) -> CustosActionError {
+    let text = format!("{error:#}");
+    if text.contains("not found") || text.contains("no longer matches") {
+        process_target_missing()
+    } else if text.contains("still alive")
+        || text.contains("identity")
+        || text.contains("while it is starting")
+        || text.contains("while it is running")
+        || text.contains("while it is restarting")
+    {
+        process_target_live(text)
+    } else {
+        process_restart_blocked(text)
+    }
+}
+
+async fn apply_process_restart(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Process(target) = &params.target else {
+        return Err(target_mismatch(
+            "RPR-07 requires a supervised process target",
+        ));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_RPR_07)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_RPR_07,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| process_target_missing_with(format!("session lookup failed: {error}")))?
+        .ok_or_else(process_target_missing)?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    let policy = store
+        .get_process_policy(&session.project_id)
+        .map_err(|error| process_restart_blocked(format!("policy lookup failed: {error}")))?;
+    if !policy.restart_on_boot {
+        return Err(process_policy_off());
+    }
+    let row = store
+        .get_supervised_process(&target.session_id, &target.process_id)
+        .map_err(|error| process_restart_blocked(format!("process lookup failed: {error}")))?
+        .ok_or_else(process_target_missing)?;
+    if row.state != target.state || row.command_hash != target.command_hash {
+        return Err(process_target_missing());
+    }
+    if matches!(row.state.as_str(), "starting" | "running" | "restarting") {
+        return Err(process_target_live(format!(
+            "the process is {:?}",
+            row.state
+        )));
+    }
+    let supervisor = engine.process_supervisor().clone();
+    let result = supervisor
+        .request_custos_restart(target)
+        .map_err(map_process_restart_error)?;
+    let (status, postcondition) = if result.scheduled {
+        (
+            ACTION_STATUS_APPLIED,
+            PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+        )
+    } else {
+        (ACTION_STATUS_POSTCONDITION_FAILED, "restart_blocked")
+    };
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "supervised_process".to_string(),
+        target_ref: Some(target.process_id.clone()),
+        action_id: CUSTOS_ACTION_RPR_07.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: status.to_string(),
+        postcondition: postcondition.to_string(),
+        now_unix,
+    };
+    let receipt = record_custos_scoped_action(engine, request).await?;
+    if result.scheduled {
+        Ok(receipt)
+    } else {
+        Err(process_restart_blocked(result.detail))
+    }
+}
+
+fn process_target_missing_with(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_TARGET_MISSING,
+        format!(
+            "the supervised process target is unavailable: {}",
+            reason.into()
+        ),
+        true,
+        "re-read process.list and sign a fresh intent for the current row",
+    )
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -1013,6 +1535,12 @@ impl Engine {
             CUSTOS_ACTION_RPR_04 => apply_projection_repair(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_RPR_06 => apply_scratch_cleanup(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_RPR_07 => apply_process_restart(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
             CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 => {
                 apply_session_action(self, agent, params, unix_now())
                     .await
@@ -1022,7 +1550,7 @@ impl Engine {
                 CUSTOS_ACTION_UNAVAILABLE,
                 format!("action {other:?} is not available"),
                 false,
-                "use RPR-01, RPR-02, RPR-04, CTN-01, or CTN-02 from the root executor",
+                "use RPR-01, RPR-02, RPR-04, RPR-06, RPR-07, CTN-01, or CTN-02 from the root executor",
             )
             .into()),
         }

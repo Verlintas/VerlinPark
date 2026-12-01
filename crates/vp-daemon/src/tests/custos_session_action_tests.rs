@@ -14,7 +14,7 @@ mod custos_session_action_rpc_tests {
     use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
     use tokio::sync::Semaphore;
     use vp_core::agent::{AgentConfig, AgentService, CapacityController, ScopeLocks};
@@ -22,13 +22,14 @@ mod custos_session_action_rpc_tests {
     use vp_core::tools::ToolRegistry;
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_04,
-        CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
-        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
-        CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CustosActionApplyParams,
-        CustosActionAttestation, CustosActionTarget, PROJECTION_POSTCONDITION_CONSISTENT,
-        PROJECTION_POSTCONDITION_REPAIRED, RuntimeLeaseTarget, SessionTarget,
-        action_install_key_id,
+        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_06,
+        CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
+        CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
+        CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
+        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget,
+        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED, RuntimeLeaseTarget,
+        SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED, SessionTarget,
+        SupervisedProcessTarget, action_install_key_id,
     };
     use vp_protocol::types::{ApprovalMode, RoleModels};
     use vp_providers::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent};
@@ -651,6 +652,86 @@ mod custos_session_action_rpc_tests {
             .await
             .expect_err("imported");
         assert_eq!(typed_code(&error), CUSTOS_SESSION_IMPORTED);
+    }
+
+    #[tokio::test]
+    async fn rpr_06_cleans_stale_session_scratch_and_replays() {
+        let fixture = Fixture::new().await;
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "idle")
+            .unwrap();
+        let scratch = fixture
+            .state
+            .data_dir
+            .join("sandbox")
+            .join(&fixture.session_id);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("cache.bin"), b"cache").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7_200);
+        std::fs::File::open(&scratch)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let target = fixture.session_target(Some("idle"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_06, &"c1".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("clean scratch");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_RPR_06);
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["postcondition"], SCRATCH_POSTCONDITION_CLEANED);
+        assert_eq!(result["target_kind"], "session");
+        assert!(!scratch.exists());
+        let events = session_events(&fixture);
+        assert!(events.iter().any(|event| {
+            event.kind == "session.scratch.cleaned"
+                && event.payload["bytes_freed"].as_u64() == Some(5)
+        }));
+        assert!(events.iter().any(|event| {
+            event.kind == "custos.action.applied"
+                && event.payload["action_id"] == CUSTOS_ACTION_RPR_06
+        }));
+
+        let seq = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            fixture
+                .store
+                .latest_session_seq(&fixture.session_id)
+                .unwrap(),
+            seq
+        );
+
+        let target = fixture.session_target(Some("idle"));
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_06, &"c2".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("absent scratch");
+        assert_eq!(result["postcondition"], SCRATCH_POSTCONDITION_ABSENT);
+    }
+
+    #[tokio::test]
+    async fn rpr_07_requires_policy_and_reports_a_missing_target() {
+        let fixture = Fixture::new().await;
+        let target = CustosActionTarget::Process(SupervisedProcessTarget {
+            session_id: fixture.session_id.clone(),
+            process_id: "proc-missing".into(),
+            state: "lost".into(),
+            command_hash: "33".repeat(32),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_07, &"d1".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("policy off");
+        assert_eq!(typed_code(&error), CUSTOS_PROCESS_POLICY_OFF);
     }
 
     #[tokio::test]

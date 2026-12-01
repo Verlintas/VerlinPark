@@ -102,9 +102,9 @@ whose `agent.start` failed (no provider configured), so it proves lease reclaim
 and replay, not an action against a live agent. L3a used a live fake provider
 and is the stronger action evidence.
 
-`RPR-01`, `RPR-02`, `RPR-04`, `CTN-01`, and `CTN-02` are now executable
-(2026-12-01 update; `RPR-02`/`RPR-04` are test-covered but not VM-drilled).
-Remaining L2 repairs (`RPR-03`, `RPR-05`–`RPR-07`), process stop, GUI
+`RPR-01`, `RPR-02`, `RPR-04`, `RPR-06`, `RPR-07`, `CTN-01`, and `CTN-02` are
+now executable (2026-12-01 update; the L2b/L2c actions are test-covered but not
+VM-drilled). Remaining L2 repairs (`RPR-03`, `RPR-05`), process stop, GUI
 lease/input suspension, quarantine, dispatch freeze, safe mode enforcement, L4
 restart/restore, root-owned vault/anchor, daemon-independent 2-of-3/marker
 verification, replayable receipts, GC, and action fault injection are absent.

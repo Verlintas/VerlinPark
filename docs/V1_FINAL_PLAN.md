@@ -490,8 +490,9 @@ the normal bounds. The completion reserve is task-aware: running tasks can finis
 pending critical-path p90 estimates drive the reserve, and missing estimates
 fall back to the proportional guard (ADR-0237). On 2026-12-01, CUSTOS Advanced
 L2b added `RPR-02` stale plan-task claim release and `RPR-04` covered
-projection repair; both are test-covered but not VM-drilled (ADR-0248).
-Native computer/Code Mode remain open S1 items, the live run is not a
+projection repair, and L2c added `RPR-06` bounded session scratch cleanup and
+`RPR-07` policy-gated supervised-process restart; all are test-covered but not
+VM-drilled (ADR-0248/0249). Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

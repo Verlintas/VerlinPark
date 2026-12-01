@@ -117,6 +117,20 @@ pub const ACTIONS: &[ActionSpec] = &[
         implemented: true,
     },
     ActionSpec {
+        id: "RPR-06",
+        class: ActionClass::SafeRepair,
+        summary: "clean one stale daemon-owned session scratch",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
+        id: "RPR-07",
+        class: ActionClass::SafeRepair,
+        summary: "restart one policy-enabled supervised process",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
         id: "CTN-01",
         class: ActionClass::Containment,
         summary: "cooperatively pause a live session",
@@ -245,6 +259,8 @@ mod tests {
         assert!(allows("RPR-01", false));
         assert!(allows("RPR-02", false));
         assert!(allows("RPR-04", false));
+        assert!(allows("RPR-06", false));
+        assert!(allows("RPR-07", false));
         assert!(allows("CTN-02", false));
         assert!(!allows("RPR-03", false));
         assert!(!allows("REC-02", false));

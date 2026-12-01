@@ -1125,6 +1125,22 @@ pub enum CustosSessionActionOutcome {
     },
 }
 
+/// One non-lease CUSTOS action whose target validation and side effect have
+/// already run in the daemon (scratch cleanup, supervised process restart).
+#[derive(Debug, Clone)]
+pub struct CustosScopedActionRequest {
+    pub session_id: String,
+    pub target_kind: String,
+    pub target_ref: Option<String>,
+    pub action_id: String,
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub target_hash: String,
+    pub status: String,
+    pub postcondition: String,
+    pub now_unix: i64,
+}
+
 /// One exact stale plan-task claim release (`RPR-02`). The daemon has already
 /// verified the root install-key attestation and the target commitment.
 #[derive(Debug, Clone)]
@@ -1828,6 +1844,153 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Record one already-applied scoped action (`RPR-06`/`RPR-07`). The
+    /// caller has validated the exact target and performed the side effect.
+    /// The event and idempotency receipt commit together; replay returns the
+    /// stored receipt without appending a second event.
+    pub fn record_custos_scoped_action(
+        &self,
+        request: &CustosScopedActionRequest,
+    ) -> Result<CustosSessionActionOutcome, CustosActionStoreError> {
+        if !matches!(
+            request.action_id.as_str(),
+            vp_protocol::custos::CUSTOS_ACTION_RPR_06 | vp_protocol::custos::CUSTOS_ACTION_RPR_07
+        ) {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "unsupported CUSTOS scoped action {}",
+                request.action_id
+            )));
+        }
+        if !matches!(
+            request.status.as_str(),
+            ACTION_STATUS_APPLIED | ACTION_STATUS_POSTCONDITION_FAILED
+        ) {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "invalid CUSTOS scoped action status {}",
+                request.status
+            )));
+        }
+        let expected_kind = if request.action_id == vp_protocol::custos::CUSTOS_ACTION_RPR_06 {
+            "session"
+        } else {
+            "supervised_process"
+        };
+        if request.target_kind != expected_kind || request.target_ref.is_none() {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target kind/reference does not match the action".into(),
+            });
+        }
+        if request.postcondition.is_empty()
+            || request.postcondition.len() > 64
+            || request.postcondition.chars().any(char::is_control)
+        {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "invalid CUSTOS scoped action postcondition"
+            )));
+        }
+        if request.target_hash.len() != 64
+            || !request
+                .target_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target hash is not lowercase SHA-256 hex".into(),
+            });
+        }
+        let now = OffsetDateTime::from_unix_timestamp(request.now_unix)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(stored) = load_custos_receipt_tx(&tx, &request.intent_id)? {
+            let same = stored.receipt.action_id == request.action_id
+                && stored.receipt.target_hash == request.target_hash
+                && stored.receipt.session_id == request.session_id
+                && stored.receipt.target_kind.as_deref() == Some(request.target_kind.as_str())
+                && stored.receipt.target_ref == request.target_ref;
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(CustosSessionActionOutcome::Replayed {
+                receipt: stored.receipt,
+            });
+        }
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![request.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => {
+                return Err(CustosActionStoreError::SessionUnavailable(
+                    "session not found".into(),
+                ));
+            }
+            Some("imported") => return Err(CustosActionStoreError::SessionImported),
+            Some(_) => {}
+        }
+
+        let mut receipt = CustosActionReceipt::new_scoped(
+            &request.session_id,
+            &request.target_kind,
+            request.target_ref.as_deref(),
+            &request.action_id,
+            &request.target_hash,
+            &request.intent_id,
+            &request.status,
+            &request.postcondition,
+            request.now_unix,
+        );
+        let event_kind = if request.status == ACTION_STATUS_POSTCONDITION_FAILED {
+            receipt.mark_postcondition_failed(request.now_unix);
+            "custos.action.postcondition_failed"
+        } else {
+            "custos.action.applied"
+        };
+        let event = insert_event_tx(
+            &tx,
+            &request.session_id,
+            event_kind,
+            serde_json::json!({
+                "action_id": request.action_id,
+                "intent_id": request.intent_id,
+                "intent_hash": request.intent_hash,
+                "target_hash": request.target_hash,
+                "target_kind": request.target_kind,
+                "target_ref": request.target_ref,
+                "session_id": request.session_id,
+                "status": receipt.status,
+                "postcondition": request.postcondition,
+                "session_status": status,
+            }),
+        )?;
+        tx.execute(
+            "INSERT INTO custos_action_receipts
+             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request.intent_id,
+                request.action_id,
+                receipt.target_hash,
+                receipt.session_id,
+                receipt.status,
+                serde_json::to_string(&receipt)?,
+                now_text
+            ],
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.append_event_mirror(&event) {
+            tracing::warn!(%error, "failed to append CUSTOS scoped action event mirror");
+        }
+        Ok(CustosSessionActionOutcome::Applied { receipt, event })
+    }
+
     /// Record one cooperative session containment action (`CTN-01`/`CTN-02`).
     /// The event and idempotency receipt commit together. Replay returns the
     /// stored receipt without appending a second event; a different target for
@@ -2450,6 +2613,79 @@ mod custos_action_tests {
                 &"65".repeat(16)
             )),
             Err(CustosActionStoreError::TaskClaimLive { .. })
+        ));
+    }
+
+    fn scoped_request(
+        session_id: &str,
+        target_kind: &str,
+        target_ref: Option<&str>,
+        action_id: &str,
+        intent_id: &str,
+        postcondition: &str,
+    ) -> CustosScopedActionRequest {
+        CustosScopedActionRequest {
+            session_id: session_id.to_string(),
+            target_kind: target_kind.to_string(),
+            target_ref: target_ref.map(str::to_string),
+            action_id: action_id.to_string(),
+            intent_id: intent_id.to_string(),
+            intent_hash: "22".repeat(32),
+            target_hash: "33".repeat(32),
+            status: ACTION_STATUS_APPLIED.to_string(),
+            postcondition: postcondition.to_string(),
+            now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+
+    #[test]
+    fn scoped_action_records_receipt_event_and_replays_without_a_second_event() {
+        let (_data, store, session_id) = fixture();
+        let request = scoped_request(
+            &session_id,
+            "session",
+            Some(&session_id),
+            vp_protocol::custos::CUSTOS_ACTION_RPR_06,
+            &"71".repeat(16),
+            "scratch_cleaned",
+        );
+        let CustosSessionActionOutcome::Applied { receipt, event } =
+            store.record_custos_scoped_action(&request).unwrap()
+        else {
+            panic!("expected applied");
+        };
+        assert_eq!(receipt.action_id, vp_protocol::custos::CUSTOS_ACTION_RPR_06);
+        assert_eq!(receipt.target_kind.as_deref(), Some("session"));
+        assert_eq!(event.kind, "custos.action.applied");
+        let seq = store.latest_session_seq(&session_id).unwrap();
+        let CustosSessionActionOutcome::Replayed { receipt: replayed } =
+            store.record_custos_scoped_action(&request).unwrap()
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.intent_id, request.intent_id);
+        assert_eq!(store.latest_session_seq(&session_id).unwrap(), seq);
+
+        let process = scoped_request(
+            &session_id,
+            "supervised_process",
+            Some("proc-1"),
+            vp_protocol::custos::CUSTOS_ACTION_RPR_07,
+            &"72".repeat(16),
+            "restart_scheduled",
+        );
+        let CustosSessionActionOutcome::Applied { receipt, .. } =
+            store.record_custos_scoped_action(&process).unwrap()
+        else {
+            panic!("expected applied");
+        };
+        assert_eq!(receipt.target_ref.as_deref(), Some("proc-1"));
+
+        let mut mismatch = process;
+        mismatch.target_ref = Some("proc-2".into());
+        assert!(matches!(
+            store.record_custos_scoped_action(&mismatch),
+            Err(CustosActionStoreError::Replayed)
         ));
     }
 

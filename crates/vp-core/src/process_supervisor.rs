@@ -28,6 +28,7 @@ use regex::Regex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use vp_protocol::custos::SupervisedProcessTarget;
 use vp_protocol::types::{
     Event, ProcessLogsResult, ProcessStopResult, ProcessSupervisorStatus, SupervisedProcess,
 };
@@ -1112,6 +1113,71 @@ impl ProcessSupervisor {
                 "explicit restart scheduled".to_string()
             } else {
                 "explicit restart was blocked by policy".to_string()
+            },
+            process: row,
+            scheduled,
+        })
+    }
+
+    /// CUSTOS `RPR-07`: restart one exact supervised process only when the
+    /// project policy explicitly enables `restart_on_boot`. Unlike the
+    /// operator-owned explicit retry, this path never resets the attempt
+    /// counter and never overrides a disabled policy.
+    pub fn request_custos_restart(
+        self: &Arc<Self>,
+        target: &SupervisedProcessTarget,
+    ) -> Result<vp_protocol::types::ProcessRestartResult> {
+        let mut row = self.get(&target.session_id, &target.process_id)?;
+        if row.state != target.state || row.command_hash != target.command_hash {
+            bail!(
+                "supervised process {} no longer matches the action target",
+                target.process_id
+            );
+        }
+        let session = self
+            .store
+            .get_session(&target.session_id)?
+            .ok_or_else(|| anyhow!("session not found: {}", target.session_id))?;
+        if session.status == "imported" {
+            bail!("imported sessions are read-only archives");
+        }
+        let policy = self.policy_for_session(&target.session_id);
+        if !policy.restart_on_boot {
+            bail!("restart_on_boot is disabled by the project process policy");
+        }
+        if policy.restart_max_attempts == 0 {
+            bail!("process restart is disabled: restart_max_attempts is 0");
+        }
+        if matches!(row.state.as_str(), "starting" | "running" | "restarting") {
+            bail!("refusing to restart {} while it is {}", row.id, row.state);
+        }
+        if row.state == "unknown" {
+            match verify_row_identity(&row) {
+                Evidence::Absent | Evidence::PidReused => {}
+                Evidence::Match => bail!(
+                    "refusing to restart {}: its original process is still alive",
+                    row.id
+                ),
+                Evidence::Partial(reason) => bail!(
+                    "refusing to restart {}: identity evidence is incomplete: {reason}",
+                    row.id
+                ),
+            }
+        }
+        if row.restart_attempts >= policy.restart_max_attempts {
+            bail!(
+                "restart attempts exhausted ({}/{}); the row will not be respawned",
+                row.restart_attempts,
+                policy.restart_max_attempts
+            );
+        }
+        let scheduled = self.schedule_boot_restart(row.clone(), &policy, true)?;
+        row = self.get(&target.session_id, &target.process_id)?;
+        Ok(vp_protocol::types::ProcessRestartResult {
+            detail: if scheduled {
+                "CUSTOS restart scheduled".to_string()
+            } else {
+                "CUSTOS restart was blocked by policy".to_string()
             },
             process: row,
             scheduled,
@@ -4394,6 +4460,58 @@ mod process_policy_tests {
             .update_supervised_process_with_event(&dead, PROCESS_STARTED_EVENT)
             .unwrap();
         dead
+    }
+
+    #[tokio::test]
+    async fn custos_restart_requires_policy_and_preserves_the_attempt_counter() {
+        let (worktree, _data, store, project, session) = setup();
+        store
+            .set_process_policy(&project, &restart_policy(3))
+            .unwrap();
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let mut row = fake_row(
+            &session,
+            &worktree.path().join("missing-worktree"),
+            "custos-restart",
+            "lost",
+            None,
+        );
+        row.command_hash = "33".repeat(32);
+        row.restart_attempts = 1;
+        store
+            .insert_supervised_process_with_event(&session, &row, PROCESS_STARTED_EVENT)
+            .unwrap();
+        let target = SupervisedProcessTarget {
+            session_id: session.clone(),
+            process_id: row.id.clone(),
+            state: "lost".into(),
+            command_hash: row.command_hash.clone(),
+        };
+        let result = supervisor.request_custos_restart(&target).unwrap();
+        assert!(result.scheduled);
+        let settled = wait_for_state(
+            &supervisor,
+            &session,
+            &row.id,
+            "blocked",
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            settled.restart_attempts >= 2,
+            "the counter must continue from its existing value, got {}",
+            settled.restart_attempts
+        );
+
+        let mut disabled = restart_policy(3);
+        disabled.restart_on_boot = false;
+        store.set_process_policy(&project, &disabled).unwrap();
+        let mut blocked_target = target;
+        blocked_target.state = settled.state;
+        let error = supervisor
+            .request_custos_restart(&blocked_target)
+            .unwrap_err();
+        assert!(format!("{error}").contains("restart_on_boot"));
     }
 
     #[tokio::test]

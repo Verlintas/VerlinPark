@@ -12,7 +12,8 @@
 //! - one closed SELFTEST-01 action, [`SELFTEST-01`](executor::SELFTEST_01),
 //!   which writes a root-owned-style success receipt and appends a hash-chained
 //!   audit entry, plus the scoped `RPR-01` lease reclaim, `RPR-02` stale
-//!   plan-task claim release, `RPR-04` covered projection repair, and
+//!   plan-task claim release, `RPR-04` covered projection repair, `RPR-06`
+//!   stale session scratch cleanup, `RPR-07` policy-gated process restart, and
 //!   `CTN-01`/`CTN-02` cooperative session containment actions
 //!   ([`action::apply_action`]) that verify the 2-of-3 intent, sign an
 //!   install-key attestation, publish public keys, and call only
