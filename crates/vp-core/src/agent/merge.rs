@@ -809,6 +809,9 @@ pub(super) async fn process_merge_entry_fenced(
     integration_command: Option<&str>,
     lease: &RuntimeLeaseGuard,
 ) -> Result<String> {
+    engine
+        .ensure_custos_merge_allowed(&session.id, &entry.branch, Some(&entry.id))
+        .await?;
     let (_, project) = load_session_project(engine.store().clone(), &session.id).await?;
     // Effects may have become unresolved while the entry waited in the queue.
     // Re-check under the integration lease; never merge incomplete work.

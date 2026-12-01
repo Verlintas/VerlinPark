@@ -2986,9 +2986,9 @@ impl Store {
         // One-time backfill for the agent event index; events are authoritative.
         super::agent_events::backfill_agent_event_index(&conn)?;
         super::schema_custos_action::ensure_custos_action_schema(&conn)?;
+        super::schema_custos_containment::ensure_custos_containment_schema(&conn)?; // containment registry
         let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;
         super::schema_guard::mark_current(&conn, schema_version)?;
-
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir,

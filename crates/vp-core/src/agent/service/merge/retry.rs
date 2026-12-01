@@ -40,6 +40,9 @@ impl AgentService {
             .ok()
             .and_then(|config| config.as_ref().cloned())
             .ok_or_else(|| anyhow!("agent provider is not configured"))?;
+        self.engine
+            .ensure_custos_merge_allowed(&entry.session_id, &entry.branch, Some(&entry.id))
+            .await?;
         let (session, project) =
             load_session_project(self.engine.store().clone(), &entry.session_id).await?;
         let agents = self.engine.list_agents(&entry.session_id).await?;

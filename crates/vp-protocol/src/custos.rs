@@ -489,6 +489,10 @@ pub const CUSTOS_ACTION_CTN_02: &str = "CTN-02";
 /// Stop one daemon-owned supervised process group after exact identity
 /// verification. This never signals an arbitrary PID.
 pub const CUSTOS_ACTION_CTN_03: &str = "CTN-03";
+/// Quarantine one session worktree/branch from further integration.
+pub const CUSTOS_ACTION_CTN_04: &str = "CTN-04";
+/// Quarantine one merge-queue entry from integration and retry.
+pub const CUSTOS_ACTION_CTN_05: &str = "CTN-05";
 /// Release one expired GUI lease. The action never releases a live lease.
 pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 /// Signed install-key attestation schema.
@@ -509,6 +513,10 @@ pub const ACTION_SESSION_RUN_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-RUN-TARG
 pub const ACTION_PLAN_TASK_RETRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-RETRY-TARGET-V1\0";
 /// Domain separator for GUI lease targets.
 pub const ACTION_GUI_LEASE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-GUI-LEASE-TARGET-V1\0";
+/// Domain separator for worktree quarantine targets.
+pub const ACTION_WORKTREE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-WORKTREE-TARGET-V1\0";
+/// Domain separator for merge-entry quarantine targets.
+pub const ACTION_MERGE_ENTRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-MERGE-ENTRY-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -549,6 +557,16 @@ pub const TASK_POSTCONDITION_RETRY_QUEUED: &str = "task_retry_queued";
 pub const PROCESS_POSTCONDITION_STOPPED: &str = "process_stopped";
 /// The expired GUI lease row was released.
 pub const GUI_POSTCONDITION_RELEASED: &str = "gui_lease_released";
+/// The worktree/branch is now quarantined from integration.
+pub const WORKTREE_POSTCONDITION_QUARANTINED: &str = "worktree_quarantined";
+/// The merge-queue entry is now quarantined from integration/retry.
+pub const MERGE_ENTRY_POSTCONDITION_QUARANTINED: &str = "merge_entry_quarantined";
+
+/// Containment kinds stored by the CUSTOS containment registry.
+pub const CONTAINMENT_KIND_WORKTREE: &str = "worktree";
+pub const CONTAINMENT_KIND_MERGE_ENTRY: &str = "merge_entry";
+pub const CONTAINMENT_STATUS_ACTIVE: &str = "active";
+pub const CONTAINMENT_STATUS_CLEARED: &str = "cleared";
 
 /// Fixed stale-claim threshold for RPR-02. A claim younger than this is never
 /// treated as abandoned, even when the session is quiescent.
@@ -628,6 +646,12 @@ pub const CUSTOS_GUI_LEASE_MISSING: &str = "CUSTOS_GUI_LEASE_MISSING";
 pub const CUSTOS_GUI_LEASE_LIVE: &str = "CUSTOS_GUI_LEASE_LIVE";
 /// The GUI lease release did not take effect.
 pub const CUSTOS_GUI_LEASE_RELEASE_FAILED: &str = "CUSTOS_GUI_LEASE_RELEASE_FAILED";
+/// The quarantine target is missing or changed.
+pub const CUSTOS_QUARANTINE_TARGET_MISSING: &str = "CUSTOS_QUARANTINE_TARGET_MISSING";
+/// The requested containment row does not exist or is already cleared.
+pub const CUSTOS_CONTAINMENT_NOT_FOUND: &str = "CUSTOS_CONTAINMENT_NOT_FOUND";
+/// A merge/integration attempt was blocked by an active containment.
+pub const CUSTOS_MERGE_QUARANTINED: &str = "CUSTOS_MERGE_QUARANTINED";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -929,13 +953,129 @@ impl GuiLeaseTarget {
     }
 }
 
+/// One exact session worktree/branch quarantine target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeQuarantineTarget {
+    pub session_id: String,
+    pub branch: String,
+}
+
+impl WorktreeQuarantineTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("branch", &self.branch, 200)?;
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        Ok(hash_action_target_body(
+            ACTION_WORKTREE_TARGET_DOMAIN,
+            action_id,
+            &body,
+        ))
+    }
+}
+
+/// One exact merge-queue entry quarantine target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeEntryQuarantineTarget {
+    pub session_id: String,
+    pub entry_id: String,
+}
+
+impl MergeEntryQuarantineTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("entry_id", &self.entry_id, 128)?;
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        Ok(hash_action_target_body(
+            ACTION_MERGE_ENTRY_TARGET_DOMAIN,
+            action_id,
+            &body,
+        ))
+    }
+}
+
+/// Bounded CUSTOS containment listing.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CustosContainmentListParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default = "default_containment_active_only")]
+    pub active_only: bool,
+    #[serde(default = "default_containment_limit")]
+    pub limit: u32,
+}
+
+fn default_containment_active_only() -> bool {
+    true
+}
+
+fn default_containment_limit() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosContainmentListResult {
+    pub containments: Vec<CustosContainment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosContainmentClearParams {
+    pub id: String,
+    /// Explicit confirmation. False/omitted is rejected.
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosContainmentClearResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<CustosContainment>,
+}
+
+/// One active CUSTOS containment row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustosContainment {
+    pub id: String,
+    pub project_id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub target: String,
+    pub reason: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at: Option<String>,
+}
+
 /// Closed action target envelope. Runtime leases retain the original bare JSON
 /// shape so existing `RPR-01` intents and attestations keep the same
 /// `target_hash` semantics. Session targets carry an explicit `kind` tag;
 /// plan-task claims use `kind: "plan_task_claim"`, plan-task retries use
 /// `kind: "plan_task_retry"`, session runs use `kind: "session_run"`, supervised
-/// processes use `kind: "supervised_process"`, and GUI leases use
-/// `kind: "gui_lease"`.
+/// processes use `kind: "supervised_process"`, GUI leases use
+/// `kind: "gui_lease"`, worktrees use `kind: "worktree"`, and merge entries use
+/// `kind: "merge_entry"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustosActionTarget {
     RuntimeLease(RuntimeLeaseTarget),
@@ -945,6 +1085,8 @@ pub enum CustosActionTarget {
     SessionRun(SessionRunTarget),
     Process(SupervisedProcessTarget),
     GuiLease(GuiLeaseTarget),
+    Worktree(WorktreeQuarantineTarget),
+    MergeEntry(MergeEntryQuarantineTarget),
 }
 
 impl CustosActionTarget {
@@ -957,6 +1099,8 @@ impl CustosActionTarget {
             Self::SessionRun(target) => target.validate(),
             Self::Process(target) => target.validate(),
             Self::GuiLease(target) => target.validate(),
+            Self::Worktree(target) => target.validate(),
+            Self::MergeEntry(target) => target.validate(),
         }
     }
 
@@ -969,6 +1113,8 @@ impl CustosActionTarget {
             Self::SessionRun(target) => &target.session_id,
             Self::Process(target) => &target.session_id,
             Self::GuiLease(target) => &target.session_id,
+            Self::Worktree(target) => &target.session_id,
+            Self::MergeEntry(target) => &target.session_id,
         }
     }
 
@@ -985,6 +1131,8 @@ impl CustosActionTarget {
             Self::SessionRun(target) => action_session_run_target_hash(action_id, target),
             Self::Process(target) => action_process_target_hash(action_id, target),
             Self::GuiLease(target) => action_gui_lease_target_hash(action_id, target),
+            Self::Worktree(target) => target.target_hash_for_action(action_id),
+            Self::MergeEntry(target) => target.target_hash_for_action(action_id),
         }
     }
 
@@ -1007,6 +1155,8 @@ impl CustosActionTarget {
                     CUSTOS_ACTION_RPR_07 | CUSTOS_ACTION_CTN_03
                 )
                 | (Self::GuiLease(_), CUSTOS_ACTION_CTN_07)
+                | (Self::Worktree(_), CUSTOS_ACTION_CTN_04)
+                | (Self::MergeEntry(_), CUSTOS_ACTION_CTN_05)
         )
     }
 }
@@ -1066,6 +1216,20 @@ impl Serialize for CustosActionTarget {
                 let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
                 if let Some(object) = value.as_object_mut() {
                     object.insert("kind".to_string(), Value::String("gui_lease".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::Worktree(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("worktree".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::MergeEntry(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("merge_entry".to_string()));
                 }
                 value.serialize(serializer)
             }
@@ -1132,6 +1296,24 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::GuiLease(target))
+            }
+            Some("worktree") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: WorktreeQuarantineTarget =
+                    serde_json::from_value(Value::Object(object))
+                        .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::Worktree(target))
+            }
+            Some("merge_entry") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: MergeEntryQuarantineTarget =
+                    serde_json::from_value(Value::Object(object))
+                        .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::MergeEntry(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -1490,6 +1672,32 @@ pub fn action_gui_lease_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_GUI_LEASE_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact worktree quarantine.
+pub fn action_worktree_target_hash(
+    action_id: &str,
+    target: &WorktreeQuarantineTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_WORKTREE_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact merge-entry quarantine.
+pub fn action_merge_entry_target_hash(
+    action_id: &str,
+    target: &MergeEntryQuarantineTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_MERGE_ENTRY_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -2136,6 +2344,37 @@ mod tests {
         invalid.generation = 1;
         invalid.surface = "screen".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn worktree_and_merge_entry_targets_are_tagged_and_action_bound() {
+        let worktree = CustosActionTarget::Worktree(WorktreeQuarantineTarget {
+            session_id: "s1".into(),
+            branch: "verlinpark/sessions/s1".into(),
+        });
+        let value = serde_json::to_value(&worktree).unwrap();
+        assert_eq!(value["kind"], "worktree");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, worktree);
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_04));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_05));
+
+        let entry = CustosActionTarget::MergeEntry(MergeEntryQuarantineTarget {
+            session_id: "s1".into(),
+            entry_id: "entry-1".into(),
+        });
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["kind"], "merge_entry");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, entry);
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_05));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_04));
+        assert_ne!(
+            parsed.target_hash_for_action(CUSTOS_ACTION_CTN_05).unwrap(),
+            worktree
+                .target_hash_for_action(CUSTOS_ACTION_CTN_04)
+                .unwrap()
+        );
     }
 
     #[test]

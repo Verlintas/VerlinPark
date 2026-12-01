@@ -159,6 +159,20 @@ pub const ACTIONS: &[ActionSpec] = &[
         implemented: true,
     },
     ActionSpec {
+        id: "CTN-04",
+        class: ActionClass::Containment,
+        summary: "quarantine one worktree/branch from integration",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
+        id: "CTN-05",
+        class: ActionClass::Containment,
+        summary: "quarantine one merge-queue entry",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
         id: "CTN-07",
         class: ActionClass::Containment,
         summary: "release one expired GUI lease",
@@ -286,6 +300,8 @@ mod tests {
         assert!(allows("RPR-07", false));
         assert!(allows("CTN-02", false));
         assert!(allows("CTN-03", false));
+        assert!(allows("CTN-04", false));
+        assert!(allows("CTN-05", false));
         assert!(allows("CTN-07", false));
         assert!(!allows("REC-02", false));
         assert_eq!(

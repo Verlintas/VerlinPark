@@ -1,5 +1,8 @@
 use super::*;
-use vp_protocol::custos::CustosActionApplyParams;
+use vp_protocol::custos::{
+    CustosActionApplyParams, CustosContainmentClearParams, CustosContainmentClearResult,
+    CustosContainmentListParams, CustosContainmentListResult,
+};
 
 pub(super) async fn handle(
     state: &AppState,
@@ -18,6 +21,64 @@ pub(super) async fn handle(
             },
             Err(response) => response_with_id(id, response),
         },
+        "custos.containment.list" => {
+            match parse_params::<CustosContainmentListParams>(request.params) {
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.list_custos_containments(
+                            params.project_id.as_deref(),
+                            params.active_only,
+                            params.limit,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containments)) => {
+                            RpcResponse::success(id, CustosContainmentListResult { containments })
+                        }
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.containment.clear" => {
+            match parse_params::<CustosContainmentClearParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.containment.clear requires explicit confirmation",
+                        json!({"code": "CUSTOS_CONTAINMENT_CLEAR_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let reason = params
+                        .reason
+                        .filter(|reason| !reason.trim().is_empty())
+                        .unwrap_or_else(|| "operator health check".to_string());
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.clear_custos_containment(
+                            &params.id,
+                            &vp_protocol::now_rfc3339(),
+                            &reason,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containment)) => {
+                            RpcResponse::success(id, CustosContainmentClearResult { containment })
+                        }
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
         "runtime.leases" => match state.engine.list_runtime_leases().await {
             Ok(leases) => {
                 let identity = state.engine.daemon_identity();

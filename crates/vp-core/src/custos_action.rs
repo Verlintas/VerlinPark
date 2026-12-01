@@ -13,6 +13,8 @@
 //! - `CTN-01`: cooperatively pause one live session (L3a);
 //! - `CTN-02`: cooperatively preempt one live session (L3a);
 //! - `CTN-03`: stop one verified supervised process group (L3b);
+//! - `CTN-04`: quarantine one session worktree/branch (L3c);
+//! - `CTN-05`: quarantine one merge-queue entry (L3c);
 //! - `CTN-07`: release one expired GUI lease (L3b).
 //!
 //! The root executor verifies the 2-of-3 intent and signs a short-lived
@@ -48,14 +50,15 @@ use serde_json::{Value, json};
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED,
     ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
-    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
-    CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_GUI_LEASE_MISSING,
-    CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
-    CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED, CUSTOS_PROCESS_STOP_MISSING,
-    CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING, CUSTOS_PROJECTION_REPAIR_INCOMPLETE,
-    CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_RUN_RESUME_BLOCKED,
+    CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED,
+    CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
+    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+    CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE,
+    CUSTOS_GUI_LEASE_MISSING, CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_POSTCONDITION_FAILED,
+    CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED,
+    CUSTOS_PROCESS_STOP_MISSING, CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING,
+    CUSTOS_PROJECTION_REPAIR_INCOMPLETE, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
+    CUSTOS_QUARANTINE_TARGET_MISSING, CUSTOS_RUN_POLICY_OFF, CUSTOS_RUN_RESUME_BLOCKED,
     CUSTOS_RUN_TARGET_MISSING, CUSTOS_SCRATCH_NOT_STALE, CUSTOS_SCRATCH_TARGET_MISMATCH,
     CUSTOS_SCRATCH_UNAVAILABLE, CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
     CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE,
@@ -65,12 +68,13 @@ use vp_protocol::custos::{
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
     MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES,
-    MAX_SCRATCH_CLEANUP_ENTRIES, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
-    PROCESS_POSTCONDITION_STOPPED, PROJECTION_POSTCONDITION_CONSISTENT,
-    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
-    SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS,
-    SessionTarget, TASK_POSTCONDITION_RETRY_QUEUED, action_install_key_id,
+    MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
+    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
+    RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS, SessionTarget,
+    TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, action_install_key_id,
 };
 use vp_protocol::types::Session;
 use vp_store::store::{
@@ -447,6 +451,15 @@ fn gui_lease_live() -> CustosActionError {
     )
 }
 
+fn quarantine_target_missing(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_QUARANTINE_TARGET_MISSING,
+        format!("the quarantine target is unavailable: {}", reason.into()),
+        true,
+        "re-read the session/merge queue and sign a fresh intent for the current target",
+    )
+}
+
 fn gui_lease_release_failed(reason: impl Into<String>) -> CustosActionError {
     CustosActionError::new(
         CUSTOS_GUI_LEASE_RELEASE_FAILED,
@@ -535,6 +548,8 @@ fn validate_attestation_shape(
             | CUSTOS_ACTION_CTN_01
             | CUSTOS_ACTION_CTN_02
             | CUSTOS_ACTION_CTN_03
+            | CUSTOS_ACTION_CTN_04
+            | CUSTOS_ACTION_CTN_05
             | CUSTOS_ACTION_CTN_07
     ) {
         return Err(unavailable(format!(
@@ -2078,6 +2093,169 @@ async fn apply_gui_lease_release(
     record_custos_scoped_action(engine, request).await
 }
 
+fn action_time(now_unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(now_unix)
+        .ok()
+        .and_then(|time| {
+            time.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(vp_protocol::now_rfc3339)
+}
+
+async fn apply_worktree_quarantine(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Worktree(target) = &params.target else {
+        return Err(target_mismatch("CTN-04 requires a worktree target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_CTN_04)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_CTN_04,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| quarantine_target_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| quarantine_target_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    if session.branch.as_deref() != Some(target.branch.as_str()) {
+        return Err(quarantine_target_missing(
+            "the target branch is not the session branch",
+        ));
+    }
+    let target_key = format!("{}:{}", session.id, target.branch);
+    store
+        .set_custos_containment(
+            &session.project_id,
+            &session.id,
+            vp_protocol::custos::CONTAINMENT_KIND_WORKTREE,
+            &target_key,
+            "custos.action:CTN-04 worktree quarantine",
+            Some(&params.attestation.intent_id),
+            &action_time(now_unix),
+        )
+        .map_err(|error| quarantine_target_missing(format!("containment write failed: {error}")))?;
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "worktree_quarantine".to_string(),
+        target_ref: Some(target.branch.clone()),
+        action_id: CUSTOS_ACTION_CTN_04.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: WORKTREE_POSTCONDITION_QUARANTINED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
+async fn apply_merge_entry_quarantine(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::MergeEntry(target) = &params.target else {
+        return Err(target_mismatch("CTN-05 requires a merge-entry target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_CTN_05)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_CTN_05,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| quarantine_target_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| quarantine_target_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    let entry = store
+        .get_merge_queue_entry(&target.entry_id)
+        .map_err(|error| quarantine_target_missing(format!("entry lookup failed: {error}")))?
+        .ok_or_else(|| quarantine_target_missing("merge entry not found"))?;
+    if entry.session_id != target.session_id || entry.status == "merged" {
+        return Err(quarantine_target_missing(
+            "the merge entry does not belong to the session or is already merged",
+        ));
+    }
+    store
+        .set_custos_containment(
+            &session.project_id,
+            &session.id,
+            vp_protocol::custos::CONTAINMENT_KIND_MERGE_ENTRY,
+            &entry.id,
+            "custos.action:CTN-05 merge-entry quarantine",
+            Some(&params.attestation.intent_id),
+            &action_time(now_unix),
+        )
+        .map_err(|error| quarantine_target_missing(format!("containment write failed: {error}")))?;
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "merge_entry_quarantine".to_string(),
+        target_ref: Some(target.entry_id.clone()),
+        action_id: CUSTOS_ACTION_CTN_05.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: MERGE_ENTRY_POSTCONDITION_QUARANTINED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -2137,6 +2315,12 @@ impl Engine {
             CUSTOS_ACTION_CTN_03 => apply_process_stop(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_CTN_04 => apply_worktree_quarantine(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_CTN_05 => apply_merge_entry_quarantine(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
             CUSTOS_ACTION_CTN_07 => apply_gui_lease_release(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
@@ -2144,7 +2328,7 @@ impl Engine {
                 CUSTOS_ACTION_UNAVAILABLE,
                 format!("action {other:?} is not available"),
                 false,
-                "use RPR-01–RPR-07 or CTN-01–CTN-03/CTN-07 from the root executor",
+                "use RPR-01–RPR-07 or CTN-01–CTN-05/CTN-07 from the root executor",
             )
             .into()),
         }

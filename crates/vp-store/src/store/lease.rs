@@ -1859,6 +1859,8 @@ impl Store {
                 | vp_protocol::custos::CUSTOS_ACTION_RPR_06
                 | vp_protocol::custos::CUSTOS_ACTION_RPR_07
                 | vp_protocol::custos::CUSTOS_ACTION_CTN_03
+                | vp_protocol::custos::CUSTOS_ACTION_CTN_04
+                | vp_protocol::custos::CUSTOS_ACTION_CTN_05
                 | vp_protocol::custos::CUSTOS_ACTION_CTN_07
         ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
@@ -1882,6 +1884,8 @@ impl Store {
             vp_protocol::custos::CUSTOS_ACTION_RPR_07
             | vp_protocol::custos::CUSTOS_ACTION_CTN_03 => "supervised_process",
             vp_protocol::custos::CUSTOS_ACTION_CTN_07 => "gui_lease",
+            vp_protocol::custos::CUSTOS_ACTION_CTN_04 => "worktree_quarantine",
+            vp_protocol::custos::CUSTOS_ACTION_CTN_05 => "merge_entry_quarantine",
             _ => {
                 return Err(CustosActionStoreError::Internal(anyhow!(
                     "unsupported CUSTOS scoped action {}",

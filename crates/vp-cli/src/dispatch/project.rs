@@ -426,6 +426,37 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosContainments {
+            project,
+            all,
+            limit,
+        } => {
+            rpc(
+                &discovery,
+                "custos.containment.list",
+                json!({
+                    "project_id": project,
+                    "active_only": !all,
+                    "limit": limit,
+                }),
+            )
+            .await?
+        }
+        Command::CustosContainmentClear { id, yes, reason } => {
+            if !yes {
+                bail!("custos-containment-clear requires --yes");
+            }
+            rpc(
+                &discovery,
+                "custos.containment.clear",
+                json!({
+                    "id": id,
+                    "confirm": true,
+                    "reason": reason,
+                }),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

@@ -22,19 +22,22 @@ mod custos_session_action_rpc_tests {
     use vp_core::process_supervisor::StartSpec;
     use vp_core::tools::{ToolContext, ToolRegistry};
     use vp_protocol::custos::{
-        ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-        CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
+        ACTION_ATTESTATION_SCHEMA, CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE,
+        CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04,
+        CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
         CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
         CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
-        CUSTOS_GUI_LEASE_LIVE, CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
-        CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
-        CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING,
-        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget,
-        GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, PROCESS_POSTCONDITION_STOPPED,
-        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
-        PlanTaskRetryTarget, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_ABSENT,
-        SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
-        action_install_key_id,
+        CUSTOS_GUI_LEASE_LIVE, CUSTOS_MERGE_QUARANTINED, CUSTOS_PROCESS_POLICY_OFF,
+        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED,
+        CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
+        CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams, CustosActionAttestation,
+        CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
+        MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
+        PROCESS_POSTCONDITION_STOPPED, PROJECTION_POSTCONDITION_CONSISTENT,
+        PROJECTION_POSTCONDITION_REPAIRED, PlanTaskRetryTarget, RuntimeLeaseTarget,
+        SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
+        SessionTarget, SupervisedProcessTarget, WORKTREE_POSTCONDITION_QUARANTINED,
+        WorktreeQuarantineTarget, action_install_key_id,
     };
     use vp_protocol::types::{ApprovalMode, PlanDepartment, PlanTask, RoleModels, TeamPlan};
     use vp_providers::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent};
@@ -1005,6 +1008,118 @@ mod custos_session_action_rpc_tests {
             .release_computer_lease(&lease.lease_id)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctn_04_quarantines_the_session_branch_and_blocks_enqueue() {
+        let fixture = Fixture::new().await;
+        let session = fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session");
+        let branch = session.branch.clone().expect("session branch");
+        let project_id = session.project_id.clone();
+        let target = CustosActionTarget::Worktree(WorktreeQuarantineTarget {
+            session_id: fixture.session_id.clone(),
+            branch: branch.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_04, &"a4".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("quarantine worktree");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_04);
+        assert_eq!(result["postcondition"], WORKTREE_POSTCONDITION_QUARANTINED);
+        let active = fixture
+            .store
+            .active_custos_containment(
+                &project_id,
+                CONTAINMENT_KIND_WORKTREE,
+                &format!("{}:{}", fixture.session_id, branch),
+            )
+            .unwrap()
+            .expect("active containment");
+        assert_eq!(active.status, "active");
+        let error = fixture
+            .state
+            .engine
+            .ensure_custos_merge_allowed(&fixture.session_id, &branch, None)
+            .await
+            .expect_err("merge blocked");
+        assert!(format!("{error}").contains(CUSTOS_MERGE_QUARANTINED));
+    }
+
+    #[tokio::test]
+    async fn ctn_05_quarantines_a_merge_entry_and_can_be_cleared() {
+        let fixture = Fixture::new().await;
+        let session = fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session");
+        let repo = fixture._temp.path().join("repo");
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .expect("git head");
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        let branch = session.branch.clone().expect("session branch");
+        let entry = fixture
+            .state
+            .engine
+            .enqueue_merge(
+                &fixture.session_id,
+                "agent-1",
+                "Worker",
+                None,
+                &branch,
+                &head,
+                &head,
+                Some("test entry".into()),
+            )
+            .await
+            .expect("enqueue");
+        let target = CustosActionTarget::MergeEntry(MergeEntryQuarantineTarget {
+            session_id: fixture.session_id.clone(),
+            entry_id: entry.id.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_05, &"a5".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("quarantine entry");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_05);
+        assert_eq!(
+            result["postcondition"],
+            MERGE_ENTRY_POSTCONDITION_QUARANTINED
+        );
+        let active = fixture
+            .store
+            .active_custos_containment(&session.project_id, CONTAINMENT_KIND_MERGE_ENTRY, &entry.id)
+            .unwrap()
+            .expect("active containment");
+        let error = fixture
+            .state
+            .engine
+            .ensure_custos_merge_allowed(&fixture.session_id, &branch, Some(&entry.id))
+            .await
+            .expect_err("merge blocked");
+        assert!(format!("{error}").contains(CUSTOS_MERGE_QUARANTINED));
+        fixture
+            .store
+            .clear_custos_containment(
+                &active.id,
+                &vp_protocol::now_rfc3339(),
+                "health check passed",
+            )
+            .unwrap()
+            .expect("cleared");
+        fixture
+            .state
+            .engine
+            .ensure_custos_merge_allowed(&fixture.session_id, &branch, Some(&entry.id))
+            .await
+            .expect("clear unblocks");
     }
 
     #[tokio::test]

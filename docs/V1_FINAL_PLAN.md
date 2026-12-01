@@ -492,10 +492,12 @@ fall back to the proportional guard (ADR-0237). On 2026-12-01, CUSTOS Advanced
 L2b added `RPR-02` stale plan-task claim release and `RPR-04` covered
 projection repair, L2c added `RPR-06` bounded session scratch cleanup and
 `RPR-07` policy-gated supervised-process restart, L2d added `RPR-03`
-interrupted-run reattach and `RPR-05` transient task retry, and L3b added
-`CTN-03` verified process-group stop and `CTN-07` expired GUI-lease release;
-all are test-covered but not VM-drilled (ADR-0248/0249/0250/0251). Native
-computer/Code Mode remain open S1 items, the live run is not a
+interrupted-run reattach and `RPR-05` transient task retry, L3b added
+`CTN-03` verified process-group stop and `CTN-07` expired GUI-lease release,
+and L3c added persistent `CTN-04`/`CTN-05` worktree/merge-entry quarantine with
+enqueue/retry/integration enforcement; all are test-covered but not VM-drilled
+(ADR-0248/0249/0250/0251/0252). Native computer/Code Mode remain open S1 items,
+the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

@@ -133,6 +133,8 @@ pub(crate) async fn run_command(
         | Command::CustosPolicy { .. }
         | Command::CustosPolicySet { .. }
         | Command::CustosStatus { .. }
+        | Command::CustosContainments { .. }
+        | Command::CustosContainmentClear { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }
         | Command::GovernorPreview { .. }

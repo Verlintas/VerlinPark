@@ -255,6 +255,7 @@
 | [0249](adr/0249-custos-l2c-scratch-and-process-restart.md) | CUSTOS L2c adds `RPR-06` bounded daemon-owned session scratch cleanup behind a maintenance session lease, and `RPR-07` policy-gated supervised-process restart that preserves the attempt counter and never overrides `restart_on_boot` | Accepted (2026-12-01) | CUSTOS/Recovery/Operations |
 | [0250](adr/0250-custos-l2d-run-reattach-and-task-retry.md) | CUSTOS L2d adds `RPR-03` interrupted top-level run reattach under `auto_resume` and `RPR-05` interrupted/transient plan-task requeue under the orchestration cap; both use existing resume/retry paths and preserve attempt budgets | Accepted (2026-12-01) | CUSTOS/Recovery/Operations |
 | [0251](adr/0251-custos-l3b-process-stop-and-gui-lease.md) | CUSTOS L3b adds `CTN-03` verified supervised-process-group stop through the existing supervisor and `CTN-07` expired GUI-lease release; neither signals an arbitrary PID nor releases a live lease | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
+| [0252](adr/0252-custos-l3c-persistent-quarantine.md) | CUSTOS L3c adds persistent worktree/branch and merge-entry quarantine (`CTN-04`/`CTN-05`), enforced at enqueue/retry/integration with bounded list/clear RPC/CLI | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
 
 ---
 

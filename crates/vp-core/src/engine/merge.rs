@@ -1,6 +1,39 @@
 use super::*;
 
 impl Engine {
+    /// Refuse merge enqueue/retry/integration when CUSTOS has an active
+    /// worktree/branch or merge-entry containment. The check is read-only and
+    /// runs before any Git mutation.
+    pub async fn ensure_custos_merge_allowed(
+        &self,
+        session_id: &str,
+        branch: &str,
+        entry_id: Option<&str>,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let id = session_id.to_string();
+        let branch = branch.to_string();
+        let entry_id = entry_id.map(str::to_string);
+        let block = tokio::task::spawn_blocking(move || {
+            let session = store
+                .get_session(&id)?
+                .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
+            store.custos_merge_block(&session.project_id, &id, &branch, entry_id.as_deref())
+        })
+        .await??;
+        if let Some(block) = block {
+            anyhow::bail!(
+                "{}: {} containment {} targets {} ({})",
+                vp_protocol::custos::CUSTOS_MERGE_QUARANTINED,
+                block.kind,
+                block.id,
+                block.target,
+                block.reason
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_merge(
         &self,
@@ -1020,6 +1053,8 @@ impl Engine {
         // same gate under the integration lease in case an effect becomes
         // unresolved while the entry waits.
         self.assert_effects_settled(session_id, task_id.as_deref())
+            .await?;
+        self.ensure_custos_merge_allowed(session_id, branch, None)
             .await?;
         let store = self.store.clone();
         let session_id = session_id.to_string();

@@ -8,6 +8,25 @@
 
 ---
 
+## 2026-12-01 CUSTOS Advanced L3c: persistent quarantine
+
+- Added `CTN-04`/`CTN-05` (ADR-0252) and the project-scoped
+  `custos_containments` registry.
+- `CTN-04` quarantines the exact session/branch; `CTN-05` quarantines one
+  exact merge-queue entry. Both use install-key attestations and idempotency
+  receipts.
+- Enqueue, retry, and under-lease integration check the registry before any Git
+  mutation and fail with `CUSTOS_MERGE_QUARANTINED`.
+- Added bounded `custos.containment.list/clear` RPCs and
+  `vp custos-containments` / `vp custos-containment-clear --yes`. Clearing is
+  explicit and records a `custos.containment.cleared` event.
+- Containment rows are operational SQLite state, not `db-rebuild` projections.
+  Remaining L3: project dispatch freeze and safe mode; L4/root hardening remain.
+- Tests: **5,039 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L3b: process stop and GUI lease release
 
 - Added `CTN-03` and `CTN-07` (ADR-0251).

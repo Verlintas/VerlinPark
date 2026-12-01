@@ -28,15 +28,17 @@ use thiserror::Error;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
-    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
-    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
-    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    GUI_POSTCONDITION_RELEASED, MAX_ACTION_TARGET_JSON_BYTES,
+    CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
+    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
+    CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
+    MAX_ACTION_TARGET_JSON_BYTES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
     RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
     SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
     SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
+    WORKTREE_POSTCONDITION_QUARANTINED,
 };
 use vp_protocol::discovery::Discovery;
 
@@ -107,6 +109,8 @@ pub fn verify_action_intent(
                 }
                 RootAction::Rpr05 => "plan-task retry",
                 RootAction::Rpr07 | RootAction::Ctn03 => "supervised process",
+                RootAction::Ctn04 => "worktree",
+                RootAction::Ctn05 => "merge entry",
                 RootAction::Ctn07 => "GUI lease",
                 RootAction::Selftest01 => "self-test",
             }
@@ -468,6 +472,42 @@ fn validate_receipt(
                 }
             };
             if !valid {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::Worktree(target) => {
+            if receipt.action_id != CUSTOS_ACTION_CTN_04 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("worktree_quarantine")
+                || receipt.target_ref.as_deref() != Some(target.branch.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(WORKTREE_POSTCONDITION_QUARANTINED)
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::MergeEntry(target) => {
+            if receipt.action_id != CUSTOS_ACTION_CTN_05 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("merge_entry_quarantine")
+                || receipt.target_ref.as_deref() != Some(target.entry_id.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(MERGE_ENTRY_POSTCONDITION_QUARANTINED)
+            {
                 return Err(ActionError::ReceiptMismatch);
             }
         }

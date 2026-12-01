@@ -2,8 +2,8 @@
 
 Status: **design draft for review — not signed, not shipped, not release-pinned;
 Observer and a partial CUSTOS Advanced slice (SELFTEST-01, the full L2 catalog
-RPR-01–RPR-07, L3a, and L3b) are implemented; CTN-04–CTN-06/safe mode and L4
-are not. The embedded canonical draft still says
+RPR-01–RPR-07, L3a, L3b, and L3c) are implemented; CTN-06/safe mode and L4 are
+not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**
@@ -75,9 +75,11 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   disposable macOS 15 arm64 VM (97 checks, then kept installed for a live
   RPR-01 action, one live pause, and one live preempt) and uninstalled. L3a
   calls the existing pause/preempt run-control paths; L3b uses the existing
-  supervisor/GUI lease paths and never signals an unverified PID. The remaining
-  L3 actions (quarantine, dispatch freeze, safe mode) and L4 remain
-  unimplemented until their fault-injection/shadow/rollback gates pass.
+  supervisor/GUI lease paths and never signals an unverified PID. L3c adds
+  persistent worktree/merge-entry quarantine enforced before enqueue/retry/
+  integration, with explicit operator clear. The remaining L3 actions (project
+  dispatch freeze, safe mode) and L4 remain unimplemented until their
+  fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 

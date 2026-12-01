@@ -17,15 +17,17 @@ use tempfile::TempDir;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-    CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
-    CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
-    CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
-    CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
+    CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_07,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
+    CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
+    GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
     RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
     SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
-    TASK_POSTCONDITION_RETRY_QUEUED, action_install_key_id,
+    TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget,
+    action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -35,7 +37,8 @@ use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
-    CTN_03, CTN_07, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07, RootAction, SELFTEST_01,
+    CTN_03, CTN_04, CTN_05, CTN_07, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07,
+    RootAction, SELFTEST_01,
 };
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
@@ -224,6 +227,20 @@ impl Fixture {
             surface: "gui".into(),
             session_id: "s1".into(),
             expires_at: "2026-11-30T00:00:00Z".into(),
+        })
+    }
+
+    fn worktree(&self) -> CustosActionTarget {
+        CustosActionTarget::Worktree(WorktreeQuarantineTarget {
+            session_id: "s1".into(),
+            branch: "verlinpark/sessions/s1".into(),
+        })
+    }
+
+    fn merge_entry(&self) -> CustosActionTarget {
+        CustosActionTarget::MergeEntry(MergeEntryQuarantineTarget {
+            session_id: "s1".into(),
+            entry_id: "entry-1".into(),
         })
     }
 
@@ -484,6 +501,32 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::Worktree(target), CUSTOS_ACTION_CTN_04) => {
+                CustosActionReceipt::new_scoped(
+                    &target.session_id,
+                    "worktree_quarantine",
+                    Some(&target.branch),
+                    CUSTOS_ACTION_CTN_04,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    WORKTREE_POSTCONDITION_QUARANTINED,
+                    NOW,
+                )
+            }
+            (CustosActionTarget::MergeEntry(target), CUSTOS_ACTION_CTN_05) => {
+                CustosActionReceipt::new_scoped(
+                    &target.session_id,
+                    "merge_entry_quarantine",
+                    Some(&target.entry_id),
+                    CUSTOS_ACTION_CTN_05,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -517,6 +560,8 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id("CTN-01"), Some(RootAction::Ctn01));
     assert_eq!(RootAction::from_id("CTN-02"), Some(RootAction::Ctn02));
     assert_eq!(RootAction::from_id(CTN_03), Some(RootAction::Ctn03));
+    assert_eq!(RootAction::from_id(CTN_04), Some(RootAction::Ctn04));
+    assert_eq!(RootAction::from_id(CTN_05), Some(RootAction::Ctn05));
     assert_eq!(RootAction::from_id(CTN_07), Some(RootAction::Ctn07));
     assert_eq!(
         RootAction::from_id(SELFTEST_01),
@@ -569,6 +614,8 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::Rpr06.id(), RPR_06);
     assert_eq!(RootAction::Rpr07.id(), RPR_07);
     assert_eq!(RootAction::Ctn03.id(), CTN_03);
+    assert_eq!(RootAction::Ctn04.id(), CTN_04);
+    assert_eq!(RootAction::Ctn05.id(), CTN_05);
     assert_eq!(RootAction::Ctn07.id(), CTN_07);
     assert!(RootAction::Rpr02.is_daemon_action());
     assert!(RootAction::Rpr04.is_daemon_action());
@@ -610,6 +657,18 @@ fn action_catalog_and_target_helper_are_closed() {
     let parsed = parse_target_json(gui_helper["target"].as_str().expect("target")).expect("parse");
     assert_eq!(parsed, gui_lease);
     assert!(target_helper(CTN_07, &fixture.session()).is_err());
+
+    let worktree = fixture.worktree();
+    let worktree_helper = target_helper(CTN_04, &worktree).expect("worktree helper");
+    let parsed =
+        parse_target_json(worktree_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, worktree);
+    let entry = fixture.merge_entry();
+    let entry_helper = target_helper(CTN_05, &entry).expect("entry helper");
+    let parsed =
+        parse_target_json(entry_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, entry);
+    assert!(target_helper(CTN_05, &worktree).is_err());
 }
 
 #[test]
@@ -937,6 +996,63 @@ fn ctn_03_and_ctn_07_receipts_are_target_bound_and_audited() {
     );
     let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
     assert!(audit.contains(&format!("\"action_id\":\"{CTN_07}\"")));
+}
+
+#[test]
+fn ctn_04_and_ctn_05_receipts_are_target_bound_and_audited() {
+    let fixture = Fixture::new();
+    let worktree = fixture.worktree();
+    let signed = fixture.signed_intent_with(&worktree, CTN_04, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &worktree,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("worktree quarantine");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_CTN_04);
+    assert_eq!(
+        outcome.receipt.target_kind.as_deref(),
+        Some("worktree_quarantine")
+    );
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(WORKTREE_POSTCONDITION_QUARANTINED)
+    );
+
+    let fixture = Fixture::new();
+    let entry = fixture.merge_entry();
+    let signed = fixture.signed_intent_with(&entry, CTN_05, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &entry,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("merge entry quarantine");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_CTN_05);
+    assert_eq!(
+        outcome.receipt.target_kind.as_deref(),
+        Some("merge_entry_quarantine")
+    );
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(MERGE_ENTRY_POSTCONDITION_QUARANTINED)
+    );
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains(&format!("\"action_id\":\"{CTN_05}\"")));
 }
 
 #[test]

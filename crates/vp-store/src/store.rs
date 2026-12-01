@@ -6770,6 +6770,7 @@ mod runtime;
 mod scheduler;
 mod schema;
 mod schema_custos_action;
+mod schema_custos_containment;
 mod schema_custos_policy;
 mod schema_guard;
 mod schema_run_policy;
@@ -6782,6 +6783,7 @@ mod worktrees;
 
 mod continuation_lease;
 mod coordination;
+mod custos_containment;
 pub mod employment;
 mod gate;
 pub mod identity_memory;

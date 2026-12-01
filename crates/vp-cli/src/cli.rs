@@ -2373,6 +2373,31 @@ pub(crate) enum Command {
     /// Show the current CUSTOS tier, marker validity, and gate matrix.
     #[command(name = "custos-status")]
     CustosStatus { project: String },
+    /// List active CUSTOS worktree/merge-entry containments.
+    #[command(name = "custos-containments")]
+    CustosContainments {
+        /// Project id. Omit to list across projects.
+        #[arg(long)]
+        project: Option<String>,
+        /// Include cleared rows.
+        #[arg(long)]
+        all: bool,
+        /// Maximum rows.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Clear one CUSTOS containment after a health check.
+    #[command(name = "custos-containment-clear")]
+    CustosContainmentClear {
+        /// Containment id.
+        id: String,
+        /// Explicit confirmation.
+        #[arg(long)]
+        yes: bool,
+        /// Health-check reason recorded on the clear.
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

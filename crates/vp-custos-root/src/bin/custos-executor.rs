@@ -3,7 +3,7 @@
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
 //! signed public marker. `apply --yes` runs a scoped RPR-01–RPR-07 or
-//! CTN-01–CTN-03/CTN-07 action after verifying the 2-of-3 intent, publishing
+//! CTN-01–CTN-05/CTN-07 action after verifying the 2-of-3 intent, publishing
 //! the public keys, and calling the daemon's single `custos.action.apply`
 //! method. `daemon` is a
 //! minimal root liveness loop and performs no actions.
@@ -29,8 +29,9 @@ use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
-    CustosActionTarget, GuiLeaseTarget, PlanTaskClaimTarget, PlanTaskRetryTarget,
-    RuntimeLeaseTarget, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+    CustosActionTarget, GuiLeaseTarget, MergeEntryQuarantineTarget, PlanTaskClaimTarget,
+    PlanTaskRetryTarget, RuntimeLeaseTarget, SessionRunTarget, SessionTarget,
+    SupervisedProcessTarget, WorktreeQuarantineTarget,
 };
 
 fn main() -> ExitCode {
@@ -141,6 +142,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Ctn01
         | RootAction::Ctn02
         | RootAction::Ctn03
+        | RootAction::Ctn04
+        | RootAction::Ctn05
         | RootAction::Ctn07 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
@@ -319,6 +322,20 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::Process(target)
         }
+        RootAction::Ctn04 => {
+            let target = WorktreeQuarantineTarget {
+                session_id: take_required(&mut args, "--session")?,
+                branch: take_required(&mut args, "--branch")?,
+            };
+            CustosActionTarget::Worktree(target)
+        }
+        RootAction::Ctn05 => {
+            let target = MergeEntryQuarantineTarget {
+                session_id: take_required(&mut args, "--session")?,
+                entry_id: take_required(&mut args, "--entry")?,
+            };
+            CustosActionTarget::MergeEntry(target)
+        }
         RootAction::Ctn07 => {
             let target = GuiLeaseTarget {
                 lease_id: take_required(&mut args, "--lease")?,
@@ -476,6 +493,8 @@ fn print_help() {
            target --action RPR-07 --session ID --process ID --state STATE --command-hash SHA256\n\
            target --action <CTN-01|CTN-02> --session ID [--expected-status STATUS]\n\
            target --action CTN-03 --session ID --process ID --state STATE --command-hash SHA256\n\
+           target --action CTN-04 --session ID --branch BRANCH\n\
+           target --action CTN-05 --session ID --entry ENTRY_ID\n\
            target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
@@ -492,7 +511,8 @@ fn print_help() {
          RPR-06 removes one stale daemon-owned session scratch. RPR-07\n\
          restarts one supervised process only when restart_on_boot is enabled.\n\
          CTN-01/CTN-02 are cooperative session pause/preempt requests. CTN-03\n\
-         stops one verified supervised process group. CTN-07 releases only an\n\
-         expired GUI lease."
+         stops one verified supervised process group. CTN-04/CTN-05 quarantine\n\
+         one worktree/branch or merge entry from integration. CTN-07 releases\n\
+         only an expired GUI lease."
     );
 }
