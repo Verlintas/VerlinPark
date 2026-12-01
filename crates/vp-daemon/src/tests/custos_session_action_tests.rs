@@ -22,16 +22,18 @@ mod custos_session_action_rpc_tests {
     use vp_core::tools::ToolRegistry;
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_06,
-        CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
-        CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
+        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
+        CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+        CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_PROCESS_POLICY_OFF,
+        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED,
         CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
-        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget,
-        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED, RuntimeLeaseTarget,
-        SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED, SessionTarget,
-        SupervisedProcessTarget, action_install_key_id,
+        CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams, CustosActionAttestation,
+        CustosActionTarget, PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
+        PlanTaskRetryTarget, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_ABSENT,
+        SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+        action_install_key_id,
     };
-    use vp_protocol::types::{ApprovalMode, RoleModels};
+    use vp_protocol::types::{ApprovalMode, PlanDepartment, PlanTask, RoleModels, TeamPlan};
     use vp_providers::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent};
 
     const INSTALL_ID: &str = "install-session-action-test";
@@ -732,6 +734,138 @@ mod custos_session_action_rpc_tests {
             .await
             .expect_err("policy off");
         assert_eq!(typed_code(&error), CUSTOS_PROCESS_POLICY_OFF);
+    }
+
+    #[tokio::test]
+    async fn rpr_05_requeues_an_interrupted_task_without_resetting_attempts() {
+        let fixture = Fixture::new().await;
+        let project_id = fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session")
+            .project_id;
+        let plan = TeamPlan {
+            goal: "custos retry".into(),
+            departments: vec![PlanDepartment {
+                name: "impl".into(),
+                manager_title: "Implementation".into(),
+                profile: "coding".into(),
+                objective: "implement".into(),
+                token_budget: None,
+                cost_budget_usd: None,
+            }],
+            tasks: vec![PlanTask {
+                id: "T1".into(),
+                department: "impl".into(),
+                title: "T1".into(),
+                kind: "coding".into(),
+                priority: 0,
+                profile: None,
+                deps: vec![],
+                write_scope: vec!["src/**".into()],
+                acceptance: vec!["done".into()],
+                token_budget: None,
+                cost_budget_usd: None,
+                parent_task_id: None,
+                fanout_key: None,
+                fanout_join_for: None,
+            }],
+        };
+        let event = fixture
+            .store
+            .append_event(
+                &fixture.session_id,
+                "team_plan.submitted",
+                serde_json::to_value(&plan).unwrap(),
+            )
+            .unwrap();
+        fixture
+            .store
+            .sync_plan_tasks(&fixture.session_id, &project_id, event.seq, &plan)
+            .unwrap();
+        let claimed = fixture
+            .store
+            .claim_plan_tasks(&fixture.session_id, event.seq, &["T1".into()])
+            .unwrap();
+        fixture
+            .store
+            .interrupt_session_plan_tasks(&fixture.session_id, "simulated restart")
+            .unwrap();
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "idle")
+            .unwrap();
+        let target = CustosActionTarget::PlanTaskRetry(PlanTaskRetryTarget {
+            session_id: fixture.session_id.clone(),
+            plan_seq: event.seq,
+            task_id: "T1".into(),
+            status: "interrupted".into(),
+            attempts: claimed[0].attempts,
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_RPR_05, &"e3".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("retry task");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_RPR_05);
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["postcondition"], "task_retry_queued");
+        assert_eq!(result["target_kind"], "plan_task_retry");
+        assert_eq!(result["target_ref"], "T1");
+        let task = fixture
+            .store
+            .list_plan_tasks(None, Some(fixture.session_id.as_str()))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.task_id == "T1")
+            .expect("task");
+        assert_eq!(task.status, "pending");
+        assert_eq!(task.attempts, claimed[0].attempts);
+
+        let seq = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            fixture
+                .store
+                .latest_session_seq(&fixture.session_id)
+                .unwrap(),
+            seq
+        );
+    }
+
+    #[tokio::test]
+    async fn rpr_03_requires_auto_resume_and_rpr_05_reports_a_missing_task() {
+        let fixture = Fixture::new().await;
+        let run_target = CustosActionTarget::SessionRun(SessionRunTarget {
+            session_id: fixture.session_id.clone(),
+            run_id: "run-missing".into(),
+            status: "interrupted".into(),
+            attempt: 1,
+        });
+        let params = fixture.params(&run_target, CUSTOS_ACTION_RPR_03, &"e1".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("auto_resume off");
+        assert_eq!(typed_code(&error), CUSTOS_RUN_POLICY_OFF);
+
+        let task_target = CustosActionTarget::PlanTaskRetry(PlanTaskRetryTarget {
+            session_id: fixture.session_id.clone(),
+            plan_seq: 1,
+            task_id: "T1".into(),
+            status: "interrupted".into(),
+            attempts: 1,
+        });
+        let params = fixture.params(&task_target, CUSTOS_ACTION_RPR_05, &"e2".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("missing task");
+        assert_eq!(typed_code(&error), CUSTOS_TASK_RETRY_MISSING);
     }
 
     #[tokio::test]

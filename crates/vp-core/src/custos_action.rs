@@ -5,7 +5,9 @@
 //!
 //! - `RPR-01`: reclaim one expired runtime lease (L2a);
 //! - `RPR-02`: release one exact stale plan-task claim (L2b);
+//! - `RPR-03`: reattach one interrupted top-level run under `auto_resume` (L2d);
 //! - `RPR-04`: replay/repair covered projections of one quiescent session (L2b);
+//! - `RPR-05`: requeue one interrupted/transient plan task under the retry cap (L2d);
 //! - `RPR-06`: remove one stale daemon-owned session scratch (L2c);
 //! - `RPR-07`: restart one policy-enabled supervised process (L2c);
 //! - `CTN-01`: cooperatively pause one live session (L3a);
@@ -44,22 +46,26 @@ use serde_json::{Value, json};
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED,
     ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_EXPIRED,
-    CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
-    CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
-    CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING,
-    CUSTOS_PROJECTION_REPAIR_INCOMPLETE, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
-    CUSTOS_SCRATCH_NOT_STALE, CUSTOS_SCRATCH_TARGET_MISMATCH, CUSTOS_SCRATCH_UNAVAILABLE,
-    CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
-    CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH,
-    CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_LIVE, CUSTOS_TASK_CLAIM_MISSING,
-    CUSTOS_TASK_CLAIM_NOT_STALE, CustosActionApplyParams, CustosActionAttestation,
+    CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
+    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+    CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED,
+    CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_TARGET_LIVE,
+    CUSTOS_PROCESS_TARGET_MISSING, CUSTOS_PROJECTION_REPAIR_INCOMPLETE,
+    CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_RUN_RESUME_BLOCKED,
+    CUSTOS_RUN_TARGET_MISSING, CUSTOS_SCRATCH_NOT_STALE, CUSTOS_SCRATCH_TARGET_MISMATCH,
+    CUSTOS_SCRATCH_UNAVAILABLE, CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
+    CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_LIVE,
+    CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_LIVE,
+    CUSTOS_TASK_CLAIM_MISSING, CUSTOS_TASK_CLAIM_NOT_STALE, CUSTOS_TASK_RETRY_BLOCKED,
+    CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
+    CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, MAX_ACTION_ATTESTATION_TTL_SECS,
     MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_CONSISTENT,
-    PROJECTION_POSTCONDITION_REPAIRED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
-    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS, SessionTarget, action_install_key_id,
+    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
+    SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS,
+    SessionTarget, TASK_POSTCONDITION_RETRY_QUEUED, action_install_key_id,
 };
 use vp_protocol::types::Session;
 use vp_store::store::{
@@ -319,6 +325,87 @@ fn process_restart_blocked(reason: impl Into<String>) -> CustosActionError {
     )
 }
 
+fn run_target_missing(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_RUN_TARGET_MISSING,
+        format!("the durable run target is unavailable: {}", reason.into()),
+        true,
+        "re-read session.runs and sign a fresh intent for the current interrupted run",
+    )
+}
+
+fn run_policy_off() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_RUN_POLICY_OFF,
+        "the project SessionRunPolicy does not enable auto_resume",
+        false,
+        "enable auto_resume explicitly or resume the run through the operator path",
+    )
+}
+
+fn run_resume_blocked(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_RUN_RESUME_BLOCKED,
+        format!(
+            "the existing run resume preflight refused the run: {}",
+            reason.into()
+        ),
+        false,
+        "inspect session.runs and the run journal; this action never bypasses the resume preflight",
+    )
+}
+
+fn task_retry_missing(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_TASK_RETRY_MISSING,
+        format!(
+            "the plan-task retry target is unavailable: {}",
+            reason.into()
+        ),
+        true,
+        "re-read task.queue and sign a fresh intent for the current task row",
+    )
+}
+
+fn task_retry_policy_off() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_TASK_RETRY_POLICY_OFF,
+        "the project OrchestrationPolicy does not enable auto_retry_failed",
+        false,
+        "enable auto_retry_failed explicitly or retry the task through the operator path",
+    )
+}
+
+fn task_retry_not_transient() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_TASK_RETRY_NOT_TRANSIENT,
+        "the task failure is not classified as transient",
+        false,
+        "inspect task.queue last_error; CUSTOS only requeues interrupted or clearly transient failures",
+    )
+}
+
+fn task_retry_cap(attempts: u32, max_attempts: u32) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_TASK_RETRY_CAP,
+        format!("the task has used {attempts}/{max_attempts} orchestration attempts"),
+        false,
+        "inspect and fix the failure before an explicit operator retry",
+    )
+}
+
+fn task_retry_blocked(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_TASK_RETRY_BLOCKED,
+        format!(
+            "the normal plan retry path refused the task: {}",
+            reason.into()
+        ),
+        false,
+        "inspect the session state and task row; this action never bypasses the retry path",
+    )
+}
+
 fn map_store_error(error: CustosActionStoreError) -> CustosActionError {
     match error {
         CustosActionStoreError::TargetMissing => target_missing(),
@@ -387,7 +474,9 @@ fn validate_attestation_shape(
         attestation.action_id.as_str(),
         CUSTOS_ACTION_RPR_01
             | CUSTOS_ACTION_RPR_02
+            | CUSTOS_ACTION_RPR_03
             | CUSTOS_ACTION_RPR_04
+            | CUSTOS_ACTION_RPR_05
             | CUSTOS_ACTION_RPR_06
             | CUSTOS_ACTION_RPR_07
             | CUSTOS_ACTION_CTN_01
@@ -1496,6 +1585,256 @@ fn process_target_missing_with(reason: impl Into<String>) -> CustosActionError {
     )
 }
 
+async fn apply_run_reattach(
+    engine: &Engine,
+    agent: &AgentService,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::SessionRun(target) = &params.target else {
+        return Err(target_mismatch("RPR-03 requires a session-run target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_RPR_03)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_RPR_03,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| run_target_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| run_target_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    if matches!(
+        session.status.as_str(),
+        "running" | "paused" | "waiting_input" | "queued" | "starting"
+    ) {
+        return Err(run_resume_blocked(format!(
+            "the session is {:?}",
+            session.status
+        )));
+    }
+    let policy = crate::run_journal::policy(engine, &session.project_id)
+        .await
+        .map_err(|error| run_resume_blocked(format!("policy lookup failed: {error:#}")))?;
+    if !policy.auto_resume {
+        return Err(run_policy_off());
+    }
+    let run_id = target.run_id.clone();
+    let run = store
+        .get_session_run(&run_id)
+        .map_err(|error| run_target_missing(format!("run lookup failed: {error}")))?
+        .ok_or_else(|| run_target_missing("run not found"))?;
+    if run.session_id != target.session_id
+        || !run.top_level
+        || run.status != target.status
+        || run.attempt != target.attempt
+    {
+        return Err(run_target_missing("the stored run differs from the target"));
+    }
+    if run.status != "interrupted" {
+        return Err(run_target_missing("the run is not interrupted"));
+    }
+    if run.failure.as_ref().is_some_and(|failure| {
+        matches!(
+            failure.kind.as_str(),
+            "cancelled" | "superseded" | "preempted"
+        )
+    }) {
+        return Err(run_resume_blocked(
+            "the interrupted run was explicitly cancelled, superseded, or preempted",
+        ));
+    }
+    let runs = store
+        .list_session_runs(&target.session_id, 100)
+        .map_err(|error| run_target_missing(format!("run list failed: {error}")))?;
+    if runs.iter().any(|run| run.status == "running") {
+        return Err(run_resume_blocked("the session already has a live run"));
+    }
+    let result = agent
+        .resume_session_run(
+            &target.session_id,
+            Some(&target.run_id),
+            Some(&params.attestation.intent_id),
+        )
+        .await
+        .map_err(|error| run_resume_blocked(format!("{error:#}")))?;
+    if !result.resumed {
+        return Err(run_resume_blocked("the resume path returned resumed=false"));
+    }
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "session_run".to_string(),
+        target_ref: Some(target.run_id.clone()),
+        action_id: CUSTOS_ACTION_RPR_03.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: RUN_POSTCONDITION_RESUMED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
+fn is_transient_task_failure(status: &str, last_error: Option<&str>) -> bool {
+    if status == "interrupted" {
+        return true;
+    }
+    let Some(last_error) = last_error else {
+        return false;
+    };
+    let text = last_error.to_ascii_lowercase();
+    [
+        "provider",
+        "timeout",
+        "timed out",
+        "connection",
+        "temporary",
+        "temporarily",
+        "rate limit",
+        "overloaded",
+        "stream",
+        "502",
+        "503",
+        "504",
+        "429",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+async fn apply_task_retry(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::PlanTaskRetry(target) = &params.target else {
+        return Err(target_mismatch("RPR-05 requires a plan-task retry target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_RPR_05)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_RPR_05,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| task_retry_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| task_retry_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    if !matches!(
+        session.status.as_str(),
+        "idle" | "failed" | "cancelled" | "draft"
+    ) {
+        return Err(task_retry_blocked(format!(
+            "the session is {:?}; stop it before retrying a task",
+            session.status
+        )));
+    }
+    let policy = engine
+        .orchestration_policy(&session.project_id)
+        .await
+        .map_err(|error| task_retry_blocked(format!("policy lookup failed: {error:#}")))?;
+    if !policy.auto_retry_failed {
+        return Err(task_retry_policy_off());
+    }
+    if policy.max_attempts == 0 {
+        return Err(task_retry_cap(target.attempts, policy.max_attempts));
+    }
+    let tasks = store
+        .list_plan_tasks(None, Some(target.session_id.as_str()))
+        .map_err(|error| task_retry_missing(format!("task lookup failed: {error}")))?;
+    let task = tasks
+        .into_iter()
+        .find(|task| task.task_id == target.task_id)
+        .ok_or_else(|| task_retry_missing("task not found"))?;
+    if task.plan_seq != target.plan_seq
+        || task.status != target.status
+        || task.attempts != target.attempts
+    {
+        return Err(task_retry_missing(
+            "the stored plan task differs from the target",
+        ));
+    }
+    if !is_transient_task_failure(&task.status, task.last_error.as_deref()) {
+        return Err(task_retry_not_transient());
+    }
+    if task.attempts >= policy.max_attempts {
+        return Err(task_retry_cap(task.attempts, policy.max_attempts));
+    }
+    let retried = engine
+        .retry_plan_task(&target.session_id, &target.task_id)
+        .await
+        .map_err(|error| task_retry_blocked(format!("{error:#}")))?;
+    if retried.plan_seq != target.plan_seq || retried.status != "pending" {
+        return Err(task_retry_blocked(
+            "the normal retry path changed the plan revision or status",
+        ));
+    }
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "plan_task_retry".to_string(),
+        target_ref: Some(target.task_id.clone()),
+        action_id: CUSTOS_ACTION_RPR_05.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: TASK_POSTCONDITION_RETRY_QUEUED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -1532,6 +1871,12 @@ impl Engine {
                 .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
                 .map_err(anyhow::Error::from)
             }
+            CUSTOS_ACTION_RPR_03 => apply_run_reattach(self, agent, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_RPR_05 => apply_task_retry(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
             CUSTOS_ACTION_RPR_04 => apply_projection_repair(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
@@ -1550,7 +1895,7 @@ impl Engine {
                 CUSTOS_ACTION_UNAVAILABLE,
                 format!("action {other:?} is not available"),
                 false,
-                "use RPR-01, RPR-02, RPR-04, RPR-06, RPR-07, CTN-01, or CTN-02 from the root executor",
+                "use RPR-01, RPR-02, RPR-03, RPR-04, RPR-05, RPR-06, RPR-07, CTN-01, or CTN-02 from the root executor",
             )
             .into()),
         }

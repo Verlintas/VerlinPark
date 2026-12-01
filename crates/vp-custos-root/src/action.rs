@@ -6,8 +6,10 @@
 //! exact stale plan-task claim and `RPR-04` replays/repairs covered projections
 //! of one quiescent session. L2c `RPR-06` removes one stale daemon-owned
 //! session scratch and `RPR-07` restarts one policy-enabled supervised process.
-//! L3a `CTN-01`/`CTN-02` request cooperative session pause/preempt through the
-//! existing operator paths. The root executor enforces the quorum. The daemon
+//! L2d `RPR-03` reattaches one interrupted top-level run under `auto_resume`
+//! and `RPR-05` requeues one interrupted/transient plan task under the retry
+//! cap. L3a `CTN-01`/`CTN-02` request cooperative session pause/preempt through
+//! the existing operator paths. The root executor enforces the quorum. The daemon
 //! verifies only the install-key attestation and the Advanced marker; it does
 //! not independently verify the 2-of-3 quorum. That limitation is intentional
 //! and documented.
@@ -26,13 +28,14 @@ use thiserror::Error;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
-    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    MAX_ACTION_TARGET_JSON_BYTES, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
-    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
-    SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
-    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
+    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
+    CustosActionReceipt, CustosActionTarget, MAX_ACTION_TARGET_JSON_BYTES,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_CONSISTENT,
+    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
+    SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED,
+    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
 };
 use vp_protocol::discovery::Discovery;
 
@@ -97,9 +100,11 @@ pub fn verify_action_intent(
             match action {
                 RootAction::Rpr01 => "runtime lease",
                 RootAction::Rpr02 => "plan-task claim",
+                RootAction::Rpr03 => "session run",
                 RootAction::Rpr04 | RootAction::Rpr06 | RootAction::Ctn01 | RootAction::Ctn02 => {
                     "session"
                 }
+                RootAction::Rpr05 => "plan-task retry",
                 RootAction::Rpr07 => "supervised process",
                 RootAction::Selftest01 => "self-test",
             }
@@ -354,6 +359,42 @@ fn validate_receipt(
                 return Err(ActionError::ReceiptStatus(receipt.status.clone()));
             }
             if receipt.postcondition.as_deref() != Some(TASK_POSTCONDITION_PENDING) {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::PlanTaskRetry(target) => {
+            if receipt.action_id != CUSTOS_ACTION_RPR_05 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("plan_task_retry")
+                || receipt.target_ref.as_deref() != Some(target.task_id.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(TASK_POSTCONDITION_RETRY_QUEUED)
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::SessionRun(target) => {
+            if receipt.action_id != CUSTOS_ACTION_RPR_03 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("session_run")
+                || receipt.target_ref.as_deref() != Some(target.run_id.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(RUN_POSTCONDITION_RESUMED)
+            {
                 return Err(ActionError::ReceiptMismatch);
             }
         }

@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + L2a RPR-01 + L3a CTN-01/02, VM only | **Partial** | rest of L2/L3/L4, safe mode, root vault/anchor, quorum verification, primary install |
+| CUSTOS Advanced | SELFTEST + full L2 RPR-01–RPR-07 + L3a CTN-01/02; L2b–L2d test-covered only | **Partial** | remaining L3/L4, safe mode, root vault/anchor, quorum verification, VM drills, primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -102,13 +102,13 @@ whose `agent.start` failed (no provider configured), so it proves lease reclaim
 and replay, not an action against a live agent. L3a used a live fake provider
 and is the stronger action evidence.
 
-`RPR-01`, `RPR-02`, `RPR-04`, `RPR-06`, `RPR-07`, `CTN-01`, and `CTN-02` are
-now executable (2026-12-01 update; the L2b/L2c actions are test-covered but not
-VM-drilled). Remaining L2 repairs (`RPR-03`, `RPR-05`), process stop, GUI
-lease/input suspension, quarantine, dispatch freeze, safe mode enforcement, L4
-restart/restore, root-owned vault/anchor, daemon-independent 2-of-3/marker
-verification, replayable receipts, GC, and action fault injection are absent.
-This is a CUSTOS implementation phase, not a release checklist.
+The full L2 repair catalog (`RPR-01`–`RPR-07`) plus `CTN-01`/`CTN-02` is now
+executable (2026-12-01 update; L2b–L2d are test-covered but not VM-drilled).
+Process stop, GUI lease/input suspension, quarantine, dispatch freeze, safe mode
+enforcement, L4 restart/restore, root-owned vault/anchor,
+daemon-independent 2-of-3/marker verification, replayable receipts, GC, and
+action fault injection are absent. This is a CUSTOS implementation phase, not a
+release checklist.
 
 ### Consequence for V1
 
@@ -171,7 +171,7 @@ Stop adding unrelated features. Freeze the resolved V1 scope, then close evidenc
 3. Close SEC-PERSIST and the other S0/S1 rows (or record explicit owner
    waivers/non-goals).
 4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
-   CUSTOS design as its own phase: remaining L2/L3/L4, safe mode, root
+   CUSTOS design as its own phase: remaining L3/L4, safe mode, root
    vault/anchor, quorum/marker verification, replayable receipts, GC, and
    action fault injection. Do not call the current slice delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault

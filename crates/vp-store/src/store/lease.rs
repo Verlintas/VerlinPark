@@ -1854,7 +1854,10 @@ impl Store {
     ) -> Result<CustosSessionActionOutcome, CustosActionStoreError> {
         if !matches!(
             request.action_id.as_str(),
-            vp_protocol::custos::CUSTOS_ACTION_RPR_06 | vp_protocol::custos::CUSTOS_ACTION_RPR_07
+            vp_protocol::custos::CUSTOS_ACTION_RPR_03
+                | vp_protocol::custos::CUSTOS_ACTION_RPR_05
+                | vp_protocol::custos::CUSTOS_ACTION_RPR_06
+                | vp_protocol::custos::CUSTOS_ACTION_RPR_07
         ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "unsupported CUSTOS scoped action {}",
@@ -1870,10 +1873,17 @@ impl Store {
                 request.status
             )));
         }
-        let expected_kind = if request.action_id == vp_protocol::custos::CUSTOS_ACTION_RPR_06 {
-            "session"
-        } else {
-            "supervised_process"
+        let expected_kind = match request.action_id.as_str() {
+            vp_protocol::custos::CUSTOS_ACTION_RPR_03 => "session_run",
+            vp_protocol::custos::CUSTOS_ACTION_RPR_05 => "plan_task_retry",
+            vp_protocol::custos::CUSTOS_ACTION_RPR_06 => "session",
+            vp_protocol::custos::CUSTOS_ACTION_RPR_07 => "supervised_process",
+            _ => {
+                return Err(CustosActionStoreError::Internal(anyhow!(
+                    "unsupported CUSTOS scoped action {}",
+                    request.action_id
+                )));
+            }
         };
         if request.target_kind != expected_kind || request.target_ref.is_none() {
             return Err(CustosActionStoreError::TargetMismatch {
@@ -2680,6 +2690,39 @@ mod custos_action_tests {
             panic!("expected applied");
         };
         assert_eq!(receipt.target_ref.as_deref(), Some("proc-1"));
+
+        for (kind, reference, action_id, postcondition, intent) in [
+            (
+                "session_run",
+                "run-1",
+                vp_protocol::custos::CUSTOS_ACTION_RPR_03,
+                "run_resumed",
+                "73".repeat(16),
+            ),
+            (
+                "plan_task_retry",
+                "T1",
+                vp_protocol::custos::CUSTOS_ACTION_RPR_05,
+                "task_retry_queued",
+                "74".repeat(16),
+            ),
+        ] {
+            let request = scoped_request(
+                &session_id,
+                kind,
+                Some(reference),
+                action_id,
+                intent.as_str(),
+                postcondition,
+            );
+            let CustosSessionActionOutcome::Applied { receipt, .. } =
+                store.record_custos_scoped_action(&request).unwrap()
+            else {
+                panic!("expected applied");
+            };
+            assert_eq!(receipt.target_kind.as_deref(), Some(kind));
+            assert_eq!(receipt.target_ref.as_deref(), Some(reference));
+        }
 
         let mut mismatch = process;
         mismatch.target_ref = Some("proc-2".into());

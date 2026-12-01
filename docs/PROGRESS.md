@@ -8,6 +8,29 @@
 
 ---
 
+## 2026-12-01 CUSTOS Advanced L2d: run reattach and task retry
+
+- Added `RPR-03` and `RPR-05` (ADR-0250), completing the L2 action catalog.
+- `RPR-03` targets one exact `session_run` (session, run id, `interrupted`,
+  attempt). It requires project `SessionRunPolicy.auto_resume`, refuses active
+  sessions, live runs, and cancelled/superseded/preempted failures, and calls
+  the existing resume preflight with the CUSTOS intent id as the operation id.
+  It records `run_resumed` only when the normal path returns `resumed=true`.
+- `RPR-05` targets one exact `plan_task_retry` (session, plan revision, task,
+  status, attempts). It requires `auto_retry_failed` and `max_attempts`,
+  accepts only `interrupted` or a failed task with a bounded transient error
+  marker, never resets attempts, and calls the normal `retry_plan_task` path.
+  It records `task_retry_queued` only when the same plan revision returns
+  `pending`.
+- Added root catalog/role/CLI/daemon-client coverage, typed errors, and charter
+  entries. Remaining CUSTOS work is L3 (process stop, GUI lease/input
+  suspension, quarantine, safe mode), L4, root vault/anchor, and daemon-side
+  quorum verification. No VM drill or primary-machine install was performed.
+- Tests: **5,029 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L2c: scratch cleanup and process restart
 
 - Added `RPR-06` and `RPR-07` through the same root-originated,

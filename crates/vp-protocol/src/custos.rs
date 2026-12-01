@@ -461,10 +461,17 @@ pub const CUSTOS_ACTION_RPR_01: &str = "RPR-01";
 /// claim age has passed the fixed stale threshold. The task returns to
 /// `pending`; no attempt budget or session/project cap is widened.
 pub const CUSTOS_ACTION_RPR_02: &str = "RPR-02";
+/// Reattach one interrupted top-level run only when the project's
+/// `SessionRunPolicy.auto_resume` is enabled and the existing resume preflight
+/// accepts it.
+pub const CUSTOS_ACTION_RPR_03: &str = "RPR-03";
 /// Replay and repair the covered projections of one quiescent session. The
 /// action only runs the existing replay/repair path; it cannot rebuild an
 /// active session or repair projections outside the covered set.
 pub const CUSTOS_ACTION_RPR_04: &str = "RPR-04";
+/// Requeue one interrupted or explicitly transient failed plan task through the
+/// existing plan retry path, without resetting its attempt counter.
+pub const CUSTOS_ACTION_RPR_05: &str = "RPR-05";
 /// Remove one daemon-owned session scratch directory after the session is
 /// quiescent and the directory has been idle beyond the fixed age threshold.
 pub const CUSTOS_ACTION_RPR_06: &str = "RPR-06";
@@ -491,6 +498,10 @@ pub const ACTION_SESSION_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-TARGET-V1\0"
 pub const ACTION_PLAN_TASK_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-TARGET-V1\0";
 /// Domain separator for supervised-process targets.
 pub const ACTION_PROCESS_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROCESS-TARGET-V1\0";
+/// Domain separator for durable session-run targets.
+pub const ACTION_SESSION_RUN_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-RUN-TARGET-V1\0";
+/// Domain separator for plan-task retry targets.
+pub const ACTION_PLAN_TASK_RETRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-RETRY-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -523,6 +534,10 @@ pub const SCRATCH_POSTCONDITION_ABSENT: &str = "scratch_absent";
 /// The supervised process restart was scheduled through the bounded restart
 /// path; it does not claim the process is already running again.
 pub const PROCESS_POSTCONDITION_RESTART_SCHEDULED: &str = "restart_scheduled";
+/// The durable run resume was accepted and started through the normal path.
+pub const RUN_POSTCONDITION_RESUMED: &str = "run_resumed";
+/// The plan task was returned to `pending` through the normal retry path.
+pub const TASK_POSTCONDITION_RETRY_QUEUED: &str = "task_retry_queued";
 
 /// Fixed stale-claim threshold for RPR-02. A claim younger than this is never
 /// treated as abandoned, even when the session is quiescent.
@@ -576,6 +591,22 @@ pub const CUSTOS_PROCESS_TARGET_LIVE: &str = "CUSTOS_PROCESS_TARGET_LIVE";
 pub const CUSTOS_PROCESS_POLICY_OFF: &str = "CUSTOS_PROCESS_POLICY_OFF";
 /// The bounded restart path blocked the request.
 pub const CUSTOS_PROCESS_RESTART_BLOCKED: &str = "CUSTOS_PROCESS_RESTART_BLOCKED";
+/// The durable run target no longer exists or changed.
+pub const CUSTOS_RUN_TARGET_MISSING: &str = "CUSTOS_RUN_TARGET_MISSING";
+/// The project has not opted into automatic run resume.
+pub const CUSTOS_RUN_POLICY_OFF: &str = "CUSTOS_RUN_POLICY_OFF";
+/// The existing resume preflight refused the run.
+pub const CUSTOS_RUN_RESUME_BLOCKED: &str = "CUSTOS_RUN_RESUME_BLOCKED";
+/// The plan-task retry target no longer exists or changed.
+pub const CUSTOS_TASK_RETRY_MISSING: &str = "CUSTOS_TASK_RETRY_MISSING";
+/// The project orchestration policy has not opted into failed-task retry.
+pub const CUSTOS_TASK_RETRY_POLICY_OFF: &str = "CUSTOS_TASK_RETRY_POLICY_OFF";
+/// The task failure is not classified as transient.
+pub const CUSTOS_TASK_RETRY_NOT_TRANSIENT: &str = "CUSTOS_TASK_RETRY_NOT_TRANSIENT";
+/// The task has reached the orchestration retry cap.
+pub const CUSTOS_TASK_RETRY_CAP: &str = "CUSTOS_TASK_RETRY_CAP";
+/// The normal plan retry path refused the task.
+pub const CUSTOS_TASK_RETRY_BLOCKED: &str = "CUSTOS_TASK_RETRY_BLOCKED";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -758,16 +789,96 @@ impl SupervisedProcessTarget {
     }
 }
 
+/// One exact durable top-level session run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRunTarget {
+    pub session_id: String,
+    pub run_id: String,
+    /// Observed run status. This slice only accepts `interrupted`.
+    pub status: String,
+    pub attempt: u32,
+}
+
+impl SessionRunTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("run_id", &self.run_id, 128)?;
+        if self.status != "interrupted" {
+            return Err("status must be interrupted".to_string());
+        }
+        if self.attempt == 0 {
+            return Err("attempt must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_session_run_target_hash(action_id, self)
+    }
+
+    /// `RPR-03` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_RPR_03)
+    }
+}
+
+/// One exact plan-task retry target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTaskRetryTarget {
+    pub session_id: String,
+    pub plan_seq: u64,
+    pub task_id: String,
+    /// Observed `interrupted` or `failed` status.
+    pub status: String,
+    pub attempts: u32,
+}
+
+impl PlanTaskRetryTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("task_id", &self.task_id, 128)?;
+        if self.plan_seq == 0 {
+            return Err("plan_seq must be greater than zero".to_string());
+        }
+        if !matches!(self.status.as_str(), "interrupted" | "failed") {
+            return Err("status must be interrupted or failed".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_plan_task_retry_target_hash(action_id, self)
+    }
+
+    /// `RPR-05` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_RPR_05)
+    }
+}
+
 /// Closed action target envelope. Runtime leases retain the original bare JSON
 /// shape so existing `RPR-01` intents and attestations keep the same
 /// `target_hash` semantics. Session targets carry an explicit `kind` tag;
-/// plan-task claims use `kind: "plan_task_claim"`, and supervised processes use
-/// `kind: "supervised_process"`.
+/// plan-task claims use `kind: "plan_task_claim"`, plan-task retries use
+/// `kind: "plan_task_retry"`, session runs use `kind: "session_run"`, and
+/// supervised processes use `kind: "supervised_process"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustosActionTarget {
     RuntimeLease(RuntimeLeaseTarget),
     Session(SessionTarget),
     PlanTask(PlanTaskClaimTarget),
+    PlanTaskRetry(PlanTaskRetryTarget),
+    SessionRun(SessionRunTarget),
     Process(SupervisedProcessTarget),
 }
 
@@ -777,6 +888,8 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => target.validate(),
             Self::Session(target) => target.validate(),
             Self::PlanTask(target) => target.validate(),
+            Self::PlanTaskRetry(target) => target.validate(),
+            Self::SessionRun(target) => target.validate(),
             Self::Process(target) => target.validate(),
         }
     }
@@ -786,6 +899,8 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => &target.session_id,
             Self::Session(target) => &target.session_id,
             Self::PlanTask(target) => &target.session_id,
+            Self::PlanTaskRetry(target) => &target.session_id,
+            Self::SessionRun(target) => &target.session_id,
             Self::Process(target) => &target.session_id,
         }
     }
@@ -799,6 +914,8 @@ impl CustosActionTarget {
             Self::RuntimeLease(target) => action_target_hash(action_id, target),
             Self::Session(target) => action_session_target_hash(action_id, target),
             Self::PlanTask(target) => action_plan_task_target_hash(action_id, target),
+            Self::PlanTaskRetry(target) => action_plan_task_retry_target_hash(action_id, target),
+            Self::SessionRun(target) => action_session_run_target_hash(action_id, target),
             Self::Process(target) => action_process_target_hash(action_id, target),
         }
     }
@@ -815,6 +932,8 @@ impl CustosActionTarget {
                         | CUSTOS_ACTION_RPR_06
                 )
                 | (Self::PlanTask(_), CUSTOS_ACTION_RPR_02)
+                | (Self::PlanTaskRetry(_), CUSTOS_ACTION_RPR_05)
+                | (Self::SessionRun(_), CUSTOS_ACTION_RPR_03)
                 | (Self::Process(_), CUSTOS_ACTION_RPR_07)
         )
     }
@@ -851,6 +970,23 @@ impl Serialize for CustosActionTarget {
                         "kind".to_string(),
                         Value::String("supervised_process".to_string()),
                     );
+                }
+                value.serialize(serializer)
+            }
+            Self::PlanTaskRetry(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "kind".to_string(),
+                        Value::String("plan_task_retry".to_string()),
+                    );
+                }
+                value.serialize(serializer)
+            }
+            Self::SessionRun(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("session_run".to_string()));
                 }
                 value.serialize(serializer)
             }
@@ -893,6 +1029,22 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::Process(target))
+            }
+            Some("plan_task_retry") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: PlanTaskRetryTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::PlanTaskRetry(target))
+            }
+            Some("session_run") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: SessionRunTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::SessionRun(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -1212,6 +1364,32 @@ pub fn action_process_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_PROCESS_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact durable session run.
+pub fn action_session_run_target_hash(
+    action_id: &str,
+    target: &SessionRunTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_SESSION_RUN_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact plan-task retry.
+pub fn action_plan_task_retry_target_hash(
+    action_id: &str,
+    target: &PlanTaskRetryTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_PLAN_TASK_RETRY_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -1781,6 +1959,54 @@ mod tests {
         let mut invalid = target;
         invalid.state = "sleeping".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn run_and_task_retry_targets_are_tagged_bounded_and_action_bound() {
+        let run = CustosActionTarget::SessionRun(SessionRunTarget {
+            session_id: "s1".into(),
+            run_id: "run-1".into(),
+            status: "interrupted".into(),
+            attempt: 1,
+        });
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["kind"], "session_run");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, run);
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_03));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_05));
+        assert_eq!(
+            parsed
+                .target_hash_for_action(CUSTOS_ACTION_RPR_03)
+                .unwrap()
+                .len(),
+            64
+        );
+
+        let task = CustosActionTarget::PlanTaskRetry(PlanTaskRetryTarget {
+            session_id: "s1".into(),
+            plan_seq: 1,
+            task_id: "T1".into(),
+            status: "failed".into(),
+            attempts: 1,
+        });
+        let value = serde_json::to_value(&task).unwrap();
+        assert_eq!(value["kind"], "plan_task_retry");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, task);
+        assert!(parsed.matches_action(CUSTOS_ACTION_RPR_05));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_03));
+
+        let mut invalid = PlanTaskRetryTarget {
+            session_id: "s1".into(),
+            plan_seq: 1,
+            task_id: "T1".into(),
+            status: "completed".into(),
+            attempts: 1,
+        };
+        assert!(invalid.validate().is_err());
+        invalid.status = "interrupted".into();
+        assert!(invalid.validate().is_ok());
     }
 
     #[test]

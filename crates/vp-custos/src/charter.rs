@@ -105,14 +105,21 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: "RPR-03",
         class: ActionClass::SafeRepair,
-        summary: "reattach an interrupted run",
+        summary: "reattach an interrupted top-level run under auto_resume",
         mutates: true,
-        implemented: false,
+        implemented: true,
     },
     ActionSpec {
         id: "RPR-04",
         class: ActionClass::SafeRepair,
         summary: "replay and repair covered session projections",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
+        id: "RPR-05",
+        class: ActionClass::SafeRepair,
+        summary: "requeue an interrupted or transient plan task under the retry cap",
         mutates: true,
         implemented: true,
     },
@@ -258,11 +265,12 @@ mod tests {
     fn non_observe_mode_still_has_no_prohibited_action() {
         assert!(allows("RPR-01", false));
         assert!(allows("RPR-02", false));
+        assert!(allows("RPR-03", false));
         assert!(allows("RPR-04", false));
+        assert!(allows("RPR-05", false));
         assert!(allows("RPR-06", false));
         assert!(allows("RPR-07", false));
         assert!(allows("CTN-02", false));
-        assert!(!allows("RPR-03", false));
         assert!(!allows("REC-02", false));
         assert_eq!(
             ACTIONS

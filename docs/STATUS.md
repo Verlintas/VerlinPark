@@ -1,7 +1,7 @@
 # VerlinPark Status
 
 > 最后更新：2026-11-26
-> 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247/0248/0249：SELFTEST-01、L2a RPR-01、L2b RPR-02/RPR-04、L2c RPR-06/RPR-07、L3a CTN-01/02）；下一阶段为剩余 L2–L4、生产化与分布式边界。
+> 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247/0248/0249/0250：SELFTEST-01、完整 L2 RPR-01–RPR-07、L3a CTN-01/02）；下一阶段为剩余 L3–L4、生产化与分布式边界。
 
 ## 1. 一句话
 
@@ -33,7 +33,7 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 - M3.4：`vp-cli/src/main.rs` 27,823 行 → 1,160 行 parent + `cli`/`dispatch`/`render`/`rpc`/`tests` modules；CLI 行为不变。
 - M3.5：`vp-store` 8 个大模块、`vp-core` plan/memory/service-merge、`vp-daemon/main.rs` 完成二级拆分；新增 store/CLI/daemon module-governance 测试。
 - M3.6：`vp-cli/render.rs`、`vp-cli/dispatch.rs`、`vp-daemon/dispatch.rs` 按输出域/命令族/路由族拆分；行为与协议不变。
-- CUSTOS：Observer 与部分 CUSTOS Advanced。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、L2a `RPR-01`、L2b `RPR-02`/`RPR-04`、L2c `RPR-06`/`RPR-07`、L3a `CTN-01`/`CTN-02`；L2b/L2c 只有测试覆盖，未做 VM drill。剩余 L2（RPR-03、RPR-05）、L3（进程停止、GUI lease/输入暂停、quarantine、safe mode）、L4、root-owned vault/anchor、daemon 独立 quorum 验证仍未实现；Observer 尚未在主机安装验收。
+- CUSTOS：Observer 与部分 CUSTOS Advanced。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、完整 L2（`RPR-01`–`RPR-07`：lease/claim/run reattach/projection repair/task retry/scratch/process restart）、L3a `CTN-01`/`CTN-02`；L2b–L2d 只有测试覆盖，未做 VM drill。剩余 L3（进程停止、GUI lease/输入暂停、quarantine、safe mode）、L4、root-owned vault/anchor、daemon 独立 quorum 验证仍未实现；Observer 尚未在主机安装验收。
 
 ## 4. 本轮新增
 

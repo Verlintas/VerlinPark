@@ -1,8 +1,8 @@
 # ◇ CUSTOS CHARTER v0
 
 Status: **design draft for review — not signed, not shipped, not release-pinned;
-Observer and a partial CUSTOS Advanced slice (SELFTEST-01, L2a, L2b, L2c, L3a)
-are implemented; the rest of L2–L4 is not. The embedded canonical draft still says
+Observer and a partial CUSTOS Advanced slice (SELFTEST-01, the full L2 catalog
+RPR-01–RPR-07, L3a) are implemented; L3 beyond pause/preempt and L4 are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**

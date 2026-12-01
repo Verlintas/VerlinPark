@@ -1,8 +1,8 @@
 //! Closed-action executor for the Advanced self-test.
 //!
-//! The action catalog also recognizes `RPR-01`, `RPR-02`, `RPR-04`, `RPR-06`,
-//! `RPR-07`, `CTN-01`, and `CTN-02` for the scoped daemon bridge, but
-//! [`RootExecutor::execute`] still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
+//! The action catalog also recognizes `RPR-01`, `RPR-02`, `RPR-03`, `RPR-04`,
+//! `RPR-05`, `RPR-06`, `RPR-07`, `CTN-01`, and `CTN-02` for the scoped daemon
+//! bridge, but [`RootExecutor::execute`] still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
 //! reserves the intent id against replay, writes a 0600 success receipt under
 //! the root-owned receipts directory, and appends a hash-chained audit entry.
 //! It never opens the VerlinPark database, event log, RPC socket, project
@@ -43,8 +43,12 @@ pub const SELFTEST_01: &str = "SELFTEST-01";
 pub const RPR_01: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_01;
 /// Scoped daemon action: release one stale plan-task claim.
 pub const RPR_02: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_02;
+/// Scoped daemon action: reattach one interrupted top-level run.
+pub const RPR_03: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_03;
 /// Scoped daemon action: replay/repair one quiescent session's projections.
 pub const RPR_04: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_04;
+/// Scoped daemon action: requeue one interrupted/transient plan task.
+pub const RPR_05: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_05;
 /// Scoped daemon action: remove one stale daemon-owned session scratch.
 pub const RPR_06: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_06;
 /// Scoped daemon action: restart one policy-enabled supervised process.
@@ -60,7 +64,9 @@ pub enum RootAction {
     Selftest01,
     Rpr01,
     Rpr02,
+    Rpr03,
     Rpr04,
+    Rpr05,
     Rpr06,
     Rpr07,
     Ctn01,
@@ -73,7 +79,9 @@ impl RootAction {
             SELFTEST_01 => Some(Self::Selftest01),
             RPR_01 => Some(Self::Rpr01),
             RPR_02 => Some(Self::Rpr02),
+            RPR_03 => Some(Self::Rpr03),
             RPR_04 => Some(Self::Rpr04),
+            RPR_05 => Some(Self::Rpr05),
             RPR_06 => Some(Self::Rpr06),
             RPR_07 => Some(Self::Rpr07),
             CTN_01 => Some(Self::Ctn01),
@@ -87,7 +95,9 @@ impl RootAction {
             Self::Selftest01 => SELFTEST_01,
             Self::Rpr01 => RPR_01,
             Self::Rpr02 => RPR_02,
+            Self::Rpr03 => RPR_03,
             Self::Rpr04 => RPR_04,
+            Self::Rpr05 => RPR_05,
             Self::Rpr06 => RPR_06,
             Self::Rpr07 => RPR_07,
             Self::Ctn01 => CTN_01,
@@ -101,7 +111,9 @@ impl RootAction {
             self,
             Self::Rpr01
                 | Self::Rpr02
+                | Self::Rpr03
                 | Self::Rpr04
+                | Self::Rpr05
                 | Self::Rpr06
                 | Self::Rpr07
                 | Self::Ctn01
@@ -110,8 +122,9 @@ impl RootAction {
     }
 
     /// Closed target pairing. A lease target is only valid for RPR-01, a plan
-    /// task target only for RPR-02, a process target only for RPR-07, and a
-    /// session target only for RPR-04/RPR-06 or CTN-01/CTN-02.
+    /// task claim only for RPR-02, a plan-task retry only for RPR-05, a session
+    /// run only for RPR-03, a process target only for RPR-07, and a session
+    /// target only for RPR-04/RPR-06 or CTN-01/CTN-02.
     pub fn accepts_target(self, target: &vp_protocol::custos::CustosActionTarget) -> bool {
         target.matches_action(self.id())
     }

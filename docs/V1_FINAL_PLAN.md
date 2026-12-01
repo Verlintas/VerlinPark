@@ -93,7 +93,7 @@ V1 must complete the coding loop:
 13. The operator can inspect any Agent from the Collab team graph and open a
     direct operator channel to that Agent, not only to the Leader.
 14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
-    root guardian (the current CUSTOS design, including the remaining L2/L3/L4
+    root guardian (the current CUSTOS design, including the remaining L3/L4
     actions, safe mode, root vault/anchor, and quorum/marker verification).
     "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
     product/fork and is out of V1 scope.
@@ -490,9 +490,11 @@ the normal bounds. The completion reserve is task-aware: running tasks can finis
 pending critical-path p90 estimates drive the reserve, and missing estimates
 fall back to the proportional guard (ADR-0237). On 2026-12-01, CUSTOS Advanced
 L2b added `RPR-02` stale plan-task claim release and `RPR-04` covered
-projection repair, and L2c added `RPR-06` bounded session scratch cleanup and
-`RPR-07` policy-gated supervised-process restart; all are test-covered but not
-VM-drilled (ADR-0248/0249). Native computer/Code Mode remain open S1 items, the live run is not a
+projection repair, L2c added `RPR-06` bounded session scratch cleanup and
+`RPR-07` policy-gated supervised-process restart, and L2d added `RPR-03`
+interrupted-run reattach and `RPR-05` transient task retry; all are
+test-covered but not VM-drilled (ADR-0248/0249/0250). Native computer/Code Mode
+remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 
