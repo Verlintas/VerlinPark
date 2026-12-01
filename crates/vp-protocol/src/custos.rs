@@ -486,6 +486,11 @@ pub const CUSTOS_ACTION_CTN_01: &str = "CTN-01";
 /// interrupt an in-flight provider stream between chunks, but it is still the
 /// existing operator preemption path, not an arbitrary process kill.
 pub const CUSTOS_ACTION_CTN_02: &str = "CTN-02";
+/// Stop one daemon-owned supervised process group after exact identity
+/// verification. This never signals an arbitrary PID.
+pub const CUSTOS_ACTION_CTN_03: &str = "CTN-03";
+/// Release one expired GUI lease. The action never releases a live lease.
+pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 /// Signed install-key attestation schema.
 pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
 /// Domain separator for action attestation signatures.
@@ -502,6 +507,8 @@ pub const ACTION_PROCESS_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROCESS-TARGET-V1\0"
 pub const ACTION_SESSION_RUN_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SESSION-RUN-TARGET-V1\0";
 /// Domain separator for plan-task retry targets.
 pub const ACTION_PLAN_TASK_RETRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PLAN-TASK-RETRY-TARGET-V1\0";
+/// Domain separator for GUI lease targets.
+pub const ACTION_GUI_LEASE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-GUI-LEASE-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -538,6 +545,10 @@ pub const PROCESS_POSTCONDITION_RESTART_SCHEDULED: &str = "restart_scheduled";
 pub const RUN_POSTCONDITION_RESUMED: &str = "run_resumed";
 /// The plan task was returned to `pending` through the normal retry path.
 pub const TASK_POSTCONDITION_RETRY_QUEUED: &str = "task_retry_queued";
+/// The supervised process reached a terminal state after the bounded stop.
+pub const PROCESS_POSTCONDITION_STOPPED: &str = "process_stopped";
+/// The expired GUI lease row was released.
+pub const GUI_POSTCONDITION_RELEASED: &str = "gui_lease_released";
 
 /// Fixed stale-claim threshold for RPR-02. A claim younger than this is never
 /// treated as abandoned, even when the session is quiescent.
@@ -607,6 +618,16 @@ pub const CUSTOS_TASK_RETRY_NOT_TRANSIENT: &str = "CUSTOS_TASK_RETRY_NOT_TRANSIE
 pub const CUSTOS_TASK_RETRY_CAP: &str = "CUSTOS_TASK_RETRY_CAP";
 /// The normal plan retry path refused the task.
 pub const CUSTOS_TASK_RETRY_BLOCKED: &str = "CUSTOS_TASK_RETRY_BLOCKED";
+/// The process stop target is missing or changed.
+pub const CUSTOS_PROCESS_STOP_MISSING: &str = "CUSTOS_PROCESS_STOP_MISSING";
+/// The process stop path could not verify identity or reach a terminal state.
+pub const CUSTOS_PROCESS_STOP_FAILED: &str = "CUSTOS_PROCESS_STOP_FAILED";
+/// The GUI lease target is missing or changed.
+pub const CUSTOS_GUI_LEASE_MISSING: &str = "CUSTOS_GUI_LEASE_MISSING";
+/// The GUI lease has not expired and is never released by CUSTOS.
+pub const CUSTOS_GUI_LEASE_LIVE: &str = "CUSTOS_GUI_LEASE_LIVE";
+/// The GUI lease release did not take effect.
+pub const CUSTOS_GUI_LEASE_RELEASE_FAILED: &str = "CUSTOS_GUI_LEASE_RELEASE_FAILED";
 
 /// One exact runtime lease target. `lease_id` is the runtime lease key (for
 /// example `session:<id>`). `daemon_id` is the lease row's `owner_instance`
@@ -866,12 +887,55 @@ impl PlanTaskRetryTarget {
     }
 }
 
+/// One exact GUI/compute-surface lease row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuiLeaseTarget {
+    pub lease_id: String,
+    pub generation: u64,
+    /// `gui`, `browser`, or `computer`.
+    pub surface: String,
+    pub session_id: String,
+    /// Observed RFC3339 expiry. The action only runs when this has elapsed.
+    pub expires_at: String,
+}
+
+impl GuiLeaseTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bounded_text("lease_id", &self.lease_id, 128)?;
+        validate_bounded_text("surface", &self.surface, 32)?;
+        if !matches!(self.surface.as_str(), "gui" | "browser" | "computer") {
+            return Err("surface must be gui, browser, or computer".to_string());
+        }
+        validate_bounded_text("session_id", &self.session_id, 128)?;
+        validate_bounded_text("expires_at", &self.expires_at, 64)?;
+        if self.generation == 0 {
+            return Err("generation must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        action_gui_lease_target_hash(action_id, self)
+    }
+
+    /// `CTN-07` target commitment.
+    pub fn target_hash(&self) -> Result<String, serde_json::Error> {
+        self.target_hash_for_action(CUSTOS_ACTION_CTN_07)
+    }
+}
+
 /// Closed action target envelope. Runtime leases retain the original bare JSON
 /// shape so existing `RPR-01` intents and attestations keep the same
 /// `target_hash` semantics. Session targets carry an explicit `kind` tag;
 /// plan-task claims use `kind: "plan_task_claim"`, plan-task retries use
-/// `kind: "plan_task_retry"`, session runs use `kind: "session_run"`, and
-/// supervised processes use `kind: "supervised_process"`.
+/// `kind: "plan_task_retry"`, session runs use `kind: "session_run"`, supervised
+/// processes use `kind: "supervised_process"`, and GUI leases use
+/// `kind: "gui_lease"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustosActionTarget {
     RuntimeLease(RuntimeLeaseTarget),
@@ -880,6 +944,7 @@ pub enum CustosActionTarget {
     PlanTaskRetry(PlanTaskRetryTarget),
     SessionRun(SessionRunTarget),
     Process(SupervisedProcessTarget),
+    GuiLease(GuiLeaseTarget),
 }
 
 impl CustosActionTarget {
@@ -891,6 +956,7 @@ impl CustosActionTarget {
             Self::PlanTaskRetry(target) => target.validate(),
             Self::SessionRun(target) => target.validate(),
             Self::Process(target) => target.validate(),
+            Self::GuiLease(target) => target.validate(),
         }
     }
 
@@ -902,6 +968,7 @@ impl CustosActionTarget {
             Self::PlanTaskRetry(target) => &target.session_id,
             Self::SessionRun(target) => &target.session_id,
             Self::Process(target) => &target.session_id,
+            Self::GuiLease(target) => &target.session_id,
         }
     }
 
@@ -917,6 +984,7 @@ impl CustosActionTarget {
             Self::PlanTaskRetry(target) => action_plan_task_retry_target_hash(action_id, target),
             Self::SessionRun(target) => action_session_run_target_hash(action_id, target),
             Self::Process(target) => action_process_target_hash(action_id, target),
+            Self::GuiLease(target) => action_gui_lease_target_hash(action_id, target),
         }
     }
 
@@ -934,7 +1002,11 @@ impl CustosActionTarget {
                 | (Self::PlanTask(_), CUSTOS_ACTION_RPR_02)
                 | (Self::PlanTaskRetry(_), CUSTOS_ACTION_RPR_05)
                 | (Self::SessionRun(_), CUSTOS_ACTION_RPR_03)
-                | (Self::Process(_), CUSTOS_ACTION_RPR_07)
+                | (
+                    Self::Process(_),
+                    CUSTOS_ACTION_RPR_07 | CUSTOS_ACTION_CTN_03
+                )
+                | (Self::GuiLease(_), CUSTOS_ACTION_CTN_07)
         )
     }
 }
@@ -987,6 +1059,13 @@ impl Serialize for CustosActionTarget {
                 let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
                 if let Some(object) = value.as_object_mut() {
                     object.insert("kind".to_string(), Value::String("session_run".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::GuiLease(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("gui_lease".to_string()));
                 }
                 value.serialize(serializer)
             }
@@ -1045,6 +1124,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::SessionRun(target))
+            }
+            Some("gui_lease") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: GuiLeaseTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::GuiLease(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -1390,6 +1477,19 @@ pub fn action_plan_task_retry_target_hash(
     let body = canonical_action_json(target)?;
     Ok(hash_action_target_body(
         ACTION_PLAN_TASK_RETRY_TARGET_DOMAIN,
+        action_id,
+        &body,
+    ))
+}
+
+/// Action-bound commitment for one exact GUI lease.
+pub fn action_gui_lease_target_hash(
+    action_id: &str,
+    target: &GuiLeaseTarget,
+) -> Result<String, serde_json::Error> {
+    let body = canonical_action_json(target)?;
+    Ok(hash_action_target_body(
+        ACTION_GUI_LEASE_TARGET_DOMAIN,
         action_id,
         &body,
     ))
@@ -1940,6 +2040,7 @@ mod tests {
         let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
         assert_eq!(parsed, wrapped);
         assert!(parsed.matches_action(CUSTOS_ACTION_RPR_07));
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_03));
         assert!(!parsed.matches_action(CUSTOS_ACTION_RPR_06));
         assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_01));
         let hash = parsed.target_hash_for_action(CUSTOS_ACTION_RPR_07).unwrap();
@@ -2007,6 +2108,34 @@ mod tests {
         assert!(invalid.validate().is_err());
         invalid.status = "interrupted".into();
         assert!(invalid.validate().is_ok());
+    }
+
+    #[test]
+    fn gui_lease_target_is_tagged_bounded_and_action_bound() {
+        let target = CustosActionTarget::GuiLease(GuiLeaseTarget {
+            lease_id: "gui-1".into(),
+            generation: 3,
+            surface: "gui".into(),
+            session_id: "s1".into(),
+            expires_at: "2026-12-01T00:00:00Z".into(),
+        });
+        let value = serde_json::to_value(&target).unwrap();
+        assert_eq!(value["kind"], "gui_lease");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, target);
+        assert!(parsed.matches_action(CUSTOS_ACTION_CTN_07));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_03));
+        let mut invalid = GuiLeaseTarget {
+            lease_id: "gui-1".into(),
+            generation: 0,
+            surface: "gui".into(),
+            session_id: "s1".into(),
+            expires_at: "2026-12-01T00:00:00Z".into(),
+        };
+        assert!(invalid.validate().is_err());
+        invalid.generation = 1;
+        invalid.surface = "screen".into();
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

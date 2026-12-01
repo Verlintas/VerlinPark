@@ -1,21 +1,21 @@
 # ◇ CUSTOS — deterministic integrity and repair supervisor
 
 Status: **Observer foundation, admission gate, setup card, SELFTEST-01, the
-full L2 action catalog (L2a–L2d), and L3a implemented** (ADR-0235 / ADR-0247 /
-ADR-0248 / ADR-0249 / ADR-0250); **v2 direction accepted**: CUSTOS Observer by
-default and CUSTOS Advanced as a one-time, local-only root guardian with L2–L4.
-The admission gate is enforced in the daemon; Manage Dash → Policies has a
-project setup card; `vp-custos-root` has an executable SELFTEST-01 installer,
-the L2 actions RPR-01–RPR-07 (lease reclaim, stale claim, run reattach,
-projection repair, transient task retry, scratch cleanup, process restart), and
-cooperative L3a CTN-01/CTN-02 session pause/preempt. A disposable macOS 15
-arm64 VM installed the ring (97 checks), kept it installed (82 checks),
-live-applied RPR-01 (`applied` then `replayed: true`), live-paused one session
-and preempted another (requested receipts), and uninstalled it; no
-primary-machine install. The L2b–L2d actions are test-covered but not yet
-VM-drilled. The remaining L3 (process stop, GUI lease/input suspension,
-quarantine, safe mode), L4, root-owned vault/anchor wiring, daemon-side quorum
-verification, and release signing remain open.
+full L2 action catalog (L2a–L2d), L3a, and L3b implemented** (ADR-0235 /
+ADR-0247 / ADR-0248 / ADR-0249 / ADR-0250 / ADR-0251); **v2 direction
+accepted**: CUSTOS Observer by default and CUSTOS Advanced as a one-time,
+local-only root guardian with L2–L4. The admission gate is enforced in the
+daemon; Manage Dash → Policies has a project setup card; `vp-custos-root` has an
+executable SELFTEST-01 installer, the L2 actions RPR-01–RPR-07, cooperative
+L3a CTN-01/CTN-02 session pause/preempt, and L3b CTN-03 verified process-group
+stop + CTN-07 expired GUI-lease release. A disposable macOS 15 arm64 VM
+installed the ring (97 checks), kept it installed (82 checks), live-applied
+RPR-01 (`applied` then `replayed: true`), live-paused one session and preempted
+another (requested receipts), and uninstalled it; no primary-machine install.
+The L2b–L3b actions are test-covered but not yet VM-drilled. The remaining L3
+(worktree/merge-entry quarantine, dispatch freeze, safe mode), L4,
+root-owned vault/anchor wiring, daemon-side quorum verification, and release
+signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
@@ -937,4 +937,4 @@ Still open before mutation authority:
   verification and opt-in plist/binary repair);
 - validate thresholds against shadow-mode evidence;
 - complete the remaining L3/L4 action execution and audit chain (the full L2
-  catalog RPR-01–RPR-07 and L3a CTN-01/CTN-02 exist).
+  catalog, L3a pause/preempt, and L3b process stop/GUI-lease release exist).

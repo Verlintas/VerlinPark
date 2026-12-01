@@ -1,8 +1,8 @@
 //! Closed-action executor for the Advanced self-test.
 //!
-//! The action catalog also recognizes `RPR-01`, `RPR-02`, `RPR-03`, `RPR-04`,
-//! `RPR-05`, `RPR-06`, `RPR-07`, `CTN-01`, and `CTN-02` for the scoped daemon
-//! bridge, but [`RootExecutor::execute`] still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
+//! The action catalog also recognizes `RPR-01`–`RPR-07`, `CTN-01`–`CTN-03`,
+//! and `CTN-07` for the scoped daemon bridge, but [`RootExecutor::execute`]
+//! still accepts only [`SELFTEST_01`]. The executor verifies the signed intent and 2-of-3 quorum,
 //! reserves the intent id against replay, writes a 0600 success receipt under
 //! the root-owned receipts directory, and appends a hash-chained audit entry.
 //! It never opens the VerlinPark database, event log, RPC socket, project
@@ -57,6 +57,10 @@ pub const RPR_07: &str = vp_protocol::custos::CUSTOS_ACTION_RPR_07;
 pub const CTN_01: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_01;
 /// Scoped daemon action: cooperatively preempt one live session.
 pub const CTN_02: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_02;
+/// Scoped daemon action: stop one verified supervised process group.
+pub const CTN_03: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_03;
+/// Scoped daemon action: release one expired GUI lease.
+pub const CTN_07: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_07;
 
 /// Closed action catalog for the root executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +75,8 @@ pub enum RootAction {
     Rpr07,
     Ctn01,
     Ctn02,
+    Ctn03,
+    Ctn07,
 }
 
 impl RootAction {
@@ -86,6 +92,8 @@ impl RootAction {
             RPR_07 => Some(Self::Rpr07),
             CTN_01 => Some(Self::Ctn01),
             CTN_02 => Some(Self::Ctn02),
+            CTN_03 => Some(Self::Ctn03),
+            CTN_07 => Some(Self::Ctn07),
             _ => None,
         }
     }
@@ -102,6 +110,8 @@ impl RootAction {
             Self::Rpr07 => RPR_07,
             Self::Ctn01 => CTN_01,
             Self::Ctn02 => CTN_02,
+            Self::Ctn03 => CTN_03,
+            Self::Ctn07 => CTN_07,
         }
     }
 
@@ -118,13 +128,16 @@ impl RootAction {
                 | Self::Rpr07
                 | Self::Ctn01
                 | Self::Ctn02
+                | Self::Ctn03
+                | Self::Ctn07
         )
     }
 
     /// Closed target pairing. A lease target is only valid for RPR-01, a plan
     /// task claim only for RPR-02, a plan-task retry only for RPR-05, a session
-    /// run only for RPR-03, a process target only for RPR-07, and a session
-    /// target only for RPR-04/RPR-06 or CTN-01/CTN-02.
+    /// run only for RPR-03, a process target only for RPR-07/CTN-03, a GUI
+    /// lease only for CTN-07, and a session target only for RPR-04/RPR-06 or
+    /// CTN-01/CTN-02.
     pub fn accepts_target(self, target: &vp_protocol::custos::CustosActionTarget) -> bool {
         target.matches_action(self.id())
     }

@@ -19,16 +19,19 @@ mod custos_session_action_rpc_tests {
     use tokio::sync::Semaphore;
     use vp_core::agent::{AgentConfig, AgentService, CapacityController, ScopeLocks};
     use vp_core::custos_guard::CustosGuard;
-    use vp_core::tools::ToolRegistry;
+    use vp_core::process_supervisor::StartSpec;
+    use vp_core::tools::{ToolContext, ToolRegistry};
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-        CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
-        CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
-        CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_PROCESS_POLICY_OFF,
-        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED,
-        CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
-        CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams, CustosActionAttestation,
-        CustosActionTarget, PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
+        CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
+        CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
+        CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID,
+        CUSTOS_GUI_LEASE_LIVE, CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
+        CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
+        CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING,
+        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget,
+        GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, PROCESS_POSTCONDITION_STOPPED,
+        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
         PlanTaskRetryTarget, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_ABSENT,
         SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
         action_install_key_id,
@@ -866,6 +869,142 @@ mod custos_session_action_rpc_tests {
             .await
             .expect_err("missing task");
         assert_eq!(typed_code(&error), CUSTOS_TASK_RETRY_MISSING);
+    }
+
+    #[tokio::test]
+    async fn ctn_03_stops_a_verified_supervised_process_group() {
+        let fixture = Fixture::new().await;
+        let repo = fixture._temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("home")).unwrap();
+        let context = ToolContext {
+            root: repo.clone(),
+            project_root: repo.clone(),
+            sandbox_root: fixture
+                .state
+                .data_dir
+                .join("sandbox")
+                .join(&fixture.session_id),
+            secret_roots: Vec::new(),
+            network_allowed: true,
+            home: repo.join("home"),
+            restrict_home: false,
+            read_jail: false,
+            git_branch: None,
+            remote: None,
+            session_id: Some(fixture.session_id.clone()),
+            agent_id: None,
+            task_id: None,
+            process_supervisor: Some(fixture.state.engine.process_supervisor().clone()),
+            test_cache: None,
+        };
+        let row = fixture
+            .state
+            .engine
+            .process_supervisor()
+            .start(
+                &fixture.session_id,
+                &context,
+                &StartSpec {
+                    command: "sleep 30".into(),
+                    ..StartSpec::default()
+                },
+            )
+            .await
+            .expect("start process");
+        let target = CustosActionTarget::Process(SupervisedProcessTarget {
+            session_id: fixture.session_id.clone(),
+            process_id: row.id.clone(),
+            state: row.state.clone(),
+            command_hash: row.command_hash.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_03, &"f1".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("stop process");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_03);
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["postcondition"], PROCESS_POSTCONDITION_STOPPED);
+        let stopped = fixture
+            .store
+            .get_supervised_process(&fixture.session_id, &row.id)
+            .unwrap()
+            .expect("process");
+        assert!(matches!(
+            stopped.state.as_str(),
+            "stopped" | "exited" | "lost"
+        ));
+    }
+
+    #[tokio::test]
+    async fn ctn_07_releases_only_an_expired_gui_lease() {
+        let fixture = Fixture::new().await;
+        let lease = match fixture
+            .store
+            .acquire_computer_lease("gui", "owner-1", &fixture.session_id, "agent-1", "Agent", 0)
+            .unwrap()
+        {
+            vp_store::store::ComputerLeaseAttempt::Acquired { lease, .. } => lease,
+            other => panic!("unexpected lease attempt: {other:?}"),
+        };
+        let target = CustosActionTarget::GuiLease(GuiLeaseTarget {
+            lease_id: lease.lease_id.clone(),
+            generation: lease.generation,
+            surface: lease.surface.clone(),
+            session_id: lease.session_id.clone(),
+            expires_at: lease.expires_at.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_07, &"f2".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("release lease");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_CTN_07);
+        assert_eq!(result["status"], "applied");
+        assert_eq!(result["postcondition"], GUI_POSTCONDITION_RELEASED);
+        assert!(
+            fixture
+                .store
+                .computer_lease(&lease.lease_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ctn_07_refuses_a_live_gui_lease() {
+        let fixture = Fixture::new().await;
+        let lease = match fixture
+            .store
+            .acquire_computer_lease(
+                "gui",
+                "owner-2",
+                &fixture.session_id,
+                "agent-2",
+                "Agent",
+                60,
+            )
+            .unwrap()
+        {
+            vp_store::store::ComputerLeaseAttempt::Acquired { lease, .. } => lease,
+            other => panic!("unexpected lease attempt: {other:?}"),
+        };
+        let target = CustosActionTarget::GuiLease(GuiLeaseTarget {
+            lease_id: lease.lease_id.clone(),
+            generation: lease.generation,
+            surface: lease.surface.clone(),
+            session_id: lease.session_id.clone(),
+            expires_at: lease.expires_at.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_CTN_07, &"f3".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("live lease");
+        assert_eq!(typed_code(&error), CUSTOS_GUI_LEASE_LIVE);
+        fixture
+            .state
+            .engine
+            .release_computer_lease(&lease.lease_id)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

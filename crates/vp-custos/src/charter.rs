@@ -152,6 +152,20 @@ pub const ACTIONS: &[ActionSpec] = &[
         implemented: true,
     },
     ActionSpec {
+        id: "CTN-03",
+        class: ActionClass::Containment,
+        summary: "stop one verified supervised process group",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
+        id: "CTN-07",
+        class: ActionClass::Containment,
+        summary: "release one expired GUI lease",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
         id: "REC-01",
         class: ActionClass::Recovery,
         summary: "restart the daemon after a verified hang",
@@ -271,6 +285,8 @@ mod tests {
         assert!(allows("RPR-06", false));
         assert!(allows("RPR-07", false));
         assert!(allows("CTN-02", false));
+        assert!(allows("CTN-03", false));
+        assert!(allows("CTN-07", false));
         assert!(!allows("REC-02", false));
         assert_eq!(
             ACTIONS

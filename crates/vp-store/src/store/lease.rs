@@ -1858,6 +1858,8 @@ impl Store {
                 | vp_protocol::custos::CUSTOS_ACTION_RPR_05
                 | vp_protocol::custos::CUSTOS_ACTION_RPR_06
                 | vp_protocol::custos::CUSTOS_ACTION_RPR_07
+                | vp_protocol::custos::CUSTOS_ACTION_CTN_03
+                | vp_protocol::custos::CUSTOS_ACTION_CTN_07
         ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "unsupported CUSTOS scoped action {}",
@@ -1877,7 +1879,9 @@ impl Store {
             vp_protocol::custos::CUSTOS_ACTION_RPR_03 => "session_run",
             vp_protocol::custos::CUSTOS_ACTION_RPR_05 => "plan_task_retry",
             vp_protocol::custos::CUSTOS_ACTION_RPR_06 => "session",
-            vp_protocol::custos::CUSTOS_ACTION_RPR_07 => "supervised_process",
+            vp_protocol::custos::CUSTOS_ACTION_RPR_07
+            | vp_protocol::custos::CUSTOS_ACTION_CTN_03 => "supervised_process",
+            vp_protocol::custos::CUSTOS_ACTION_CTN_07 => "gui_lease",
             _ => {
                 return Err(CustosActionStoreError::Internal(anyhow!(
                     "unsupported CUSTOS scoped action {}",

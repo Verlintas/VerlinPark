@@ -102,13 +102,13 @@ whose `agent.start` failed (no provider configured), so it proves lease reclaim
 and replay, not an action against a live agent. L3a used a live fake provider
 and is the stronger action evidence.
 
-The full L2 repair catalog (`RPR-01`–`RPR-07`) plus `CTN-01`/`CTN-02` is now
-executable (2026-12-01 update; L2b–L2d are test-covered but not VM-drilled).
-Process stop, GUI lease/input suspension, quarantine, dispatch freeze, safe mode
-enforcement, L4 restart/restore, root-owned vault/anchor,
-daemon-independent 2-of-3/marker verification, replayable receipts, GC, and
-action fault injection are absent. This is a CUSTOS implementation phase, not a
-release checklist.
+The full L2 repair catalog (`RPR-01`–`RPR-07`), `CTN-01`/`CTN-02` cooperative
+containment, and `CTN-03`/`CTN-07` process stop + expired GUI-lease release are
+now executable (2026-12-01 update; L2b–L3b are test-covered but not VM-drilled).
+Worktree/merge-entry quarantine, dispatch freeze, safe mode enforcement, L4
+restart/restore, root-owned vault/anchor, daemon-independent 2-of-3/marker
+verification, replayable receipts, GC, and action fault injection are absent.
+This is a CUSTOS implementation phase, not a release checklist.
 
 ### Consequence for V1
 

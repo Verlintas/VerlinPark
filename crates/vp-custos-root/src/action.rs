@@ -27,15 +27,16 @@ use serde_json::json;
 use thiserror::Error;
 
 use vp_protocol::custos::{
-    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, MAX_ACTION_TARGET_JSON_BYTES,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_CONSISTENT,
-    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
-    SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED,
-    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
+    ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
+    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
+    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    GUI_POSTCONDITION_RELEASED, MAX_ACTION_TARGET_JSON_BYTES,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
+    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
+    RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
 };
 use vp_protocol::discovery::Discovery;
 
@@ -105,7 +106,8 @@ pub fn verify_action_intent(
                     "session"
                 }
                 RootAction::Rpr05 => "plan-task retry",
-                RootAction::Rpr07 => "supervised process",
+                RootAction::Rpr07 | RootAction::Ctn03 => "supervised process",
+                RootAction::Ctn07 => "GUI lease",
                 RootAction::Selftest01 => "self-test",
             }
         )));
@@ -442,9 +444,6 @@ fn validate_receipt(
             }
         }
         CustosActionTarget::Process(target) => {
-            if receipt.action_id != CUSTOS_ACTION_RPR_07 {
-                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
-            }
             if !receipt.lease_id.is_empty() || receipt.generation != 0 {
                 return Err(ActionError::ReceiptMismatch);
             }
@@ -456,7 +455,37 @@ fn validate_receipt(
             if !receipt.is_applied() {
                 return Err(ActionError::ReceiptStatus(receipt.status.clone()));
             }
-            if receipt.postcondition.as_deref() != Some(PROCESS_POSTCONDITION_RESTART_SCHEDULED) {
+            let valid = match receipt.action_id.as_str() {
+                CUSTOS_ACTION_RPR_07 => {
+                    receipt.postcondition.as_deref()
+                        == Some(PROCESS_POSTCONDITION_RESTART_SCHEDULED)
+                }
+                CUSTOS_ACTION_CTN_03 => {
+                    receipt.postcondition.as_deref() == Some(PROCESS_POSTCONDITION_STOPPED)
+                }
+                _ => {
+                    return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+                }
+            };
+            if !valid {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::GuiLease(target) => {
+            if receipt.action_id != CUSTOS_ACTION_CTN_07 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty() || receipt.generation != 0 {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("gui_lease")
+                || receipt.target_ref.as_deref() != Some(target.lease_id.as_str())
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(GUI_POSTCONDITION_RELEASED)
+            {
                 return Err(ActionError::ReceiptMismatch);
             }
         }

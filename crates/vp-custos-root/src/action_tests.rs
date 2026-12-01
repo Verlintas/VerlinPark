@@ -17,13 +17,15 @@ use tempfile::TempDir;
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02,
-    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
-    CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_REPAIRED,
-    PlanTaskClaimTarget, PlanTaskRetryTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
-    SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
-    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED, action_install_key_id,
+    CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
+    CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
+    CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
+    CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
+    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
+    RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
+    SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
+    TASK_POSTCONDITION_RETRY_QUEUED, action_install_key_id,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -33,7 +35,7 @@ use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
-    RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07, RootAction, SELFTEST_01,
+    CTN_03, CTN_07, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05, RPR_06, RPR_07, RootAction, SELFTEST_01,
 };
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
@@ -212,6 +214,16 @@ impl Fixture {
             task_id: "T1".into(),
             status: "interrupted".into(),
             attempts: 1,
+        })
+    }
+
+    fn gui_lease(&self) -> CustosActionTarget {
+        CustosActionTarget::GuiLease(GuiLeaseTarget {
+            lease_id: "gui-1".into(),
+            generation: 3,
+            surface: "gui".into(),
+            session_id: "s1".into(),
+            expires_at: "2026-11-30T00:00:00Z".into(),
         })
     }
 
@@ -446,6 +458,32 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::Process(target), CUSTOS_ACTION_CTN_03) => {
+                CustosActionReceipt::new_scoped(
+                    &target.session_id,
+                    "supervised_process",
+                    Some(&target.process_id),
+                    CUSTOS_ACTION_CTN_03,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    PROCESS_POSTCONDITION_STOPPED,
+                    NOW,
+                )
+            }
+            (CustosActionTarget::GuiLease(target), CUSTOS_ACTION_CTN_07) => {
+                CustosActionReceipt::new_scoped(
+                    &target.session_id,
+                    "gui_lease",
+                    Some(&target.lease_id),
+                    CUSTOS_ACTION_CTN_07,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    GUI_POSTCONDITION_RELEASED,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -478,6 +516,8 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(RPR_07), Some(RootAction::Rpr07));
     assert_eq!(RootAction::from_id("CTN-01"), Some(RootAction::Ctn01));
     assert_eq!(RootAction::from_id("CTN-02"), Some(RootAction::Ctn02));
+    assert_eq!(RootAction::from_id(CTN_03), Some(RootAction::Ctn03));
+    assert_eq!(RootAction::from_id(CTN_07), Some(RootAction::Ctn07));
     assert_eq!(
         RootAction::from_id(SELFTEST_01),
         Some(RootAction::Selftest01)
@@ -528,10 +568,14 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::Rpr05.id(), RPR_05);
     assert_eq!(RootAction::Rpr06.id(), RPR_06);
     assert_eq!(RootAction::Rpr07.id(), RPR_07);
+    assert_eq!(RootAction::Ctn03.id(), CTN_03);
+    assert_eq!(RootAction::Ctn07.id(), CTN_07);
     assert!(RootAction::Rpr02.is_daemon_action());
     assert!(RootAction::Rpr04.is_daemon_action());
     assert!(RootAction::Rpr06.is_daemon_action());
     assert!(RootAction::Rpr07.is_daemon_action());
+    assert!(RootAction::Ctn03.is_daemon_action());
+    assert!(RootAction::Ctn07.is_daemon_action());
 
     let scratch_helper = target_helper(RPR_06, &fixture.session()).expect("scratch helper");
     let parsed =
@@ -556,6 +600,16 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(parsed, task_retry);
     assert!(target_helper("RPR-05", &fixture.plan_task()).is_err());
     assert!(target_helper("RPR-03", &fixture.session()).is_err());
+
+    let process_stop = fixture.process();
+    let stop_helper = target_helper(CTN_03, &process_stop).expect("stop helper");
+    let parsed = parse_target_json(stop_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, process_stop);
+    let gui_lease = fixture.gui_lease();
+    let gui_helper = target_helper(CTN_07, &gui_lease).expect("gui helper");
+    let parsed = parse_target_json(gui_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, gui_lease);
+    assert!(target_helper(CTN_07, &fixture.session()).is_err());
 }
 
 #[test]
@@ -833,6 +887,56 @@ fn rpr_03_and_rpr_05_receipts_are_target_bound_and_audited() {
     );
     let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
     assert!(audit.contains(&format!("\"action_id\":\"{RPR_05}\"")));
+}
+
+#[test]
+fn ctn_03_and_ctn_07_receipts_are_target_bound_and_audited() {
+    let fixture = Fixture::new();
+    let process = fixture.process();
+    let signed = fixture.signed_intent_with(&process, CTN_03, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &process,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("process stop");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_CTN_03);
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(PROCESS_POSTCONDITION_STOPPED)
+    );
+
+    let fixture = Fixture::new();
+    let lease = fixture.gui_lease();
+    let signed = fixture.signed_intent_with(&lease, CTN_07, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &lease,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("gui release");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_CTN_07);
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("gui_lease"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(GUI_POSTCONDITION_RELEASED)
+    );
+    let audit = std::fs::read_to_string(fixture.layout.audit_log()).expect("audit log");
+    assert!(audit.contains(&format!("\"action_id\":\"{CTN_07}\"")));
 }
 
 #[test]

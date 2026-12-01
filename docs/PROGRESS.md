@@ -8,6 +8,26 @@
 
 ---
 
+## 2026-12-01 CUSTOS Advanced L3b: process stop and GUI lease release
+
+- Added `CTN-03` and `CTN-07` (ADR-0251).
+- `CTN-03` reuses the exact `supervised_process` target and calls the existing
+  `ProcessSupervisor::stop` path with TERM, a 3s grace, and the existing KILL
+  escalation. The supervisor must first verify child ownership or full
+  PID/start-time/nonce/command-hash identity; CUSTOS never signals an arbitrary
+  PID. It records `process_stopped` only after a terminal state is observed.
+- `CTN-07` targets one exact `gui_lease` row (lease id, generation, surface,
+  session, expiry). It refuses an unexpired lease, clears the matching
+  in-memory holder, deletes the SQLite row through the normal release path, and
+  verifies the row is gone before recording `gui_lease_released`.
+- Added root catalog/role/CLI/daemon-client coverage, typed errors, and charter
+  entries. Remaining L3: worktree/merge-entry quarantine, dispatch freeze,
+  safe mode; L4 and root/quorum hardening remain.
+- Tests: **5,034 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L2d: run reattach and task retry
 
 - Added `RPR-03` and `RPR-05` (ADR-0250), completing the L2 action catalog.

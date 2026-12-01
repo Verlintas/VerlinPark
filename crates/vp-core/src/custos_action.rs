@@ -11,7 +11,9 @@
 //! - `RPR-06`: remove one stale daemon-owned session scratch (L2c);
 //! - `RPR-07`: restart one policy-enabled supervised process (L2c);
 //! - `CTN-01`: cooperatively pause one live session (L3a);
-//! - `CTN-02`: cooperatively preempt one live session (L3a).
+//! - `CTN-02`: cooperatively preempt one live session (L3a);
+//! - `CTN-03`: stop one verified supervised process group (L3b);
+//! - `CTN-07`: release one expired GUI lease (L3b).
 //!
 //! The root executor verifies the 2-of-3 intent and signs a short-lived
 //! install-key attestation. The daemon verifies that attestation against
@@ -45,12 +47,14 @@ use serde_json::{Value, json};
 
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED,
-    ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_EXPIRED,
-    CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
-    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
-    CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_POSTCONDITION_FAILED,
-    CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_TARGET_LIVE,
-    CUSTOS_PROCESS_TARGET_MISSING, CUSTOS_PROJECTION_REPAIR_INCOMPLETE,
+    ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
+    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
+    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
+    CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_GUI_LEASE_MISSING,
+    CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
+    CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED, CUSTOS_PROCESS_STOP_MISSING,
+    CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING, CUSTOS_PROJECTION_REPAIR_INCOMPLETE,
     CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_RUN_RESUME_BLOCKED,
     CUSTOS_RUN_TARGET_MISSING, CUSTOS_SCRATCH_NOT_STALE, CUSTOS_SCRATCH_TARGET_MISMATCH,
     CUSTOS_SCRATCH_UNAVAILABLE, CUSTOS_SESSION_ACTION_UNAVAILABLE, CUSTOS_SESSION_IMPORTED,
@@ -59,9 +63,10 @@ use vp_protocol::custos::{
     CUSTOS_TASK_CLAIM_MISSING, CUSTOS_TASK_CLAIM_NOT_STALE, CUSTOS_TASK_RETRY_BLOCKED,
     CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, MAX_ACTION_ATTESTATION_TTL_SECS,
-    MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROJECTION_POSTCONDITION_CONSISTENT,
+    CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
+    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES,
+    MAX_SCRATCH_CLEANUP_ENTRIES, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECTION_POSTCONDITION_CONSISTENT,
     PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
     SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
     SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS,
@@ -406,6 +411,54 @@ fn task_retry_blocked(reason: impl Into<String>) -> CustosActionError {
     )
 }
 
+fn process_stop_missing(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_STOP_MISSING,
+        format!("the process stop target is unavailable: {}", reason.into()),
+        true,
+        "re-read process.list and sign a fresh intent for the current row",
+    )
+}
+
+fn process_stop_failed(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_PROCESS_STOP_FAILED,
+        format!("the bounded process stop failed: {}", reason.into()),
+        false,
+        "inspect process.status; CUSTOS never signals a PID it cannot verify",
+    )
+}
+
+fn gui_lease_missing(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_GUI_LEASE_MISSING,
+        format!("the GUI lease target is unavailable: {}", reason.into()),
+        true,
+        "re-read the GUI lease snapshot and sign a fresh intent for the current row",
+    )
+}
+
+fn gui_lease_live() -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_GUI_LEASE_LIVE,
+        "the GUI lease has not expired and is never released by CUSTOS",
+        true,
+        "wait for the lease TTL/grace to elapse before requesting CTN-07",
+    )
+}
+
+fn gui_lease_release_failed(reason: impl Into<String>) -> CustosActionError {
+    CustosActionError::new(
+        CUSTOS_GUI_LEASE_RELEASE_FAILED,
+        format!(
+            "the GUI lease release did not take effect: {}",
+            reason.into()
+        ),
+        false,
+        "inspect the GUI lease snapshot and daemon log; do not retry blindly",
+    )
+}
+
 fn map_store_error(error: CustosActionStoreError) -> CustosActionError {
     match error {
         CustosActionStoreError::TargetMissing => target_missing(),
@@ -481,6 +534,8 @@ fn validate_attestation_shape(
             | CUSTOS_ACTION_RPR_07
             | CUSTOS_ACTION_CTN_01
             | CUSTOS_ACTION_CTN_02
+            | CUSTOS_ACTION_CTN_03
+            | CUSTOS_ACTION_CTN_07
     ) {
         return Err(unavailable(format!(
             "action {:?} is not available",
@@ -1835,6 +1890,194 @@ async fn apply_task_retry(
     record_custos_scoped_action(engine, request).await
 }
 
+async fn apply_process_stop(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Process(target) = &params.target else {
+        return Err(target_mismatch(
+            "CTN-03 requires a supervised process target",
+        ));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_CTN_03)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_CTN_03,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| process_stop_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| process_stop_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    let row = store
+        .get_supervised_process(&target.session_id, &target.process_id)
+        .map_err(|error| process_stop_missing(format!("process lookup failed: {error}")))?
+        .ok_or_else(|| process_stop_missing("process not found"))?;
+    if row.state != target.state || row.command_hash != target.command_hash {
+        return Err(process_stop_missing(
+            "the stored process differs from the target",
+        ));
+    }
+    if matches!(
+        row.state.as_str(),
+        "exited" | "stopped" | "lost" | "blocked"
+    ) {
+        return Err(process_stop_missing(
+            "the process is already terminal; no signal was sent",
+        ));
+    }
+    let supervisor = engine.process_supervisor().clone();
+    let result = supervisor
+        .stop(
+            &target.session_id,
+            &target.process_id,
+            Some("TERM"),
+            Some(3),
+            "custos.action:CTN-03 bounded containment",
+        )
+        .await
+        .map_err(|error| process_stop_failed(format!("{error:#}")))?;
+    if !matches!(result.process.state.as_str(), "exited" | "stopped" | "lost") {
+        return Err(process_stop_failed(format!(
+            "the process ended in state {:?}",
+            result.process.state
+        )));
+    }
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "supervised_process".to_string(),
+        target_ref: Some(target.process_id.clone()),
+        action_id: CUSTOS_ACTION_CTN_03.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: PROCESS_POSTCONDITION_STOPPED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
+async fn apply_gui_lease_release(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::GuiLease(target) = &params.target else {
+        return Err(target_mismatch("CTN-07 requires a GUI lease target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_CTN_07)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(
+            &receipt,
+            CUSTOS_ACTION_CTN_07,
+            &target_hash,
+            &target.session_id,
+        ) {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let session = store
+        .get_session(&target.session_id)
+        .map_err(|error| gui_lease_missing(format!("session lookup failed: {error}")))?
+        .ok_or_else(|| gui_lease_missing("session not found"))?;
+    if session.status == "imported" {
+        return Err(session_imported());
+    }
+    let lease = store
+        .computer_lease(&target.lease_id)
+        .map_err(|error| gui_lease_missing(format!("lease lookup failed: {error}")))?
+        .ok_or_else(|| gui_lease_missing("lease not found"))?;
+    if lease.generation != target.generation
+        || lease.surface != target.surface
+        || lease.session_id != target.session_id
+        || lease.expires_at != target.expires_at
+    {
+        return Err(gui_lease_missing(
+            "the stored GUI lease differs from the target",
+        ));
+    }
+    let expires = time::OffsetDateTime::parse(
+        &lease.expires_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| gui_lease_missing("the lease expiry is not RFC3339"))?;
+    if expires.unix_timestamp() > now_unix {
+        return Err(gui_lease_live());
+    }
+    engine
+        .gui_end_session(&target.session_id, "custos.action:CTN-07")
+        .await;
+    let released = engine
+        .release_computer_lease(&target.lease_id)
+        .await
+        .map_err(|error| gui_lease_release_failed(format!("{error:#}")))?;
+    if !released {
+        let still_there = store
+            .computer_lease(&target.lease_id)
+            .map_err(|error| gui_lease_release_failed(format!("{error:#}")))?;
+        if still_there.is_some() {
+            return Err(gui_lease_release_failed("the lease row still exists"));
+        }
+    }
+    let request = CustosScopedActionRequest {
+        session_id: target.session_id.clone(),
+        target_kind: "gui_lease".to_string(),
+        target_ref: Some(target.lease_id.clone()),
+        action_id: CUSTOS_ACTION_CTN_07.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: GUI_POSTCONDITION_RELEASED.to_string(),
+        now_unix,
+    };
+    record_custos_scoped_action(engine, request).await
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -1891,11 +2134,17 @@ impl Engine {
                     .await
                     .map_err(anyhow::Error::from)
             }
+            CUSTOS_ACTION_CTN_03 => apply_process_stop(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_CTN_07 => apply_gui_lease_release(self, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
             other => Err(CustosActionError::new(
                 CUSTOS_ACTION_UNAVAILABLE,
                 format!("action {other:?} is not available"),
                 false,
-                "use RPR-01, RPR-02, RPR-03, RPR-04, RPR-05, RPR-06, RPR-07, CTN-01, or CTN-02 from the root executor",
+                "use RPR-01–RPR-07 or CTN-01–CTN-03/CTN-07 from the root executor",
             )
             .into()),
         }

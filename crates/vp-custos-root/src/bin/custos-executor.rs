@@ -2,10 +2,10 @@
 //!
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
-//! signed public marker. `apply --yes` runs a scoped RPR-01/RPR-02/RPR-03/
-//! RPR-04/RPR-05/RPR-06/RPR-07/CTN-01/CTN-02 action after verifying the 2-of-3
-//! intent, publishing the public keys, and calling the daemon's single
-//! `custos.action.apply` method. `daemon` is a
+//! signed public marker. `apply --yes` runs a scoped RPR-01–RPR-07 or
+//! CTN-01–CTN-03/CTN-07 action after verifying the 2-of-3 intent, publishing
+//! the public keys, and calling the daemon's single `custos.action.apply`
+//! method. `daemon` is a
 //! minimal root liveness loop and performs no actions.
 
 use std::fs::{self, OpenOptions};
@@ -29,8 +29,8 @@ use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
-    CustosActionTarget, PlanTaskClaimTarget, PlanTaskRetryTarget, RuntimeLeaseTarget,
-    SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+    CustosActionTarget, GuiLeaseTarget, PlanTaskClaimTarget, PlanTaskRetryTarget,
+    RuntimeLeaseTarget, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
 };
 
 fn main() -> ExitCode {
@@ -139,7 +139,9 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Rpr06
         | RootAction::Rpr07
         | RootAction::Ctn01
-        | RootAction::Ctn02 => {
+        | RootAction::Ctn02
+        | RootAction::Ctn03
+        | RootAction::Ctn07 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
             if execute {
@@ -308,7 +310,7 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::Session(target)
         }
-        RootAction::Rpr07 => {
+        RootAction::Rpr07 | RootAction::Ctn03 => {
             let target = SupervisedProcessTarget {
                 session_id: take_required(&mut args, "--session")?,
                 process_id: take_required(&mut args, "--process")?,
@@ -316,6 +318,18 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
                 command_hash: take_required(&mut args, "--command-hash")?,
             };
             CustosActionTarget::Process(target)
+        }
+        RootAction::Ctn07 => {
+            let target = GuiLeaseTarget {
+                lease_id: take_required(&mut args, "--lease")?,
+                generation: take_required(&mut args, "--generation")?
+                    .parse::<u64>()
+                    .map_err(|_| "--generation must be u64".to_string())?,
+                surface: take_optional(&mut args, "--surface").unwrap_or_else(|| "gui".to_string()),
+                session_id: take_required(&mut args, "--session")?,
+                expires_at: take_required(&mut args, "--expires-at")?,
+            };
+            CustosActionTarget::GuiLease(target)
         }
     };
     reject_leftovers(&args)?;
@@ -461,6 +475,8 @@ fn print_help() {
            target --action RPR-06 --session ID [--expected-status STATUS]\n\
            target --action RPR-07 --session ID --process ID --state STATE --command-hash SHA256\n\
            target --action <CTN-01|CTN-02> --session ID [--expected-status STATUS]\n\
+           target --action CTN-03 --session ID --process ID --state STATE --command-hash SHA256\n\
+           target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
@@ -475,7 +491,8 @@ fn print_help() {
          requeues one interrupted/transient plan task under the retry cap.\n\
          RPR-06 removes one stale daemon-owned session scratch. RPR-07\n\
          restarts one supervised process only when restart_on_boot is enabled.\n\
-         CTN-01/CTN-02 are cooperative session pause/preempt requests, not\n\
-         process kills."
+         CTN-01/CTN-02 are cooperative session pause/preempt requests. CTN-03\n\
+         stops one verified supervised process group. CTN-07 releases only an\n\
+         expired GUI lease."
     );
 }

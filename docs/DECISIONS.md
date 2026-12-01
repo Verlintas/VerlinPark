@@ -254,6 +254,7 @@
 | [0248](adr/0248-custos-l2b-stale-claim-and-projection-repair.md) | CUSTOS L2b adds `RPR-02` exact stale plan-task claim release and `RPR-04` covered replay/repair for a quiescent session; both use scoped targets, install-key attestations, idempotency receipts, and the existing replay/repair path | Accepted (2026-11-30) | CUSTOS/Recovery/Operations |
 | [0249](adr/0249-custos-l2c-scratch-and-process-restart.md) | CUSTOS L2c adds `RPR-06` bounded daemon-owned session scratch cleanup behind a maintenance session lease, and `RPR-07` policy-gated supervised-process restart that preserves the attempt counter and never overrides `restart_on_boot` | Accepted (2026-12-01) | CUSTOS/Recovery/Operations |
 | [0250](adr/0250-custos-l2d-run-reattach-and-task-retry.md) | CUSTOS L2d adds `RPR-03` interrupted top-level run reattach under `auto_resume` and `RPR-05` interrupted/transient plan-task requeue under the orchestration cap; both use existing resume/retry paths and preserve attempt budgets | Accepted (2026-12-01) | CUSTOS/Recovery/Operations |
+| [0251](adr/0251-custos-l3b-process-stop-and-gui-lease.md) | CUSTOS L3b adds `CTN-03` verified supervised-process-group stop through the existing supervisor and `CTN-07` expired GUI-lease release; neither signals an arbitrary PID nor releases a live lease | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
 
 ---
 

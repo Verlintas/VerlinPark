@@ -17,9 +17,10 @@ use std::time::Duration;
 use serde_json::Value;
 use thiserror::Error;
 use vp_protocol::custos::{
-    ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionReceipt,
+    ACTION_RECEIPT_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
+    CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
+    CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+    CustosActionApplyParams, CustosActionReceipt,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcRequest, RpcResponse};
@@ -169,6 +170,8 @@ pub fn call_apply(
                 | CUSTOS_ACTION_RPR_07
                 | CUSTOS_ACTION_CTN_01
                 | CUSTOS_ACTION_CTN_02
+                | CUSTOS_ACTION_CTN_03
+                | CUSTOS_ACTION_CTN_07
         )
     {
         return Err(ActionClientError::InvalidReceipt);
