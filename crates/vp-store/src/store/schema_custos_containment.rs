@@ -30,6 +30,7 @@ pub(super) fn ensure_custos_containment_schema(conn: &Connection) -> Result<()> 
         CREATE TABLE IF NOT EXISTS custos_project_containments (
             id          TEXT PRIMARY KEY,
             project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            mode        TEXT NOT NULL DEFAULT 'dispatch_freeze',
             reason      TEXT NOT NULL,
             status      TEXT NOT NULL,
             intent_id   TEXT,
@@ -41,6 +42,12 @@ pub(super) fn ensure_custos_containment_schema(conn: &Connection) -> Result<()> 
             WHERE status = 'active';
         CREATE INDEX IF NOT EXISTS idx_custos_project_containments_project
             ON custos_project_containments(project_id, status, created_at);",
+    )?;
+    super::ensure_column(
+        conn,
+        "custos_project_containments",
+        "mode",
+        "TEXT NOT NULL DEFAULT 'dispatch_freeze'",
     )?;
     Ok(())
 }

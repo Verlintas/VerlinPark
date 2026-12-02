@@ -36,11 +36,12 @@ fn map_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosContainmen
 fn map_project_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosProjectContainment> {
     Ok(CustosProjectContainment {
         project_id: row.get(0)?,
-        reason: row.get(1)?,
-        status: row.get(2)?,
-        intent_id: row.get(3)?,
-        created_at: row.get(4)?,
-        cleared_at: row.get(5)?,
+        mode: row.get(1)?,
+        reason: row.get(2)?,
+        status: row.get(3)?,
+        intent_id: row.get(4)?,
+        created_at: row.get(5)?,
+        cleared_at: row.get(6)?,
     })
 }
 
@@ -289,7 +290,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = tx
             .query_row(
-                "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+                "SELECT project_id, mode, reason, status, intent_id, created_at, cleared_at
                  FROM custos_project_containments
                  WHERE project_id = ?1 AND status = ?2",
                 params![project_id, CONTAINMENT_STATUS_ACTIVE],
@@ -313,6 +314,7 @@ impl Store {
         }
         let row = CustosProjectContainment {
             project_id: project_id.to_string(),
+            mode: vp_protocol::custos::PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE.to_string(),
             reason: reason.to_string(),
             status: CONTAINMENT_STATUS_ACTIVE.to_string(),
             intent_id: intent_id.map(str::to_string),
@@ -321,11 +323,94 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO custos_project_containments
-             (id, project_id, reason, status, intent_id, created_at, cleared_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+             (id, project_id, mode, reason, status, intent_id, created_at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
             params![
                 Uuid::now_v7().to_string(),
                 row.project_id,
+                row.mode,
+                row.reason,
+                row.status,
+                row.intent_id,
+                row.created_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Enter project safe mode. An existing dispatch freeze is upgraded to the
+    /// stricter safe-mode row in place; the project must exist.
+    pub fn set_custos_project_safe_mode(
+        &self,
+        project_id: &str,
+        reason: &str,
+        intent_id: Option<&str>,
+        now: &str,
+    ) -> Result<CustosProjectContainment> {
+        if reason.is_empty()
+            || reason.len() > MAX_REASON_CHARS
+            || reason.chars().any(char::is_control)
+        {
+            bail!("project safe-mode reason is empty, oversized, or contains control characters");
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mut existing) = tx
+            .query_row(
+                "SELECT project_id, mode, reason, status, intent_id, created_at, cleared_at
+                 FROM custos_project_containments
+                 WHERE project_id = ?1 AND status = ?2",
+                params![project_id, CONTAINMENT_STATUS_ACTIVE],
+                map_project_containment,
+            )
+            .optional()?
+        {
+            existing.mode = vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE.to_string();
+            existing.reason = reason.to_string();
+            existing.intent_id = intent_id.map(str::to_string);
+            tx.execute(
+                "UPDATE custos_project_containments
+                 SET mode = ?1, reason = ?2, intent_id = ?3
+                 WHERE project_id = ?4 AND status = 'active'",
+                params![
+                    existing.mode,
+                    existing.reason,
+                    existing.intent_id,
+                    project_id
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(existing);
+        }
+        if tx
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1",
+                params![project_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .is_none()
+        {
+            bail!("project not found: {project_id}");
+        }
+        let row = CustosProjectContainment {
+            project_id: project_id.to_string(),
+            mode: vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE.to_string(),
+            reason: reason.to_string(),
+            status: CONTAINMENT_STATUS_ACTIVE.to_string(),
+            intent_id: intent_id.map(str::to_string),
+            created_at: now.to_string(),
+            cleared_at: None,
+        };
+        tx.execute(
+            "INSERT INTO custos_project_containments
+             (id, project_id, mode, reason, status, intent_id, created_at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            params![
+                Uuid::now_v7().to_string(),
+                row.project_id,
+                row.mode,
                 row.reason,
                 row.status,
                 row.intent_id,
@@ -342,7 +427,7 @@ impl Store {
     ) -> Result<Option<CustosProjectContainment>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+            "SELECT project_id, mode, reason, status, intent_id, created_at, cleared_at
              FROM custos_project_containments
              WHERE project_id = ?1 AND status = ?2",
             params![project_id, CONTAINMENT_STATUS_ACTIVE],
@@ -360,7 +445,7 @@ impl Store {
     ) -> Result<Vec<CustosProjectContainment>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+            "SELECT project_id, mode, reason, status, intent_id, created_at, cleared_at
              FROM custos_project_containments
              WHERE (?1 IS NULL OR project_id = ?1)
                AND (?2 = 0 OR status = 'active')
@@ -395,7 +480,7 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(conn.query_row(
-            "SELECT project_id, reason, status, intent_id, created_at, cleared_at
+            "SELECT project_id, mode, reason, status, intent_id, created_at, cleared_at
              FROM custos_project_containments
              WHERE project_id = ?1
              ORDER BY created_at DESC, id DESC LIMIT 1",

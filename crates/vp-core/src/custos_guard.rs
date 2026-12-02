@@ -184,17 +184,37 @@ impl CustosGuard {
         let Some(block) = store.active_custos_project_containment(project_id)? else {
             return Ok(());
         };
-        Err(self.dispatch_frozen_error(project_id, &block.reason).into())
+        let (code, message) =
+            if block.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE {
+                (
+                    CUSTOS_SAFE_MODE,
+                    format!(
+                        "project safe mode rejects new dispatch/admission: {}",
+                        block.reason
+                    ),
+                )
+            } else {
+                (
+                    CUSTOS_PROJECT_DISPATCH_FROZEN,
+                    format!("project dispatch is frozen by CUSTOS: {}", block.reason),
+                )
+            };
+        Err(self.containment_error(project_id, code, message).into())
     }
 
-    fn dispatch_frozen_error(&self, project_id: &str, reason: &str) -> CustosGateError {
+    fn containment_error(
+        &self,
+        project_id: &str,
+        code: &'static str,
+        message: String,
+    ) -> CustosGateError {
         CustosGateError {
-            code: CUSTOS_PROJECT_DISPATCH_FROZEN,
+            code,
             gate: CustosGate {
                 decision: CustosGateDecision::Deny,
                 tier: self.current_tier(),
                 reason: CustosGateReason::SchedulerAutoDispatch,
-                message: format!("project dispatch is frozen by CUSTOS: {reason}"),
+                message,
             },
             project_id: project_id.to_string(),
             task_count: 0,

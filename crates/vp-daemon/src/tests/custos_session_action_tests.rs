@@ -25,20 +25,21 @@ mod custos_session_action_rpc_tests {
         ACTION_ATTESTATION_SCHEMA, CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE,
         CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04,
         CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED,
-        CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-        CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
-        CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_MERGE_QUARANTINED,
-        CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF,
-        CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH,
-        CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams,
-        CustosActionAttestation, CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
-        MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
-        PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
-        PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
-        PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget,
-        SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget,
-        SessionTarget, SupervisedProcessTarget, WORKTREE_POSTCONDITION_QUARANTINED,
-        WorktreeQuarantineTarget, action_install_key_id,
+        CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
+        CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+        CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE,
+        CUSTOS_MERGE_QUARANTINED, CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
+        CUSTOS_RUN_POLICY_OFF, CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING,
+        CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING,
+        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget,
+        GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+        MergeEntryQuarantineTarget, PROCESS_POSTCONDITION_STOPPED,
+        PROJECT_CONTAINMENT_MODE_SAFE_MODE, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+        PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_CONSISTENT,
+        PROJECTION_POSTCONDITION_REPAIRED, PlanTaskRetryTarget, ProjectDispatchTarget,
+        RuntimeLeaseTarget, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
+        SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+        WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget, action_install_key_id,
     };
     use vp_protocol::types::{ApprovalMode, PlanDepartment, PlanTask, RoleModels, TeamPlan};
     use vp_providers::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent};
@@ -1176,6 +1177,55 @@ mod custos_session_action_rpc_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn rec_03_safe_mode_blocks_dispatch_and_merge_until_cleared() {
+        let fixture = Fixture::new().await;
+        let session = fixture
+            .store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .expect("session");
+        let target = CustosActionTarget::ProjectDispatch(ProjectDispatchTarget {
+            project_id: session.project_id.clone(),
+        });
+        let params = fixture.params(&target, CUSTOS_ACTION_REC_03, &"b3".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("safe mode");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_REC_03);
+        assert_eq!(result["postcondition"], PROJECT_POSTCONDITION_SAFE_MODE);
+        let active = fixture
+            .store
+            .active_custos_project_containment(&session.project_id)
+            .unwrap()
+            .expect("safe mode row");
+        assert_eq!(active.mode, PROJECT_CONTAINMENT_MODE_SAFE_MODE);
+        let error = fixture
+            .state
+            .agent
+            .start(&fixture.session_id, "safe mode must block")
+            .await
+            .expect_err("dispatch blocked");
+        assert!(format!("{error}").contains(vp_protocol::custos::CUSTOS_SAFE_MODE));
+        let branch = session.branch.clone().expect("session branch");
+        let error = fixture
+            .state
+            .engine
+            .ensure_custos_merge_allowed(&fixture.session_id, &branch, None)
+            .await
+            .expect_err("merge blocked");
+        assert!(format!("{error}").contains(vp_protocol::custos::CUSTOS_SAFE_MODE));
+        fixture
+            .store
+            .clear_custos_project_containment(
+                &session.project_id,
+                &vp_protocol::now_rfc3339(),
+                "health check",
+            )
+            .unwrap()
+            .expect("cleared");
     }
 
     #[tokio::test]

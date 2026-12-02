@@ -290,10 +290,11 @@ fn validate_action(action: &str) -> Result<(), String> {
             | RootAction::Ctn04
             | RootAction::Ctn05
             | RootAction::Ctn06
-            | RootAction::Ctn07,
+            | RootAction::Ctn07
+            | RootAction::Rec03,
         ) => Ok(()),
         _ => Err(
-            "only SELFTEST-01, RPR-01–RPR-07, or CTN-01–CTN-07 may be signed by this slice"
+            "only SELFTEST-01, RPR-01–RPR-07, CTN-01–CTN-07, or REC-03 may be signed by this slice"
                 .to_string(),
         ),
     }
@@ -344,13 +345,13 @@ fn print_help() {
          \n\
          Commands:\n\
            keygen --role <core|warden|anchor|sentinel> --out <seed>\n\
-           sign --role R --action <SELFTEST-01|RPR-01..RPR-07|CTN-01..CTN-07> --intent HEX --epoch N --target HEX \\\n\
+           sign --role R --action <SELFTEST-01|RPR-01..RPR-07|CTN-01..CTN-07|REC-03> --intent HEX --epoch N --target HEX \\\n\
                 --ttl-secs N --out FILE [--key SEED] [--role-state-root DIR]\n\
            combine --out FILE INPUT...\n\
            pubkey --role R [--key SEED] [--role-state-root DIR]\n\
            daemon --role R [--root DIR] [--role-state-root DIR]\n\
          \n\
-         RPR-01–RPR-07 and CTN-01–CTN-07 targets are produced by\n\
+         RPR-01–RPR-07, CTN-01–CTN-07, and REC-03 targets are produced by\n\
          `custos-executor target`. No network, no actions, no model. SIGTERM ends the daemon via\n\
          the normal launchd/process default; a clean stop file also exits the\n\
          heartbeat loop."
@@ -378,6 +379,7 @@ mod tests {
         assert!(validate_action("CTN-05").is_ok());
         assert!(validate_action("CTN-06").is_ok());
         assert!(validate_action("CTN-07").is_ok());
+        assert!(validate_action("REC-03").is_ok());
         assert!(validate_action("SELFTEST-02").is_err());
         assert!(validate_action("REBOOT").is_err());
         assert_eq!(parse_role("core").expect("core"), Role::Core);

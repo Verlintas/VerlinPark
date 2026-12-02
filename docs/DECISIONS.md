@@ -257,6 +257,7 @@
 | [0251](adr/0251-custos-l3b-process-stop-and-gui-lease.md) | CUSTOS L3b adds `CTN-03` verified supervised-process-group stop through the existing supervisor and `CTN-07` expired GUI-lease release; neither signals an arbitrary PID nor releases a live lease | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
 | [0252](adr/0252-custos-l3c-persistent-quarantine.md) | CUSTOS L3c adds persistent worktree/branch and merge-entry quarantine (`CTN-04`/`CTN-05`), enforced at enqueue/retry/integration with bounded list/clear RPC/CLI | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
 | [0253](adr/0253-custos-l3d-project-dispatch-freeze.md) | CUSTOS L3d adds `CTN-06` project dispatch freeze enforced by all admission gates, new prompt runs, and durable run resume, with explicit list/clear RPC/CLI | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
+| [0254](adr/0254-custos-rec-03-project-safe-mode.md) | CUSTOS `REC-03` adds project safe mode: no new dispatch, no merge, and only read-only tools; explicit health-check clear; daemon-wide safe mode remains open | Accepted (2026-12-02) | CUSTOS/Recovery/Operations |
 
 ---
 

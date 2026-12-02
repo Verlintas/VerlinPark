@@ -14,22 +14,35 @@ impl Engine {
         let id = session_id.to_string();
         let branch = branch.to_string();
         let entry_id = entry_id.map(str::to_string);
-        let block = tokio::task::spawn_blocking(move || {
+        let block = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
             let session = store
                 .get_session(&id)?
                 .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
-            store.custos_merge_block(&session.project_id, &id, &branch, entry_id.as_deref())
+            if let Some(project) = store.active_custos_project_containment(&session.project_id)?
+                && project.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE
+            {
+                return Ok(Some(format!(
+                    "{}: project safe mode blocks merge/integration ({})",
+                    vp_protocol::custos::CUSTOS_SAFE_MODE,
+                    project.reason
+                )));
+            }
+            Ok(store
+                .custos_merge_block(&session.project_id, &id, &branch, entry_id.as_deref())?
+                .map(|block| {
+                    format!(
+                        "{}: {} containment {} targets {} ({})",
+                        vp_protocol::custos::CUSTOS_MERGE_QUARANTINED,
+                        block.kind,
+                        block.id,
+                        block.target,
+                        block.reason
+                    )
+                }))
         })
         .await??;
-        if let Some(block) = block {
-            anyhow::bail!(
-                "{}: {} containment {} targets {} ({})",
-                vp_protocol::custos::CUSTOS_MERGE_QUARANTINED,
-                block.kind,
-                block.id,
-                block.target,
-                block.reason
-            );
+        if let Some(reason) = block {
+            anyhow::bail!(reason);
         }
         Ok(())
     }

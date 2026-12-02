@@ -2,7 +2,8 @@
 
 Status: **design draft for review — not signed, not shipped, not release-pinned;
 Observer and a partial CUSTOS Advanced slice (SELFTEST-01, the full L2 catalog
-RPR-01–RPR-07, L3a–L3d) are implemented; safe mode and L4 are not. The embedded canonical draft still says
+RPR-01–RPR-07, L3a–L3d, and project-scoped REC-03 safe mode) are implemented;
+daemon-wide safe mode and L4 are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**
@@ -77,8 +78,9 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   supervisor/GUI lease paths and never signals an unverified PID. L3c adds
   persistent worktree/merge-entry quarantine enforced before enqueue/retry/
   integration, with explicit operator clear, and `CTN-06` freezes new project
-  dispatch/admission until an explicit health-check clear. The remaining L3
-  safe mode and L4 remain unimplemented until their
+  dispatch/admission until an explicit health-check clear. Project-scoped
+  `REC-03` safe mode adds no merge and read-only-only tools. Daemon-wide safe
+  mode and the remaining L4 recovery actions remain unimplemented until their
   fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets

@@ -8,6 +8,22 @@
 
 ---
 
+## 2026-12-02 CUSTOS REC-03: project safe mode
+
+- Added project-scoped `REC-03` (ADR-0254) and a `mode` column on
+  `custos_project_containments` (`dispatch_freeze` / `safe_mode`).
+- Safe mode blocks new admission (`CUSTOS_SAFE_MODE`), merge
+  enqueue/retry/integration, and every tool whose permission assessment is not
+  `ReadOnly`; read-only tools remain available for diagnosis.
+- Existing provider streams are not interrupted. Clear uses the explicit
+  project-containment clear path after a health check.
+- Daemon-wide safe mode, the remaining L4 recovery actions, root
+  vault/anchor, and independent quorum verification remain.
+- Tests: **5,044 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-01 CUSTOS Advanced L3d: project dispatch freeze
 
 - Added `CTN-06` (ADR-0253) and `custos_project_containments`.

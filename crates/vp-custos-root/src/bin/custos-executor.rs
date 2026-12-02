@@ -2,8 +2,8 @@
 //!
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
-//! signed public marker. `apply --yes` runs a scoped RPR-01–RPR-07 or
-//! CTN-01–CTN-07 action after verifying the 2-of-3 intent, publishing the
+//! signed public marker. `apply --yes` runs a scoped RPR-01–RPR-07,
+//! CTN-01–CTN-07, or REC-03 action after verifying the 2-of-3 intent, publishing the
 //! public keys, and calling the daemon's single `custos.action.apply` method.
 //! `daemon` is a
 //! minimal root liveness loop and performs no actions.
@@ -145,7 +145,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Ctn04
         | RootAction::Ctn05
         | RootAction::Ctn06
-        | RootAction::Ctn07 => {
+        | RootAction::Ctn07
+        | RootAction::Rec03 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
             if execute {
@@ -337,7 +338,7 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::MergeEntry(target)
         }
-        RootAction::Ctn06 => {
+        RootAction::Ctn06 | RootAction::Rec03 => {
             let target = ProjectDispatchTarget {
                 project_id: take_required(&mut args, "--project")?,
             };
@@ -504,6 +505,7 @@ fn print_help() {
            target --action CTN-05 --session ID --entry ENTRY_ID\n\
            target --action CTN-06 --project PROJECT_ID\n\
            target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
+           target --action REC-03 --project PROJECT_ID\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
@@ -521,7 +523,8 @@ fn print_help() {
          CTN-01/CTN-02 are cooperative session pause/preempt requests. CTN-03\n\
          stops one verified supervised process group. CTN-04/CTN-05 quarantine\n\
          one worktree/branch or merge entry from integration. CTN-06 freezes\n\
-         new project dispatch/admission. CTN-07 releases only an expired GUI\n\
-         lease."
+         new project dispatch/admission. REC-03 enters project safe mode (no\n\
+         dispatch, no merge, read-only tools). CTN-07 releases only an expired\n\
+         GUI lease."
     );
 }

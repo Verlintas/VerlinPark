@@ -501,6 +501,8 @@ pub const CUSTOS_ACTION_CTN_05: &str = "CTN-05";
 pub const CUSTOS_ACTION_CTN_06: &str = "CTN-06";
 /// Release one expired GUI lease. The action never releases a live lease.
 pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
+/// Enter project safe mode: no dispatch, no merge, and only read-only tools.
+pub const CUSTOS_ACTION_REC_03: &str = "REC-03";
 /// Signed install-key attestation schema.
 pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
 /// Domain separator for action attestation signatures.
@@ -571,6 +573,15 @@ pub const WORKTREE_POSTCONDITION_QUARANTINED: &str = "worktree_quarantined";
 pub const MERGE_ENTRY_POSTCONDITION_QUARANTINED: &str = "merge_entry_quarantined";
 /// The project now rejects new dispatch/admission until explicitly cleared.
 pub const PROJECT_POSTCONDITION_DISPATCH_FROZEN: &str = "project_dispatch_frozen";
+/// The project is in read-only safe mode: no dispatch, no merge, and only
+/// read-only tools.
+pub const PROJECT_POSTCONDITION_SAFE_MODE: &str = "project_safe_mode";
+pub const PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE: &str = "dispatch_freeze";
+pub const PROJECT_CONTAINMENT_MODE_SAFE_MODE: &str = "safe_mode";
+
+fn default_project_containment_mode() -> String {
+    PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE.to_string()
+}
 
 /// Containment kinds stored by the CUSTOS containment registry.
 pub const CONTAINMENT_KIND_WORKTREE: &str = "worktree";
@@ -1024,6 +1035,8 @@ impl ProjectDispatchTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustosProjectContainment {
     pub project_id: String,
+    #[serde(default = "default_project_containment_mode")]
+    pub mode: String,
     pub reason: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1242,7 +1255,10 @@ impl CustosActionTarget {
                 | (Self::GuiLease(_), CUSTOS_ACTION_CTN_07)
                 | (Self::Worktree(_), CUSTOS_ACTION_CTN_04)
                 | (Self::MergeEntry(_), CUSTOS_ACTION_CTN_05)
-                | (Self::ProjectDispatch(_), CUSTOS_ACTION_CTN_06)
+                | (
+                    Self::ProjectDispatch(_),
+                    CUSTOS_ACTION_CTN_06 | CUSTOS_ACTION_REC_03
+                )
         )
     }
 }

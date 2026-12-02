@@ -200,6 +200,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         mutates: true,
         implemented: false,
     },
+    ActionSpec {
+        id: "REC-03",
+        class: ActionClass::Recovery,
+        summary: "enter project safe mode (read-only, no dispatch, no merge)",
+        mutates: true,
+        implemented: true,
+    },
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -311,6 +318,7 @@ mod tests {
         assert!(allows("CTN-05", false));
         assert!(allows("CTN-06", false));
         assert!(allows("CTN-07", false));
+        assert!(allows("REC-03", false));
         assert!(!allows("REC-02", false));
         assert_eq!(
             ACTIONS

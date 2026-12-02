@@ -104,12 +104,13 @@ and is the stronger action evidence.
 
 The full L2 repair catalog (`RPR-01`–`RPR-07`), `CTN-01`/`CTN-02` cooperative
 containment, `CTN-03`/`CTN-07` process stop + expired GUI-lease release, and
-`CTN-04`/`CTN-05` persistent worktree/merge-entry quarantine, and `CTN-06`
-project dispatch freeze are now executable (2026-12-01 update; L2b–L3d are
-test-covered but not VM-drilled). Safe mode enforcement, L4 restart/restore,
-root-owned vault/anchor, daemon-independent 2-of-3/marker verification,
-replayable receipts, GC, and action fault injection are absent. This is a
-CUSTOS implementation phase, not a release checklist.
+`CTN-04`/`CTN-05` persistent worktree/merge-entry quarantine, `CTN-06` project
+dispatch freeze, and project-scoped `REC-03` safe mode are now executable
+(2026-12-02 update; L2b–L3d/REC-03 are test-covered but not VM-drilled).
+Daemon-wide safe mode, L4 restart/restore, root-owned vault/anchor,
+daemon-independent 2-of-3/marker verification, replayable receipts, GC, and
+action fault injection are absent. This is a CUSTOS implementation phase, not a
+release checklist.
 
 ### Consequence for V1
 

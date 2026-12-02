@@ -42,7 +42,10 @@ impl Store {
         &self,
         request: &CustosProjectActionRequest,
     ) -> Result<CustosProjectActionOutcome, CustosActionStoreError> {
-        if request.action_id != vp_protocol::custos::CUSTOS_ACTION_CTN_06 {
+        if !matches!(
+            request.action_id.as_str(),
+            vp_protocol::custos::CUSTOS_ACTION_CTN_06 | vp_protocol::custos::CUSTOS_ACTION_REC_03
+        ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "unsupported CUSTOS project action {}",
                 request.action_id
