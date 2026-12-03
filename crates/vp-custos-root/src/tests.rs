@@ -196,6 +196,19 @@ fn signed_marker_json(fixture: &Fixture, epoch: u64) -> Vec<u8> {
 }
 
 #[test]
+fn root_signed_marker_verifies_with_the_shared_daemon_rule() {
+    let fixture = Fixture::new();
+    let marker: CustosAdvancedMarker =
+        serde_json::from_slice(&signed_marker_json(&fixture, 4)).expect("marker");
+    crate::marker::verify_marker(&marker, &fixture.marker_key.public_key_bytes())
+        .expect("root verifier");
+    assert!(vp_protocol::custos::advanced_marker_signature_valid(
+        &marker,
+        &fixture.marker_key.public_key_bytes()
+    ));
+}
+
+#[test]
 fn valid_core_and_warden_selftest_writes_receipt_and_audit() {
     let fixture = Fixture::new();
     let payload = fixture.payload(1);

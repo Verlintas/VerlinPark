@@ -8,6 +8,26 @@
 
 ---
 
+## 2026-12-04 CUSTOS daemon-side Advanced marker verification
+
+- Moved the canonical marker message and Ed25519 verification into
+  `vp-protocol::custos` (ADR-0257). `CustosGuard::production()` and
+  `vp-custos::detect_tier` now require the marker to verify against the sibling
+  `keys/install.pub`; unsigned, tampered, wrong-key, or missing-key markers are
+  Observer and fail Advanced gates/action apply closed.
+- Root signing uses the same `advanced_marker_message` function, so signer and
+  daemon verifier cannot drift. The daemon CUSTOS action fixture now signs its
+  marker and uses the normal verifying guard.
+- Test-only injected unsigned markers use the explicit
+  `CustosGuard::at_unverified` constructor.
+- Limits: install-key signature, not independent 2-of-3; no key rotation,
+  revocation, transparency log, or remote attestation. Test-covered only; no
+  VM drill or root installation.
+- Tests: **5,054 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-03 CUSTOS REC-04: stop all local sessions
 
 - Added `REC-04` (ADR-0256) as a daemon-target action.

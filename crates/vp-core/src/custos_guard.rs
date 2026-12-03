@@ -89,6 +89,7 @@ impl std::error::Error for CustosGateError {}
 pub struct CustosGuard {
     marker_path: PathBuf,
     require_root_owner: bool,
+    verify_signature: bool,
 }
 
 impl Default for CustosGuard {
@@ -103,12 +104,27 @@ impl CustosGuard {
         Self::at(advanced_marker_path(), true)
     }
 
-    /// Inject a marker path. Tests pass `require_root_owner=false` for a temp
-    /// file; production callers must keep the root-owner requirement.
+    /// Inject a marker path. The marker signature is verified against the
+    /// sibling install public key. Tests that inject an unsigned fixture use
+    /// [`Self::at_unverified`]; production callers must keep the root-owner
+    /// requirement.
     pub fn at(path: impl Into<PathBuf>, require_root_owner: bool) -> Self {
         Self {
             marker_path: path.into(),
             require_root_owner,
+            verify_signature: true,
+        }
+    }
+
+    /// Test-only constructor that skips marker signature verification. It is
+    /// explicit so an unsigned fixture cannot be mistaken for production
+    /// authority.
+    #[doc(hidden)]
+    pub fn at_unverified(path: impl Into<PathBuf>, require_root_owner: bool) -> Self {
+        Self {
+            marker_path: path.into(),
+            require_root_owner,
+            verify_signature: false,
         }
     }
 
@@ -134,14 +150,29 @@ impl CustosGuard {
         self.require_root_owner
     }
 
-    /// Current tier. A missing or invalid marker is Observer; there is no
-    /// cached tier and no implicit Advanced fallback.
+    pub fn verifies_signature(&self) -> bool {
+        self.verify_signature
+    }
+
+    /// Current tier. A missing, invalid, or unsigned marker is Observer; there
+    /// is no cached tier and no implicit Advanced fallback.
     pub fn current_tier(&self) -> CustosTier {
-        vp_protocol::custos::detect_tier_at(&self.marker_path, self.require_root_owner)
+        if self.verify_signature {
+            vp_protocol::custos::detect_verified_tier_at(&self.marker_path, self.require_root_owner)
+        } else {
+            vp_protocol::custos::detect_tier_at(&self.marker_path, self.require_root_owner)
+        }
     }
 
     pub fn marker(&self) -> Option<vp_protocol::custos::CustosAdvancedMarker> {
-        read_advanced_marker(&self.marker_path, self.require_root_owner)
+        if self.verify_signature {
+            vp_protocol::custos::read_verified_advanced_marker(
+                &self.marker_path,
+                self.require_root_owner,
+            )
+        } else {
+            read_advanced_marker(&self.marker_path, self.require_root_owner)
+        }
     }
 
     /// Evaluate one reason for one project policy. Reasons that do not apply
@@ -345,8 +376,14 @@ impl CustosGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use std::io::Write;
-    use vp_protocol::custos::{ADVANCED_MARKER_SCHEMA, CustosAdvancedMarker};
+    use vp_protocol::custos::{
+        ADVANCED_MARKER_SCHEMA, CustosAdvancedMarker, action_install_key_id,
+        advanced_marker_message,
+    };
     use vp_store::Store;
 
     fn marker() -> CustosAdvancedMarker {
@@ -378,6 +415,32 @@ mod tests {
         std::env::temp_dir().join(format!("vp-core-custos-{}-{name}", uuid::Uuid::new_v4()))
     }
 
+    fn signed_marker() -> (CustosAdvancedMarker, [u8; 32]) {
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[5u8; 32]).unwrap();
+        let key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let mut marker = marker();
+        marker.root_key_id = action_install_key_id(&key);
+        let message = advanced_marker_message(&marker).unwrap();
+        marker.signature = Some(BASE64.encode(pair.sign(&message).as_ref()));
+        (marker, key)
+    }
+
+    fn write_signed_marker(dir: &Path) -> PathBuf {
+        let keys = dir.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        let path = dir.join("advanced.json");
+        let (marker, key) = signed_marker();
+        write_marker(&path, &marker);
+        fs::write(keys.join("install.pub"), key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(keys.join("install.pub"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        path
+    }
+
     fn store() -> (tempfile::TempDir, Store, String) {
         let data = tempfile::TempDir::new().unwrap();
         let store = Store::open(data.path()).unwrap();
@@ -391,7 +454,7 @@ mod tests {
     fn missing_marker_is_observer_and_requires_ack() {
         let dir = temp_path("missing");
         fs::create_dir_all(&dir).unwrap();
-        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
         assert_eq!(guard.current_tier(), CustosTier::Observer);
         let error = guard
             .evaluate(
@@ -416,7 +479,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("advanced.json");
         write_marker(&path, &marker());
-        let guard = CustosGuard::at(&path, false);
+        let guard = CustosGuard::at_unverified(&path, false);
         assert_eq!(guard.current_tier(), CustosTier::Advanced);
         for reason in [
             CustosGateReason::Unattended,
@@ -435,10 +498,33 @@ mod tests {
     }
 
     #[test]
+    fn production_guard_requires_a_signed_marker_and_sibling_key() {
+        let dir = temp_path("verified");
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_signed_marker(&dir);
+        let guard = CustosGuard::at(&path, false);
+        assert!(guard.verifies_signature());
+        assert_eq!(guard.current_tier(), CustosTier::Advanced);
+        assert!(guard.marker().is_some());
+
+        let mut tampered = guard.marker().unwrap();
+        tampered.install_id = "other-install".into();
+        write_marker(&path, &tampered);
+        assert_eq!(guard.current_tier(), CustosTier::Observer);
+        assert!(guard.marker().is_none());
+
+        fs::remove_file(dir.join("keys/install.pub")).unwrap();
+        let (marker, _) = signed_marker();
+        write_marker(&path, &marker);
+        assert_eq!(guard.current_tier(), CustosTier::Observer);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn observer_ack_allows_risky_work_but_never_high_value() {
         let dir = temp_path("ack");
         fs::create_dir_all(&dir).unwrap();
-        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
         let acknowledged = ProjectCustosPolicy {
             observer_unattended_ack: true,
             observer_ack_at: Some("2026-11-29T00:00:00Z".into()),
@@ -477,7 +563,7 @@ mod tests {
     fn large_plan_threshold_is_enforced() {
         let dir = temp_path("large");
         fs::create_dir_all(&dir).unwrap();
-        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
         let policy = ProjectCustosPolicy::default();
         assert!(
             guard
@@ -496,7 +582,7 @@ mod tests {
         let (_data, store, project_id) = store();
         let dir = temp_path("store");
         fs::create_dir_all(&dir).unwrap();
-        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
         let error = guard
             .ensure_project_allowed(&store, &project_id, CustosGateReason::Unattended, 0)
             .unwrap_err();
@@ -531,7 +617,7 @@ mod tests {
     fn status_reports_bounded_marker_and_matrix() {
         let dir = temp_path("status");
         fs::create_dir_all(&dir).unwrap();
-        let guard = CustosGuard::at(dir.join("advanced.json"), false);
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
         let policy = ProjectCustosPolicy::default();
         let status = guard.status("p1", &policy, None);
         assert_eq!(status.tier, CustosTier::Observer);
@@ -545,7 +631,7 @@ mod tests {
 
         let path = dir.join("advanced.json");
         write_marker(&path, &marker());
-        let guard = CustosGuard::at(&path, false);
+        let guard = CustosGuard::at_unverified(&path, false);
         let status = guard.status("p1", &policy, Some("2026-11-29T00:00:00Z".into()));
         assert_eq!(status.tier, CustosTier::Advanced);
         assert!(status.marker_present);

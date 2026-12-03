@@ -11,6 +11,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -253,9 +256,9 @@ impl ProjectCustosPolicy {
     }
 }
 
-/// Read-only description of the root-owned Advanced marker. Signature
-/// verification is the root crate's responsibility; this type only carries the
-/// bounded public fields used by the Observer/status surface.
+/// Read-only description of the root-owned Advanced marker. The root
+/// installer signs it with the install key; the daemon verifies the signature
+/// against the sibling `keys/install.pub` before selecting Advanced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustosAdvancedMarker {
     pub schema: String,
@@ -275,6 +278,10 @@ pub struct CustosAdvancedMarker {
 }
 
 pub const ADVANCED_MARKER_SCHEMA: &str = "verlinpark.custos_advanced/v1";
+/// Domain separator for an Advanced marker signature.
+pub const ADVANCED_MARKER_SIGNATURE_DOMAIN: &[u8] = b"VP-CUSTOS-ROOT-MARKER-V1\0";
+/// Sibling install public key, relative to the public marker directory.
+pub const INSTALL_PUBLIC_KEY_RELATIVE: &str = "keys/install.pub";
 
 /// Canonical root-owned Advanced state directory. The daemon only reads the
 /// public marker; root installation is owned by `vp-custos-root`.
@@ -342,11 +349,109 @@ pub fn read_advanced_marker(path: &Path, require_root_owner: bool) -> Option<Cus
 }
 
 /// Detect the tier from a marker path. Only a compatible marker selects
-/// Advanced; every other outcome is Observer.
+/// Advanced; every other outcome is Observer. This checks marker shape only;
+/// authority-bearing callers use [`detect_verified_tier_at`].
 pub fn detect_tier_at(path: &Path, require_root_owner: bool) -> CustosTier {
     match read_advanced_marker(path, require_root_owner) {
         Some(marker) if marker.is_compatible() => CustosTier::Advanced,
         _ => CustosTier::Observer,
+    }
+}
+
+/// Sibling install public key path for one marker path.
+pub fn install_public_key_path(marker_path: &Path) -> Option<PathBuf> {
+    Some(marker_path.parent()?.join(INSTALL_PUBLIC_KEY_RELATIVE))
+}
+
+/// Read the bounded 32-byte install public key with the same owner/mode rules
+/// as the marker. A missing, symlink, oversized, wrong-owner, or
+/// group/other-writable key is treated as absent.
+pub fn read_install_public_key(path: &Path, require_root_owner: bool) -> Option<[u8; 32]> {
+    let link_metadata = fs::symlink_metadata(path).ok()?;
+    let file_type = link_metadata.file_type();
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (uid, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.uid(), metadata.mode())
+    };
+    #[cfg(not(unix))]
+    let (uid, mode) = (0, 0o644);
+    if metadata.len() != 32
+        || !advanced_marker_metadata_valid(
+            file_type.is_file(),
+            file_type.is_symlink(),
+            metadata.len(),
+            uid,
+            mode,
+            require_root_owner,
+        )
+    {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Canonical bytes signed by the install key for an Advanced marker. The
+/// signature field itself is excluded.
+pub fn advanced_marker_message(
+    marker: &CustosAdvancedMarker,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut unsigned = marker.clone();
+    unsigned.signature = None;
+    let body = canonical_action_json(&unsigned)?;
+    let mut message = Vec::with_capacity(ADVANCED_MARKER_SIGNATURE_DOMAIN.len() + body.len());
+    message.extend_from_slice(ADVANCED_MARKER_SIGNATURE_DOMAIN);
+    message.extend_from_slice(&body);
+    Ok(message)
+}
+
+/// Verify the marker's compatibility, root key id, and Ed25519 signature.
+/// This is a pure function so the root installer, daemon, and CLI share one
+/// verification rule.
+pub fn advanced_marker_signature_valid(
+    marker: &CustosAdvancedMarker,
+    public_key: &[u8; 32],
+) -> bool {
+    if !marker.is_compatible() || marker.root_key_id != action_install_key_id(public_key) {
+        return false;
+    }
+    let Some(signature) = marker.signature.as_deref() else {
+        return false;
+    };
+    let Ok(signature) = BASE64.decode(signature) else {
+        return false;
+    };
+    if signature.len() != 64 {
+        return false;
+    }
+    let Ok(message) = advanced_marker_message(marker) else {
+        return false;
+    };
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&message, &signature)
+        .is_ok()
+}
+
+/// Read a marker and verify it against the sibling install public key. Any
+/// missing, malformed, writable, or unsigned marker/key is treated as absent.
+pub fn read_verified_advanced_marker(
+    path: &Path,
+    require_root_owner: bool,
+) -> Option<CustosAdvancedMarker> {
+    let marker = read_advanced_marker(path, require_root_owner)?;
+    let key_path = install_public_key_path(path)?;
+    let public_key = read_install_public_key(&key_path, require_root_owner)?;
+    advanced_marker_signature_valid(&marker, &public_key).then_some(marker)
+}
+
+/// Detect the authority-bearing tier from a signed marker and its sibling
+/// install public key. Missing/invalid signatures are Observer.
+pub fn detect_verified_tier_at(path: &Path, require_root_owner: bool) -> CustosTier {
+    match read_verified_advanced_marker(path, require_root_owner) {
+        Some(_) => CustosTier::Advanced,
+        None => CustosTier::Observer,
     }
 }
 
@@ -2251,6 +2356,64 @@ mod tests {
                 assert_eq!(detect_tier_at(&path, true), CustosTier::Observer);
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn signed_test_marker() -> (CustosAdvancedMarker, [u8; 32]) {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[3u8; 32]).unwrap();
+        let key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let mut marker = test_marker();
+        marker.root_key_id = action_install_key_id(&key);
+        let message = advanced_marker_message(&marker).unwrap();
+        marker.signature = Some(BASE64.encode(pair.sign(&message).as_ref()));
+        (marker, key)
+    }
+
+    #[test]
+    fn verified_marker_requires_the_sibling_install_key_signature() {
+        let dir = temp_marker_path();
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let path = dir.join("advanced.json");
+        let (marker, key) = signed_test_marker();
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::write(dir.join("keys/install.pub"), key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&path, &dir.join("keys/install.pub")] {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Advanced);
+        assert!(read_verified_advanced_marker(&path, false).is_some());
+        assert!(advanced_marker_signature_valid(&marker, &key));
+
+        let mut tampered = marker.clone();
+        tampered.install_id = "other-install".into();
+        assert!(!advanced_marker_signature_valid(&tampered, &key));
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Observer);
+
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut unsigned = marker.clone();
+        unsigned.signature = None;
+        std::fs::write(&path, serde_json::to_vec(&unsigned).unwrap()).unwrap();
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Observer);
+
+        std::fs::remove_file(dir.join("keys/install.pub")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Observer);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

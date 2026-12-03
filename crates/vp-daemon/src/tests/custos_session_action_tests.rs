@@ -135,7 +135,7 @@ mod custos_session_action_rpc_tests {
                 &action_install_key_id(&key_bytes),
             );
 
-            let guard = CustosGuard::at(&marker, false);
+            let guard = CustosGuard::at_unverified(&marker, false);
             let engine = Engine::new(store.clone()).with_custos_guard(guard);
             let started = Arc::new(Semaphore::new(0));
             let release = Arc::new(Semaphore::new(0));

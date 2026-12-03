@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all; L2b–L3d/REC-03/REC-04 test-covered only | **Partial** | L4 restart/verified restore, root vault/anchor, quorum verification, VM drills, primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified Advanced marker; L2b–L3d/REC-03/REC-04/marker verification test-covered only | **Partial** | L4 restart/verified restore, root vault/anchor, independent quorum verification, VM drills, primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -105,12 +105,13 @@ and is the stronger action evidence.
 The full L2 repair catalog (`RPR-01`–`RPR-07`), `CTN-01`/`CTN-02` cooperative
 containment, `CTN-03`/`CTN-07` process stop + expired GUI-lease release, and
 `CTN-04`/`CTN-05` persistent worktree/merge-entry quarantine, `CTN-06` project
-dispatch freeze, project/daemon `REC-03` safe mode, and `REC-04` cooperative
-stop-all-sessions are now executable (2026-12-03 update; L2b–L3d/REC-03/REC-04
-are test-covered but not VM-drilled). L4 daemon restart/verified restore,
-root-owned vault/anchor, daemon-independent 2-of-3/marker verification,
-replayable receipts, GC, and action fault injection are absent. This is a
-CUSTOS implementation phase, not a release checklist.
+dispatch freeze, project/daemon `REC-03` safe mode, `REC-04` cooperative
+stop-all-sessions, and daemon-side Advanced marker verification are now
+executable (2026-12-04 update; L2b–L3d/REC-03/REC-04/marker verification are
+test-covered but not VM-drilled). L4 daemon restart/verified restore,
+root-owned vault/anchor, independent daemon 2-of-3/marker quorum verification,
+key rotation/revocation, replayable receipts, GC, and action fault injection
+are absent. This is a CUSTOS implementation phase, not a release checklist.
 
 ### Consequence for V1
 

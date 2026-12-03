@@ -29615,7 +29615,7 @@ mod custos_gate_enforcement_tests {
     }
 
     fn observer_guard(dir: &TempDir) -> crate::custos_guard::CustosGuard {
-        crate::custos_guard::CustosGuard::at(dir.path().join("advanced.json"), false)
+        crate::custos_guard::CustosGuard::at_unverified(dir.path().join("advanced.json"), false)
     }
 
     fn advanced_guard(dir: &TempDir) -> crate::custos_guard::CustosGuard {
@@ -29638,7 +29638,7 @@ mod custos_gate_enforcement_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
-        crate::custos_guard::CustosGuard::at(&path, false)
+        crate::custos_guard::CustosGuard::at_unverified(&path, false)
     }
 
     fn custos_code(error: &anyhow::Error) -> Option<&'static str> {

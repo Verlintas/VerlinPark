@@ -21,15 +21,15 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use thiserror::Error;
 use vp_protocol::custos::CustosAdvancedMarker;
 
-use crate::canonical::{canonical_json, sha256_hex};
+use crate::canonical::sha256_hex;
 use crate::intent::{Role, key_id_for_public_key};
 use crate::layout::{
     DIR_ROOT_MODE, FILE_MARKER_MODE, FILE_PUBLIC_KEY_MODE, LayoutError, RootLayout,
     validate_existing_dir, validate_existing_file,
 };
 
-/// Domain separator for marker signatures.
-pub const MARKER_DOMAIN: &[u8] = b"VP-CUSTOS-ROOT-MARKER-V1\0";
+/// Domain separator for marker signatures, shared with the daemon verifier.
+pub const MARKER_DOMAIN: &[u8] = vp_protocol::custos::ADVANCED_MARKER_SIGNATURE_DOMAIN;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Public marker schema from the shared protocol crate.
@@ -235,11 +235,7 @@ pub fn read_seed(
 }
 
 fn marker_message(marker: &CustosAdvancedMarker) -> Result<Vec<u8>, MarkerError> {
-    let body = canonical_json(marker)?;
-    let mut message = Vec::with_capacity(MARKER_DOMAIN.len() + body.len());
-    message.extend_from_slice(MARKER_DOMAIN);
-    message.extend_from_slice(&body);
-    Ok(message)
+    vp_protocol::custos::advanced_marker_message(marker).map_err(MarkerError::Json)
 }
 
 fn public_key_bytes(pair: &Ed25519KeyPair) -> [u8; 32] {

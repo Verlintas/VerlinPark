@@ -71,7 +71,7 @@ mod custos_gate_rpc_tests {
             .add_project(data.path().to_str().unwrap(), Some("custos rpc"))
             .unwrap();
         drop(store);
-        let observer = CustosGuard::at(data.path().join("advanced.json"), false);
+        let observer = CustosGuard::at_unverified(data.path().join("advanced.json"), false);
         let state = state_with_guard(&data, observer);
         configure_unattended(&state).await;
 
@@ -144,7 +144,7 @@ mod custos_gate_rpc_tests {
             .unwrap();
         drop(store);
         let marker = advanced_marker(&data);
-        let state = state_with_guard(&data, CustosGuard::at(&marker, false));
+        let state = state_with_guard(&data, CustosGuard::at_unverified(&marker, false));
         configure_unattended(&state).await;
         state
             .engine
@@ -210,8 +210,9 @@ mod custos_policy_rpc_tests {
             .add_project(data.path().to_str().unwrap(), Some("custos policy rpc"))
             .unwrap();
         drop(store);
-        let engine = Engine::new(Store::open(data.path()).unwrap())
-            .with_custos_guard(CustosGuard::at(data.path().join("advanced.json"), false));
+        let engine = Engine::new(Store::open(data.path()).unwrap()).with_custos_guard(
+            CustosGuard::at_unverified(data.path().join("advanced.json"), false),
+        );
         let state = AppState {
             agent: AgentService::from_env(engine.clone()),
             engine,
@@ -314,8 +315,9 @@ mod custos_policy_rpc_tests {
             .add_project(data.path().to_str().unwrap(), Some("interactive"))
             .unwrap();
         drop(store);
-        let engine = Engine::new(Store::open(data.path()).unwrap())
-            .with_custos_guard(CustosGuard::at(data.path().join("advanced.json"), false));
+        let engine = Engine::new(Store::open(data.path()).unwrap()).with_custos_guard(
+            CustosGuard::at_unverified(data.path().join("advanced.json"), false),
+        );
         let state = AppState {
             agent: AgentService::unconfigured(engine.clone()),
             engine,
@@ -407,8 +409,10 @@ mod typed_custos_rpc_tests {
             .add_project(repo.path().to_str().unwrap(), Some("typed gate"))
             .unwrap();
         let session = store.create_session(&project.id, "typed gate").unwrap();
-        let engine = Engine::new(store)
-            .with_custos_guard(CustosGuard::at(data.path().join("advanced.json"), false));
+        let engine = Engine::new(store).with_custos_guard(CustosGuard::at_unverified(
+            data.path().join("advanced.json"),
+            false,
+        ));
         let plan: vp_protocol::types::TeamPlan = serde_json::from_value(json!({
             "goal": "typed gate",
             "departments": [{

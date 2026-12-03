@@ -499,11 +499,12 @@ L3c added persistent `CTN-04`/`CTN-05` worktree/merge-entry quarantine with
 enqueue/retry/integration enforcement, L3d added `CTN-06` project dispatch
 freeze across admission, new prompts, and run resume, and project-scoped
 `REC-03` safe mode now covers project and daemon scopes, blocking dispatch,
-merge, and non-read-only tools (plus a daemon RPC read-only allowlist), and
+merge, and non-read-only tools (plus a daemon RPC read-only allowlist),
 `REC-04` cooperatively preempts/cancels every locally live session through the
-existing run-control paths with a `sessions_stop_requested` receipt; all are
+existing run-control paths with a `sessions_stop_requested` receipt, and the
+daemon verifies the Advanced marker's install-key Ed25519 signature; all are
 test-covered but not VM-drilled
-(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256).
+(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

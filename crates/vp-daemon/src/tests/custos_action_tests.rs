@@ -16,7 +16,7 @@ mod custos_action_rpc_tests {
         CUSTOS_ATTESTATION_INVALID, CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE,
         CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_MISSING,
         CustosActionApplyParams, CustosActionAttestation, CustosActionTarget, PlanTaskClaimTarget,
-        RuntimeLeaseTarget, action_install_key_id,
+        RuntimeLeaseTarget, action_install_key_id, advanced_marker_message,
     };
     use vp_store::store::RuntimeLease;
 
@@ -58,11 +58,12 @@ mod custos_action_rpc_tests {
             std::fs::create_dir_all(&keys).unwrap();
             write_public_key(&keys.join("install.pub"), &key_bytes);
             let marker = temp.path().join("custos/public/advanced.json");
-            write_marker(
+            write_signed_marker(
                 &marker,
                 INSTALL_ID,
                 EPOCH,
                 &action_install_key_id(&key_bytes),
+                &key,
             );
 
             let guard = CustosGuard::at(&marker, false);
@@ -165,8 +166,12 @@ mod custos_action_rpc_tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    fn write_marker(path: &std::path::Path, install_id: &str, epoch: u64, key_id: &str) {
-        let marker = vp_protocol::custos::CustosAdvancedMarker {
+    fn marker_value(
+        install_id: &str,
+        epoch: u64,
+        key_id: &str,
+    ) -> vp_protocol::custos::CustosAdvancedMarker {
+        vp_protocol::custos::CustosAdvancedMarker {
             schema: vp_protocol::custos::ADVANCED_MARKER_SCHEMA.into(),
             install_id: install_id.into(),
             build_hash: "build".into(),
@@ -177,7 +182,25 @@ mod custos_action_rpc_tests {
             epoch: Some(epoch),
             installed_at_unix: Some(1_764_460_800),
             signature: None,
-        };
+        }
+    }
+
+    fn write_marker(path: &std::path::Path, install_id: &str, epoch: u64, key_id: &str) {
+        let marker = marker_value(install_id, epoch, key_id);
+        std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fn write_signed_marker(
+        path: &std::path::Path,
+        install_id: &str,
+        epoch: u64,
+        key_id: &str,
+        key: &Ed25519KeyPair,
+    ) {
+        let mut marker = marker_value(install_id, epoch, key_id);
+        let message = advanced_marker_message(&marker).unwrap();
+        marker.signature = Some(BASE64.encode(key.sign(&message).as_ref()));
         std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
@@ -382,12 +405,12 @@ mod custos_action_rpc_tests {
         assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
 
         let wrong = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
-        let path = fixture.marker.parent().unwrap().join("keys/install.pub");
-        write_public_key(&path, wrong.public_key().as_ref());
-        let params = fixture.params(&target, &"43".repeat(16));
+        let mut params = fixture.params(&target, &"43".repeat(16));
+        let message = params.attestation.signing_message().unwrap();
+        params.attestation.signature = Some(BASE64.encode(wrong.sign(&message).as_ref()));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
-            .expect_err("wrong key");
+            .expect_err("wrong attestation key");
         assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
     }
 
@@ -399,11 +422,12 @@ mod custos_action_rpc_tests {
         let key_path = fixture.marker.parent().unwrap().join("keys/install.pub");
         write_public_key(&key_path, &fixture.key_bytes);
 
-        write_marker(
+        write_signed_marker(
             &fixture.marker,
             "different-install",
             EPOCH,
             &action_install_key_id(&fixture.key_bytes),
+            &fixture.key,
         );
         let params = fixture.params(&target, &"51".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
@@ -411,11 +435,12 @@ mod custos_action_rpc_tests {
             .expect_err("install");
         assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
 
-        write_marker(
+        write_signed_marker(
             &fixture.marker,
             INSTALL_ID,
             EPOCH + 1,
             &action_install_key_id(&fixture.key_bytes),
+            &fixture.key,
         );
         let params = fixture.params(&target, &"52".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
@@ -428,10 +453,26 @@ mod custos_action_rpc_tests {
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
             .expect_err("root key");
-        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
+
+        let wrong = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
+        let key_path = fixture.marker.parent().unwrap().join("keys/install.pub");
+        write_public_key(&key_path, wrong.public_key().as_ref());
+        write_signed_marker(
+            &fixture.marker,
+            INSTALL_ID,
+            EPOCH,
+            &action_install_key_id(&fixture.key_bytes),
+            &fixture.key,
+        );
+        let params = fixture.params(&target, &"54".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("marker key file");
+        assert_eq!(typed_code(&error), CUSTOS_ACTION_UNAVAILABLE);
 
         std::fs::remove_file(&fixture.marker).unwrap();
-        let params = fixture.params(&target, &"54".repeat(16));
+        let params = fixture.params(&target, &"55".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
             .expect_err("observer");

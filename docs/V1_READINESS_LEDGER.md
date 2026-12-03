@@ -441,8 +441,9 @@ L2 catalog (L2a `RPR-01`, L2b `RPR-02`/`RPR-04`, L2c `RPR-06`/`RPR-07`, L2d
 `RPR-03`/`RPR-05`), L3a CTN-01/CTN-02 cooperative pause/preempt, L3b
 CTN-03/CTN-07 process stop + expired GUI-lease release, L3c persistent
 worktree/merge-entry quarantine, L3d project dispatch freeze, project/daemon
-`REC-03` safe mode, and `REC-04` cooperative stop-all-sessions are implemented.
-A disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
+`REC-03` safe mode, `REC-04` cooperative stop-all-sessions, and daemon-side
+Advanced marker signature verification are implemented. A disposable macOS 15
+arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
@@ -597,6 +598,14 @@ Phase 1 backend slice implemented now:
   a PID or writes terminal status directly and does not itself block new
   dispatch; pair it with daemon `REC-03` for a persistent fence. Replay by
   intent id is idempotent;
+- daemon-side Advanced marker verification (ADR-0257, implemented and
+  test-covered, not VM-drilled) moves the canonical marker message and
+  signature rule into `vp-protocol`. `CustosGuard::production()` and
+  `vp-custos::detect_tier` verify the marker against the sibling
+  `keys/install.pub`; an unsigned, tampered, wrong-key, or missing-key marker is
+  Observer. The root installer signs through the same function. Test-only
+  unsigned fixtures use `CustosGuard::at_unverified`.
+  This verifies the install key, not the independent 2-of-3 quorum;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -608,18 +617,18 @@ Phase 1 backend slice implemented now:
 
 Still open: the remaining L4 daemon restart / verified-restore actions,
 root-owned vault/anchor wiring, a primary-machine install (not recommended),
-daemon-side marker signature verification, independent daemon verification of
-the 2-of-3 quorum, receipt bundle/replay/`db-rebuild` projection, action-specific
+independent daemon verification of the 2-of-3 quorum, key
+rotation/revocation/transparency, receipt bundle/replay/`db-rebuild` projection, action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,050 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
-(2 ignored); `vp-protocol` 332; `vp-store` 448; `vp-daemon` 90; `vp-cli` 200
-+ 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 79 lib + 2 bin; workspace clippy and fmt pass. The full app
+5,054 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
+(2 ignored); `vp-protocol` 333; `vp-store` 448; `vp-daemon` 90; `vp-cli` 200
++ 10 backup integration + 1 module governance; `vp-custos` 74;
+`vp-custos-root` 80 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1080,15 +1089,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,050 passed / 0 failed / 6 ignored (79 test binaries) |
-| `vp-core` lib | 2,806 passed / 2 ignored |
-| `vp-protocol` | 332 passed |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,054 passed / 0 failed / 6 ignored (79 test binaries) |
+| `vp-core` lib | 2,807 passed / 2 ignored |
+| `vp-protocol` | 333 passed |
 | `vp-store` | 448 passed plus module governance |
 | `vp-daemon` | 90 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
-| `vp-custos` | 73 passed |
-| `vp-custos-root` | 79 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, and `REC-04` implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos` | 74 passed |
+| `vp-custos-root` | 80 lib + 2 bin passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, and verified Advanced marker implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 The first parallel run of this batch hit a pre-existing timing flake in

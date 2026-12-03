@@ -3,20 +3,22 @@
 //! Observer is the default. Advanced is recognized only from a root-owned
 //! public marker under `/Library/Application Support/VerlinParkCustos/`.
 //! The bounded reader and metadata checks live in `vp-protocol::custos` so the
-//! daemon, CLI, and this binary agree on exactly one rule. This module is
-//! read-only and does not verify the marker signature itself; the root
-//! installation owns that stronger check.
+//! daemon, CLI, and this binary agree on exactly one rule. Tier detection
+//! verifies the marker signature against the sibling `keys/install.pub`; an
+//! unsigned or mismatched marker is Observer.
 
 use std::path::Path;
 
 pub use vp_protocol::custos::{
     ADVANCED_MARKER_RELATIVE, ADVANCED_STATE_ROOT, CustosAdvancedMarker, CustosTier,
-    MAX_ADVANCED_MARKER_BYTES, advanced_marker_path, detect_tier_at, read_advanced_marker,
+    MAX_ADVANCED_MARKER_BYTES, advanced_marker_path, detect_tier_at, detect_verified_tier_at,
+    read_advanced_marker, read_verified_advanced_marker,
 };
 
-/// Detect the active tier from the default root-owned marker path.
+/// Detect the active tier from the default root-owned marker path. The marker
+/// must be signed by the sibling install key.
 pub fn detect_tier() -> CustosTier {
-    detect_tier_at(&advanced_marker_path(), true)
+    detect_verified_tier_at(&advanced_marker_path(), true)
 }
 
 /// Read and validate the bounded marker. A missing, oversized, non-root-owned,
@@ -28,8 +30,13 @@ pub fn read_marker(path: &Path, require_root_owner: bool) -> Option<CustosAdvanc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use std::io::Write;
-    use vp_protocol::custos::ADVANCED_MARKER_SCHEMA;
+    use vp_protocol::custos::{
+        ADVANCED_MARKER_SCHEMA, action_install_key_id, advanced_marker_message,
+    };
 
     fn marker() -> CustosAdvancedMarker {
         CustosAdvancedMarker {
@@ -79,6 +86,37 @@ mod tests {
         write_marker(&path, &marker());
         assert_eq!(detect_tier_at(&path, false), CustosTier::Advanced);
         assert!(read_marker(&path, false).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verified_tier_requires_the_install_key_signature() {
+        let dir = temp_path();
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let path = dir.join("advanced.json");
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[11u8; 32]).unwrap();
+        let key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let mut signed = marker();
+        signed.root_key_id = action_install_key_id(&key);
+        let message = advanced_marker_message(&signed).unwrap();
+        signed.signature = Some(BASE64.encode(pair.sign(&message).as_ref()));
+        write_marker(&path, &signed);
+        std::fs::write(dir.join("keys/install.pub"), key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("keys/install.pub"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Advanced);
+
+        let mut tampered = signed;
+        tampered.install_id = "other-install".into();
+        write_marker(&path, &tampered);
+        assert_eq!(detect_verified_tier_at(&path, false), CustosTier::Observer);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
