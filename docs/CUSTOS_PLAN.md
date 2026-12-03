@@ -2,16 +2,19 @@
 
 Status: **Observer foundation, admission gate, setup card, SELFTEST-01, the
 full L2 action catalog (L2a–L2d), L3a, L3b, L3c, L3d, project/daemon REC-03,
-REC-04, daemon-side Advanced marker signature verification, and independent
-daemon quorum verification implemented** (ADR-0235 / ADR-0247–ADR-0258); **v2
-direction accepted**: CUSTOS Observer by
+REC-04, daemon-side Advanced marker signature verification, independent daemon
+quorum verification, and a signed root-owned baseline vault/local generation
+anchor implemented** (ADR-0235 / ADR-0247–ADR-0259); **v2 direction accepted**:
+CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
 cooperatively preempts/cancels every locally live session, the daemon verifies
 the Advanced marker's install-key signature before selecting the tier, and
 `custos.action.apply` carries the root-signed intent so the daemon verifies the
-2-of-3 role quorum independently. The remaining L4 actions (daemon restart and
+2-of-3 role quorum independently. The installer writes a signed content-
+addressed baseline vault and a local generation anchor, and `custos-install
+verify` checks them for drift. The remaining L4 actions (daemon restart and
 verified restore) are open. The admission gate
 is enforced in the daemon; Manage Dash → Policies has a project setup card;
 `vp-custos-root` has an executable SELFTEST-01 installer, the L2 actions
@@ -24,7 +27,7 @@ ring (97 checks), kept it installed (82 checks), live-applied RPR-01 (`applied`
 then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
-remaining L4 restart/restore actions, root-owned vault/anchor wiring, key
+remaining L4 restart/restore actions, automatic vault self-heal, key
 rotation/revocation, and release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when

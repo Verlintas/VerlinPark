@@ -52,6 +52,7 @@ pub mod marker;
 pub mod runner;
 pub mod runtime;
 pub mod status;
+pub mod vault;
 
 #[cfg(test)]
 mod action_tests;

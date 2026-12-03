@@ -3,9 +3,10 @@
 Status: **design draft for review — not signed, not shipped, not release-pinned;
 Observer and a partial CUSTOS Advanced slice (SELFTEST-01, the full L2 catalog
 RPR-01–RPR-07, L3a–L3d, project/daemon REC-03 safe mode, REC-04
-stop-all-sessions, daemon-side Advanced marker signature verification, and
-independent daemon 2-of-3 quorum verification) are implemented; the remaining
-L4 restart/restore actions are not. The embedded canonical draft still says
+stop-all-sessions, daemon-side Advanced marker signature verification,
+independent daemon 2-of-3 quorum verification, and a root-owned baseline
+vault/local generation anchor) are implemented; the remaining L4
+restart/restore actions and automatic vault self-heal are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**
@@ -86,9 +87,11 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   session to preempt or cancel through the existing cooperative run-control
   paths; it does not signal a PID and does not itself block new dispatch. The
   daemon verifies the Advanced marker signature and the carried 2-of-3 action
-  intent independently of the root executor. The remaining L4 restart/restore
-  actions remain unimplemented until their fault-injection/shadow/rollback
-  gates pass.
+  intent independently of the root executor. The installer also writes a
+  signed root-owned baseline vault and local generation anchor; verification
+  detects drift, but automatic self-heal is not implemented. The remaining L4
+  restart/restore actions remain unimplemented until their
+  fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 

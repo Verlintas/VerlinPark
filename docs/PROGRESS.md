@@ -8,6 +8,25 @@
 
 ---
 
+## 2026-12-04 CUSTOS root-owned baseline vault and generation anchor
+
+- Added ADR-0259. The installer writes a root-owned content-addressed baseline
+  vault for the four helper binaries, six LaunchDaemon plists, install record,
+  epoch, and audit log; blobs are `0400`, the vault tree is `0700`.
+- `vault/manifest.json` is install-key signed and lists path/hash/mode.
+  `state/anchor.json` is install-key signed and binds the install
+  generation/epoch to the manifest hash.
+- `custos-install verify` verifies the manifest, every current source, every
+  blob, and the anchor when either file exists; legacy installs without either
+  remain valid. Uninstall removes the vault and anchor.
+- Limits: drift detection only, no automatic self-heal/restore; local anchor,
+  no remote transparency log; root can rewrite the vault/anchor; no key
+  rotation/revocation. Test-covered only; no VM drill or root installation.
+- Tests: **5,059 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS daemon-side 2-of-3 quorum verification
 
 - Added ADR-0258. `custos.action.apply` now carries the root-signed intent;

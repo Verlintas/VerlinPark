@@ -442,15 +442,15 @@ L2 catalog (L2a `RPR-01`, L2b `RPR-02`/`RPR-04`, L2c `RPR-06`/`RPR-07`, L2d
 CTN-03/CTN-07 process stop + expired GUI-lease release, L3c persistent
 worktree/merge-entry quarantine, L3d project dispatch freeze, project/daemon
 `REC-03` safe mode, `REC-04` cooperative stop-all-sessions, daemon-side
-Advanced marker signature verification, and independent daemon 2-of-3 quorum
-verification are implemented. A disposable macOS 15 arm64 VM installed the ring
+Advanced marker signature verification, independent daemon 2-of-3 quorum
+verification, and a signed root-owned baseline vault/local generation anchor
+are implemented. A disposable macOS 15 arm64 VM installed the ring
 (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
 install was performed; the remaining L4 daemon restart / verified-restore
-actions, root-owned vault/anchor, and daemon-side quorum verification remain
-open.
+actions, automatic vault self-heal, and key rotation/revocation remain open.
 
 Direction:
 
@@ -612,8 +612,17 @@ Phase 1 backend slice implemented now:
   daemon checks payload↔attestation bindings, validity, canonical intent hash,
   1–8 voting-only distinct roles, published `keys/<role>.pub` key ids, and
   Ed25519 signatures, requiring at least 2 voting roles. The install-key
-  attestation is still verified afterward. Role keys are root-published copies,
-  not a separate root-owned vault; rotation/revocation remain open;
+  attestation is still verified afterward. Role keys are root-published copies;
+  rotation/revocation remain open;
+- root-owned baseline vault and local generation anchor (ADR-0259, implemented
+  and test-covered, not VM-drilled): the installer stores the four helper
+  binaries, six plists, install record, epoch, and audit log as `0400`
+  content-addressed blobs under `vault/blobs`, plus a signed
+  `vault/manifest.json` and signed `state/anchor.json`. `custos-install verify`
+  checks manifest signature, entry path/mode/hash, current source, blob hash,
+  anchor generation/epoch, and anchor manifest hash. Legacy installs without
+  either file remain valid. This is drift detection only; automatic self-heal
+  and remote anchoring are open;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -624,18 +633,18 @@ Phase 1 backend slice implemented now:
   primary-machine install was performed.
 
 Still open: the remaining L4 daemon restart / verified-restore actions,
-root-owned vault/anchor wiring, a primary-machine install (not recommended),
-key rotation/revocation/transparency, receipt bundle/replay/`db-rebuild` projection, action-specific
+automatic vault self-heal and remote anchoring, a primary-machine install (not
+recommended), key rotation/revocation/transparency, receipt bundle/replay/`db-rebuild` projection, action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,056 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
+5,059 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
 (2 ignored); `vp-protocol` 334; `vp-store` 448; `vp-daemon` 91; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74;
-`vp-custos-root` 80 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 83 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1096,15 +1105,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,056 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,059 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,807 passed / 2 ignored |
 | `vp-protocol` | 334 passed |
 | `vp-store` | 448 passed plus module governance |
 | `vp-daemon` | 91 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 passed |
-| `vp-custos-root` | 80 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, and independent daemon 2-of-3 quorum implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 83 lib + 2 bin passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, and baseline vault/anchor implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

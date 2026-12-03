@@ -849,6 +849,20 @@ fn verify_installation_reports_missing_when_absent() {
 }
 
 #[test]
+fn install_writes_a_verified_baseline_vault_and_anchor() {
+    let (fixture, _ownership, record) = install_fixture();
+    assert!(fixture.layout.vault_manifest().exists());
+    assert!(fixture.layout.anchor_file().exists());
+    assert!(fixture.layout.vault_blobs_dir().is_dir());
+    let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
+        .expect("install key");
+    assert!(
+        crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok(),
+        "vault/anchor verification failed"
+    );
+}
+
+#[test]
 fn install_record_status_before_and_after_marker() {
     let (fixture, _ownership, record) = install_fixture();
     let before = read_status(&fixture.layout, fixture.uid);

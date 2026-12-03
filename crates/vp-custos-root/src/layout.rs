@@ -151,6 +151,24 @@ impl RootLayout {
         self.root.join("replay")
     }
 
+    /// Root-owned content-addressed baseline vault.
+    pub fn vault_dir(&self) -> PathBuf {
+        self.root.join("vault")
+    }
+
+    pub fn vault_blobs_dir(&self) -> PathBuf {
+        self.vault_dir().join("blobs")
+    }
+
+    pub fn vault_manifest(&self) -> PathBuf {
+        self.vault_dir().join("manifest.json")
+    }
+
+    /// Signed local generation/rollback anchor.
+    pub fn anchor_file(&self) -> PathBuf {
+        self.state_dir().join("anchor.json")
+    }
+
     pub fn advanced_marker(&self) -> PathBuf {
         self.public_dir().join("advanced.json")
     }
@@ -193,6 +211,8 @@ impl RootLayout {
             self.audit_dir(),
             self.state_dir(),
             self.replay_dir(),
+            self.vault_dir(),
+            self.vault_blobs_dir(),
         ] {
             let mode = if path == self.bin_dir()
                 || path == self.public_dir()
@@ -236,10 +256,22 @@ impl RootLayout {
                 validate_existing_dir(&path, expected_uid, mode)?;
             }
         }
+        // The baseline vault was added after the first SELFTEST-01 installs.
+        // Validate it when present without invalidating an older installation.
+        for (path, mode) in [
+            (self.vault_dir(), DIR_PRIVATE_MODE),
+            (self.vault_blobs_dir(), DIR_PRIVATE_MODE),
+        ] {
+            if path.exists() {
+                validate_existing_dir(&path, expected_uid, mode)?;
+            }
+        }
         for (path, mode) in [
             (self.audit_log(), FILE_PRIVATE_MODE),
             (self.audit_lock(), FILE_PRIVATE_MODE),
             (self.epoch_file(), FILE_PRIVATE_MODE),
+            (self.anchor_file(), FILE_PRIVATE_MODE),
+            (self.vault_manifest(), FILE_PRIVATE_MODE),
             (self.install_key_public(), FILE_PUBLIC_KEY_MODE),
             (self.install_key_seed(), 0o400),
             (self.advanced_marker(), FILE_MARKER_MODE),

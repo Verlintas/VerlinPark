@@ -493,6 +493,18 @@ impl InstallerPlan {
                 "root:wheel",
                 "replay markers",
             ),
+            directory(
+                &layout.vault_dir(),
+                DIR_PRIVATE_MODE,
+                "root:wheel",
+                "root-owned baseline vault",
+            ),
+            directory(
+                &layout.vault_blobs_dir(),
+                DIR_PRIVATE_MODE,
+                "root:wheel",
+                "content-addressed baseline blobs",
+            ),
         ];
         all_directories.push(directory(
             &locations.role_state_root,
@@ -521,6 +533,18 @@ impl InstallerPlan {
                 FILE_PRIVATE_MODE,
                 "root:wheel",
                 "monotonic generation epoch",
+            ),
+            file(
+                &layout.vault_manifest(),
+                FILE_PRIVATE_MODE,
+                "root:wheel",
+                "signed baseline vault manifest",
+            ),
+            file(
+                &layout.anchor_file(),
+                FILE_PRIVATE_MODE,
+                "root:wheel",
+                "signed local generation anchor",
             ),
             file(
                 &layout.install_record(),

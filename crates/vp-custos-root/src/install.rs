@@ -38,6 +38,7 @@ use crate::marker::{
 };
 use crate::runner::{CommandRequest, CommandRunner, RunnerError};
 use crate::status::read_status;
+use crate::vault::{self, VAULT_BLOB_MODE, VaultSource};
 
 pub const DSCL: &str = "/usr/bin/dscl";
 pub const PLUTIL: &str = "/usr/bin/plutil";
@@ -478,12 +479,14 @@ impl Installer<'_> {
         }
         let accounts = self.create_accounts()?;
         self.create_role_directories(&accounts)?;
-        let (roles, install_key) = self.create_keys(&accounts)?;
+        let (roles, install_key, install_seed) = self.create_keys(&accounts)?;
         self.install_binaries()?;
         self.create_logs(&accounts)?;
         self.write_plists()?;
         self.bootstrap_services()?;
-        self.write_install_record(roles, install_key)
+        let record = self.write_install_record(roles, install_key)?;
+        self.write_vault_and_anchor(&record, install_seed)?;
+        Ok(record)
     }
 
     fn create_base_directories(&mut self) -> Result<(), InstallError> {
@@ -504,6 +507,8 @@ impl Installer<'_> {
             (self.options.layout.audit_dir(), DIR_PRIVATE_MODE),
             (self.options.layout.state_dir(), DIR_PRIVATE_MODE),
             (self.options.layout.replay_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.vault_dir(), DIR_PRIVATE_MODE),
+            (self.options.layout.vault_blobs_dir(), DIR_PRIVATE_MODE),
             (
                 self.options.locations.role_state_root.clone(),
                 DIR_ROOT_MODE,
@@ -757,7 +762,7 @@ impl Installer<'_> {
     fn create_keys(
         &mut self,
         accounts: &Accounts,
-    ) -> Result<(Vec<InstalledRole>, InstallKeyRecord), InstallError> {
+    ) -> Result<(Vec<InstalledRole>, InstallKeyRecord, [u8; 32]), InstallError> {
         let mut roles = Vec::with_capacity(4);
         for role in Role::ALL {
             let account = accounts.role(role);
@@ -803,7 +808,7 @@ impl Installer<'_> {
         let key = MarkerKey::from_seed(seed).map_err(InstallError::Marker)?;
         let install_public = self.options.layout.install_key_public();
         self.write_public_key_owned(&install_public, key.public_key_bytes(), 0, 0)?;
-        Ok((roles, install_key))
+        Ok((roles, install_key, seed))
     }
 
     fn role_seed(
@@ -1002,6 +1007,126 @@ impl Installer<'_> {
             "write epoch",
         )?;
         Ok(record)
+    }
+
+    fn write_vault_and_anchor(
+        &mut self,
+        record: &InstallRecord,
+        install_seed: [u8; 32],
+    ) -> Result<(), InstallError> {
+        let audit_log = self.options.layout.audit_log();
+        if fs::symlink_metadata(&audit_log).is_err() {
+            self.write_file(
+                &audit_log,
+                b"",
+                FILE_PRIVATE_MODE,
+                self.options.expected_uid,
+                0,
+                "create audit log",
+            )?;
+        }
+        let mut sources = Vec::new();
+        for binary in [
+            INSTALLER_BINARY,
+            MONITOR_BINARY,
+            EXECUTOR_BINARY,
+            ROLE_BINARY,
+        ] {
+            sources.push(VaultSource::new(
+                self.options.layout.bin_dir().join(binary),
+                0o755,
+            ));
+        }
+        for daemon in &self.plan.daemons {
+            sources.push(VaultSource::new(&daemon.plist_path, FILE_MARKER_MODE));
+        }
+        sources.push(VaultSource::new(
+            self.options.layout.install_record(),
+            FILE_MARKER_MODE,
+        ));
+        sources.push(VaultSource::new(
+            self.options.layout.epoch_file(),
+            FILE_PRIVATE_MODE,
+        ));
+        sources.push(VaultSource::new(&audit_log, FILE_PRIVATE_MODE));
+
+        let rows = vault::read_sources(&sources, self.options.expected_uid)
+            .map_err(InstallError::Vault)?;
+        for (entry, bytes) in &rows {
+            let blob = vault::blob_path(&self.options.layout, &entry.sha256);
+            match fs::symlink_metadata(&blob) {
+                Ok(_) => {
+                    validate_existing_file(&blob, self.options.expected_uid, VAULT_BLOB_MODE)?;
+                    let stored = fs::read(&blob).map_err(|source| InstallError::Io {
+                        context: "read existing vault blob",
+                        path: blob.clone(),
+                        source,
+                    })?;
+                    if crate::canonical::sha256_hex(&stored) != entry.sha256 {
+                        self.write_file(
+                            &blob,
+                            bytes,
+                            VAULT_BLOB_MODE,
+                            self.options.expected_uid,
+                            0,
+                            "repair vault blob",
+                        )?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.write_file(
+                        &blob,
+                        bytes,
+                        VAULT_BLOB_MODE,
+                        self.options.expected_uid,
+                        0,
+                        "write vault blob",
+                    )?;
+                }
+                Err(source) => {
+                    return Err(InstallError::Io {
+                        context: "inspect vault blob",
+                        path: blob,
+                        source,
+                    });
+                }
+            }
+        }
+
+        let key = MarkerKey::from_seed(install_seed).map_err(InstallError::Marker)?;
+        let mut manifest = vault::build_manifest(
+            &record.install_id,
+            record.epoch,
+            self.options.now_unix,
+            rows.into_iter().map(|(entry, _)| entry).collect(),
+        );
+        vault::sign_manifest(&mut manifest, &key).map_err(InstallError::Vault)?;
+        let manifest_bytes = vault::manifest_bytes(&manifest).map_err(InstallError::Vault)?;
+        self.write_file(
+            &self.options.layout.vault_manifest(),
+            &manifest_bytes,
+            FILE_PRIVATE_MODE,
+            self.options.expected_uid,
+            0,
+            "write vault manifest",
+        )?;
+        let mut anchor = vault::build_anchor(
+            record.epoch,
+            record.epoch,
+            &crate::canonical::sha256_hex(&manifest_bytes),
+            self.options.now_unix,
+        );
+        vault::sign_anchor(&mut anchor, &key).map_err(InstallError::Vault)?;
+        let anchor_bytes = vault::anchor_bytes(&anchor).map_err(InstallError::Vault)?;
+        self.write_file(
+            &self.options.layout.anchor_file(),
+            &anchor_bytes,
+            FILE_PRIVATE_MODE,
+            self.options.expected_uid,
+            0,
+            "write generation anchor",
+        )?;
+        Ok(())
     }
 
     fn ensure_dir(
@@ -1519,6 +1644,16 @@ pub fn uninstall(
         options.layout.root(),
         &mut removed_paths,
     );
+    remove_known_file(
+        &options.layout.anchor_file(),
+        &options.layout.state_dir(),
+        &mut removed_paths,
+    );
+    remove_known_tree(
+        &options.layout.vault_dir(),
+        options.layout.root(),
+        &mut removed_paths,
+    );
     if options.purge {
         for path in [
             options.layout.public_dir(),
@@ -1529,6 +1664,7 @@ pub fn uninstall(
             options.layout.audit_dir(),
             options.layout.state_dir(),
             options.layout.replay_dir(),
+            options.layout.vault_dir(),
             options.layout.logs_dir(),
         ] {
             remove_known_tree(&path, options.layout.root(), &mut removed_paths);
@@ -1787,6 +1923,20 @@ pub fn verify_installation(
                 issues.push(format!("plist {label}: {error}"));
             }
         }
+        if crate::vault::vault_optional_present(&options.layout) {
+            match crate::marker::load_public_key(&record.install_key_public, options.expected_uid) {
+                Ok(public_key) => {
+                    if let Err(error) = crate::vault::verify_vault(
+                        &options.layout,
+                        options.expected_uid,
+                        &public_key,
+                    ) {
+                        issues.push(format!("baseline vault: {error}"));
+                    }
+                }
+                Err(error) => issues.push(format!("baseline vault key: {error}")),
+            }
+        }
     }
     let status = read_status(&options.layout, options.expected_uid);
     issues.extend(status.issues.iter().cloned());
@@ -1835,6 +1985,8 @@ pub enum InstallError {
     Layout(#[from] LayoutError),
     #[error(transparent)]
     Marker(#[from] MarkerError),
+    #[error(transparent)]
+    Vault(#[from] crate::vault::VaultError),
     #[error("{context}: {path}: {source}")]
     Io {
         context: &'static str,
