@@ -8,6 +8,25 @@
 
 ---
 
+## 2026-12-04 CUSTOS explicit vault repair
+
+- Added ADR-0260. `custos-install vault-repair --yes` restores missing/drifted
+  baseline sources from the verified vault.
+- Before writing, it verifies the signed manifest, every blob hash, and the
+  anchor; every manifest path must be absolute, contain no `..`, and stay under
+  the Advanced root, LaunchDaemon directory, or role state root. Symlinks,
+  directories, and non-files are refused.
+- Restores use the existing atomic write path with manifest mode and
+  `root:wheel` ownership. The command reports entries/repaired/unchanged and
+  never restarts services automatically; a corrupt blob fails before any write.
+- Limits: explicit operator repair, not automatic self-heal; local anchor/root
+  trust; no service restart or running-image proof; test-covered only, no VM
+  drill or root installation.
+- Tests: **5,061 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS root-owned baseline vault and generation anchor
 
 - Added ADR-0259. The installer writes a root-owned content-addressed baseline

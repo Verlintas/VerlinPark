@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor; L2b–L3d/REC-03/REC-04/marker/quorum/vault test-covered only | **Partial** | L4 restart/verified restore, automatic vault self-heal, key rotation/revocation, VM drills, primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair; L2b–L3d/REC-03/REC-04/marker/quorum/vault test-covered only | **Partial** | L4 restart/verified restore, automatic vault self-heal/service restart, key rotation/revocation, VM drills, primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -108,19 +108,19 @@ containment, `CTN-03`/`CTN-07` process stop + expired GUI-lease release, and
 `CTN-04`/`CTN-05` persistent worktree/merge-entry quarantine, `CTN-06` project
 dispatch freeze, project/daemon `REC-03` safe mode, `REC-04` cooperative
 stop-all-sessions, daemon-side Advanced marker verification, independent daemon
-2-of-3 quorum verification, and a signed root-owned baseline vault/local
-generation anchor are now executable (2026-12-04 update;
+2-of-3 quorum verification, a signed root-owned baseline vault/local generation
+anchor, and explicit vault repair are now executable (2026-12-04 update;
 L2b–L3d/REC-03/REC-04/marker/quorum/vault are test-covered but not VM-drilled).
-L4 daemon restart/verified restore, automatic vault self-heal, key
-rotation/revocation, replayable receipts, GC, and action fault injection are
+L4 daemon restart/verified restore, automatic vault self-heal/service restart,
+key rotation/revocation, replayable receipts, GC, and action fault injection are
 absent. This is a CUSTOS implementation phase, not a release checklist.
 
 ### Consequence for V1
 
 CUSTOS is not yet V1-deliverable. If the current design is V1 (as clarified),
 V1 cannot be tagged until the remaining CUSTOS L4 restart/restore actions,
-automatic vault self-heal, key rotation/revocation, receipts, and
-primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
+automatic vault self-heal/service restart, key rotation/revocation, receipts,
+and primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
 first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
 
 ## Must-close S0/S1 before V1
@@ -177,8 +177,9 @@ Stop adding unrelated features. Freeze the resolved V1 scope, then close evidenc
    waivers/non-goals).
 4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
    CUSTOS design as its own phase: L4 daemon restart/verified restore,
-   automatic vault self-heal, key rotation/revocation, replayable receipts, GC,
-   and action fault injection. Do not call the current slice delivered.
+   automatic vault self-heal/service restart, key rotation/revocation,
+   replayable receipts, GC, and action fault injection. Do not call the current
+   slice delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault
    injection; fix findings.
 6. Dogfood daily on the target for the stated period; keep the ledger current.
@@ -198,10 +199,10 @@ required for the personal V1 and should not delay it.
   diagnostics/vault/notice pass and documentation. Weeks of evidence, not a
   new architecture phase.
 - **Full CUSTOS design (V1 scope)**: materially farther. The remaining L4
-  restart/restore actions, automatic vault self-heal, key rotation/revocation,
-  replayable receipts, GC, and action fault injection are a second
-  implementation program plus VM drills. Do not call V1 close until this is
-  planned and executed.
+  restart/restore actions, automatic vault self-heal/service restart, key
+  rotation/revocation, replayable receipts, GC, and action fault injection are
+  a second implementation program plus VM drills. Do not call V1 close until
+  this is planned and executed.
 - **Public/market release**: not a V1 gate. Developer ID/notarization,
   Sparkle, stranger onboarding, market testing, and public distribution can be
   deferred without blocking the owner's V1.

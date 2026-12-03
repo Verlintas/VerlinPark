@@ -13,7 +13,8 @@ use tempfile::TempDir;
 use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
 use crate::install::{
     DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, SW_VERS, UninstallOptions,
-    atomic_write_file, install, uninstall, verify_installation,
+    VaultRepairOptions, atomic_write_file, install, repair_installation, uninstall,
+    verify_installation,
 };
 use crate::installer::{
     EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
@@ -860,6 +861,53 @@ fn install_writes_a_verified_baseline_vault_and_anchor() {
         crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok(),
         "vault/anchor verification failed"
     );
+}
+
+#[test]
+fn vault_repair_restores_a_tampered_baseline_file() {
+    let (fixture, _ownership, record) = install_fixture();
+    let binary = fixture.layout.bin_dir().join(ROLE_BINARY);
+    let original = fs::read(&binary).expect("original binary");
+    fs::write(&binary, b"tampered").expect("tamper");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let options = VaultRepairOptions {
+        layout: fixture.layout.clone(),
+        locations: fixture.locations.clone(),
+        expected_uid: fixture.uid,
+    };
+    let outcome = repair_installation(&options, &RecordingOwnership::default()).expect("repair");
+    assert!(outcome.repaired.contains(&binary));
+    assert_eq!(outcome.entries, 13);
+    assert_eq!(fs::read(&binary).expect("restored"), original);
+    let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
+        .expect("install key");
+    assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());
+}
+
+#[test]
+fn vault_repair_refuses_a_corrupt_blob() {
+    let (fixture, _ownership, record) = install_fixture();
+    let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
+        .expect("install key");
+    let blob = fs::read_dir(fixture.layout.vault_blobs_dir())
+        .expect("blobs")
+        .next()
+        .expect("one blob")
+        .expect("entry")
+        .path();
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).expect("write mode");
+    fs::write(&blob, b"corrupt").expect("corrupt blob");
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o400)).expect("mode");
+    let options = VaultRepairOptions {
+        layout: fixture.layout.clone(),
+        locations: fixture.locations.clone(),
+        expected_uid: fixture.uid,
+    };
+    let error =
+        repair_installation(&options, &RecordingOwnership::default()).expect_err("corrupt blob");
+    assert!(error.to_string().contains("blob"));
+    assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_err());
 }
 
 #[test]

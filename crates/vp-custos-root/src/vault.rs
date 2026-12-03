@@ -8,7 +8,7 @@
 //! read-only and never restores anything.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -271,11 +271,25 @@ pub fn build_anchor(
 
 /// Verify the manifest, every blob/current source, and the generation anchor.
 /// Returns the number of verified entries.
-pub fn verify_vault(
+/// One source that can be restored from a verified blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRestore {
+    pub path: PathBuf,
+    pub mode: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRepairPlan {
+    pub restores: Vec<VaultRestore>,
+    pub entries: usize,
+}
+
+fn load_verified_vault(
     layout: &RootLayout,
     expected_uid: u32,
     install_public_key: &[u8; 32],
-) -> Result<usize, VaultError> {
+) -> Result<Vec<(VaultEntry, Vec<u8>)>, VaultError> {
     let manifest_path = layout.vault_manifest();
     let metadata = match fs::symlink_metadata(&manifest_path) {
         Ok(metadata) => metadata,
@@ -299,43 +313,6 @@ pub fn verify_vault(
     })?;
     let manifest: VaultManifest = serde_json::from_slice(&bytes).map_err(VaultError::Json)?;
     verify_manifest(&manifest, install_public_key)?;
-    for entry in &manifest.entries {
-        if entry.path.trim().is_empty()
-            || !is_lower_hex(&entry.sha256, 64, 64)
-            || !(entry.mode == 0o755
-                || entry.mode == FILE_PRIVATE_MODE
-                || entry.mode == 0o644
-                || entry.mode == VAULT_BLOB_MODE)
-        {
-            return Err(VaultError::Invalid(
-                "vault entry path, hash, or mode is invalid".into(),
-            ));
-        }
-        let path = PathBuf::from(&entry.path);
-        validate_existing_file(&path, expected_uid, entry.mode)?;
-        let current = fs::read(&path).map_err(|source| VaultError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if sha256_hex(&current) != entry.sha256 {
-            return Err(VaultError::Invalid(format!(
-                "baseline drift: {}",
-                path.display()
-            )));
-        }
-        let blob = blob_path(layout, &entry.sha256);
-        validate_existing_file(&blob, expected_uid, VAULT_BLOB_MODE)?;
-        let stored = fs::read(&blob).map_err(|source| VaultError::Io {
-            path: blob.clone(),
-            source,
-        })?;
-        if sha256_hex(&stored) != entry.sha256 {
-            return Err(VaultError::Invalid(format!(
-                "vault blob hash mismatch: {}",
-                blob.display()
-            )));
-        }
-    }
 
     let anchor_path = layout.anchor_file();
     let anchor_metadata = match fs::symlink_metadata(&anchor_path) {
@@ -371,7 +348,130 @@ pub fn verify_vault(
             "anchor manifest hash does not match the vault manifest".into(),
         ));
     }
-    Ok(manifest.entries.len())
+
+    let mut verified = Vec::with_capacity(manifest.entries.len());
+    for entry in &manifest.entries {
+        if entry.path.trim().is_empty()
+            || !is_lower_hex(&entry.sha256, 64, 64)
+            || !(entry.mode == 0o755
+                || entry.mode == FILE_PRIVATE_MODE
+                || entry.mode == 0o644
+                || entry.mode == VAULT_BLOB_MODE)
+        {
+            return Err(VaultError::Invalid(
+                "vault entry path, hash, or mode is invalid".into(),
+            ));
+        }
+        let blob = blob_path(layout, &entry.sha256);
+        validate_existing_file(&blob, expected_uid, VAULT_BLOB_MODE)?;
+        let stored = fs::read(&blob).map_err(|source| VaultError::Io {
+            path: blob.clone(),
+            source,
+        })?;
+        if sha256_hex(&stored) != entry.sha256 {
+            return Err(VaultError::Invalid(format!(
+                "vault blob hash mismatch: {}",
+                blob.display()
+            )));
+        }
+        verified.push((entry.clone(), stored));
+    }
+    Ok(verified)
+}
+
+pub fn verify_vault(
+    layout: &RootLayout,
+    expected_uid: u32,
+    install_public_key: &[u8; 32],
+) -> Result<usize, VaultError> {
+    let verified = load_verified_vault(layout, expected_uid, install_public_key)?;
+    for (entry, _) in &verified {
+        let path = PathBuf::from(&entry.path);
+        validate_existing_file(&path, expected_uid, entry.mode)?;
+        let current = fs::read(&path).map_err(|source| VaultError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if sha256_hex(&current) != entry.sha256 {
+            return Err(VaultError::Invalid(format!(
+                "baseline drift: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(verified.len())
+}
+
+/// Return the verified baseline bytes for sources that are missing or drifted.
+/// The caller must write them with the manifest mode and expected owner. Every
+/// path must stay under one of the allowed roots; symlinks and directories are
+/// refused rather than replaced.
+pub fn repair_candidates(
+    layout: &RootLayout,
+    expected_uid: u32,
+    install_public_key: &[u8; 32],
+    allowed_roots: &[PathBuf],
+) -> Result<VaultRepairPlan, VaultError> {
+    let verified = load_verified_vault(layout, expected_uid, install_public_key)?;
+    let entries = verified.len();
+    let mut restores = Vec::new();
+    for (entry, bytes) in verified {
+        let path = PathBuf::from(&entry.path);
+        if !path.is_absolute()
+            || path == Path::new("/")
+            || path
+                .components()
+                .any(|component| component == Component::ParentDir)
+            || !allowed_roots.iter().any(|root| path.starts_with(root))
+        {
+            return Err(VaultError::Invalid(format!(
+                "vault entry is outside the allowed roots: {}",
+                path.display()
+            )));
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(VaultError::Invalid(format!(
+                    "refusing to replace symlink: {}",
+                    path.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(VaultError::Invalid(format!(
+                    "refusing to replace directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                let current = fs::read(&path).map_err(|source| VaultError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if sha256_hex(&current) == entry.sha256 {
+                    continue;
+                }
+            }
+            Ok(_) => {
+                return Err(VaultError::Invalid(format!(
+                    "refusing to replace non-file: {}",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(VaultError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        }
+        restores.push(VaultRestore {
+            path,
+            mode: entry.mode,
+            bytes,
+        });
+    }
+    Ok(VaultRepairPlan { restores, entries })
 }
 
 /// Read-only presence check used by install verification to keep legacy

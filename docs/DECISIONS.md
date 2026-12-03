@@ -263,6 +263,7 @@
 | [0257](adr/0257-custos-marker-signature-verification.md) | CUSTOS `CustosGuard` and `vp-custos` verify the Advanced marker's install-key Ed25519 signature against the sibling `keys/install.pub`; unsigned/wrong-key markers are Observer | Accepted (2026-12-04) | CUSTOS/Security |
 | [0258](adr/0258-custos-daemon-quorum-verification.md) | CUSTOS action RPC carries the root-signed intent; the daemon independently verifies the 2-of-3 voting-role Ed25519 quorum against published role keys before the install-key attestation | Accepted (2026-12-04) | CUSTOS/Security |
 | [0259](adr/0259-custos-root-vault-and-anchor.md) | CUSTOS Advanced writes a signed root-owned content-addressed baseline vault and a local signed generation anchor; verification detects drift but does not self-heal | Accepted (2026-12-04) | CUSTOS/Security |
+| [0260](adr/0260-custos-explicit-vault-repair.md) | CUSTOS `custos-install vault-repair --yes` restores drifted/missing baseline files from a verified vault under bounded roots; no automatic self-heal or service restart | Accepted (2026-12-04) | CUSTOS/Recovery/Security |
 
 ---
 

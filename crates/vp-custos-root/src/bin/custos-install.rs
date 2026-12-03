@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use vp_custos_root::install::{
-    InstallOptions, RealOwnership, UninstallOptions, install, uninstall, unix_now,
-    verify_installation,
+    InstallOptions, RealOwnership, UninstallOptions, VaultRepairOptions, install,
+    repair_installation, uninstall, unix_now, verify_installation,
 };
 use vp_custos_root::installer::{
     InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
         "plan" => plan_command(args),
         "install" => install_command(args),
         "verify" => verify_command(args),
+        "vault-repair" => vault_repair_command(args),
         "uninstall" => uninstall_command(args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -128,6 +129,38 @@ fn verify_command(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    if !yes {
+        return Err("vault-repair requires --yes".to_string());
+    }
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let options = VaultRepairOptions {
+        layout,
+        locations,
+        expected_uid: 0,
+    };
+    let outcome =
+        repair_installation(&options, &RealOwnership).map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("entries: {}", outcome.entries);
+        println!("repaired: {}", outcome.repaired.len());
+        println!("unchanged: {}", outcome.unchanged);
+        for path in &outcome.repaired {
+            println!("repaired-path: {}", path.display());
+        }
+        println!("services: not restarted automatically");
+    }
+    Ok(())
+}
+
 fn uninstall_command(mut args: Vec<String>) -> Result<(), String> {
     let yes = take_switch(&mut args, "--yes");
     let purge = take_switch(&mut args, "--purge");
@@ -200,6 +233,7 @@ fn print_help() {
            plan [--root PATH] [--launch-daemons PATH] [--role-state-root PATH] [--json]\n\
            install (--dry-run|--yes) [--upgrade] [--source-dir DIR] [paths...]\n\
            verify [paths...]\n\
+           vault-repair --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\
          \n\
          install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\

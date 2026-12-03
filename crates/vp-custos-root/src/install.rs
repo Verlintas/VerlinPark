@@ -1858,6 +1858,67 @@ pub struct InstallVerification {
 
 /// Verify the installed file modes, record, audit chain, and status without
 /// writing anything.
+#[derive(Clone, Debug)]
+pub struct VaultRepairOptions {
+    pub layout: RootLayout,
+    pub locations: InstallLocations,
+    pub expected_uid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRepairOutcome {
+    pub repaired: Vec<PathBuf>,
+    pub unchanged: usize,
+    pub entries: usize,
+}
+
+/// Explicitly restore drifted/missing baseline sources from the verified vault.
+/// This never guesses a path: every manifest entry must remain under the
+/// Advanced root, LaunchDaemon directory, or role state root. Symlinks and
+/// directories are refused. Services are not restarted automatically.
+pub fn repair_installation(
+    options: &VaultRepairOptions,
+    ownership: &dyn Ownership,
+) -> Result<VaultRepairOutcome, InstallError> {
+    let record = read_install_record(&options.layout, options.expected_uid)?;
+    let public_key =
+        crate::marker::load_public_key(&record.install_key_public, options.expected_uid)?;
+    let roots = vec![
+        options.layout.root().to_path_buf(),
+        options.locations.launch_daemons_dir.clone(),
+        options.locations.role_state_root.clone(),
+    ];
+    let plan =
+        crate::vault::repair_candidates(&options.layout, options.expected_uid, &public_key, &roots)
+            .map_err(InstallError::Vault)?;
+    let mut repaired = Vec::with_capacity(plan.restores.len());
+    for restore in &plan.restores {
+        let parent = restore.path.parent().ok_or_else(|| InstallError::Io {
+            context: "restore vault baseline",
+            path: restore.path.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "baseline path has no parent"),
+        })?;
+        atomic_write_file(
+            &restore.path,
+            parent,
+            &restore.bytes,
+            WriteSpec {
+                mode: restore.mode,
+                uid: options.expected_uid,
+                gid: 0,
+                context: "restore vault baseline",
+            },
+            ownership,
+        )?;
+        repaired.push(restore.path.clone());
+    }
+    Ok(VaultRepairOutcome {
+        repaired,
+        unchanged: plan.entries.saturating_sub(plan.restores.len()),
+        entries: plan.entries,
+    })
+}
+
 pub fn verify_installation(
     options: &UninstallOptions,
 ) -> Result<InstallVerification, InstallError> {
