@@ -12,9 +12,9 @@ use tempfile::TempDir;
 
 use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
 use crate::install::{
-    DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, SW_VERS, UninstallOptions,
-    VaultRepairOptions, atomic_write_file, install, repair_installation, uninstall,
-    verify_installation,
+    DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, RotateRoleOptions, SW_VERS,
+    UninstallOptions, VaultRepairOptions, atomic_write_file, install, repair_installation,
+    rotate_role_key, uninstall, verify_installation,
 };
 use crate::installer::{
     EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
@@ -883,6 +883,40 @@ fn vault_repair_restores_a_tampered_baseline_file() {
     let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
         .expect("install key");
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());
+}
+
+#[test]
+fn rotate_role_replaces_seed_public_key_and_published_copy() {
+    let (fixture, _ownership, record) = install_fixture();
+    let installed = record.role(Role::Core).expect("core role");
+    let old_seed = fs::read(&installed.private_key_path).expect("old seed");
+    let old_public = fs::read(&installed.public_key_path).expect("old public");
+    let outcome = rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate");
+    assert_eq!(outcome.role, Role::Core);
+    assert_ne!(outcome.old_key_id, outcome.new_key_id);
+    let new_seed = fs::read(&installed.private_key_path).expect("new seed");
+    let new_public = fs::read(&installed.public_key_path).expect("new public");
+    assert_ne!(old_seed, new_seed);
+    assert_ne!(old_public, new_public);
+    let signer = Ed25519Signer::from_seed(Role::Core, new_seed.try_into().expect("32-byte seed"))
+        .expect("signer");
+    assert_eq!(signer.public_key_bytes().as_slice(), new_public.as_slice());
+    assert_eq!(
+        fs::read(fixture.layout.published_role_key(Role::Core)).expect("published"),
+        new_public
+    );
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
 }
 
 #[test]

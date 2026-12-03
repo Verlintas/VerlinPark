@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::audit::{AuditEvent, append_audit};
 use crate::installer::{
     EXECUTOR_BINARY, INSTALL_RECORD_SCHEMA, INSTALLER_BINARY, InstallLocations, InstallRecord,
     InstalledLayout, InstalledRole, InstallerPlan, LaunchDaemonPlan, MONITOR_BINARY, ROLE_BINARY,
@@ -34,7 +35,8 @@ use crate::layout::{
     FILE_PUBLIC_KEY_MODE, LayoutError, RootLayout, validate_existing_dir, validate_existing_file,
 };
 use crate::marker::{
-    MarkerError, MarkerKey, build_hash, charter_hash, generate_seed, selftest_target_hash,
+    MarkerError, MarkerKey, build_hash, charter_hash, generate_seed, read_seed,
+    selftest_target_hash,
 };
 use crate::runner::{CommandRequest, CommandRunner, RunnerError};
 use crate::status::read_status;
@@ -1861,6 +1863,201 @@ pub struct InstallVerification {
 /// Verify the installed file modes, record, audit chain, and status without
 /// writing anything.
 #[derive(Clone, Debug)]
+pub struct RotateRoleOptions {
+    pub layout: RootLayout,
+    pub locations: InstallLocations,
+    pub expected_uid: u32,
+    pub role: Role,
+    pub now_unix: i64,
+    /// Test-only owner override for fixtures that cannot chown role state.
+    pub role_uid_override: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateRoleOutcome {
+    pub role: Role,
+    pub old_key_id: String,
+    pub new_key_id: String,
+    pub public_path: PathBuf,
+    pub private_path: PathBuf,
+    pub services_restart_required: bool,
+}
+
+/// Rotate one role signing key. The old key is replaced in the root-owned role
+/// state and the published `public/keys` copy; this immediately revokes old
+/// intents signed by that role. The role daemon must be restarted to pick up
+/// the new private seed. The install key, marker, and epoch are unchanged.
+pub fn rotate_role_key(
+    options: &RotateRoleOptions,
+    ownership: &dyn Ownership,
+) -> Result<RotateRoleOutcome, InstallError> {
+    let record = read_install_record(&options.layout, options.expected_uid)?;
+    let installed = record.role(options.role).ok_or_else(|| {
+        InstallError::Preflight(format!("role {} is not installed", options.role))
+    })?;
+    let role_dir = installed
+        .private_key_path
+        .parent()
+        .ok_or_else(|| InstallError::Preflight("role seed has no parent directory".into()))?;
+    let role_uid = options.role_uid_override.unwrap_or(installed.uid);
+    validate_existing_dir(role_dir, role_uid, DIR_PRIVATE_MODE)?;
+    let old_seed = read_seed(&installed.private_key_path, role_uid, 0o400)?;
+    let old_public =
+        crate::marker::load_public_key(&installed.public_key_path, options.expected_uid)?;
+    let old_signer = Ed25519Signer::from_seed(options.role, old_seed)
+        .map_err(|error| InstallError::Preflight(error.to_string()))?;
+    if old_signer.public_key_bytes() != old_public {
+        return Err(InstallError::Preflight(
+            "installed role seed does not match its public key".into(),
+        ));
+    }
+    let old_key_id = crate::intent::key_id_for_public_key(&old_public);
+    let new_seed = generate_seed().map_err(InstallError::Marker)?;
+    let new_signer = Ed25519Signer::from_seed(options.role, new_seed)
+        .map_err(|error| InstallError::Preflight(error.to_string()))?;
+    let new_public = new_signer.public_key_bytes();
+    let new_key_id = crate::intent::key_id_for_public_key(&new_public);
+
+    atomic_write_file(
+        &installed.private_key_path,
+        role_dir,
+        &new_seed,
+        WriteSpec {
+            mode: 0o400,
+            uid: role_uid,
+            gid: installed.gid,
+            context: "rotate role private seed",
+        },
+        ownership,
+    )?;
+    if let Err(error) = atomic_write_file(
+        &installed.public_key_path,
+        &options.layout.keys_dir(),
+        &new_public,
+        WriteSpec {
+            mode: FILE_PUBLIC_KEY_MODE,
+            uid: options.expected_uid,
+            gid: 0,
+            context: "rotate role public key",
+        },
+        ownership,
+    ) {
+        let _ = atomic_write_file(
+            &installed.private_key_path,
+            role_dir,
+            &old_seed,
+            WriteSpec {
+                mode: 0o400,
+                uid: installed.uid,
+                gid: installed.gid,
+                context: "restore role private seed",
+            },
+            ownership,
+        );
+        return Err(error);
+    }
+    if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
+        restore_role_keys(
+            options,
+            &installed.private_key_path,
+            role_dir,
+            &old_seed,
+            role_uid,
+            installed.gid,
+            &installed.public_key_path,
+            &old_public,
+            ownership,
+        );
+        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        return Err(error.into());
+    }
+    let target_hash = crate::canonical::sha256_hex(
+        format!(
+            "KEY-ROTATE-01\0{}\0{}\0{}",
+            options.role.as_str(),
+            old_key_id,
+            new_key_id
+        )
+        .as_bytes(),
+    );
+    if let Err(error) = append_audit(
+        &options.layout,
+        options.expected_uid,
+        AuditEvent {
+            recorded_at_unix: options.now_unix,
+            kind: "key.rotated".to_string(),
+            action_id: "KEY-ROTATE-01".to_string(),
+            intent_id: format!("key-rotate-{}-{}", options.role.as_str(), options.now_unix),
+            epoch: record.epoch,
+            target_hash,
+            signer_roles: Vec::new(),
+            receipt_file: format!("public/keys/{}.pub", options.role.as_str()),
+            receipt_sha256: crate::canonical::sha256_hex(&new_public),
+        },
+    ) {
+        restore_role_keys(
+            options,
+            &installed.private_key_path,
+            role_dir,
+            &old_seed,
+            role_uid,
+            installed.gid,
+            &installed.public_key_path,
+            &old_public,
+            ownership,
+        );
+        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        return Err(error.into());
+    }
+    Ok(RotateRoleOutcome {
+        role: options.role,
+        old_key_id,
+        new_key_id,
+        public_path: installed.public_key_path.clone(),
+        private_path: installed.private_key_path.clone(),
+        services_restart_required: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_role_keys(
+    options: &RotateRoleOptions,
+    private_path: &Path,
+    role_dir: &Path,
+    old_seed: &[u8; 32],
+    role_uid: u32,
+    role_gid: u32,
+    public_path: &Path,
+    old_public: &[u8; 32],
+    ownership: &dyn Ownership,
+) {
+    let _ = atomic_write_file(
+        private_path,
+        role_dir,
+        old_seed,
+        WriteSpec {
+            mode: 0o400,
+            uid: role_uid,
+            gid: role_gid,
+            context: "restore role private seed",
+        },
+        ownership,
+    );
+    let _ = atomic_write_file(
+        public_path,
+        &options.layout.keys_dir(),
+        old_public,
+        WriteSpec {
+            mode: FILE_PUBLIC_KEY_MODE,
+            uid: options.expected_uid,
+            gid: 0,
+            context: "restore role public key",
+        },
+        ownership,
+    );
+}
+
+#[derive(Clone, Debug)]
 pub struct VaultRepairOptions {
     pub layout: RootLayout,
     pub locations: InstallLocations,
@@ -2050,6 +2247,10 @@ pub enum InstallError {
     Marker(#[from] MarkerError),
     #[error(transparent)]
     Vault(#[from] crate::vault::VaultError),
+    #[error(transparent)]
+    Action(#[from] crate::action::ActionError),
+    #[error(transparent)]
+    Audit(#[from] crate::audit::AuditError),
     #[error("{context}: {path}: {source}")]
     Io {
         context: &'static str,

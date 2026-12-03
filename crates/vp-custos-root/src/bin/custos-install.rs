@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use vp_custos_root::install::{
-    InstallOptions, RealOwnership, UninstallOptions, VaultRepairOptions, install,
-    repair_installation, uninstall, unix_now, verify_installation,
+    InstallOptions, RealOwnership, RotateRoleOptions, UninstallOptions, VaultRepairOptions,
+    install, repair_installation, rotate_role_key, uninstall, unix_now, verify_installation,
 };
 use vp_custos_root::installer::{
     InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
 };
+use vp_custos_root::intent::Role;
 use vp_custos_root::layout::RootLayout;
 use vp_custos_root::runner::RealRunner;
 
@@ -39,6 +40,7 @@ fn run() -> Result<(), String> {
         "install" => install_command(args),
         "verify" => verify_command(args),
         "vault-repair" => vault_repair_command(args),
+        "rotate-role" => rotate_role_command(args),
         "uninstall" => uninstall_command(args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -161,6 +163,55 @@ fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn rotate_role_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    if !yes {
+        return Err("rotate-role requires --yes".to_string());
+    }
+    let role =
+        take_value(&mut args, "--role").ok_or_else(|| "rotate-role requires --role".to_string())?;
+    let role = parse_role(&role)?;
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let outcome = rotate_role_key(
+        &RotateRoleOptions {
+            layout,
+            locations,
+            expected_uid: 0,
+            role,
+            now_unix: unix_now(),
+            role_uid_override: None,
+        },
+        &RealOwnership,
+    )
+    .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("role: {}", outcome.role.as_str());
+        println!("old-key-id: {}", outcome.old_key_id);
+        println!("new-key-id: {}", outcome.new_key_id);
+        println!("private: {}", outcome.private_path.display());
+        println!("public: {}", outcome.public_path.display());
+        println!(
+            "services-restart-required: {}",
+            outcome.services_restart_required
+        );
+    }
+    Ok(())
+}
+
+fn parse_role(text: &str) -> Result<Role, String> {
+    Role::ALL
+        .into_iter()
+        .find(|role| role.as_str() == text)
+        .ok_or_else(|| format!("unknown role {text:?}; use core, warden, anchor, or sentinel"))
+}
+
 fn uninstall_command(mut args: Vec<String>) -> Result<(), String> {
     let yes = take_switch(&mut args, "--yes");
     let purge = take_switch(&mut args, "--purge");
@@ -234,6 +285,7 @@ fn print_help() {
            install (--dry-run|--yes) [--upgrade] [--source-dir DIR] [paths...]\n\
            verify [paths...]\n\
            vault-repair --yes [--json] [paths...]\n\
+           rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\
          \n\
          install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\

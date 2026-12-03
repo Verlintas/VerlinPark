@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-04 CUSTOS explicit role-key rotation
+
+- Added ADR-0261. `custos-install rotate-role --role <core|warden|anchor|
+  sentinel> --yes` replaces one role key.
+- It verifies the existing seed/public key match, writes a new seed (`0400`,
+  role owner) and public key (`0444`, root), republishes `public/keys`, and
+  appends a `key.rotated` audit entry. Old intents signed by that role fail
+  closed; the role daemon must restart to pick up the new seed.
+- The install key, marker, epoch, and daemon quorum verifier are unchanged.
+  Publication/audit failures attempt to restore the old seed/public key.
+- Limits: explicit admin action, not a 2-of-3 intent; no install-key
+  rotation/revocation, key overlap/grace period, remote revocation list, or
+  automated service restart. Test-covered only; no VM drill or root install.
+- Tests: **5,063 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS explicit vault repair
 
 - Added ADR-0260. `custos-install vault-repair --yes` restores missing/drifted
