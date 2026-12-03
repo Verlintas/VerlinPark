@@ -31,6 +31,7 @@ use vp_protocol::custos::{
     SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
     TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
     WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget, action_install_key_id,
+    custos_intent_hash,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
@@ -347,6 +348,15 @@ impl DaemonTransport for FakeTransport {
         assert_eq!(parsed.method, "custos.action.apply");
         let params: CustosActionApplyParams = serde_json::from_value(parsed.params)
             .map_err(|_| TransportError::MalformedResponse("params".into()))?;
+        let intent = params
+            .intent
+            .as_ref()
+            .expect("root action must carry the signed intent");
+        assert_eq!(intent.payload.intent_id, params.attestation.intent_id);
+        assert_eq!(
+            custos_intent_hash(intent).expect("intent hash"),
+            params.attestation.intent_hash
+        );
         let signature = params
             .attestation
             .signature

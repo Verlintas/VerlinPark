@@ -13,10 +13,12 @@ mod custos_action_rpc_tests {
     use vp_protocol::custos::{
         ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REPLAYED,
         CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_UNAVAILABLE,
-        CUSTOS_ATTESTATION_INVALID, CUSTOS_SESSION_IMPORTED, CUSTOS_TARGET_LIVE,
-        CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING, CUSTOS_TASK_CLAIM_MISSING,
-        CustosActionApplyParams, CustosActionAttestation, CustosActionTarget, PlanTaskClaimTarget,
-        RuntimeLeaseTarget, action_install_key_id, advanced_marker_message,
+        CUSTOS_ATTESTATION_INVALID, CUSTOS_INTENT_SCHEMA, CUSTOS_SESSION_IMPORTED,
+        CUSTOS_TARGET_LIVE, CUSTOS_TARGET_MISMATCH, CUSTOS_TARGET_MISSING,
+        CUSTOS_TASK_CLAIM_MISSING, CustosActionApplyParams, CustosActionAttestation,
+        CustosActionTarget, CustosIntentPayload, CustosIntentRole, CustosRoleSignature,
+        CustosSignedIntent, PlanTaskClaimTarget, RuntimeLeaseTarget, action_install_key_id,
+        advanced_marker_message, custos_intent_hash,
     };
     use vp_store::store::RuntimeLease;
 
@@ -37,6 +39,8 @@ mod custos_action_rpc_tests {
         session_id: String,
         key: Ed25519KeyPair,
         key_bytes: [u8; 32],
+        core_key: Ed25519KeyPair,
+        warden_key: Ed25519KeyPair,
         marker: std::path::PathBuf,
     }
 
@@ -57,6 +61,13 @@ mod custos_action_rpc_tests {
             let keys = temp.path().join("custos/public/keys");
             std::fs::create_dir_all(&keys).unwrap();
             write_public_key(&keys.join("install.pub"), &key_bytes);
+            let core_key = Ed25519KeyPair::from_seed_unchecked(&[21u8; 32]).unwrap();
+            let warden_key = Ed25519KeyPair::from_seed_unchecked(&[22u8; 32]).unwrap();
+            for (name, pair) in [("core", &core_key), ("warden", &warden_key)] {
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(pair.public_key().as_ref());
+                write_public_key(&keys.join(format!("{name}.pub")), &bytes);
+            }
             let marker = temp.path().join("custos/public/advanced.json");
             write_signed_marker(
                 &marker,
@@ -84,6 +95,8 @@ mod custos_action_rpc_tests {
                 session_id: session.id,
                 key,
                 key_bytes,
+                core_key,
+                warden_key,
                 marker,
             }
         }
@@ -139,17 +152,76 @@ mod custos_action_rpc_tests {
             attestation
         }
 
-        fn params(&self, target: &CustosActionTarget, intent_id: &str) -> CustosActionApplyParams {
+        fn signed_intent(
+            &self,
+            target: &CustosActionTarget,
+            action_id: &str,
+            intent_id: &str,
+            issued: i64,
+            expires: i64,
+        ) -> CustosSignedIntent {
+            let payload = CustosIntentPayload {
+                version: 1,
+                intent_id: intent_id.into(),
+                action_id: action_id.into(),
+                epoch: EPOCH,
+                issued_at_unix: issued,
+                expires_at_unix: expires,
+                target_hash: target.target_hash_for_action(action_id).unwrap(),
+                nonce: format!("nonce-{intent_id}"),
+            };
+            let message = payload.signing_message().unwrap();
+            let signature = |role, key: &Ed25519KeyPair| {
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(key.public_key().as_ref());
+                CustosRoleSignature {
+                    role,
+                    key_id: action_install_key_id(&bytes),
+                    signature: BASE64.encode(key.sign(&message).as_ref()),
+                }
+            };
+            CustosSignedIntent {
+                schema: CUSTOS_INTENT_SCHEMA.into(),
+                payload,
+                signatures: vec![
+                    signature(CustosIntentRole::Core, &self.core_key),
+                    signature(CustosIntentRole::Warden, &self.warden_key),
+                ],
+            }
+        }
+
+        fn params_for(
+            &self,
+            target: &CustosActionTarget,
+            action_id: &str,
+            intent_id: &str,
+        ) -> CustosActionApplyParams {
+            let intent = self.signed_intent(
+                target,
+                action_id,
+                intent_id,
+                now_unix() - 1,
+                now_unix() + 60,
+            );
+            let mut attestation = self.attestation(
+                target,
+                action_id,
+                intent_id,
+                now_unix() - 1,
+                now_unix() + 60,
+            );
+            attestation.intent_hash = custos_intent_hash(&intent).unwrap();
+            let message = attestation.signing_message().unwrap();
+            attestation.signature = Some(BASE64.encode(self.key.sign(&message).as_ref()));
             CustosActionApplyParams {
                 target: target.clone(),
-                attestation: self.attestation(
-                    target,
-                    CUSTOS_ACTION_RPR_01,
-                    intent_id,
-                    now_unix() - 1,
-                    now_unix() + 60,
-                ),
+                attestation,
+                intent: Some(intent),
             }
+        }
+
+        fn params(&self, target: &CustosActionTarget, intent_id: &str) -> CustosActionApplyParams {
+            self.params_for(target, CUSTOS_ACTION_RPR_01, intent_id)
         }
     }
 
@@ -280,19 +352,50 @@ mod custos_action_rpc_tests {
             .unwrap();
         assert_eq!(seq_after_replay, events.last().unwrap().seq);
 
-        let mut conflict = params;
-        conflict.target = fixture.target(&other);
-        conflict.attestation = fixture.attestation(
-            &conflict.target,
+        let conflict = fixture.params_for(
+            &fixture.target(&other),
             CUSTOS_ACTION_RPR_01,
             &"11".repeat(16),
-            now_unix() - 1,
-            now_unix() + 60,
         );
         let error = call(&fixture.state, serde_json::to_value(&conflict).unwrap())
             .await
             .expect_err("different target must conflict");
         assert_eq!(typed_code(&error), CUSTOS_ACTION_REPLAYED);
+    }
+
+    #[tokio::test]
+    async fn quorum_intent_is_required_and_rejects_insufficient_or_tampered_signatures() {
+        let fixture = Fixture::new();
+        let lease = fixture.expired_lease("session:quorum");
+        let target = fixture.target(&lease);
+
+        let mut missing = fixture.params(&target, &"31".repeat(16));
+        missing.intent = None;
+        let error = call(&fixture.state, serde_json::to_value(&missing).unwrap())
+            .await
+            .expect_err("missing intent");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        let mut insufficient = fixture.params(&target, &"32".repeat(16));
+        insufficient.intent.as_mut().unwrap().signatures.truncate(1);
+        let error = call(&fixture.state, serde_json::to_value(&insufficient).unwrap())
+            .await
+            .expect_err("one signature");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        let mut duplicate = fixture.params(&target, &"33".repeat(16));
+        duplicate.intent.as_mut().unwrap().signatures[1].role = CustosIntentRole::Core;
+        let error = call(&fixture.state, serde_json::to_value(&duplicate).unwrap())
+            .await
+            .expect_err("duplicate role");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
+
+        let mut wrong_target = fixture.params(&target, &"34".repeat(16));
+        wrong_target.intent.as_mut().unwrap().payload.target_hash = "00".repeat(32);
+        let error = call(&fixture.state, serde_json::to_value(&wrong_target).unwrap())
+            .await
+            .expect_err("wrong target hash");
+        assert_eq!(typed_code(&error), CUSTOS_ATTESTATION_INVALID);
     }
 
     #[tokio::test]
@@ -363,16 +466,7 @@ mod custos_action_rpc_tests {
             attempts: 1,
             started_at: Some("2026-11-30T00:00:00Z".into()),
         });
-        let params = CustosActionApplyParams {
-            target: target.clone(),
-            attestation: fixture.attestation(
-                &target,
-                CUSTOS_ACTION_RPR_02,
-                &"61".repeat(16),
-                now_unix() - 1,
-                now_unix() + 60,
-            ),
-        };
+        let params = fixture.params_for(&target, CUSTOS_ACTION_RPR_02, &"61".repeat(16));
         let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
             .expect_err("missing claim");

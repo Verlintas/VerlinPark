@@ -422,6 +422,7 @@ mod tests {
                 key_id: "ed25519:test".into(),
                 signature: Some("c2ln".into()),
             },
+            intent: None,
         }
     }
 

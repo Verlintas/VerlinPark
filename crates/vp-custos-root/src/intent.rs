@@ -27,13 +27,13 @@ use thiserror::Error;
 use crate::canonical::{canonical_json, is_lower_hex, sha256_hex};
 
 /// Domain separator for intent signatures.
-pub const INTENT_DOMAIN: &[u8] = b"VP-CUSTOS-ROOT-INTENT-V1\0";
+pub const INTENT_DOMAIN: &[u8] = vp_protocol::custos::CUSTOS_INTENT_DOMAIN;
 /// Current payload schema version.
 pub const INTENT_VERSION: u8 = 1;
 /// Accepted clock skew for a not-yet-valid intent.
 pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
 /// Maximum intent lifetime.
-pub const MAX_INTENT_TTL_SECS: i64 = 300;
+pub const MAX_INTENT_TTL_SECS: i64 = vp_protocol::custos::MAX_CUSTOS_INTENT_TTL_SECS;
 /// Number of voting roles required.
 pub const QUORUM_REQUIRED: usize = 2;
 /// Hard bound on signatures accepted in one bundle.
@@ -116,7 +116,7 @@ pub struct SignedIntent {
 impl SignedIntent {
     pub fn new(payload: IntentPayload, signatures: Vec<RoleSignature>) -> Self {
         Self {
-            schema: "vp-custos-root-intent-v1".to_string(),
+            schema: vp_protocol::custos::CUSTOS_INTENT_SCHEMA.to_string(),
             payload,
             signatures,
         }

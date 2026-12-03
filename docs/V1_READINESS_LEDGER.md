@@ -441,9 +441,10 @@ L2 catalog (L2a `RPR-01`, L2b `RPR-02`/`RPR-04`, L2c `RPR-06`/`RPR-07`, L2d
 `RPR-03`/`RPR-05`), L3a CTN-01/CTN-02 cooperative pause/preempt, L3b
 CTN-03/CTN-07 process stop + expired GUI-lease release, L3c persistent
 worktree/merge-entry quarantine, L3d project dispatch freeze, project/daemon
-`REC-03` safe mode, `REC-04` cooperative stop-all-sessions, and daemon-side
-Advanced marker signature verification are implemented. A disposable macOS 15
-arm64 VM installed the ring (97 checks), kept it installed
+`REC-03` safe mode, `REC-04` cooperative stop-all-sessions, daemon-side
+Advanced marker signature verification, and independent daemon 2-of-3 quorum
+verification are implemented. A disposable macOS 15 arm64 VM installed the ring
+(97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
@@ -505,8 +506,9 @@ Phase 1 backend slice implemented now:
   role/install public keys, and calls only `custos.action.apply`; the daemon
   verifies the attestation/marker install id/epoch/root key id/target/expiry,
   reclaims exactly one expired runtime lease with a receipt/replay and
-  postcondition, and never uses the global sweep. The daemon verifies the root
-  install-key attestation, not the 2-of-3 quorum independently;
+  postcondition, and never uses the global sweep. The daemon initially verified
+  only the root install-key attestation; ADR-0258 later added independent
+  2-of-3 quorum verification;
 - L3a adds cooperative `CTN-01` pause and `CTN-02` preempt through the same
   bridge: the root executor signs the session-target attestation after
   verifying the 2-of-3 intent; the daemon verifies the action/target pairing
@@ -604,8 +606,14 @@ Phase 1 backend slice implemented now:
   `vp-custos::detect_tier` verify the marker against the sibling
   `keys/install.pub`; an unsigned, tampered, wrong-key, or missing-key marker is
   Observer. The root installer signs through the same function. Test-only
-  unsigned fixtures use `CustosGuard::at_unverified`.
-  This verifies the install key, not the independent 2-of-3 quorum;
+  unsigned fixtures use `CustosGuard::at_unverified`;
+- daemon quorum verification (ADR-0258, implemented and test-covered, not
+  VM-drilled) carries the root-signed intent in `custos.action.apply`. The
+  daemon checks payload↔attestation bindings, validity, canonical intent hash,
+  1–8 voting-only distinct roles, published `keys/<role>.pub` key ids, and
+  Ed25519 signatures, requiring at least 2 voting roles. The install-key
+  attestation is still verified afterward. Role keys are root-published copies,
+  not a separate root-owned vault; rotation/revocation remain open;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -617,16 +625,15 @@ Phase 1 backend slice implemented now:
 
 Still open: the remaining L4 daemon restart / verified-restore actions,
 root-owned vault/anchor wiring, a primary-machine install (not recommended),
-independent daemon verification of the 2-of-3 quorum, key
-rotation/revocation/transparency, receipt bundle/replay/`db-rebuild` projection, action-specific
+key rotation/revocation/transparency, receipt bundle/replay/`db-rebuild` projection, action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,054 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
-(2 ignored); `vp-protocol` 333; `vp-store` 448; `vp-daemon` 90; `vp-cli` 200
+5,056 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
+(2 ignored); `vp-protocol` 334; `vp-store` 448; `vp-daemon` 91; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74;
 `vp-custos-root` 80 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
@@ -1085,25 +1092,28 @@ scale/soak evidence.
 | live GUI smoke | wizard probe/tool calling, hardened trust, write_file idle, denied host-state shell |
 | live multi-agent plan | T2 merged via Verifier/Integrator; T1 verified but blocked by effect receipts; cache fixes added |
 
-### Evidence run (2026-12-01, CUSTOS L2b–L2d)
+### Evidence run (2026-12-04, CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum)
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,054 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,056 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,807 passed / 2 ignored |
-| `vp-protocol` | 333 passed |
+| `vp-protocol` | 334 passed |
 | `vp-store` | 448 passed plus module governance |
-| `vp-daemon` | 90 passed plus module governance |
+| `vp-daemon` | 91 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 passed |
 | `vp-custos-root` | 80 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, and verified Advanced marker implemented and test-covered; no VM drill, no primary-machine install |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, and independent daemon 2-of-3 quorum implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
-The first parallel run of this batch hit a pre-existing timing flake in
-`tool_output_prune_dry_run_preserves_rows_and_blobs`; the test passed when rerun
-alone and the clean full rerun above passed. No production behavior was
-changed for that flake.
+Earlier batches hit a pre-existing timing flake in
+`tool_output_prune_dry_run_preserves_rows_and_blobs`; this batch's first
+parallel run hit
+`store::employment::retirement_proposes_but_never_fires_and_requires_approval`
+(`Option::unwrap` on a missing performance row). Both passed alone and the
+clean full rerun above passed. No production behavior was changed for these
+flakes.
 
 The first preflight run exposed one load-sensitive ACP WebSocket timeout
 (20s) and two locale-dependent Swift assertions. The timeout was raised to 60s

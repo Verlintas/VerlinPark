@@ -9,10 +9,10 @@
 //! L2d `RPR-03` reattaches one interrupted top-level run under `auto_resume`
 //! and `RPR-05` requeues one interrupted/transient plan task under the retry
 //! cap. L3a `CTN-01`/`CTN-02` request cooperative session pause/preempt through
-//! the existing operator paths. The root executor enforces the quorum. The daemon
-//! verifies only the install-key attestation and the Advanced marker; it does
-//! not independently verify the 2-of-3 quorum. That limitation is intentional
-//! and documented.
+//! the existing operator paths. The root executor enforces the quorum and
+//! carries the signed intent through the RPC; the daemon verifies the Advanced
+//! marker, the install-key attestation, and the carried 2-of-3 role quorum
+//! independently (ADR-0258).
 //!
 //! The local SELFTEST-01 executor path is untouched. This module never opens
 //! the VerlinPark database and never mutates daemon state directly.
@@ -50,7 +50,7 @@ use crate::canonical::{canonical_json, sha256_hex};
 use crate::daemon_client::{ActionClientError, DaemonTransport, call_apply};
 use crate::executor::RootAction;
 use crate::installer::InstallRecord;
-use crate::intent::{IntentPayload, IntentVerifier, SignedIntent, VerifiedIntent};
+use crate::intent::{IntentPayload, IntentVerifier, Role, SignedIntent, VerifiedIntent};
 use crate::layout::{DIR_ROOT_MODE, LayoutError, RootLayout, validate_existing_dir};
 use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
 use crate::runtime::{RuntimeError, load_trust_store};
@@ -263,6 +263,42 @@ pub fn read_discovery(data_dir: &Path) -> Result<Discovery, ActionError> {
     Ok(discovery)
 }
 
+fn protocol_role(role: Role) -> vp_protocol::custos::CustosIntentRole {
+    match role {
+        Role::Core => vp_protocol::custos::CustosIntentRole::Core,
+        Role::Warden => vp_protocol::custos::CustosIntentRole::Warden,
+        Role::Anchor => vp_protocol::custos::CustosIntentRole::Anchor,
+        Role::Sentinel => vp_protocol::custos::CustosIntentRole::Sentinel,
+    }
+}
+
+/// Carry the root-signed intent through the daemon RPC so the daemon can
+/// verify the role quorum independently of the root executor.
+fn protocol_intent(signed: &SignedIntent) -> vp_protocol::custos::CustosSignedIntent {
+    vp_protocol::custos::CustosSignedIntent {
+        schema: signed.schema.clone(),
+        payload: vp_protocol::custos::CustosIntentPayload {
+            version: signed.payload.version,
+            intent_id: signed.payload.intent_id.clone(),
+            action_id: signed.payload.action_id.clone(),
+            epoch: signed.payload.epoch,
+            issued_at_unix: signed.payload.issued_at_unix,
+            expires_at_unix: signed.payload.expires_at_unix,
+            target_hash: signed.payload.target_hash.clone(),
+            nonce: signed.payload.nonce.clone(),
+        },
+        signatures: signed
+            .signatures
+            .iter()
+            .map(|signature| vp_protocol::custos::CustosRoleSignature {
+                role: protocol_role(signature.role),
+                key_id: signature.key_id.clone(),
+                signature: signature.signature.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Full root action. The injectable transport keeps tests offline and makes the
 /// exact request/attestation observable.
 #[allow(clippy::too_many_arguments)]
@@ -293,6 +329,7 @@ pub fn apply_action(
     let params = CustosActionApplyParams {
         target: target.clone(),
         attestation: attestation.clone(),
+        intent: Some(protocol_intent(signed)),
     };
     let receipt = call_apply(transport, &discovery, &params, timeout)?;
     validate_receipt(&receipt, signed, target, &target_hash)?;

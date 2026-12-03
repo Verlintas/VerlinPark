@@ -363,10 +363,10 @@ pub fn install_public_key_path(marker_path: &Path) -> Option<PathBuf> {
     Some(marker_path.parent()?.join(INSTALL_PUBLIC_KEY_RELATIVE))
 }
 
-/// Read the bounded 32-byte install public key with the same owner/mode rules
-/// as the marker. A missing, symlink, oversized, wrong-owner, or
+/// Read a bounded 32-byte public key with the same owner/mode rules as the
+/// marker. A missing, symlink, oversized, wrong-owner, or
 /// group/other-writable key is treated as absent.
-pub fn read_install_public_key(path: &Path, require_root_owner: bool) -> Option<[u8; 32]> {
+pub fn read_public_key(path: &Path, require_root_owner: bool) -> Option<[u8; 32]> {
     let link_metadata = fs::symlink_metadata(path).ok()?;
     let file_type = link_metadata.file_type();
     let metadata = fs::metadata(path).ok()?;
@@ -391,6 +391,11 @@ pub fn read_install_public_key(path: &Path, require_root_owner: bool) -> Option<
     }
     let bytes = fs::read(path).ok()?;
     bytes.try_into().ok()
+}
+
+/// Read the bounded 32-byte install public key.
+pub fn read_install_public_key(path: &Path, require_root_owner: bool) -> Option<[u8; 32]> {
+    read_public_key(path, require_root_owner)
 }
 
 /// Canonical bytes signed by the install key for an Advanced marker. The
@@ -1668,9 +1673,97 @@ fn validate_bounded_text(label: &str, value: &str, max: usize) -> Result<(), Str
     Ok(())
 }
 
+/// Canonical signed-intent schema shared by the root executor and the daemon.
+pub const CUSTOS_INTENT_SCHEMA: &str = "vp-custos-root-intent-v1";
+/// Domain separator for role signatures over an action intent.
+pub const CUSTOS_INTENT_DOMAIN: &[u8] = b"VP-CUSTOS-ROOT-INTENT-V1\0";
+/// Voting roles required for one action intent.
+pub const CUSTOS_QUORUM_REQUIRED: usize = 2;
+/// Bound on signatures carried by one intent.
+pub const MAX_CUSTOS_INTENT_SIGNATURES: usize = 8;
+/// Maximum signed-intent lifetime.
+pub const MAX_CUSTOS_INTENT_TTL_SECS: i64 = 300;
+
+/// One root role. `Sentinel` has liveness authority only and never votes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustosIntentRole {
+    Core,
+    Warden,
+    Anchor,
+    Sentinel,
+}
+
+impl CustosIntentRole {
+    pub const VOTING: [Self; 3] = [Self::Core, Self::Warden, Self::Anchor];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Warden => "warden",
+            Self::Anchor => "anchor",
+            Self::Sentinel => "sentinel",
+        }
+    }
+
+    pub fn votes(self) -> bool {
+        matches!(self, Self::Core | Self::Warden | Self::Anchor)
+    }
+}
+
+/// The signed part of a root action intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosIntentPayload {
+    pub version: u8,
+    pub intent_id: String,
+    pub action_id: String,
+    pub epoch: u64,
+    pub issued_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub target_hash: String,
+    pub nonce: String,
+}
+
+impl CustosIntentPayload {
+    pub fn signing_message(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        let mut message = Vec::with_capacity(CUSTOS_INTENT_DOMAIN.len() + body.len());
+        message.extend_from_slice(CUSTOS_INTENT_DOMAIN);
+        message.extend_from_slice(&body);
+        Ok(message)
+    }
+}
+
+/// One role's signature over the shared intent payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosRoleSignature {
+    pub role: CustosIntentRole,
+    pub key_id: String,
+    pub signature: String,
+}
+
+/// Payload plus one or more role signatures, carried through the daemon RPC so
+/// the daemon can verify the quorum independently of the root executor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosSignedIntent {
+    pub schema: String,
+    pub payload: CustosIntentPayload,
+    pub signatures: Vec<CustosRoleSignature>,
+}
+
+/// SHA-256 of canonical signed-intent JSON, bound into the install-key
+/// attestation so the daemon verifies the exact intent bytes.
+pub fn custos_intent_hash(intent: &CustosSignedIntent) -> Result<String, serde_json::Error> {
+    Ok(sha256_hex(&canonical_action_json(intent)?))
+}
+
 /// Signed install-key attestation produced by the root executor after it has
 /// verified the 2-of-3 intent. The daemon verifies this attestation with the
-/// published install key; it does not independently verify the quorum.
+/// published install key and, in production, re-verifies the carried role
+/// quorum independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustosActionAttestation {
@@ -1703,12 +1796,17 @@ impl CustosActionAttestation {
 }
 
 /// Parameters for the single `custos.action.apply` RPC. Unknown fields are
-/// rejected; there is no generic method or arbitrary parameter bag.
+/// rejected; there is no generic method or arbitrary parameter bag. The
+/// optional intent is required by production guards and verified independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustosActionApplyParams {
     pub target: CustosActionTarget,
     pub attestation: CustosActionAttestation,
+    /// Root signed intent. Production daemons require it and verify the role
+    /// quorum independently; older callers/tests may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<CustosSignedIntent>,
 }
 
 /// Bounded daemon receipt. It contains no lease token, daemon discovery token,
@@ -2371,6 +2469,38 @@ mod tests {
     }
 
     #[test]
+    fn intent_payload_is_domain_separated_and_role_names_are_lowercase() {
+        let payload = CustosIntentPayload {
+            version: 1,
+            intent_id: "11".repeat(16),
+            action_id: CUSTOS_ACTION_RPR_01.into(),
+            epoch: 7,
+            issued_at_unix: 1_800_000_000,
+            expires_at_unix: 1_800_000_060,
+            target_hash: "22".repeat(32),
+            nonce: "nonce".into(),
+        };
+        let message = payload.signing_message().unwrap();
+        assert!(message.starts_with(CUSTOS_INTENT_DOMAIN));
+        let intent = CustosSignedIntent {
+            schema: CUSTOS_INTENT_SCHEMA.into(),
+            payload: payload.clone(),
+            signatures: vec![CustosRoleSignature {
+                role: CustosIntentRole::Core,
+                key_id: "ed25519:key".into(),
+                signature: "c2ln".into(),
+            }],
+        };
+        let value = serde_json::to_value(&intent).unwrap();
+        assert_eq!(value["signatures"][0]["role"], "core");
+        let hash = custos_intent_hash(&intent).unwrap();
+        assert_eq!(hash.len(), 64);
+        let mut changed = intent;
+        changed.payload.nonce = "other".into();
+        assert_ne!(hash, custos_intent_hash(&changed).unwrap());
+    }
+
+    #[test]
     fn verified_marker_requires_the_sibling_install_key_signature() {
         let dir = temp_marker_path();
         std::fs::create_dir_all(dir.join("keys")).unwrap();
@@ -2910,6 +3040,7 @@ mod tests {
                 key_id: "ed25519:test".into(),
                 signature: None,
             },
+            intent: None,
         };
         let mut value = serde_json::to_value(&params).unwrap();
         value
@@ -2934,6 +3065,7 @@ mod tests {
                 key_id: "ed25519:test".into(),
                 signature: None,
             },
+            intent: None,
         };
         let value = serde_json::to_value(&session).unwrap();
         let parsed: CustosActionApplyParams = serde_json::from_value(value).unwrap();

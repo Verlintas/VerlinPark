@@ -90,6 +90,7 @@ pub struct CustosGuard {
     marker_path: PathBuf,
     require_root_owner: bool,
     verify_signature: bool,
+    require_quorum: bool,
 }
 
 impl Default for CustosGuard {
@@ -113,6 +114,7 @@ impl CustosGuard {
             marker_path: path.into(),
             require_root_owner,
             verify_signature: true,
+            require_quorum: true,
         }
     }
 
@@ -125,6 +127,7 @@ impl CustosGuard {
             marker_path: path.into(),
             require_root_owner,
             verify_signature: false,
+            require_quorum: false,
         }
     }
 
@@ -152,6 +155,10 @@ impl CustosGuard {
 
     pub fn verifies_signature(&self) -> bool {
         self.verify_signature
+    }
+
+    pub fn requires_quorum(&self) -> bool {
+        self.require_quorum
     }
 
     /// Current tier. A missing, invalid, or unsigned marker is Observer; there

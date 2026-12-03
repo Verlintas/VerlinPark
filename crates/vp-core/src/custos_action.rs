@@ -58,10 +58,11 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
     CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
     CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_GUI_LEASE_MISSING,
-    CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
-    CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED, CUSTOS_PROCESS_STOP_MISSING,
-    CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING, CUSTOS_PROJECTION_REPAIR_INCOMPLETE,
-    CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_QUARANTINE_TARGET_MISSING, CUSTOS_RUN_POLICY_OFF,
+    CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_INTENT_SCHEMA, CUSTOS_POSTCONDITION_FAILED,
+    CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED,
+    CUSTOS_PROCESS_STOP_MISSING, CUSTOS_PROCESS_TARGET_LIVE, CUSTOS_PROCESS_TARGET_MISSING,
+    CUSTOS_PROJECTION_REPAIR_INCOMPLETE, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
+    CUSTOS_QUARANTINE_TARGET_MISSING, CUSTOS_QUORUM_REQUIRED, CUSTOS_RUN_POLICY_OFF,
     CUSTOS_RUN_RESUME_BLOCKED, CUSTOS_RUN_TARGET_MISSING, CUSTOS_SCRATCH_NOT_STALE,
     CUSTOS_SCRATCH_TARGET_MISMATCH, CUSTOS_SCRATCH_UNAVAILABLE, CUSTOS_SESSION_ACTION_UNAVAILABLE,
     CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH,
@@ -69,17 +70,18 @@ use vp_protocol::custos::{
     CUSTOS_TASK_CLAIM_MISSING, CUSTOS_TASK_CLAIM_NOT_STALE, CUSTOS_TASK_RETRY_BLOCKED,
     CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
+    CustosActionReceipt, CustosActionTarget, CustosSignedIntent, DAEMON_POSTCONDITION_SAFE_MODE,
     DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
-    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES,
-    MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
-    PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
-    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
-    RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
-    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS, SessionTarget,
-    TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, action_install_key_id,
+    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_CUSTOS_INTENT_SIGNATURES,
+    MAX_CUSTOS_INTENT_TTL_SECS, MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES,
+    MERGE_ENTRY_POSTCONDITION_QUARANTINED, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+    PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_CONSISTENT,
+    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
+    SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS,
+    SessionTarget, TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED,
+    action_install_key_id, custos_intent_hash, read_public_key,
 };
 use vp_protocol::types::Session;
 use vp_store::store::{
@@ -655,10 +657,113 @@ fn read_install_public_key(guard: &CustosGuard) -> Result<[u8; 32], CustosAction
     Ok(key)
 }
 
+fn verify_intent_quorum(
+    guard: &CustosGuard,
+    intent: &CustosSignedIntent,
+    attestation: &CustosActionAttestation,
+    target_hash: &str,
+    now_unix: i64,
+) -> Result<(), CustosActionError> {
+    if intent.schema != CUSTOS_INTENT_SCHEMA || intent.payload.version != 1 {
+        return Err(invalid("signed intent schema or version is invalid"));
+    }
+    let payload = &intent.payload;
+    if payload.intent_id != attestation.intent_id
+        || payload.action_id != attestation.action_id
+        || payload.epoch != attestation.epoch
+        || payload.target_hash != target_hash
+        || payload.target_hash != attestation.target_hash
+    {
+        return Err(invalid(
+            "signed intent does not match the attested action, epoch, or target",
+        ));
+    }
+    if payload.expires_at_unix <= payload.issued_at_unix
+        || payload.expires_at_unix <= now_unix
+        || payload.issued_at_unix > now_unix.saturating_add(MAX_ACTION_CLOCK_SKEW_SECS)
+    {
+        return Err(invalid("signed intent is expired or not yet valid"));
+    }
+    if payload
+        .expires_at_unix
+        .saturating_sub(payload.issued_at_unix)
+        > MAX_CUSTOS_INTENT_TTL_SECS
+    {
+        return Err(invalid("signed intent lifetime exceeds the maximum"));
+    }
+    if attestation.expires_at_unix > payload.expires_at_unix {
+        return Err(invalid(
+            "install-key attestation outlives the signed intent",
+        ));
+    }
+    let intent_hash = custos_intent_hash(intent)
+        .map_err(|error| invalid(format!("signed intent canonicalization failed: {error}")))?;
+    if intent_hash != attestation.intent_hash {
+        return Err(invalid(
+            "signed intent hash does not match the install-key attestation",
+        ));
+    }
+    if intent.signatures.is_empty() || intent.signatures.len() > MAX_CUSTOS_INTENT_SIGNATURES {
+        return Err(invalid("signed intent has an invalid signature count"));
+    }
+    let message = payload
+        .signing_message()
+        .map_err(|error| invalid(format!("intent canonicalization failed: {error}")))?;
+    let mut roles = Vec::new();
+    for signature in &intent.signatures {
+        if !signature.role.votes() {
+            return Err(invalid("signed intent contains a non-voting role"));
+        }
+        if roles.contains(&signature.role) {
+            return Err(invalid("signed intent contains a duplicate role"));
+        }
+        let path = guard
+            .public_keys_dir()
+            .join(format!("{}.pub", signature.role.as_str()));
+        let key = read_public_key(&path, guard.require_root_owner()).ok_or_else(|| {
+            invalid(format!(
+                "published {} role key is missing or not readable",
+                signature.role.as_str()
+            ))
+        })?;
+        if signature.key_id != action_install_key_id(&key) {
+            return Err(invalid(format!(
+                "signed intent {} key id does not match the published key",
+                signature.role.as_str()
+            )));
+        }
+        let signature_bytes = BASE64
+            .decode(&signature.signature)
+            .map_err(|_| invalid("signed intent role signature is not base64"))?;
+        if signature_bytes.len() != 64 {
+            return Err(invalid("signed intent role signature has the wrong length"));
+        }
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&message, &signature_bytes)
+            .map_err(|_| {
+                invalid(format!(
+                    "signed intent {} role signature is invalid",
+                    signature.role.as_str()
+                ))
+            })?;
+        roles.push(signature.role);
+    }
+    if roles.len() < CUSTOS_QUORUM_REQUIRED {
+        return Err(invalid(format!(
+            "signed intent has {} voting roles; {} required",
+            roles.len(),
+            CUSTOS_QUORUM_REQUIRED
+        )));
+    }
+    Ok(())
+}
+
 fn verify_attestation(
     guard: &CustosGuard,
     target: &CustosActionTarget,
     attestation: &CustosActionAttestation,
+    intent: Option<&CustosSignedIntent>,
+    now_unix: i64,
 ) -> Result<(), CustosActionError> {
     if guard.current_tier() != vp_protocol::custos::CustosTier::Advanced {
         return Err(unavailable("CUSTOS Advanced is not installed"));
@@ -687,6 +792,17 @@ fn verify_attestation(
         return Err(target_mismatch(
             "attestation target hash does not match the supplied target",
         ));
+    }
+    match (guard.requires_quorum(), intent) {
+        (true, None) => {
+            return Err(invalid(
+                "signed intent is required for independently verified quorum",
+            ));
+        }
+        (_, Some(intent)) => {
+            verify_intent_quorum(guard, intent, attestation, &target_hash, now_unix)?;
+        }
+        (false, None) => {}
     }
     let key = read_install_public_key(guard)?;
     let key_id = action_install_key_id(&key);
@@ -722,7 +838,13 @@ fn verify_request(
 ) -> Result<(), CustosActionError> {
     params.target.validate().map_err(target_mismatch)?;
     validate_attestation_shape(&params.attestation, now_unix)?;
-    verify_attestation(guard, &params.target, &params.attestation)
+    verify_attestation(
+        guard,
+        &params.target,
+        &params.attestation,
+        params.intent.as_ref(),
+        now_unix,
+    )
 }
 
 fn receipt_matches(
@@ -2713,7 +2835,7 @@ pub fn verify_only(
     now_unix: i64,
 ) -> Result<(), CustosActionError> {
     validate_attestation_shape(attestation, now_unix)?;
-    verify_attestation(guard, target, attestation)
+    verify_attestation(guard, target, attestation, None, now_unix)
 }
 
 #[cfg(test)]

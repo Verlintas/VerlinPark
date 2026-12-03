@@ -8,6 +8,31 @@
 
 ---
 
+## 2026-12-04 CUSTOS daemon-side 2-of-3 quorum verification
+
+- Added ADR-0258. `custos.action.apply` now carries the root-signed intent;
+  `vp-protocol` defines the shared payload/role/signature shape and canonical
+  intent hash.
+- The daemon verifies schema/version, intent↔attestation action/epoch/target,
+  validity window, intent hash, voting-only distinct roles (max 8), published
+  `keys/<role>.pub` key ids, and Ed25519 signatures. At least 2 voting roles are
+  required; `sentinel` never votes.
+- Existing install-key attestation verification still runs after quorum.
+  Production guards require the intent; `at_unverified` test fixtures skip it.
+- Root action tests assert the RPC carries the intent and that its hash matches
+  the attestation. Daemon tests cover missing intent, one signature, duplicate
+  role, wrong target hash, and the valid path.
+- Limits: role keys are root-published copies, not a separate root-owned vault;
+  no rotation/revocation/transparency log; no cross-host quorum. Test-covered
+  only; no VM drill or root installation.
+- Tests: **5,056 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+- The first parallel full run hit the pre-existing timing-sensitive
+  `store::employment::retirement_proposes_but_never_fires_and_requires_approval`
+  flake; it passed alone and the clean full rerun passed.
+
+---
+
 ## 2026-12-04 CUSTOS daemon-side Advanced marker verification
 
 - Moved the canonical marker message and Ed25519 verification into
@@ -535,8 +560,9 @@ product surfaces:
   attestation, publishes public keys, and calls one closed daemon method; the
   daemon verifies the attestation/marker/epoch/target/expiry, reclaims exactly
   one expired runtime lease with an idempotency receipt and postcondition, and
-  never uses the global sweep. The daemon verifies the root install-key
-  attestation, not the 2-of-3 quorum independently.
+  never uses the global sweep. The daemon initially verified the root
+  install-key attestation; ADR-0258 later added independent 2-of-3 quorum
+  verification.
 - L3a adds cooperative `CTN-01` pause and `CTN-02` preempt through the same
   bridge: the daemon verifies the session target/attestation, requires a live
   same-daemon run, calls the existing pause/preempt run-control paths, records
@@ -575,9 +601,10 @@ performed.
   and a four-entry root audit chain. The lease row was later removed by the
   daemon's expired-lease sweep; the events and receipt are the evidence. No
   primary-machine install was performed.
-- The daemon verifies the root install-key attestation, not the 2-of-3 quorum
-  independently; receipts are operational SQLite state, not bundle/replay/
-  `db-rebuild` projections. The rest of L2, the remaining L3 (process stop,
+- At that point the daemon verified only the root install-key attestation;
+  ADR-0258 later added independent 2-of-3 quorum verification. Receipts are
+  operational SQLite state, not bundle/replay/`db-rebuild` projections. The
+  rest of L2, the remaining L3 (process stop,
   GUI lease/input suspension, quarantine, safe mode), L4, and root-owned
   vault/anchor remain open.
 
@@ -595,8 +622,7 @@ performed.
   newest-first, so the script's S1/S2 goal labels were reversed relative to
   the actions; the receipts/events/session ids are the evidence. No
   primary-machine install was performed.
-- The daemon verifies the root install-key attestation, not the 2-of-3 quorum
-  independently. Pause/preempt are cooperative and same-daemon; process stop,
+- The daemon initially verified the root install-key attestation; ADR-0258 later added independent 2-of-3 quorum verification. Pause/preempt are cooperative and same-daemon; process stop,
   GUI lease/input suspension, quarantine, safe mode, and L4 remain.
 
 ## 2026-11-29 Tool-call reliability hardening

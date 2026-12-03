@@ -94,8 +94,8 @@ V1 must complete the coding loop:
     direct operator channel to that Agent, not only to the Leader.
 14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
     root guardian (the current CUSTOS design, including the remaining L4
-    restart/restore actions, root vault/anchor, and quorum/marker
-    verification).
+    restart/restore actions, root vault/anchor, and key
+    rotation/revocation).
     "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
     product/fork and is out of V1 scope.
 
@@ -502,9 +502,10 @@ freeze across admission, new prompts, and run resume, and project-scoped
 merge, and non-read-only tools (plus a daemon RPC read-only allowlist),
 `REC-04` cooperatively preempts/cancels every locally live session through the
 existing run-control paths with a `sessions_stop_requested` receipt, and the
-daemon verifies the Advanced marker's install-key Ed25519 signature; all are
-test-covered but not VM-drilled
-(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257).
+daemon verifies the Advanced marker's install-key Ed25519 signature and
+independently verifies the carried 2-of-3 action intent; all are test-covered
+but not VM-drilled
+(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

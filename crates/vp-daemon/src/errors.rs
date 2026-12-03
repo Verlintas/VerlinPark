@@ -547,8 +547,8 @@ pub(crate) fn custos_error(id: Option<Value>, error: anyhow::Error) -> RpcRespon
 }
 
 /// Map the scoped CUSTOS action taxonomy to a bounded RPC failure. The daemon
-/// verifies only the root install-key attestation; it does not independently
-/// verify the 2-of-3 quorum. Message text never changes classification.
+/// verifies the install-key attestation and, when required, the carried
+/// root-signed 2-of-3 quorum. Message text never changes classification.
 pub(crate) fn custos_action_error(id: Option<Value>, error: anyhow::Error) -> RpcResponse {
     if let Some(typed) = error.downcast_ref::<vp_core::custos_action::CustosActionError>() {
         use vp_protocol::custos::{
