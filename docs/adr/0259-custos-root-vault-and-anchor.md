@@ -17,8 +17,9 @@ and protects the Observer/launchd files; it is not a root Advanced baseline.
 The installer now writes a root-owned content-addressed vault:
 
 - `vault/` and `vault/blobs/` are `0700 root:wheel`;
-- each installed helper binary, each LaunchDaemon plist, `install.json`, the
-  epoch file, and the audit log are read after installation;
+- each installed helper binary, each LaunchDaemon plist, `install.json`, and
+  the epoch file are read after installation; the mutable audit log is created
+  but deliberately excluded, because restoring it would erase audit entries;
 - each source is stored as `vault/blobs/<sha256>` with mode `0400`;
 - `vault/manifest.json` (`0600`) lists `{path, sha256, mode}` entries, install
   id, epoch, creation time, install key id, and an install-key Ed25519

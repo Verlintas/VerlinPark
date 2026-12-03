@@ -616,8 +616,9 @@ Phase 1 backend slice implemented now:
   rotation/revocation remain open;
 - root-owned baseline vault and local generation anchor (ADR-0259, implemented
   and test-covered, not VM-drilled): the installer stores the four helper
-  binaries, six plists, install record, epoch, and audit log as `0400`
-  content-addressed blobs under `vault/blobs`, plus a signed
+  binaries, six plists, install record, and epoch as `0400` content-addressed
+  blobs under `vault/blobs`; the mutable audit log is excluded so repair cannot
+  erase audit entries, plus a signed
   `vault/manifest.json` and signed `state/anchor.json`. `custos-install verify`
   checks manifest signature, entry path/mode/hash, current source, blob hash,
   anchor generation/epoch, and anchor manifest hash. Legacy installs without
@@ -648,10 +649,10 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,061 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
+5,062 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
 (2 ignored); `vp-protocol` 334; `vp-store` 448; `vp-daemon` 91; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74;
-`vp-custos-root` 85 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 86 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1112,14 +1113,14 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,061 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,062 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,807 passed / 2 ignored |
 | `vp-protocol` | 334 passed |
 | `vp-store` | 448 passed plus module governance |
 | `vp-daemon` | 91 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 passed |
-| `vp-custos-root` | 85 lib + 2 bin passed |
+| `vp-custos-root` | 86 lib + 2 bin passed |
 | CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, and explicit vault repair implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 

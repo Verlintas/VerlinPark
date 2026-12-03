@@ -52,5 +52,5 @@ idempotent.
 ## Consequences
 
 An operator can now recover a drifted installed helper, plist, install record,
-epoch, or audit-log baseline from the signed vault without granting a general
-file-write primitive. Automatic self-heal and service restart remain open.
+or epoch baseline from the signed vault without granting a general file-write
+primitive. Automatic self-heal and service restart remain open.

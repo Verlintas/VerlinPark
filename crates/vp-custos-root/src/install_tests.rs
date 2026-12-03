@@ -878,8 +878,32 @@ fn vault_repair_restores_a_tampered_baseline_file() {
     };
     let outcome = repair_installation(&options, &RecordingOwnership::default()).expect("repair");
     assert!(outcome.repaired.contains(&binary));
-    assert_eq!(outcome.entries, 13);
+    assert_eq!(outcome.entries, 12);
     assert_eq!(fs::read(&binary).expect("restored"), original);
+    let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
+        .expect("install key");
+    assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());
+}
+
+#[test]
+fn audit_growth_does_not_create_vault_drift() {
+    let (fixture, _ownership, record) = install_fixture();
+    crate::audit::append_audit(
+        &fixture.layout,
+        fixture.uid,
+        crate::audit::AuditEvent {
+            recorded_at_unix: NOW,
+            kind: "test.audit".into(),
+            action_id: "TEST-01".into(),
+            intent_id: "test-intent".into(),
+            epoch: record.epoch,
+            target_hash: "00".repeat(32),
+            signer_roles: Vec::new(),
+            receipt_file: String::new(),
+            receipt_sha256: String::new(),
+        },
+    )
+    .expect("audit append");
     let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
         .expect("install key");
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());

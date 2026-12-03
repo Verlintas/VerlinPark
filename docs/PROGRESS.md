@@ -22,7 +22,7 @@
 - Limits: explicit operator repair, not automatic self-heal; local anchor/root
   trust; no service restart or running-image proof; test-covered only, no VM
   drill or root installation.
-- Tests: **5,061 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+- Tests: **5,062 Rust passed / 0 failed / 6 ignored** (79 test binaries);
   `cargo fmt --check` and full clippy pass. Swift unchanged.
 
 ---
@@ -31,7 +31,8 @@
 
 - Added ADR-0259. The installer writes a root-owned content-addressed baseline
   vault for the four helper binaries, six LaunchDaemon plists, install record,
-  epoch, and audit log; blobs are `0400`, the vault tree is `0700`.
+  and epoch; blobs are `0400`, the vault tree is `0700`. The mutable audit log
+  is created but excluded from the vault so repair cannot erase audit entries.
 - `vault/manifest.json` is install-key signed and lists path/hash/mode.
   `state/anchor.json` is install-key signed and binds the install
   generation/epoch to the manifest hash.

@@ -1048,7 +1048,9 @@ impl Installer<'_> {
             self.options.layout.epoch_file(),
             FILE_PRIVATE_MODE,
         ));
-        sources.push(VaultSource::new(&audit_log, FILE_PRIVATE_MODE));
+        // The audit log is append-only session evidence, not a baseline file.
+        // It is created for the installed layout but never restored from the
+        // vault; restoring it would erase audit entries.
 
         let rows = vault::read_sources(&sources, self.options.expected_uid)
             .map_err(InstallError::Vault)?;
