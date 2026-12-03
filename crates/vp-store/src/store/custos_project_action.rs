@@ -11,7 +11,8 @@ use super::CustosActionStoreError;
 use super::Store;
 use super::lease::{format_time, load_custos_receipt_tx};
 use vp_protocol::custos::{
-    ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, CustosActionReceipt,
+    ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, ACTION_STATUS_REQUESTED,
+    CustosActionReceipt,
 };
 
 /// One project-scoped CUSTOS action (dispatch freeze). It has no session and
@@ -154,16 +155,21 @@ impl Store {
         &self,
         request: &CustosDaemonActionRequest,
     ) -> Result<CustosProjectActionOutcome, CustosActionStoreError> {
-        if request.action_id != vp_protocol::custos::CUSTOS_ACTION_REC_03 {
+        if !matches!(
+            request.action_id.as_str(),
+            vp_protocol::custos::CUSTOS_ACTION_REC_03 | vp_protocol::custos::CUSTOS_ACTION_REC_04
+        ) {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "unsupported CUSTOS daemon action {}",
                 request.action_id
             )));
         }
-        if !matches!(
+        let status_allowed = matches!(
             request.status.as_str(),
             ACTION_STATUS_APPLIED | ACTION_STATUS_POSTCONDITION_FAILED
-        ) {
+        ) || (request.action_id == vp_protocol::custos::CUSTOS_ACTION_REC_04
+            && request.status == ACTION_STATUS_REQUESTED);
+        if !status_allowed {
             return Err(CustosActionStoreError::Internal(anyhow!(
                 "invalid CUSTOS daemon action status {}",
                 request.status

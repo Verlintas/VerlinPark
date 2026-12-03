@@ -56,7 +56,7 @@ Clearing restores normal admission, merge, and tool policy.
 
 ## Limits
 
-- Project scope only; daemon-wide safe mode is not implemented.
+- Project scope only in this ADR; daemon-wide safe mode is added by ADR-0255.
 - Safe mode is not a filesystem sandbox. It denies new tool calls through the
   runtime; already-running shell/processes or external side effects are not
   retroactively undone.
@@ -64,8 +64,8 @@ Clearing restores normal admission, merge, and tool policy.
   assessment, not a formal information-flow proof.
 - `custos_project_containments` is operational SQLite state, not rebuilt by
   `db-rebuild` or bundle import in this slice.
-- Root-owned vault/anchor, independent quorum verification, L4 recovery, and
-  daemon-wide safe mode remain open.
+- Root-owned vault/anchor, independent quorum verification, and L4
+  restart/verified-restore remain open.
 
 ## Consequences
 

@@ -25,15 +25,15 @@ mod custos_session_action_rpc_tests {
         ACTION_ATTESTATION_SCHEMA, CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE,
         CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03, CUSTOS_ACTION_CTN_04,
         CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_EXPIRED,
-        CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
-        CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
+        CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_03,
+        CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
         CUSTOS_ACTION_UNAVAILABLE, CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE,
-        CUSTOS_MERGE_QUARANTINED, CUSTOS_PROCESS_POLICY_OFF, CUSTOS_PROJECTION_REPAIR_UNAVAILABLE,
-        CUSTOS_RUN_POLICY_OFF, CUSTOS_SAFE_MODE, CUSTOS_SESSION_IMPORTED,
-        CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH, CUSTOS_TARGET_MISMATCH,
-        CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams, CustosActionAttestation,
-        CustosActionTarget, DaemonSafeModeTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
-        MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
+        CUSTOS_MERGE_QUARANTINED, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
+        CUSTOS_PROJECTION_REPAIR_UNAVAILABLE, CUSTOS_RUN_POLICY_OFF, CUSTOS_SAFE_MODE,
+        CUSTOS_SESSION_IMPORTED, CUSTOS_SESSION_NOT_RUNNING, CUSTOS_SESSION_STATUS_MISMATCH,
+        CUSTOS_TARGET_MISMATCH, CUSTOS_TASK_RETRY_MISSING, CustosActionApplyParams,
+        CustosActionAttestation, CustosActionTarget, DaemonTarget, GUI_POSTCONDITION_RELEASED,
+        GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
         PROCESS_POSTCONDITION_STOPPED, PROJECT_CONTAINMENT_MODE_SAFE_MODE,
         PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
         PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
@@ -1249,7 +1249,7 @@ mod custos_session_action_rpc_tests {
     #[tokio::test]
     async fn rec_03_daemon_safe_mode_blocks_mutating_rpcs_and_can_be_cleared() {
         let fixture = Fixture::new().await;
-        let target = CustosActionTarget::Daemon(DaemonSafeModeTarget {});
+        let target = CustosActionTarget::Daemon(DaemonTarget {});
         let params = fixture.params(&target, CUSTOS_ACTION_REC_03, &"b4".repeat(16));
         let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
@@ -1282,6 +1282,14 @@ mod custos_session_action_rpc_tests {
         .expect("read-only RPC allowed");
         assert!(listed.get("sessions").is_some());
 
+        let stop_target = CustosActionTarget::Daemon(DaemonTarget {});
+        let stop_params = fixture.params(&stop_target, CUSTOS_ACTION_REC_04, &"b6".repeat(16));
+        let stopped = call(&fixture.state, serde_json::to_value(&stop_params).unwrap())
+            .await
+            .expect("recovery actions stay available during daemon safe mode");
+        assert_eq!(stopped["action_id"], CUSTOS_ACTION_REC_04);
+        assert_eq!(stopped["postcondition"], "sessions_stop_requested");
+
         let error = call_method(
             &fixture.state,
             "custos.daemon_containment.clear",
@@ -1308,6 +1316,76 @@ mod custos_session_action_rpc_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn rec_04_requests_preemption_for_all_live_sessions_and_replays() {
+        let fixture = Fixture::new().await;
+        fixture.start_blocked_run().await;
+        let target = CustosActionTarget::Daemon(DaemonTarget {});
+        let params = fixture.params(&target, CUSTOS_ACTION_REC_04, &"b5".repeat(16));
+        let result = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("stop all sessions");
+        assert_eq!(result["action_id"], CUSTOS_ACTION_REC_04);
+        assert_eq!(result["target_kind"], "daemon");
+        assert_eq!(result["target_ref"], "daemon");
+        assert_eq!(result["postcondition"], "sessions_stop_requested");
+        assert_eq!(result["status"], "requested");
+        assert_eq!(result["replayed"], false);
+        assert_eq!(result["session_id"], "");
+
+        let events = session_events(&fixture);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "session.preempt_requested"),
+            "REC-04 must request preemption through the normal run-control path"
+        );
+
+        let seq = fixture
+            .store
+            .latest_session_seq(&fixture.session_id)
+            .unwrap();
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect("replay");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            fixture
+                .store
+                .latest_session_seq(&fixture.session_id)
+                .unwrap(),
+            seq,
+            "replay must not append a second event"
+        );
+
+        fixture.finish_run().await;
+        assert!(
+            session_events(&fixture).iter().any(|event| {
+                event.kind == "session.preempted" || event.kind == "agent.cancelled"
+            }),
+            "the requested preemption should terminate the blocked run"
+        );
+    }
+
+    #[tokio::test]
+    async fn rec_04_failed_postcondition_replay_fails_closed() {
+        let fixture = Fixture::new().await;
+        fixture
+            .store
+            .update_session_status(&fixture.session_id, "running")
+            .unwrap();
+        let target = CustosActionTarget::Daemon(DaemonTarget {});
+        let params = fixture.params(&target, CUSTOS_ACTION_REC_04, &"b7".repeat(16));
+        let error = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("a running row without live control cannot be stopped");
+        assert_eq!(typed_code(&error), CUSTOS_POSTCONDITION_FAILED);
+        let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
+            .await
+            .expect_err("a failed receipt must not replay as success");
+        assert_eq!(typed_code(&replay), CUSTOS_ACTION_REPLAYED);
     }
 
     #[tokio::test]

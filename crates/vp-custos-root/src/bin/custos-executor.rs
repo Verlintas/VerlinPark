@@ -3,7 +3,7 @@
 //! `verify` is read-only. `verify --execute --yes` runs only the closed
 //! SELFTEST-01 action, writes the receipt and audit entry, and then writes the
 //! signed public marker. `apply --yes` runs a scoped RPR-01–RPR-07,
-//! CTN-01–CTN-07, or REC-03 action after verifying the 2-of-3 intent, publishing the
+//! CTN-01–CTN-07, or REC-03/REC-04 action after verifying the 2-of-3 intent, publishing the
 //! public keys, and calling the daemon's single `custos.action.apply` method.
 //! `daemon` is a
 //! minimal root liveness loop and performs no actions.
@@ -29,7 +29,7 @@ use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
-    CustosActionTarget, DaemonSafeModeTarget, GuiLeaseTarget, MergeEntryQuarantineTarget,
+    CustosActionTarget, DaemonTarget, GuiLeaseTarget, MergeEntryQuarantineTarget,
     PlanTaskClaimTarget, PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget,
     SessionRunTarget, SessionTarget, SupervisedProcessTarget, WorktreeQuarantineTarget,
 };
@@ -146,7 +146,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Ctn05
         | RootAction::Ctn06
         | RootAction::Ctn07
-        | RootAction::Rec03 => {
+        | RootAction::Rec03
+        | RootAction::Rec04 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
             if execute {
@@ -344,11 +345,17 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::ProjectDispatch(target)
         }
+        RootAction::Rec04 => {
+            if !take_switch(&mut args, "--daemon") {
+                return Err("REC-04 requires --daemon".to_string());
+            }
+            CustosActionTarget::Daemon(DaemonTarget {})
+        }
         RootAction::Rec03 => {
             let daemon_scope = take_switch(&mut args, "--daemon");
             let project = take_optional(&mut args, "--project");
             match (daemon_scope, project) {
-                (true, None) => CustosActionTarget::Daemon(DaemonSafeModeTarget {}),
+                (true, None) => CustosActionTarget::Daemon(DaemonTarget {}),
                 (false, Some(project_id)) => {
                     CustosActionTarget::ProjectDispatch(ProjectDispatchTarget { project_id })
                 }
@@ -519,6 +526,7 @@ fn print_help() {
            target --action CTN-06 --project PROJECT_ID\n\
            target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
            target --action REC-03 (--project PROJECT_ID | --daemon)\n\
+           target --action REC-04 --daemon\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
@@ -536,8 +544,9 @@ fn print_help() {
          CTN-01/CTN-02 are cooperative session pause/preempt requests. CTN-03\n\
          stops one verified supervised process group. CTN-04/CTN-05 quarantine\n\
          one worktree/branch or merge entry from integration. CTN-06 freezes\n\
-         new project dispatch/admission. REC-03 enters project safe mode (no\n\
-         dispatch, no merge, read-only tools). CTN-07 releases only an expired\n\
-         GUI lease."
+         new project dispatch/admission. REC-03 enters project/daemon safe mode\n\
+         (no dispatch, no merge, read-only tools). REC-04 requests cooperative\n\
+         preemption of all locally live sessions. CTN-07 releases only an\n\
+         expired GUI lease."
     );
 }

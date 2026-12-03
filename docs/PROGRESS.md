@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-03 CUSTOS REC-04: stop all local sessions
+
+- Added `REC-04` (ADR-0256) as a daemon-target action.
+- Enumerates `running`, `paused`, and `waiting_input` sessions, calls the
+  normal `AgentService::preempt` path, and falls back to the durable-run cancel
+  path. It records one daemon receipt with status `requested` and
+  postcondition `sessions_stop_requested`; replay by intent id is idempotent.
+- It never signals a PID, uses a global sweep, or writes terminal session
+  status directly. Preemption is cooperative and may end as
+  cancelled/interrupted depending on the run boundary.
+- It does not itself block new dispatch; pair with daemon `REC-03` (or project
+  `CTN-06`) when a persistent fence is required.
+- Tests: **5,050 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-03 CUSTOS daemon-wide safe mode
 
 - Added daemon-scoped `REC-03` (ADR-0255) and
@@ -19,8 +36,8 @@
 - Added `custos.daemon_containment.list/clear` and
   `vp custos-daemon-containment` / `custos-daemon-containment-clear --yes`.
 - Existing in-flight runs are not killed; clear is explicit after a health
-  check. The remaining L4 recovery actions, root vault/anchor, and independent
-  quorum verification remain.
+  check. The remaining L4 restart/verified-restore actions, root vault/anchor,
+  and independent quorum verification remain.
 - Tests: **5,046 Rust passed / 0 failed / 6 ignored** (79 test binaries);
   `cargo fmt --check` and full clippy pass. Swift unchanged.
 
@@ -35,8 +52,8 @@
   `ReadOnly`; read-only tools remain available for diagnosis.
 - Existing provider streams are not interrupted. Clear uses the explicit
   project-containment clear path after a health check.
-- Daemon-wide safe mode, the remaining L4 recovery actions, root
-  vault/anchor, and independent quorum verification remain.
+- The remaining L4 restart/verified-restore actions, root vault/anchor, and
+  independent quorum verification remain.
 - Tests: **5,044 Rust passed / 0 failed / 6 ignored** (79 test binaries);
   `cargo fmt --check` and full clippy pass. Swift unchanged.
 

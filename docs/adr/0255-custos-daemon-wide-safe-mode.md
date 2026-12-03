@@ -31,8 +31,9 @@ Daemon safe mode is checked in addition to project containment:
 3. `ensure_custos_merge_allowed` refuses merge enqueue/retry/integration.
 4. The daemon JSON-RPC dispatch boundary rejects every non-read-only method
    before routing. The allowlist covers status/list/get/search/usage/diagnosis/
-   transcript/git-read/workspace-read methods plus the containment list/clear
-   methods; unknown methods fail closed.
+   transcript/git-read/workspace-read methods, the containment list/clear
+   methods, and `custos.action.apply` for a signed recovery action; unknown
+   methods fail closed.
 5. `session.pause`, `session.cancel`, and `session.run.cancel` remain allowed
    so an operator can stop active work.
 

@@ -203,7 +203,14 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: "REC-03",
         class: ActionClass::Recovery,
-        summary: "enter project safe mode (read-only, no dispatch, no merge)",
+        summary: "enter project/daemon safe mode (read-only, no dispatch, no merge)",
+        mutates: true,
+        implemented: true,
+    },
+    ActionSpec {
+        id: "REC-04",
+        class: ActionClass::Recovery,
+        summary: "request cooperative preemption of all locally live sessions",
         mutates: true,
         implemented: true,
     },
@@ -319,6 +326,7 @@ mod tests {
         assert!(allows("CTN-06", false));
         assert!(allows("CTN-07", false));
         assert!(allows("REC-03", false));
+        assert!(allows("REC-04", false));
         assert!(!allows("REC-02", false));
         assert_eq!(
             ACTIONS

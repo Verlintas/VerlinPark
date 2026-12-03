@@ -17,7 +17,8 @@
 //! - `CTN-05`: quarantine one merge-queue entry (L3c);
 //! - `CTN-06`: freeze new project dispatch/admission (L3d);
 //! - `CTN-07`: release one expired GUI lease (L3b);
-//! - `REC-03`: enter project safe mode: no dispatch, no merge, read-only tools.
+//! - `REC-03`: enter project/daemon safe mode: no dispatch, no merge, read-only tools;
+//! - `REC-04`: request cooperative preemption of every locally live session.
 //!
 //! The root executor verifies the 2-of-3 intent and signs a short-lived
 //! install-key attestation. The daemon verifies that attestation against
@@ -53,9 +54,9 @@ use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED,
     ACTION_STATUS_REQUESTED, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
     CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07,
-    CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REPLAYED, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
+    CUSTOS_ACTION_EXPIRED, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_REPLAYED,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
+    CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_UNAVAILABLE,
     CUSTOS_ATTESTATION_INVALID, CUSTOS_GUI_LEASE_LIVE, CUSTOS_GUI_LEASE_MISSING,
     CUSTOS_GUI_LEASE_RELEASE_FAILED, CUSTOS_POSTCONDITION_FAILED, CUSTOS_PROCESS_POLICY_OFF,
     CUSTOS_PROCESS_RESTART_BLOCKED, CUSTOS_PROCESS_STOP_FAILED, CUSTOS_PROCESS_STOP_MISSING,
@@ -69,8 +70,9 @@ use vp_protocol::custos::{
     CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
-    GUI_POSTCONDITION_RELEASED, MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS,
-    MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
+    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES,
+    MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
     PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
@@ -557,6 +559,7 @@ fn validate_attestation_shape(
             | CUSTOS_ACTION_CTN_06
             | CUSTOS_ACTION_CTN_07
             | CUSTOS_ACTION_REC_03
+            | CUSTOS_ACTION_REC_04
     ) {
         return Err(unavailable(format!(
             "action {:?} is not available",
@@ -2485,6 +2488,124 @@ async fn apply_daemon_safe_mode(
     Ok(receipt)
 }
 
+async fn apply_daemon_stop_sessions(
+    engine: &Engine,
+    agent: &AgentService,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Daemon(target) = &params.target else {
+        return Err(target_mismatch("REC-04 requires a daemon target"));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_REC_04)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(&receipt, CUSTOS_ACTION_REC_04, &target_hash, "")
+            && receipt.is_requested()
+            && receipt.postcondition.as_deref()
+                == Some(DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED)
+        {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    let sessions = store
+        .list_sessions(None)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("session list failed: {error:#}"),
+                true,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+        .into_iter()
+        .filter(|session| {
+            matches!(
+                session.status.as_str(),
+                "running" | "paused" | "waiting_input"
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut requested = 0usize;
+    let mut failed = 0usize;
+    for session in &sessions {
+        let preempted = agent
+            .preempt(&session.id, Some("CUSTOS REC-04 stop all sessions"))
+            .await
+            .map(|result| result.preempted)
+            .unwrap_or(false);
+        if preempted {
+            requested = requested.saturating_add(1);
+            continue;
+        }
+        match agent.cancel_session_run(&session.id, None).await {
+            Ok(result) if result.cancelled => requested = requested.saturating_add(1),
+            _ => failed = failed.saturating_add(1),
+        }
+    }
+    let status = if !sessions.is_empty() && requested == 0 {
+        ACTION_STATUS_POSTCONDITION_FAILED
+    } else {
+        ACTION_STATUS_REQUESTED
+    };
+    let postcondition = if status == ACTION_STATUS_REQUESTED {
+        DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED
+    } else {
+        "sessions_stop_unavailable"
+    };
+    let request = CustosDaemonActionRequest {
+        action_id: CUSTOS_ACTION_REC_04.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: status.to_string(),
+        postcondition: postcondition.to_string(),
+        now_unix,
+    };
+    let store = engine.store().clone();
+    let outcome = tokio::task::spawn_blocking(move || store.record_custos_daemon_action(&request))
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action recording task failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the task runtime is healthy",
+            )
+        })?
+        .map_err(map_store_error)?;
+    if status == ACTION_STATUS_POSTCONDITION_FAILED {
+        return Err(CustosActionError::new(
+            CUSTOS_POSTCONDITION_FAILED,
+            format!(
+                "no local session accepted a stop request ({} failed)",
+                failed
+            ),
+            true,
+            "inspect session.runs and use CTN-01/CTN-02 for one session",
+        ));
+    }
+    let mut receipt = outcome.receipt;
+    receipt.replayed = outcome.replayed;
+    Ok(receipt)
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -2553,6 +2674,9 @@ impl Engine {
             CUSTOS_ACTION_CTN_06 => apply_project_dispatch_freeze(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_REC_04 => apply_daemon_stop_sessions(self, agent, params, unix_now())
+                .await
+                .map_err(anyhow::Error::from),
             CUSTOS_ACTION_REC_03 => match &params.target {
                 CustosActionTarget::Daemon(_) => apply_daemon_safe_mode(self, params, unix_now())
                     .await
@@ -2573,7 +2697,7 @@ impl Engine {
                 CUSTOS_ACTION_UNAVAILABLE,
                 format!("action {other:?} is not available"),
                 false,
-                "use RPR-01–RPR-07, CTN-01–CTN-07, or REC-03 from the root executor",
+                "use RPR-01–RPR-07, CTN-01–CTN-07, REC-03, or REC-04 from the root executor",
             )
             .into()),
         }

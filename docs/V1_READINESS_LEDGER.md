@@ -440,14 +440,15 @@ admission gate, Manage Dash setup card, root SELFTEST-01 installer, the full
 L2 catalog (L2a `RPR-01`, L2b `RPR-02`/`RPR-04`, L2c `RPR-06`/`RPR-07`, L2d
 `RPR-03`/`RPR-05`), L3a CTN-01/CTN-02 cooperative pause/preempt, L3b
 CTN-03/CTN-07 process stop + expired GUI-lease release, L3c persistent
-worktree/merge-entry quarantine, L3d project dispatch freeze, and project/daemon
-`REC-03` safe mode are implemented. A
-disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
+worktree/merge-entry quarantine, L3d project dispatch freeze, project/daemon
+`REC-03` safe mode, and `REC-04` cooperative stop-all-sessions are implemented.
+A disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
-install was performed; the remaining L4 recovery actions, root-owned
-vault/anchor, and daemon-side quorum verification remain open.
+install was performed; the remaining L4 daemon restart / verified-restore
+actions, root-owned vault/anchor, and daemon-side quorum verification remain
+open.
 
 Direction:
 
@@ -583,10 +584,19 @@ Phase 1 backend slice implemented now:
   VM-drilled) adds one global containment row. It is enforced at the same
   guard/merge/tool points and at the daemon JSON-RPC dispatch boundary, which
   rejects every method outside a conservative read-only allowlist. The
-  containment list/clear methods, pause/cancel, status/list/get/search/
-  transcript/git-read/workspace-read methods remain available. Clear is
-  explicit through `custos.daemon_containment.clear` /
+  containment list/clear methods, `custos.action.apply` for signed recovery
+  actions, pause/cancel, status/list/get/search/transcript/git-read/
+  workspace-read methods remain available. Clear is explicit through
+  `custos.daemon_containment.clear` /
   `vp custos-daemon-containment-clear --yes`;
+- `REC-04` (ADR-0256, implemented and test-covered, not VM-drilled) takes the
+  same daemon target. It lists locally live sessions and calls the normal
+  preempt path, falling back to the durable-run cancel path, then records one
+  daemon receipt with `status=requested` and
+  `postcondition=sessions_stop_requested`. It never signals
+  a PID or writes terminal status directly and does not itself block new
+  dispatch; pair it with daemon `REC-03` for a persistent fence. Replay by
+  intent id is idempotent;
 - the disposable macOS 15 arm64 VM installed the ring (97 checks), kept it
   installed (82 checks), live-applied RPR-01 (`applied` then `replayed:
   true`, lease released, events `session.lease.released` +
@@ -596,21 +606,23 @@ Phase 1 backend slice implemented now:
   the daemon's expired-lease sweep, with the events/receipt as evidence. No
   primary-machine install was performed.
 
-Still open: the remaining L4 actions,
+Still open: the remaining L4 daemon restart / verified-restore actions,
 root-owned vault/anchor wiring, a primary-machine install (not recommended),
 daemon-side marker signature verification, independent daemon verification of
 the 2-of-3 quorum, receipt bundle/replay/`db-rebuild` projection, action-specific
-fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02 are cooperative same-daemon actions, not process
-kills or distributed containment. These are not claimed as implemented.
+fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
+and REC-04 are cooperative same-daemon actions, not process kills or
+distributed containment; REC-04 does not by itself prevent new dispatch. These
+are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,046 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
-(2 ignored); `vp-protocol` 331; `vp-store` 448; `vp-daemon` 88; `vp-cli` 200
+5,050 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,806 lib
+(2 ignored); `vp-protocol` 332; `vp-store` 448; `vp-daemon` 90; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 73;
-`vp-custos-root` 78 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 79 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
-L2b–L3d/REC-03 actions are test-covered only, not VM-drilled, and no
+L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
 primary-machine install was performed.
 
 ## Tool-call reliability hardening (2026-11-29)
@@ -1068,15 +1080,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,046 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,050 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,806 passed / 2 ignored |
-| `vp-protocol` | 331 passed |
+| `vp-protocol` | 332 passed |
 | `vp-store` | 448 passed plus module governance |
-| `vp-daemon` | 88 passed plus module governance |
+| `vp-daemon` | 90 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 73 passed |
-| `vp-custos-root` | 78 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03` implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 79 lib + 2 bin passed |
+| CUSTOS L2b–L3d/REC-03/REC-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, and `REC-04` implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 The first parallel run of this batch hit a pre-existing timing flake in

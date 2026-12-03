@@ -503,6 +503,8 @@ pub const CUSTOS_ACTION_CTN_06: &str = "CTN-06";
 pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 /// Enter project safe mode: no dispatch, no merge, and only read-only tools.
 pub const CUSTOS_ACTION_REC_03: &str = "REC-03";
+/// Request cooperative preemption of every locally live session.
+pub const CUSTOS_ACTION_REC_04: &str = "REC-04";
 /// Signed install-key attestation schema.
 pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
 /// Domain separator for action attestation signatures.
@@ -527,6 +529,8 @@ pub const ACTION_WORKTREE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-WORKTREE-TARGET-V1\
 pub const ACTION_MERGE_ENTRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-MERGE-ENTRY-TARGET-V1\0";
 /// Domain separator for project dispatch-freeze targets.
 pub const ACTION_PROJECT_DISPATCH_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROJECT-DISPATCH-TARGET-V1\0";
+/// Domain separator for a daemon-scoped target.
+pub const ACTION_DAEMON_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-DAEMON-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -578,6 +582,8 @@ pub const PROJECT_POSTCONDITION_DISPATCH_FROZEN: &str = "project_dispatch_frozen
 pub const PROJECT_POSTCONDITION_SAFE_MODE: &str = "project_safe_mode";
 /// The whole daemon is in read-only safe mode.
 pub const DAEMON_POSTCONDITION_SAFE_MODE: &str = "daemon_safe_mode";
+/// Cooperative preemption was requested for all locally live sessions.
+pub const DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED: &str = "sessions_stop_requested";
 pub const PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE: &str = "dispatch_freeze";
 pub const PROJECT_CONTAINMENT_MODE_SAFE_MODE: &str = "safe_mode";
 
@@ -1078,14 +1084,14 @@ pub struct CustosProjectContainmentClearResult {
     pub containment: Option<CustosProjectContainment>,
 }
 
-/// One daemon-wide safe-mode target. The daemon identity is resolved at apply
-/// time; the target itself is empty so an operator can sign it before reading
-/// the runtime identity.
+/// One daemon-wide target. The daemon identity is resolved at apply time; the
+/// target itself is empty so an operator can sign it before reading the
+/// runtime identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DaemonSafeModeTarget {}
+pub struct DaemonTarget {}
 
-impl DaemonSafeModeTarget {
+impl DaemonTarget {
     pub fn validate(&self) -> Result<(), String> {
         Ok(())
     }
@@ -1097,7 +1103,7 @@ impl DaemonSafeModeTarget {
     pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
         let body = canonical_action_json(self)?;
         Ok(hash_action_target_body(
-            ACTION_PROJECT_DISPATCH_TARGET_DOMAIN,
+            ACTION_DAEMON_TARGET_DOMAIN,
             action_id,
             &body,
         ))
@@ -1250,7 +1256,7 @@ pub enum CustosActionTarget {
     Worktree(WorktreeQuarantineTarget),
     MergeEntry(MergeEntryQuarantineTarget),
     ProjectDispatch(ProjectDispatchTarget),
-    Daemon(DaemonSafeModeTarget),
+    Daemon(DaemonTarget),
 }
 
 impl CustosActionTarget {
@@ -1331,7 +1337,7 @@ impl CustosActionTarget {
                     Self::ProjectDispatch(_),
                     CUSTOS_ACTION_CTN_06 | CUSTOS_ACTION_REC_03
                 )
-                | (Self::Daemon(_), CUSTOS_ACTION_REC_03)
+                | (Self::Daemon(_), CUSTOS_ACTION_REC_03 | CUSTOS_ACTION_REC_04)
         )
     }
 }
@@ -1518,7 +1524,7 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
             Some("daemon") => {
                 let mut object = object.clone();
                 object.remove("kind");
-                let target: DaemonSafeModeTarget = serde_json::from_value(Value::Object(object))
+                let target: DaemonTarget = serde_json::from_value(Value::Object(object))
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::Daemon(target))
@@ -2616,6 +2622,30 @@ mod tests {
                 .unwrap()
                 .len(),
             64
+        );
+    }
+
+    #[test]
+    fn daemon_target_is_tagged_and_accepts_rec_03_and_rec_04() {
+        let target = CustosActionTarget::Daemon(DaemonTarget {});
+        let value = serde_json::to_value(&target).unwrap();
+        assert_eq!(value["kind"], "daemon");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, target);
+        assert!(parsed.matches_action(CUSTOS_ACTION_REC_03));
+        assert!(parsed.matches_action(CUSTOS_ACTION_REC_04));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_CTN_06));
+        assert_eq!(parsed.session_id(), "");
+        assert_eq!(
+            parsed
+                .target_hash_for_action(CUSTOS_ACTION_REC_03)
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_ne!(
+            parsed.target_hash_for_action(CUSTOS_ACTION_REC_03).unwrap(),
+            parsed.target_hash_for_action(CUSTOS_ACTION_REC_04).unwrap()
         );
     }
 

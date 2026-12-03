@@ -93,8 +93,9 @@ V1 must complete the coding loop:
 13. The operator can inspect any Agent from the Collab team graph and open a
     direct operator channel to that Agent, not only to the Leader.
 14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
-    root guardian (the current CUSTOS design, including the remaining L3/L4
-    actions, safe mode, root vault/anchor, and quorum/marker verification).
+    root guardian (the current CUSTOS design, including the remaining L4
+    restart/restore actions, root vault/anchor, and quorum/marker
+    verification).
     "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
     product/fork and is out of V1 scope.
 
@@ -498,8 +499,11 @@ L3c added persistent `CTN-04`/`CTN-05` worktree/merge-entry quarantine with
 enqueue/retry/integration enforcement, L3d added `CTN-06` project dispatch
 freeze across admission, new prompts, and run resume, and project-scoped
 `REC-03` safe mode now covers project and daemon scopes, blocking dispatch,
-merge, and non-read-only tools (plus a daemon RPC read-only allowlist); all are
-test-covered but not VM-drilled (ADR-0248/0249/0250/0251/0252/0253/0254/0255).
+merge, and non-read-only tools (plus a daemon RPC read-only allowlist), and
+`REC-04` cooperatively preempts/cancels every locally live session through the
+existing run-control paths with a `sessions_stop_requested` receipt; all are
+test-covered but not VM-drilled
+(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

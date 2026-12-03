@@ -419,6 +419,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "orchestration.overview"
             | "orchestration.replay"
             | "project.fork.forest"
+            | "custos.action.apply"
             | "custos.daemon_containment.list"
             | "custos.daemon_containment.clear"
             | "custos.containment.list"

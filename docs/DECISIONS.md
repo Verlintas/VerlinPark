@@ -259,6 +259,7 @@
 | [0253](adr/0253-custos-l3d-project-dispatch-freeze.md) | CUSTOS L3d adds `CTN-06` project dispatch freeze enforced by all admission gates, new prompt runs, and durable run resume, with explicit list/clear RPC/CLI | Accepted (2026-12-01) | CUSTOS/Containment/Operations |
 | [0254](adr/0254-custos-rec-03-project-safe-mode.md) | CUSTOS `REC-03` adds project safe mode: no new dispatch, no merge, and only read-only tools; explicit health-check clear; daemon-wide safe mode remains open | Accepted (2026-12-02) | CUSTOS/Recovery/Operations |
 | [0255](adr/0255-custos-daemon-wide-safe-mode.md) | CUSTOS adds daemon-scope `REC-03`: one global safe-mode row, guard/merge/tool enforcement, and a conservative RPC read-only allowlist with explicit list/clear recovery | Accepted (2026-12-03) | CUSTOS/Recovery/Operations |
+| [0256](adr/0256-custos-rec-04-stop-all-sessions.md) | CUSTOS `REC-04` requests cooperative preemption/cancel for every locally live session through the existing run-control paths, with a daemon receipt and `sessions_stop_requested` postcondition | Accepted (2026-12-03) | CUSTOS/Recovery/Operations |
 
 ---
 
