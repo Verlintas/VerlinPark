@@ -29,9 +29,9 @@ use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
-    CustosActionTarget, GuiLeaseTarget, MergeEntryQuarantineTarget, PlanTaskClaimTarget,
-    PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget, SessionRunTarget,
-    SessionTarget, SupervisedProcessTarget, WorktreeQuarantineTarget,
+    CustosActionTarget, DaemonSafeModeTarget, GuiLeaseTarget, MergeEntryQuarantineTarget,
+    PlanTaskClaimTarget, PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget,
+    SessionRunTarget, SessionTarget, SupervisedProcessTarget, WorktreeQuarantineTarget,
 };
 
 fn main() -> ExitCode {
@@ -338,11 +338,24 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             };
             CustosActionTarget::MergeEntry(target)
         }
-        RootAction::Ctn06 | RootAction::Rec03 => {
+        RootAction::Ctn06 => {
             let target = ProjectDispatchTarget {
                 project_id: take_required(&mut args, "--project")?,
             };
             CustosActionTarget::ProjectDispatch(target)
+        }
+        RootAction::Rec03 => {
+            let daemon_scope = take_switch(&mut args, "--daemon");
+            let project = take_optional(&mut args, "--project");
+            match (daemon_scope, project) {
+                (true, None) => CustosActionTarget::Daemon(DaemonSafeModeTarget {}),
+                (false, Some(project_id)) => {
+                    CustosActionTarget::ProjectDispatch(ProjectDispatchTarget { project_id })
+                }
+                _ => {
+                    return Err("REC-03 requires exactly one of --daemon or --project".to_string());
+                }
+            }
         }
         RootAction::Ctn07 => {
             let target = GuiLeaseTarget {
@@ -505,7 +518,7 @@ fn print_help() {
            target --action CTN-05 --session ID --entry ENTRY_ID\n\
            target --action CTN-06 --project PROJECT_ID\n\
            target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
-           target --action REC-03 --project PROJECT_ID\n\
+           target --action REC-03 (--project PROJECT_ID | --daemon)\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\

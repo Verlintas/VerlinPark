@@ -34,6 +34,17 @@ pub struct CustosProjectActionOutcome {
     pub replayed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CustosDaemonActionRequest {
+    pub action_id: String,
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub target_hash: String,
+    pub status: String,
+    pub postcondition: String,
+    pub now_unix: i64,
+}
+
 impl Store {
     /// Record one project-scoped dispatch-freeze action (`CTN-06`). The
     /// containment row is written separately; this method is the idempotency
@@ -107,6 +118,91 @@ impl Store {
             "",
             "project_dispatch",
             Some(&request.project_id),
+            &request.action_id,
+            &request.target_hash,
+            &request.intent_id,
+            &request.status,
+            &request.postcondition,
+            request.now_unix,
+        );
+        if request.status == ACTION_STATUS_POSTCONDITION_FAILED {
+            receipt.mark_postcondition_failed(request.now_unix);
+        }
+        tx.execute(
+            "INSERT INTO custos_action_receipts
+         (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
+         VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
+            params![
+                request.intent_id,
+                request.action_id,
+                receipt.target_hash,
+                receipt.status,
+                serde_json::to_string(&receipt)?,
+                now_text
+            ],
+        )?;
+        tx.commit()?;
+        Ok(CustosProjectActionOutcome {
+            receipt,
+            replayed: false,
+        })
+    }
+
+    /// Record one daemon-scoped safe-mode action (`REC-03`). The global
+    /// containment row is written separately; this is the idempotency receipt.
+    pub fn record_custos_daemon_action(
+        &self,
+        request: &CustosDaemonActionRequest,
+    ) -> Result<CustosProjectActionOutcome, CustosActionStoreError> {
+        if request.action_id != vp_protocol::custos::CUSTOS_ACTION_REC_03 {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "unsupported CUSTOS daemon action {}",
+                request.action_id
+            )));
+        }
+        if !matches!(
+            request.status.as_str(),
+            ACTION_STATUS_APPLIED | ACTION_STATUS_POSTCONDITION_FAILED
+        ) {
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "invalid CUSTOS daemon action status {}",
+                request.status
+            )));
+        }
+        if request.target_hash.len() != 64
+            || !request
+                .target_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target hash is not lowercase SHA-256 hex".into(),
+            });
+        }
+        let now = OffsetDateTime::from_unix_timestamp(request.now_unix)
+            .map_err(|error| CustosActionStoreError::Internal(anyhow!(error)))?;
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(stored) = load_custos_receipt_tx(&tx, &request.intent_id)? {
+            let same = stored.receipt.action_id == request.action_id
+                && stored.receipt.target_hash == request.target_hash
+                && stored.receipt.session_id.is_empty()
+                && stored.receipt.target_kind.as_deref() == Some("daemon")
+                && stored.receipt.target_ref.as_deref() == Some("daemon");
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(CustosProjectActionOutcome {
+                receipt: stored.receipt,
+                replayed: true,
+            });
+        }
+        let mut receipt = CustosActionReceipt::new_scoped(
+            "",
+            "daemon",
+            Some("daemon"),
             &request.action_id,
             &request.target_hash,
             &request.intent_id,

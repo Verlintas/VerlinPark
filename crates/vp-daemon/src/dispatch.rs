@@ -248,6 +248,31 @@ fn family(method: &str) -> Option<Family> {
 pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcResponse {
     let id = request.id.clone();
     let method = request.method.clone();
+    match state.engine.store().active_custos_daemon_containment() {
+        Ok(Some(block)) if !daemon_safe_mode_rpc_allowed(&method) => {
+            return RpcResponse::error(
+                id,
+                RpcError::with_data(
+                    codes::INVALID_PARAMS,
+                    "CUSTOS daemon safe mode blocks this method",
+                    json!({
+                        "code": vp_protocol::custos::CUSTOS_SAFE_MODE,
+                        "reason": block.reason,
+                    }),
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return RpcResponse::error(
+                id,
+                RpcError::new(
+                    codes::INTERNAL_ERROR,
+                    format!("CUSTOS daemon safe-mode lookup failed: {error}"),
+                ),
+            );
+        }
+    }
     let response = match family(request.method.as_str()) {
         Some(Family::Agent) => agent::handle(state, id, request).await,
         Some(Family::ArtifactMailbox) => artifact_mailbox::handle(state, id, request).await,
@@ -342,6 +367,86 @@ pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcRespon
         tracing::warn!(%error, "failed to update project manifest");
     }
     response
+}
+
+/// Conservative read-only RPC allowlist during daemon-wide safe mode. The
+/// containment-clear methods are always allowed so the operator can recover.
+fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
+    if matches!(
+        method,
+        "ping"
+            | "metrics"
+            | "server.doctor"
+            | "agent.info"
+            | "agent.probe"
+            | "runtime.leases"
+            | "dashboard.snapshot"
+            | "scheduler.status"
+            | "approval.list"
+            | "approval.queue"
+            | "task.queue"
+            | "task.detail"
+            | "task.stalls"
+            | "session.pause"
+            | "session.cancel"
+            | "session.run.cancel"
+            | "session.context"
+            | "session.cache"
+            | "session.usage"
+            | "session.effects"
+            | "session.diagnosis"
+            | "session.attributions"
+            | "session.transcript"
+            | "session.delivery"
+            | "session.tool_activity"
+            | "session.budget"
+            | "session.lineage"
+            | "session.compare"
+            | "workspace.tree"
+            | "workspace.list"
+            | "workspace.search"
+            | "workspace.grep"
+            | "workspace.file"
+            | "terminal.read"
+            | "console.read"
+            | "git.log"
+            | "git.show"
+            | "git.diff"
+            | "git.status"
+            | "git.files"
+            | "git.blame"
+            | "orchestration.preview"
+            | "orchestration.overview"
+            | "orchestration.replay"
+            | "project.fork.forest"
+            | "custos.daemon_containment.list"
+            | "custos.daemon_containment.clear"
+            | "custos.containment.list"
+            | "custos.containment.clear"
+            | "custos.project_containment.list"
+            | "custos.project_containment.clear"
+    ) {
+        return true;
+    }
+    [
+        ".list",
+        ".status",
+        ".get",
+        ".info",
+        ".snapshot",
+        ".search",
+        ".usage",
+        ".stats",
+        ".health",
+        ".audit",
+        ".detail",
+        ".history",
+        ".forecast",
+        ".preview",
+        ".diff",
+    ]
+    .iter()
+    .any(|suffix| method.ends_with(suffix))
 }
 
 /// Known model references are daemon configuration, never client input. A

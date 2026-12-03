@@ -2424,6 +2424,26 @@ pub(crate) enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// List daemon-wide CUSTOS safe-mode rows.
+    #[command(name = "custos-daemon-containment")]
+    CustosDaemonContainment {
+        /// Include cleared rows.
+        #[arg(long)]
+        all: bool,
+        /// Maximum rows.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Clear daemon-wide CUSTOS safe mode after a health check.
+    #[command(name = "custos-daemon-containment-clear")]
+    CustosDaemonContainmentClear {
+        /// Explicit confirmation.
+        #[arg(long)]
+        yes: bool,
+        /// Health-check reason recorded on the clear.
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

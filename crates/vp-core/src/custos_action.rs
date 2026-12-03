@@ -68,9 +68,9 @@ use vp_protocol::custos::{
     CUSTOS_TASK_CLAIM_MISSING, CUSTOS_TASK_CLAIM_NOT_STALE, CUSTOS_TASK_RETRY_BLOCKED,
     CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, GUI_POSTCONDITION_RELEASED,
-    MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_SCRATCH_CLEANUP_BYTES,
-    MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
+    GUI_POSTCONDITION_RELEASED, MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS,
+    MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
     PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
@@ -82,8 +82,9 @@ use vp_protocol::custos::{
 use vp_protocol::types::Session;
 use vp_store::store::{
     CustosActionReclaimOutcome, CustosActionReclaimRequest, CustosActionStoreError,
-    CustosProjectActionRequest, CustosScopedActionRequest, CustosSessionActionOutcome,
-    CustosSessionActionRequest, CustosTaskClaimReleaseOutcome, CustosTaskClaimReleaseRequest,
+    CustosDaemonActionRequest, CustosProjectActionRequest, CustosScopedActionRequest,
+    CustosSessionActionOutcome, CustosSessionActionRequest, CustosTaskClaimReleaseOutcome,
+    CustosTaskClaimReleaseRequest,
 };
 
 use crate::Engine;
@@ -2411,6 +2412,79 @@ async fn apply_project_safe_mode(
     Ok(receipt)
 }
 
+async fn apply_daemon_safe_mode(
+    engine: &Engine,
+    params: CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, CustosActionError> {
+    verify_request(engine.custos_guard(), &params, now_unix)?;
+    let CustosActionTarget::Daemon(target) = &params.target else {
+        return Err(target_mismatch(
+            "REC-03 daemon scope requires a daemon target",
+        ));
+    };
+    let target_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_REC_03)
+        .map_err(|error| invalid(format!("target commitment failed: {error}")))?;
+    let store = engine.store().clone();
+    if let Some(receipt) = store
+        .custos_action_receipt(&params.attestation.intent_id)
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action receipt lookup failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?
+    {
+        if receipt_matches(&receipt, CUSTOS_ACTION_REC_03, &target_hash, "") {
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        return Err(replayed_conflict());
+    }
+    store
+        .set_custos_daemon_containment(
+            "custos.action:REC-03 daemon safe mode",
+            Some(&params.attestation.intent_id),
+            &action_time(now_unix),
+        )
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("daemon safe-mode write failed: {error:#}"),
+                false,
+                "inspect the daemon log and retry after the store is healthy",
+            )
+        })?;
+    let request = CustosDaemonActionRequest {
+        action_id: CUSTOS_ACTION_REC_03.to_string(),
+        intent_id: params.attestation.intent_id.clone(),
+        intent_hash: params.attestation.intent_hash.clone(),
+        target_hash,
+        status: ACTION_STATUS_APPLIED.to_string(),
+        postcondition: DAEMON_POSTCONDITION_SAFE_MODE.to_string(),
+        now_unix,
+    };
+    let store = engine.store().clone();
+    let outcome = tokio::task::spawn_blocking(move || store.record_custos_daemon_action(&request))
+        .await
+        .map_err(|error| {
+            CustosActionError::new(
+                CUSTOS_ACTION_UNAVAILABLE,
+                format!("action recording task failed: {error}"),
+                false,
+                "inspect the daemon log and retry after the task runtime is healthy",
+            )
+        })?
+        .map_err(map_store_error)?;
+    let mut receipt = outcome.receipt;
+    receipt.replayed = outcome.replayed;
+    Ok(receipt)
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -2479,9 +2553,19 @@ impl Engine {
             CUSTOS_ACTION_CTN_06 => apply_project_dispatch_freeze(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_REC_03 => apply_project_safe_mode(self, params, unix_now())
-                .await
-                .map_err(anyhow::Error::from),
+            CUSTOS_ACTION_REC_03 => match &params.target {
+                CustosActionTarget::Daemon(_) => apply_daemon_safe_mode(self, params, unix_now())
+                    .await
+                    .map_err(anyhow::Error::from),
+                CustosActionTarget::ProjectDispatch(_) => {
+                    apply_project_safe_mode(self, params, unix_now())
+                        .await
+                        .map_err(anyhow::Error::from)
+                }
+                _ => Err(
+                    target_mismatch("REC-03 requires a project_dispatch or daemon target").into(),
+                ),
+            },
             CUSTOS_ACTION_CTN_07 => apply_gui_lease_release(self, params, unix_now())
                 .await
                 .map_err(anyhow::Error::from),

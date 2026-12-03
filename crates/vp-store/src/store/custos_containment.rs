@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{Store, insert_event_tx};
 use vp_protocol::custos::{
     CONTAINMENT_KIND_MERGE_ENTRY, CONTAINMENT_KIND_WORKTREE, CONTAINMENT_STATUS_ACTIVE,
-    CustosContainment, CustosProjectContainment,
+    CustosContainment, CustosDaemonContainment, CustosProjectContainment,
 };
 
 const MAX_REASON_CHARS: usize = 512;
@@ -42,6 +42,17 @@ fn map_project_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosPr
         intent_id: row.get(4)?,
         created_at: row.get(5)?,
         cleared_at: row.get(6)?,
+    })
+}
+
+fn map_daemon_containment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustosDaemonContainment> {
+    Ok(CustosDaemonContainment {
+        scope: row.get(0)?,
+        reason: row.get(1)?,
+        status: row.get(2)?,
+        intent_id: row.get(3)?,
+        created_at: row.get(4)?,
+        cleared_at: row.get(5)?,
     })
 }
 
@@ -490,6 +501,118 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn set_custos_daemon_containment(
+        &self,
+        reason: &str,
+        intent_id: Option<&str>,
+        now: &str,
+    ) -> Result<CustosDaemonContainment> {
+        if reason.is_empty()
+            || reason.len() > MAX_REASON_CHARS
+            || reason.chars().any(char::is_control)
+        {
+            bail!("daemon containment reason is empty, oversized, or contains control characters");
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT scope, reason, status, intent_id, created_at, cleared_at
+                 FROM custos_daemon_containments
+                 WHERE status = ?1 LIMIT 1",
+                params![CONTAINMENT_STATUS_ACTIVE],
+                map_daemon_containment,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(existing);
+        }
+        let row = CustosDaemonContainment {
+            scope: "daemon".to_string(),
+            reason: reason.to_string(),
+            status: CONTAINMENT_STATUS_ACTIVE.to_string(),
+            intent_id: intent_id.map(str::to_string),
+            created_at: now.to_string(),
+            cleared_at: None,
+        };
+        tx.execute(
+            "INSERT INTO custos_daemon_containments
+             (id, scope, reason, status, intent_id, created_at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                Uuid::now_v7().to_string(),
+                row.scope,
+                row.reason,
+                row.status,
+                row.intent_id,
+                row.created_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn active_custos_daemon_containment(&self) -> Result<Option<CustosDaemonContainment>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT scope, reason, status, intent_id, created_at, cleared_at
+             FROM custos_daemon_containments
+             WHERE status = ?1 LIMIT 1",
+            params![CONTAINMENT_STATUS_ACTIVE],
+            map_daemon_containment,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_custos_daemon_containments(
+        &self,
+        active_only: bool,
+        limit: u32,
+    ) -> Result<Vec<CustosDaemonContainment>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT scope, reason, status, intent_id, created_at, cleared_at
+             FROM custos_daemon_containments
+             WHERE (?1 = 0 OR status = 'active')
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![i64::from(active_only), i64::from(limit.clamp(1, 500))],
+            map_daemon_containment,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_custos_daemon_containment(
+        &self,
+        now: &str,
+        reason: &str,
+    ) -> Result<Option<CustosDaemonContainment>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE custos_daemon_containments
+             SET status = 'cleared', cleared_at = ?1, reason = ?2
+             WHERE status = 'active'",
+            params![now, reason],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(conn.query_row(
+            "SELECT scope, reason, status, intent_id, created_at, cleared_at
+             FROM custos_daemon_containments
+             WHERE status = 'cleared'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [],
+            map_daemon_containment,
+        )?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +708,18 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let daemon = store
+            .set_custos_daemon_containment("daemon safe mode", Some("intent-3"), &now)
+            .unwrap();
+        assert_eq!(daemon.status, CONTAINMENT_STATUS_ACTIVE);
+        assert!(store.active_custos_daemon_containment().unwrap().is_some());
+        assert!(
+            store
+                .clear_custos_daemon_containment(&now, "health check")
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.active_custos_daemon_containment().unwrap().is_none());
     }
 }

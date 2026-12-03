@@ -32,7 +32,7 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_REC_03, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03,
     CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07,
     CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    GUI_POSTCONDITION_RELEASED, MAX_ACTION_TARGET_JSON_BYTES,
+    DAEMON_POSTCONDITION_SAFE_MODE, GUI_POSTCONDITION_RELEASED, MAX_ACTION_TARGET_JSON_BYTES,
     MERGE_ENTRY_POSTCONDITION_QUARANTINED, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
     PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
     PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_CONSISTENT,
@@ -541,6 +541,27 @@ fn validate_receipt(
                 }
             };
             if !valid {
+                return Err(ActionError::ReceiptMismatch);
+            }
+        }
+        CustosActionTarget::Daemon(_) => {
+            if receipt.action_id != CUSTOS_ACTION_REC_03 {
+                return Err(ActionError::UnsupportedAction(receipt.action_id.clone()));
+            }
+            if !receipt.lease_id.is_empty()
+                || receipt.generation != 0
+                || !receipt.session_id.is_empty()
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if receipt.target_kind.as_deref() != Some("daemon")
+                || receipt.target_ref.as_deref() != Some("daemon")
+            {
+                return Err(ActionError::ReceiptMismatch);
+            }
+            if !receipt.is_applied()
+                || receipt.postcondition.as_deref() != Some(DAEMON_POSTCONDITION_SAFE_MODE)
+            {
                 return Err(ActionError::ReceiptMismatch);
             }
         }

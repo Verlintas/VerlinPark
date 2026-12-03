@@ -497,8 +497,9 @@ interrupted-run reattach and `RPR-05` transient task retry, L3b added
 L3c added persistent `CTN-04`/`CTN-05` worktree/merge-entry quarantine with
 enqueue/retry/integration enforcement, L3d added `CTN-06` project dispatch
 freeze across admission, new prompts, and run resume, and project-scoped
-`REC-03` safe mode now blocks dispatch, merge, and non-read-only tools; all are
-test-covered but not VM-drilled (ADR-0248/0249/0250/0251/0252/0253/0254).
+`REC-03` safe mode now covers project and daemon scopes, blocking dispatch,
+merge, and non-read-only tools (plus a daemon RPC read-only allowlist); all are
+test-covered but not VM-drilled (ADR-0248/0249/0250/0251/0252/0253/0254/0255).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

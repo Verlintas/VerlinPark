@@ -492,6 +492,25 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosDaemonContainment { all, limit } => {
+            rpc(
+                &discovery,
+                "custos.daemon_containment.list",
+                json!({"active_only": !all, "limit": limit}),
+            )
+            .await?
+        }
+        Command::CustosDaemonContainmentClear { yes, reason } => {
+            if !yes {
+                bail!("custos-daemon-containment-clear requires --yes");
+            }
+            rpc(
+                &discovery,
+                "custos.daemon_containment.clear",
+                json!({"confirm": true, "reason": reason}),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

@@ -576,6 +576,8 @@ pub const PROJECT_POSTCONDITION_DISPATCH_FROZEN: &str = "project_dispatch_frozen
 /// The project is in read-only safe mode: no dispatch, no merge, and only
 /// read-only tools.
 pub const PROJECT_POSTCONDITION_SAFE_MODE: &str = "project_safe_mode";
+/// The whole daemon is in read-only safe mode.
+pub const DAEMON_POSTCONDITION_SAFE_MODE: &str = "daemon_safe_mode";
 pub const PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE: &str = "dispatch_freeze";
 pub const PROJECT_CONTAINMENT_MODE_SAFE_MODE: &str = "safe_mode";
 
@@ -1076,6 +1078,72 @@ pub struct CustosProjectContainmentClearResult {
     pub containment: Option<CustosProjectContainment>,
 }
 
+/// One daemon-wide safe-mode target. The daemon identity is resolved at apply
+/// time; the target itself is empty so an operator can sign it before reading
+/// the runtime identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonSafeModeTarget {}
+
+impl DaemonSafeModeTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        Ok(hash_action_target_body(
+            ACTION_PROJECT_DISPATCH_TARGET_DOMAIN,
+            action_id,
+            &body,
+        ))
+    }
+}
+
+/// One daemon-wide safe-mode row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustosDaemonContainment {
+    pub scope: String,
+    pub reason: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CustosDaemonContainmentListParams {
+    #[serde(default = "default_containment_active_only")]
+    pub active_only: bool,
+    #[serde(default = "default_containment_limit")]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosDaemonContainmentListResult {
+    pub containments: Vec<CustosDaemonContainment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosDaemonContainmentClearParams {
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosDaemonContainmentClearResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<CustosDaemonContainment>,
+}
+
 /// One exact merge-queue entry quarantine target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1182,6 +1250,7 @@ pub enum CustosActionTarget {
     Worktree(WorktreeQuarantineTarget),
     MergeEntry(MergeEntryQuarantineTarget),
     ProjectDispatch(ProjectDispatchTarget),
+    Daemon(DaemonSafeModeTarget),
 }
 
 impl CustosActionTarget {
@@ -1197,6 +1266,7 @@ impl CustosActionTarget {
             Self::Worktree(target) => target.validate(),
             Self::MergeEntry(target) => target.validate(),
             Self::ProjectDispatch(target) => target.validate(),
+            Self::Daemon(target) => target.validate(),
         }
     }
 
@@ -1212,6 +1282,7 @@ impl CustosActionTarget {
             Self::Worktree(target) => &target.session_id,
             Self::MergeEntry(target) => &target.session_id,
             Self::ProjectDispatch(_) => "",
+            Self::Daemon(_) => "",
         }
     }
 
@@ -1231,6 +1302,7 @@ impl CustosActionTarget {
             Self::Worktree(target) => target.target_hash_for_action(action_id),
             Self::MergeEntry(target) => target.target_hash_for_action(action_id),
             Self::ProjectDispatch(target) => target.target_hash_for_action(action_id),
+            Self::Daemon(target) => target.target_hash_for_action(action_id),
         }
     }
 
@@ -1259,6 +1331,7 @@ impl CustosActionTarget {
                     Self::ProjectDispatch(_),
                     CUSTOS_ACTION_CTN_06 | CUSTOS_ACTION_REC_03
                 )
+                | (Self::Daemon(_), CUSTOS_ACTION_REC_03)
         )
     }
 }
@@ -1342,6 +1415,13 @@ impl Serialize for CustosActionTarget {
                         "kind".to_string(),
                         Value::String("project_dispatch".to_string()),
                     );
+                }
+                value.serialize(serializer)
+            }
+            Self::Daemon(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("daemon".to_string()));
                 }
                 value.serialize(serializer)
             }
@@ -1434,6 +1514,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::ProjectDispatch(target))
+            }
+            Some("daemon") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: DaemonSafeModeTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::Daemon(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the

@@ -41,7 +41,20 @@ pub(super) fn ensure_custos_containment_schema(conn: &Connection) -> Result<()> 
             ON custos_project_containments(project_id)
             WHERE status = 'active';
         CREATE INDEX IF NOT EXISTS idx_custos_project_containments_project
-            ON custos_project_containments(project_id, status, created_at);",
+            ON custos_project_containments(project_id, status, created_at);
+
+        CREATE TABLE IF NOT EXISTS custos_daemon_containments (
+            id          TEXT PRIMARY KEY,
+            scope       TEXT NOT NULL DEFAULT 'daemon',
+            reason      TEXT NOT NULL,
+            status      TEXT NOT NULL,
+            intent_id   TEXT,
+            created_at  TEXT NOT NULL,
+            cleared_at  TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custos_daemon_containments_active
+            ON custos_daemon_containments(status)
+            WHERE status = 'active';",
     )?;
     super::ensure_column(
         conn,

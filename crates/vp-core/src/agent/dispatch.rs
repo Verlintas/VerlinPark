@@ -299,23 +299,33 @@ pub(super) async fn authorize_tool_call(
             "script write binding did not classify as a workspace write",
         );
     }
-    if assessment.risk != RiskLevel::ReadOnly
-        && let Some(block) = engine
+    if assessment.risk != RiskLevel::ReadOnly {
+        let daemon_safe = engine.store().active_custos_daemon_containment()?;
+        let project_safe = engine
             .store()
             .active_custos_project_containment(&session.project_id)?
-        && block.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE
-    {
-        return Ok(ToolAuthorization {
-            risk: assessment.risk,
-            denied_reason: Some(format!(
-                "{}: project safe mode allows only read-only tools ({})",
-                vp_protocol::custos::CUSTOS_SAFE_MODE,
-                block.reason
-            )),
-            skill_denied: None,
-            approval_wait_ms: None,
-            cancelled: false,
-        });
+            .filter(|block| block.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE);
+        if let Some(reason) = daemon_safe
+            .as_ref()
+            .map(|block| format!("daemon safe mode ({})", block.reason))
+            .or_else(|| {
+                project_safe
+                    .as_ref()
+                    .map(|block| format!("project safe mode ({})", block.reason))
+            })
+        {
+            return Ok(ToolAuthorization {
+                risk: assessment.risk,
+                denied_reason: Some(format!(
+                    "{}: {} allows only read-only tools",
+                    vp_protocol::custos::CUSTOS_SAFE_MODE,
+                    reason
+                )),
+                skill_denied: None,
+                approval_wait_ms: None,
+                cancelled: false,
+            });
+        }
     }
     // Argument-level intent authorization runs before the approval broker. A
     // contract can only narrow: Deny never prompts, Escalate raises the

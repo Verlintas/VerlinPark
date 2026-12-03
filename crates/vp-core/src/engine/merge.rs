@@ -18,6 +18,13 @@ impl Engine {
             let session = store
                 .get_session(&id)?
                 .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
+            if let Some(daemon) = store.active_custos_daemon_containment()? {
+                return Ok(Some(format!(
+                    "{}: daemon safe mode blocks merge/integration ({})",
+                    vp_protocol::custos::CUSTOS_SAFE_MODE,
+                    daemon.reason
+                )));
+            }
             if let Some(project) = store.active_custos_project_containment(&session.project_id)?
                 && project.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE
             {

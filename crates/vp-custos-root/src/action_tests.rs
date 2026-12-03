@@ -21,12 +21,12 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
     CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
     CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
-    CustosActionTarget, GUI_POSTCONDITION_RELEASED, GuiLeaseTarget,
-    MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
-    PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
-    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
-    ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
+    CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE, DaemonSafeModeTarget,
+    GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    MergeEntryQuarantineTarget, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+    PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget,
+    PlanTaskRetryTarget, ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
     SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
     TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
     WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget, action_install_key_id,
@@ -250,6 +250,10 @@ impl Fixture {
         CustosActionTarget::ProjectDispatch(ProjectDispatchTarget {
             project_id: "p1".into(),
         })
+    }
+
+    fn daemon_safe_mode(&self) -> CustosActionTarget {
+        CustosActionTarget::Daemon(DaemonSafeModeTarget {})
     }
 
     fn signed_intent(&self, target: &CustosActionTarget) -> SignedIntent {
@@ -561,6 +565,19 @@ impl DaemonTransport for FakeTransport {
                     NOW,
                 )
             }
+            (CustosActionTarget::Daemon(_), CUSTOS_ACTION_REC_03) => {
+                CustosActionReceipt::new_scoped(
+                    "",
+                    "daemon",
+                    Some("daemon"),
+                    CUSTOS_ACTION_REC_03,
+                    &params.attestation.target_hash,
+                    &params.attestation.intent_id,
+                    "applied",
+                    DAEMON_POSTCONDITION_SAFE_MODE,
+                    NOW,
+                )
+            }
             _ => {
                 return Err(TransportError::MalformedResponse(
                     "target/action mismatch".into(),
@@ -718,6 +735,11 @@ fn action_catalog_and_target_helper_are_closed() {
     let safe_helper = target_helper(REC_03, &safe).expect("safe-mode helper");
     let parsed = parse_target_json(safe_helper["target"].as_str().expect("target")).expect("parse");
     assert_eq!(parsed, safe);
+    let daemon = fixture.daemon_safe_mode();
+    let daemon_helper = target_helper(REC_03, &daemon).expect("daemon helper");
+    let parsed =
+        parse_target_json(daemon_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, daemon);
 }
 
 #[test]
@@ -1158,6 +1180,34 @@ fn rec_03_safe_mode_receipt_has_no_session_fields() {
     assert_eq!(
         outcome.receipt.postcondition.as_deref(),
         Some(PROJECT_POSTCONDITION_SAFE_MODE)
+    );
+}
+
+#[test]
+fn rec_03_daemon_safe_mode_receipt_is_target_bound() {
+    let fixture = Fixture::new();
+    let target = fixture.daemon_safe_mode();
+    let signed = fixture.signed_intent_with(&target, REC_03, NOW - 10, NOW + 60);
+    let transport = fixture.transport(Behavior::Success);
+    let outcome = apply_action(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &fixture.data_dir,
+        NOW,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .expect("daemon safe mode");
+    assert_eq!(outcome.receipt.action_id, CUSTOS_ACTION_REC_03);
+    assert!(outcome.receipt.session_id.is_empty());
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("daemon"));
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("daemon"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(DAEMON_POSTCONDITION_SAFE_MODE)
     );
 }
 

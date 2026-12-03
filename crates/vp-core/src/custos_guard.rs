@@ -181,6 +181,18 @@ impl CustosGuard {
     /// Project dispatch/admission is frozen by an active CUSTOS containment.
     /// This is checked independently of the tier/policy matrix.
     pub fn ensure_dispatch_allowed(&self, store: &Store, project_id: &str) -> Result<()> {
+        if let Some(block) = store.active_custos_daemon_containment()? {
+            return Err(self
+                .containment_error(
+                    project_id,
+                    CUSTOS_SAFE_MODE,
+                    format!(
+                        "daemon safe mode rejects new dispatch/admission: {}",
+                        block.reason
+                    ),
+                )
+                .into());
+        }
         let Some(block) = store.active_custos_project_containment(project_id)? else {
             return Ok(());
         };

@@ -6798,7 +6798,9 @@ pub use continuation_lease::{
     SessionContinuationClaim, SessionContinuationClaimStatus,
 };
 pub use coordination::{AGENT_COORDINATION_EVENT_LIMIT, AssignmentMutation};
-pub use custos_project_action::{CustosProjectActionOutcome, CustosProjectActionRequest};
+pub use custos_project_action::{
+    CustosDaemonActionRequest, CustosProjectActionOutcome, CustosProjectActionRequest,
+};
 pub use gate::{GateTransition, gates_from_events};
 pub use identity_memory::{MemorySupersede, MemorySweep};
 pub use lease::{

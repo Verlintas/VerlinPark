@@ -137,6 +137,8 @@ pub(crate) async fn run_command(
         | Command::CustosContainmentClear { .. }
         | Command::CustosProjectContainments { .. }
         | Command::CustosProjectContainmentClear { .. }
+        | Command::CustosDaemonContainment { .. }
+        | Command::CustosDaemonContainmentClear { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }
         | Command::GovernorPreview { .. }

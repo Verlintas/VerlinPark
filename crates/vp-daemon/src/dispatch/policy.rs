@@ -1,7 +1,9 @@
 use super::*;
 use vp_protocol::custos::{
     CustosActionApplyParams, CustosContainmentClearParams, CustosContainmentClearResult,
-    CustosContainmentListParams, CustosContainmentListResult, CustosProjectContainmentClearParams,
+    CustosContainmentListParams, CustosContainmentListResult, CustosDaemonContainmentClearParams,
+    CustosDaemonContainmentClearResult, CustosDaemonContainmentListParams,
+    CustosDaemonContainmentListResult, CustosProjectContainmentClearParams,
     CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
     CustosProjectContainmentListResult,
 };
@@ -133,6 +135,58 @@ pub(super) async fn handle(
                         Ok(Ok(containment)) => RpcResponse::success(
                             id,
                             CustosProjectContainmentClearResult { containment },
+                        ),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.daemon_containment.list" => {
+            match parse_params::<CustosDaemonContainmentListParams>(request.params) {
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.list_custos_daemon_containments(params.active_only, params.limit)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containments)) => RpcResponse::success(
+                            id,
+                            CustosDaemonContainmentListResult { containments },
+                        ),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.daemon_containment.clear" => {
+            match parse_params::<CustosDaemonContainmentClearParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.daemon_containment.clear requires explicit confirmation",
+                        json!({"code": "CUSTOS_DAEMON_CONTAINMENT_CLEAR_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let reason = params
+                        .reason
+                        .filter(|reason| !reason.trim().is_empty())
+                        .unwrap_or_else(|| "operator health check".to_string());
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.clear_custos_daemon_containment(&vp_protocol::now_rfc3339(), &reason)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(containment)) => RpcResponse::success(
+                            id,
+                            CustosDaemonContainmentClearResult { containment },
                         ),
                         Ok(Err(error)) => internal_error(id, error),
                         Err(error) => internal_error(id, error.into()),

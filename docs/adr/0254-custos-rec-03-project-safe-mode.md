@@ -1,6 +1,6 @@
 # ADR-0254 — CUSTOS REC-03: project safe mode
 
-Status: Accepted (2026-12-02)
+Status: Accepted (2026-12-02); daemon scope added by ADR-0255 (2026-12-03)
 
 ## Context
 
