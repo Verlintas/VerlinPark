@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,10 @@ pub struct PeerRestartOutcome {
     pub skipped: Option<String>,
     pub restarted: Vec<String>,
     pub stale: Vec<String>,
+    #[serde(default)]
+    pub confirmed: Vec<String>,
+    #[serde(default)]
+    pub unconfirmed: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +150,8 @@ pub fn restart_stale_peers(
     let record = read_install_record(layout, expected_uid)?;
     let mut restarted = Vec::new();
     let mut stale = Vec::new();
+    let mut confirmed = Vec::new();
+    let mut unconfirmed = Vec::new();
     for role in Role::ALL {
         let label = format!("com.verlintas.custos-{}", role.as_str());
         if let Some(last) = last_restarts.get(&label)
@@ -158,6 +165,10 @@ pub fn restart_stale_peers(
             .join(role.as_str())
             .join("heartbeat.json");
         let heartbeat = read_heartbeat(&path);
+        let old_pid = heartbeat
+            .as_ref()
+            .map(|heartbeat| heartbeat.pid)
+            .unwrap_or(0);
         let (is_stale, observed_at, reason) = match heartbeat {
             Some(heartbeat)
                 if heartbeat.role == role.as_str()
@@ -221,13 +232,64 @@ pub fn restart_stale_peers(
                 receipt_sha256: String::new(),
             },
         )?;
+
+        // One bounded observation pass after kickstart. A fresh heartbeat with
+        // a new pid confirms the role restarted; otherwise it stays
+        // unconfirmed. This is not a running-image hash or a liveness proof.
+        std::thread::sleep(Duration::from_millis(500));
+        let observed = read_heartbeat(&path);
+        let new_pid = observed
+            .as_ref()
+            .map(|heartbeat| heartbeat.pid)
+            .unwrap_or(0);
+        let is_confirmed = observed.as_ref().is_some_and(|heartbeat| {
+            heartbeat.role == role.as_str()
+                && heartbeat.pid != 0
+                && heartbeat.pid != old_pid
+                && heartbeat.state == "alive"
+                && heartbeat.unix >= now_unix.saturating_sub(5)
+        });
+        let observation_kind = if is_confirmed {
+            "peer.restart_confirmed"
+        } else {
+            "peer.restart_unconfirmed"
+        };
+        let observation_hash = sha256_hex(
+            format!(
+                "PEER-AUTO-RESTART-OBSERVED\0{}\0{old_pid}\0{new_pid}\0{is_confirmed}",
+                role.as_str()
+            )
+            .as_bytes(),
+        );
+        append_audit(
+            layout,
+            expected_uid,
+            AuditEvent {
+                recorded_at_unix: now_unix,
+                kind: observation_kind.to_string(),
+                action_id: "SELF-04".to_string(),
+                intent_id: format!("peer-auto-{}-{now_unix}-observed", role.as_str()),
+                epoch: record.epoch,
+                target_hash: observation_hash,
+                signer_roles: Vec::new(),
+                receipt_file: path.display().to_string(),
+                receipt_sha256: String::new(),
+            },
+        )?;
         last_restarts.insert(label.clone(), now_unix);
+        if is_confirmed {
+            confirmed.push(label.clone());
+        } else {
+            unconfirmed.push(label.clone());
+        }
         restarted.push(label);
     }
     Ok(PeerRestartOutcome {
         skipped: None,
         restarted,
         stale,
+        confirmed,
+        unconfirmed,
     })
 }
 
@@ -245,5 +307,7 @@ fn skipped(reason: &str) -> PeerRestartOutcome {
         skipped: Some(reason.to_string()),
         restarted: Vec::new(),
         stale: Vec::new(),
+        confirmed: Vec::new(),
+        unconfirmed: Vec::new(),
     }
 }

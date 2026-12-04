@@ -1000,6 +1000,11 @@ fn peer_auto_restart_is_opt_in_and_respects_cooldown() {
         outcome.restarted,
         vec!["com.verlintas.custos-core".to_string()]
     );
+    assert!(outcome.confirmed.is_empty());
+    assert_eq!(
+        outcome.unconfirmed,
+        vec!["com.verlintas.custos-core".to_string()]
+    );
     assert!(runner.calls().iter().any(|call| {
         call.program == "/bin/launchctl"
             && call.args
@@ -1015,6 +1020,75 @@ fn peer_auto_restart_is_opt_in_and_respects_cooldown() {
         peer_watch::restart_stale_peers(&fixture.layout, fixture.uid, NOW + 10, &mut last, &runner)
             .expect("cooldown");
     assert!(second.restarted.is_empty());
+}
+
+#[test]
+fn peer_auto_restart_confirms_a_new_heartbeat() {
+    use crate::peer_watch;
+    let (fixture, ownership, _record) = install_fixture();
+    peer_watch::write_config(
+        &fixture.layout,
+        &peer_watch::PeerAutoRestartConfig::new(true, 60, 300, NOW),
+        fixture.uid,
+        &ownership,
+    )
+    .expect("enable");
+    let core_path = fixture
+        .locations
+        .role_state_root
+        .join("core")
+        .join("heartbeat.json");
+    for role in Role::ALL {
+        let path = fixture
+            .locations
+            .role_state_root
+            .join(role.as_str())
+            .join("heartbeat.json");
+        let at = if role == Role::Core { NOW - 600 } else { NOW };
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "verlinpark.custos_role_heartbeat/v1",
+                "role": role.as_str(),
+                "pid": 42,
+                "unix": at,
+                "state": "alive",
+            }))
+            .expect("heartbeat"),
+        )
+        .expect("write heartbeat");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+    let write_path = core_path.clone();
+    let runner = FakeRunner::with_handler(move |request: &CommandRequest| {
+        if request.program == "/bin/launchctl"
+            && request.args.first().is_some_and(|arg| arg == "kickstart")
+        {
+            fs::write(
+                &write_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": "verlinpark.custos_role_heartbeat/v1",
+                    "role": "core",
+                    "pid": 99,
+                    "unix": NOW,
+                    "state": "alive",
+                }))
+                .expect("heartbeat"),
+            )
+            .expect("refresh heartbeat");
+            let _ = fs::set_permissions(&write_path, fs::Permissions::from_mode(0o600));
+        }
+        FakeResponse::ok(Vec::new())
+    });
+    let mut last = std::collections::HashMap::new();
+    let outcome =
+        peer_watch::restart_stale_peers(&fixture.layout, fixture.uid, NOW, &mut last, &runner)
+            .expect("restart stale");
+    assert_eq!(
+        outcome.confirmed,
+        vec!["com.verlintas.custos-core".to_string()]
+    );
+    assert!(outcome.unconfirmed.is_empty());
 }
 
 #[test]

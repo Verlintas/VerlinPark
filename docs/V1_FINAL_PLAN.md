@@ -95,7 +95,7 @@ V1 must complete the coding loop:
 14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
     root guardian (the current CUSTOS design, including the remaining L4
     restart/restore actions, automatic repair outside the CUSTOS baseline,
-    health-confirmed peer recovery, and online key overlap/remote revocation).
+    running-image/start-time-confirmed peer recovery, and online key overlap/remote revocation).
     "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
     product/fork and is out of V1 scope.
 

@@ -40,7 +40,7 @@ then `replayed: true`), live-paused one session and preempted another
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
 remaining L4 restart/restore actions, automatic repair outside the CUSTOS
 baseline, receipt bundle/replay, online key overlap/grace, remote revocation,
-health-confirmed peer recovery, and release signing remain open.
+running-image/start-time-confirmed peer recovery, and release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault

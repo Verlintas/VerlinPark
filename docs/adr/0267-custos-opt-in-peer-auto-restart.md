@@ -28,13 +28,16 @@ The root monitor checks about every 60 seconds. For each role (`core`, `warden`,
 heartbeat is missing/malformed, not `alive`, has pid 0, or is older than
 `stale_secs`. Cooldown state is in-memory per monitor process. A restart runs
 only `launchctl kickstart -k system/com.verlintas.custos-<role>` and `print`,
-then appends `peer.restart_requested` audit. The root monitor/executor are
-never restarted by this path.
+then appends `peer.restart_requested` audit. After a bounded 500ms observation
+it rereads the heartbeat: a new non-zero pid, `alive` state, and fresh timestamp
+append `peer.restart_confirmed`; otherwise `peer.restart_unconfirmed`. The root
+monitor/executor are never restarted by this path.
 
 ## Limits
 
 - Heartbeat age/state is a heuristic, not proof that the role is hung or that a
-  restarted process is healthy.
+  restarted process is healthy. Confirmation only means a new live heartbeat was
+  observed; it is not a running-image hash or a process start-time proof.
 - Cooldown is not persisted across monitor restarts; a monitor restart can
   retry a role sooner.
 - It restarts only CUSTOS role LaunchDaemons, not the VerlinPark daemon, GUI

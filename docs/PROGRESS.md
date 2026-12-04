@@ -16,12 +16,13 @@
 - The root monitor checks fixed role heartbeats about every 60s. Missing,
   malformed, non-alive, pid-zero, or stale heartbeats trigger fixed
   `launchctl kickstart -k system/com.verlintas.custos-<role>` + `print`, an
-  in-memory cooldown, and `peer.restart_requested` audit. Monitor/executor are
-  never restarted by this path.
-- Limits: heartbeat heuristic, not health/PID proof; cooldown is in-memory and
-  resets on monitor restart; no VerlinPark daemon/GUI restart; test-covered
-  only, no VM drill or root installation.
-- Tests: **5,072 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  in-memory cooldown, and `peer.restart_requested` audit. A bounded 500ms
+  observation then appends `peer.restart_confirmed` for a new live pid or
+  `peer.restart_unconfirmed`. Monitor/executor are never restarted by this path.
+- Limits: heartbeat heuristic, not health/PID/start-time proof; cooldown is
+  in-memory and resets on monitor restart; no VerlinPark daemon/GUI restart;
+  test-covered only, no VM drill or root installation.
+- Tests: **5,073 Rust passed / 0 failed / 6 ignored** (79 test binaries);
   `cargo fmt --check` and full clippy pass. Swift unchanged.
 
 ---

@@ -100,7 +100,7 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   and pruned under an explicit retention window. SELF-04 restarts one fixed
   CUSTOS peer service through the root executor; the monitor can opt into stale
   peer-role restart from fixed heartbeats. Automatic repair outside the
-  baseline, health-confirmed peer recovery, receipt bundle/replay, and online
+  baseline, running-image/start-time-confirmed peer recovery, receipt bundle/replay, and online
   overlap/remote revocation are not implemented. The remaining L4
   restart/restore actions remain unimplemented until their
   fault-injection/shadow/rollback gates pass.
