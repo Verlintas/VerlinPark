@@ -95,7 +95,7 @@ V1 must complete the coding loop:
 14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
     root guardian (the current CUSTOS design, including the remaining L4
     restart/restore actions, automatic vault self-heal/service restart, and
-    install-key rotation/revocation).
+    online key overlap/remote revocation).
     "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
     product/fork and is out of V1 scope.
 
@@ -506,9 +506,10 @@ daemon verifies the Advanced marker's install-key Ed25519 signature and
 independently verifies the carried 2-of-3 action intent, the installer writes a
 signed root-owned baseline vault plus local generation anchor, and
 `custos-install vault-repair --yes` explicitly restores drifted baseline files
-under bounded roots, and `custos-install rotate-role --yes` replaces a role key
-and republishes it; all are test-covered but not VM-drilled
-(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261).
+under bounded roots, `custos-install rotate-role --yes` replaces a role key,
+and `custos-install rotate-install-key --yes` replaces the install key and
+requires a new SELFTEST marker; all are test-covered but not VM-drilled
+(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

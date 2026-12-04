@@ -15,6 +15,7 @@ use vp_custos_root::installer::{
     InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
 };
 use vp_custos_root::intent::Role;
+use vp_custos_root::key_rotation::{RotateInstallKeyOptions, rotate_install_key};
 use vp_custos_root::layout::RootLayout;
 use vp_custos_root::runner::RealRunner;
 
@@ -41,6 +42,7 @@ fn run() -> Result<(), String> {
         "verify" => verify_command(args),
         "vault-repair" => vault_repair_command(args),
         "rotate-role" => rotate_role_command(args),
+        "rotate-install-key" => rotate_install_key_command(args),
         "uninstall" => uninstall_command(args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -205,6 +207,40 @@ fn rotate_role_command(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn rotate_install_key_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    if !yes {
+        return Err("rotate-install-key requires --yes".to_string());
+    }
+    let (layout, locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let outcome = rotate_install_key(
+        &RotateInstallKeyOptions {
+            layout,
+            locations,
+            expected_uid: 0,
+            now_unix: unix_now(),
+        },
+        &RealOwnership,
+    )
+    .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("old-key-id: {}", outcome.old_key_id);
+        println!("new-key-id: {}", outcome.new_key_id);
+        println!("old-epoch: {}", outcome.old_epoch);
+        println!("new-epoch: {}", outcome.new_epoch);
+        println!("marker-invalidated: {}", outcome.marker_invalidated);
+        println!("selftest-required: {}", outcome.selftest_required);
+    }
+    Ok(())
+}
+
 fn parse_role(text: &str) -> Result<Role, String> {
     Role::ALL
         .into_iter()
@@ -286,6 +322,7 @@ fn print_help() {
            verify [paths...]\n\
            vault-repair --yes [--json] [paths...]\n\
            rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
+           rotate-install-key --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\
          \n\
          install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\

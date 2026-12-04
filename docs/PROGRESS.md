@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-04 CUSTOS explicit install-key rotation
+
+- Added ADR-0262. `custos-install rotate-install-key --yes` replaces the
+  install key, bumps the install epoch, rewrites the install record/epoch,
+  removes the stale Advanced marker, rewrites the signed vault manifest/anchor,
+  republishes `public/keys`, and appends an `install-key.rotated` audit entry.
+- The next SELFTEST-01 must sign a new marker; actions fail closed until then.
+  Content-addressed vault blobs are reused when hashes match. Captured files are
+  restored best-effort on a later failure.
+- Limits: no online overlap/grace; old attestations fail immediately; no remote
+  revocation/transparency log/escrow; explicit admin command, not a 2-of-3
+  intent; no automatic SELFTEST. Test-covered only; no VM drill or root install.
+- Tests: **5,064 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS explicit role-key rotation
 
 - Added ADR-0261. `custos-install rotate-role --role <core|warden|anchor|

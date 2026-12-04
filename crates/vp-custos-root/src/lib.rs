@@ -47,6 +47,7 @@ pub mod executor;
 pub mod install;
 pub mod installer;
 pub mod intent;
+pub mod key_rotation;
 pub mod layout;
 pub mod marker;
 pub mod runner;

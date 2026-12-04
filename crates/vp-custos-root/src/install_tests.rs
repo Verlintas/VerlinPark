@@ -886,6 +886,43 @@ fn vault_repair_restores_a_tampered_baseline_file() {
 }
 
 #[test]
+fn rotate_install_key_replaces_key_epoch_vault_and_publication() {
+    let (fixture, _ownership, record) = install_fixture();
+    let old_seed = fs::read(&record.install_key_seed).expect("old seed");
+    let old_public = fs::read(&record.install_key_public).expect("old public");
+    let outcome = crate::key_rotation::rotate_install_key(
+        &crate::key_rotation::RotateInstallKeyOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            now_unix: NOW,
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate install key");
+    let rotated = read_install_record(&fixture.layout, fixture.uid).expect("record");
+    assert_ne!(rotated.install_key_id, record.install_key_id);
+    assert_eq!(rotated.epoch, record.epoch + 1);
+    assert_ne!(
+        fs::read(&rotated.install_key_seed).expect("new seed"),
+        old_seed
+    );
+    let new_public = fs::read(&rotated.install_key_public).expect("new public");
+    assert_ne!(new_public, old_public);
+    assert_eq!(
+        fs::read(fixture.layout.published_install_key_public()).expect("published"),
+        new_public
+    );
+    let new_key =
+        crate::marker::load_public_key(&rotated.install_key_public, fixture.uid).expect("new key");
+    assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &new_key).is_ok());
+    let old_key: [u8; 32] = old_public.try_into().expect("old key bytes");
+    assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &old_key).is_err());
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+    assert!(outcome.new_epoch > outcome.old_epoch);
+}
+
+#[test]
 fn rotate_role_replaces_seed_public_key_and_published_copy() {
     let (fixture, _ownership, record) = install_fixture();
     let installed = record.role(Role::Core).expect("core role");

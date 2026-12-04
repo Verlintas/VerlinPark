@@ -265,6 +265,7 @@
 | [0259](adr/0259-custos-root-vault-and-anchor.md) | CUSTOS Advanced writes a signed root-owned content-addressed baseline vault and a local signed generation anchor; verification detects drift but does not self-heal | Accepted (2026-12-04) | CUSTOS/Security |
 | [0260](adr/0260-custos-explicit-vault-repair.md) | CUSTOS `custos-install vault-repair --yes` restores drifted/missing baseline files from a verified vault under bounded roots; no automatic self-heal or service restart | Accepted (2026-12-04) | CUSTOS/Recovery/Security |
 | [0261](adr/0261-custos-role-key-rotation.md) | CUSTOS `custos-install rotate-role --yes` replaces one role key, republishes `public/keys`, and audits the rotation; old intents fail closed and the role daemon needs a restart | Accepted (2026-12-04) | CUSTOS/Security |
+| [0262](adr/0262-custos-install-key-rotation.md) | CUSTOS `custos-install rotate-install-key --yes` replaces the install key, bumps the epoch, removes the stale marker, rewrites the vault/anchor, republishes keys, and audits; SELFTEST-01 must re-sign the marker | Accepted (2026-12-04) | CUSTOS/Security |
 
 ---
 
