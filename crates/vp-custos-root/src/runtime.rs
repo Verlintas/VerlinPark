@@ -13,20 +13,71 @@ use thiserror::Error;
 
 use crate::canonical::is_lower_hex;
 use crate::installer::InstallLocations;
-use crate::intent::{Role, SignedIntent, TrustStore, TrustedKey};
+use crate::intent::{Role, SignedIntent, TrustStore, TrustedKey, key_id_for_public_key};
 use crate::layout::{FILE_PRIVATE_MODE, RootLayout, validate_existing_file};
 use crate::marker::{MarkerError, load_public_key, read_seed};
 use crate::runner::RunnerError;
 
-/// Load the four root-owned 0444 role public keys.
+/// Load the four current root-owned 0444 role public keys.
 pub fn load_trust_store(
     layout: &RootLayout,
     expected_uid: u32,
 ) -> Result<TrustStore, RuntimeError> {
-    let mut keys = Vec::with_capacity(4);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    load_trust_store_at(layout, expected_uid, None, now_unix)
+}
+
+/// Load the role keys that are active or inside their explicit grace window.
+///
+/// A missing history preserves the legacy current-key behavior. A present but
+/// invalid history fails closed: the executor must not fall back to a weaker
+/// trust store when revocation evidence exists but cannot be verified.
+pub fn load_trust_store_at(
+    layout: &RootLayout,
+    expected_uid: u32,
+    expected_install_id: Option<&str>,
+    now_unix: i64,
+) -> Result<TrustStore, RuntimeError> {
+    let history = match crate::key_history::load(layout, expected_uid) {
+        Ok(history) => history,
+        Err(error) => return Err(RuntimeError::Trust(error.to_string())),
+    };
+    let Some(history) = history else {
+        let mut keys = Vec::with_capacity(4);
+        for role in Role::ALL {
+            let public = load_public_key(&layout.public_key_file(role), expected_uid)?;
+            keys.push(TrustedKey::from_public_key(role, public));
+        }
+        return TrustStore::new(keys).map_err(|error| RuntimeError::Trust(error.to_string()));
+    };
+    if let Some(expected) = expected_install_id
+        && history.install_id != expected
+    {
+        return Err(RuntimeError::Trust(
+            "key history install id does not match the install record".into(),
+        ));
+    }
+    let mut keys = Vec::with_capacity(8);
     for role in Role::ALL {
-        let public = load_public_key(&layout.public_key_file(role), expected_uid)?;
-        keys.push(TrustedKey::from_public_key(role, public));
+        let current = load_public_key(&layout.public_key_file(role), expected_uid)?;
+        let current_id = key_id_for_public_key(&current);
+        if history.active_role_key_id(role.as_str()) != Some(current_id.as_str()) {
+            return Err(RuntimeError::Trust(format!(
+                "key history active {} key does not match the installed public key",
+                role.as_str()
+            )));
+        }
+        let records = history.role_keys.get(role.as_str()).ok_or_else(|| {
+            RuntimeError::Trust(format!("key history is missing {}", role.as_str()))
+        })?;
+        for record in records {
+            if let Some(public) = record.usable_public_key(now_unix) {
+                keys.push(TrustedKey::from_public_key(role, public));
+            }
+        }
     }
     TrustStore::new(keys).map_err(|error| RuntimeError::Trust(error.to_string()))
 }

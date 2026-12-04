@@ -53,11 +53,11 @@ signing.
 ## Limits
 
 - This verifies the install key's marker signature, not the independent 2-of-3
-  role quorum. The daemon still trusts the root executor's verification of the
-  quorum for actions.
+  role quorum. ADR-0258 later adds daemon-side quorum verification.
 - The install public key is trusted because it is root-owned and
-  non-group/other-writable; there is no key rotation, revocation, transparency
-  log, or remote attestation in this slice.
+  non-group/other-writable; ADR-0261/0262 add explicit rotation and ADR-0268
+  adds local grace overlap/revocation. There is still no transparency log,
+  remote attestation, or cross-host revocation.
 - The signature covers the marker fields, not the build binary or charter
   contents; those remain hash references.
 - Root-owned vault/anchor wiring, L4 daemon restart/verified restore, and

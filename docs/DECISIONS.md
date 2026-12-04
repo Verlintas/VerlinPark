@@ -271,6 +271,7 @@
 | [0265](adr/0265-custos-receipt-inspection-and-retention.md) | CUSTOS adds bounded receipt listing plus explicit retention pruning (dry-run/keep-latest/confirm); receipts remain non-event-backed operational state | Accepted (2026-12-04) | CUSTOS/Operations |
 | [0266](adr/0266-custos-self-04-peer-service-restart.md) | CUSTOS `SELF-04` restarts one fixed CUSTOS peer service locally through the root executor; the executor itself is not a target | Accepted (2026-12-04) | CUSTOS/Recovery |
 | [0267](adr/0267-custos-opt-in-peer-auto-restart.md) | CUSTOS root monitor can opt into restarting stale CUSTOS peer roles from fixed heartbeat checks and fixed launchctl labels, with in-memory cooldown and audit | Accepted (2026-12-04) | CUSTOS/Recovery |
+| [0268](adr/0268-custos-key-history-grace-and-revocation.md) | CUSTOS publishes a signed key history; daemon/root accept only active or bounded in-grace retired keys, explicit revocation is local, and a missing history keeps the legacy fallback | Accepted (2026-12-04) | CUSTOS/Security |
 
 ---
 

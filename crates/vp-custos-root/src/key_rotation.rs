@@ -32,6 +32,7 @@ pub struct RotateInstallKeyOptions {
     pub locations: InstallLocations,
     pub expected_uid: u32,
     pub now_unix: i64,
+    pub grace_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,7 @@ struct Snapshot {
     marker: Option<Vec<u8>>,
     vault_manifest: Option<Vec<u8>>,
     anchor: Option<Vec<u8>>,
+    key_history: Option<Vec<u8>>,
 }
 
 /// Rotate the install key. The operation is individually atomic per file; on a
@@ -61,6 +63,9 @@ pub fn rotate_install_key(
     ownership: &dyn Ownership,
 ) -> Result<RotateInstallKeyOutcome, InstallError> {
     let record = read_install_record(&options.layout, options.expected_uid)?;
+    // Legacy installs may not have `public/keys`; publish the still-current
+    // keys before any history fallback needs that directory.
+    crate::action::publish_public_keys(&options.layout, options.expected_uid)?;
     validate_existing_dir(
         &options.layout.keys_dir(),
         options.expected_uid,
@@ -76,6 +81,7 @@ pub fn rotate_install_key(
         ));
     }
     let snapshot = snapshot(&options.layout)?;
+    let old_history = crate::key_history::load(&options.layout, options.expected_uid)?;
     let old_key_id = old_key.key_id().to_string();
     let new_seed = generate_seed().map_err(InstallError::Marker)?;
     let new_key = MarkerKey::from_seed(new_seed).map_err(InstallError::Marker)?;
@@ -133,6 +139,20 @@ pub fn rotate_install_key(
         remove_if_exists(&options.layout.advanced_marker())?;
         write_vault_snapshot(options, &updated, new_seed, ownership)?;
         crate::action::publish_public_keys(&options.layout, options.expected_uid)?;
+        crate::key_history::rotate_install_key(
+            &options.layout,
+            &updated,
+            old_history.clone(),
+            &old_public,
+            old_seed,
+            &new_public,
+            new_seed,
+            options.grace_secs,
+            options.expected_uid,
+            options.now_unix,
+            ownership,
+        )
+        .map_err(InstallError::KeyHistory)?;
         crate::audit::append_audit(
             &options.layout,
             options.expected_uid,
@@ -185,6 +205,7 @@ fn snapshot(layout: &RootLayout) -> Result<Snapshot, InstallError> {
         marker: optional(&layout.advanced_marker()),
         vault_manifest: optional(&layout.vault_manifest()),
         anchor: optional(&layout.anchor_file()),
+        key_history: optional(&layout.published_key_history()),
     })
 }
 
@@ -268,6 +289,22 @@ fn restore(layout: &RootLayout, snapshot: &Snapshot, expected_uid: u32, ownershi
         }
         None => {
             let _ = remove_if_exists(&layout.anchor_file());
+        }
+    }
+    match &snapshot.key_history {
+        Some(bytes) => {
+            let _ = write(
+                &layout.published_key_history(),
+                bytes,
+                FILE_MARKER_MODE,
+                expected_uid,
+                0,
+                "restore key history",
+                ownership,
+            );
+        }
+        None => {
+            let _ = remove_if_exists(&layout.published_key_history());
         }
     }
 }

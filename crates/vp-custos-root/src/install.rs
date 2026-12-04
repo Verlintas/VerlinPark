@@ -485,12 +485,22 @@ impl Installer<'_> {
         let accounts = self.create_accounts()?;
         self.create_role_directories(&accounts)?;
         let (roles, install_key, install_seed) = self.create_keys(&accounts)?;
+        crate::action::publish_public_keys(&self.options.layout, self.options.expected_uid)?;
         self.install_binaries()?;
         self.create_logs(&accounts)?;
         self.write_plists()?;
         self.bootstrap_services()?;
         let record = self.write_install_record(roles, install_key)?;
         self.write_vault_and_anchor(&record, install_seed)?;
+        crate::key_history::ensure_initial(
+            &self.options.layout,
+            &record,
+            install_seed,
+            self.options.expected_uid,
+            self.options.now_unix,
+            self.ownership,
+        )
+        .map_err(InstallError::KeyHistory)?;
         Ok(record)
     }
 
@@ -540,6 +550,7 @@ impl Installer<'_> {
         for (path, mode) in [
             (self.options.layout.bin_dir(), DIR_BIN_MODE),
             (self.options.layout.public_dir(), DIR_ROOT_MODE),
+            (self.options.layout.public_keys_dir(), DIR_ROOT_MODE),
             (self.options.layout.observations_dir(), DIR_ROOT_MODE),
             (self.options.layout.logs_dir(), DIR_ROOT_MODE),
             (self.options.layout.keys_dir(), DIR_PRIVATE_MODE),
@@ -1908,6 +1919,7 @@ pub struct RotateRoleOptions {
     pub expected_uid: u32,
     pub role: Role,
     pub now_unix: i64,
+    pub grace_secs: u64,
     /// Test-only owner override for fixtures that cannot chown role state.
     pub role_uid_override: Option<u32>,
 }
@@ -1950,6 +1962,20 @@ pub fn rotate_role_key(
             "installed role seed does not match its public key".into(),
         ));
     }
+    let install_seed = read_seed(
+        &options.layout.install_key_seed(),
+        options.expected_uid,
+        0o400,
+    )?;
+    crate::key_history::ensure_initial(
+        &options.layout,
+        &record,
+        install_seed,
+        options.expected_uid,
+        options.now_unix,
+        ownership,
+    )?;
+    let history_before = crate::key_history::snapshot(&options.layout)?;
     let old_key_id = crate::intent::key_id_for_public_key(&old_public);
     let new_seed = generate_seed().map_err(InstallError::Marker)?;
     let new_signer = Ed25519Signer::from_seed(options.role, new_seed)
@@ -1996,6 +2022,43 @@ pub fn rotate_role_key(
         return Err(error);
     }
     if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
+        let _ = crate::key_history::restore(
+            &options.layout,
+            history_before.as_deref(),
+            options.expected_uid,
+            ownership,
+        );
+        restore_role_keys(
+            options,
+            &installed.private_key_path,
+            role_dir,
+            &old_seed,
+            role_uid,
+            installed.gid,
+            &installed.public_key_path,
+            &old_public,
+            ownership,
+        );
+        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        return Err(error.into());
+    }
+    if let Err(error) = crate::key_history::rotate_role(
+        &options.layout,
+        &record,
+        install_seed,
+        options.role,
+        &new_public,
+        options.grace_secs,
+        options.expected_uid,
+        options.now_unix,
+        ownership,
+    ) {
+        let _ = crate::key_history::restore(
+            &options.layout,
+            history_before.as_deref(),
+            options.expected_uid,
+            ownership,
+        );
         restore_role_keys(
             options,
             &installed.private_key_path,
@@ -2034,6 +2097,12 @@ pub fn rotate_role_key(
             receipt_sha256: crate::canonical::sha256_hex(&new_public),
         },
     ) {
+        let _ = crate::key_history::restore(
+            &options.layout,
+            history_before.as_deref(),
+            options.expected_uid,
+            ownership,
+        );
         restore_role_keys(
             options,
             &installed.private_key_path,
@@ -2273,6 +2342,41 @@ pub fn verify_installation(
         {
             issues.push(format!("install private seed: {error}"));
         }
+        match crate::key_history::load(&options.layout, options.expected_uid) {
+            Ok(Some(history)) => {
+                if history.install_id != record.install_id {
+                    issues.push("key history install id does not match the install record".into());
+                }
+                if history.active_install_key_id() != Some(record.install_key_id.as_str()) {
+                    issues.push(
+                        "key history active install key does not match the install record".into(),
+                    );
+                }
+                for role in &record.roles {
+                    match crate::marker::load_public_key(
+                        &role.public_key_path,
+                        options.expected_uid,
+                    ) {
+                        Ok(public) => {
+                            let key_id = crate::intent::key_id_for_public_key(&public);
+                            if history.active_role_key_id(role.role.as_str())
+                                != Some(key_id.as_str())
+                            {
+                                issues.push(format!(
+                                    "key history active {} key does not match the installed public key",
+                                    role.role.as_str()
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            issues.push(format!("role {} public key: {error}", role.role));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => issues.push(format!("key history: {error}")),
+        }
         for binary in [
             INSTALLER_BINARY,
             MONITOR_BINARY,
@@ -2367,6 +2471,8 @@ pub enum InstallError {
     Action(#[from] crate::action::ActionError),
     #[error(transparent)]
     Audit(#[from] crate::audit::AuditError),
+    #[error(transparent)]
+    KeyHistory(#[from] crate::key_history::KeyHistoryError),
     #[error("{context}: {path}: {source}")]
     Io {
         context: &'static str,

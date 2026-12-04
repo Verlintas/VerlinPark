@@ -28,10 +28,11 @@
 //! Tests use temp directories plus fakes; nothing in this crate requires a
 //! network, language model, Apple signing, or VerlinPark state mutation.
 //! `CTN-01`/`CTN-02` request the existing cooperative pause/preempt paths; they
-//! are not process kills. Process stop, GUI lease, quarantine, safe mode, and
-//! the remaining L3–L4 actions are intentionally out of scope. The daemon
-//! bridge verifies the install-key attestation; only the root executor verifies
-//! the 2-of-3 quorum.
+//! are not process kills. Later ADRs add process stop, GUI-lease release,
+//! quarantine, safe mode, and key rotation/history/revocation; L4 daemon
+//! restart and verified restore remain out of scope. The root executor verifies
+//! the 2-of-3 quorum and the daemon independently verifies both the carried
+//! quorum and the install-key attestation against the published key history.
 //!
 //! The SELFTEST-01 receipt is evidence that signing, quorum, replay, and audit
 //! plumbing worked. It is not merge evidence, an approval, or a VerlinPark
@@ -47,6 +48,7 @@ pub mod executor;
 pub mod install;
 pub mod installer;
 pub mod intent;
+pub mod key_history;
 pub mod key_rotation;
 pub mod layout;
 pub mod marker;
@@ -105,6 +107,6 @@ pub use runner::{
 };
 pub use runtime::{
     RuntimeError, load_intent, load_intent_file, load_own_role_seed, load_trust_store,
-    role_key_path,
+    load_trust_store_at, role_key_path,
 };
 pub use status::{AdvancedMarker, AdvancedState, CustosTier, RootStatus, read_status};

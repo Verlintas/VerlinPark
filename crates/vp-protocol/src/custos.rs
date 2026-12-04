@@ -8,6 +8,7 @@
 //! widens sandbox/write scope, bypasses Verifier/Integrator/budget/capacity, or
 //! enables an Advanced action.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -645,6 +646,16 @@ pub const ACTION_PROJECT_DISPATCH_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROJECT-DIS
 pub const ACTION_DAEMON_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-DAEMON-TARGET-V1\0";
 /// Domain separator for a fixed CUSTOS service target.
 pub const ACTION_SERVICE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SERVICE-TARGET-V1\0";
+/// Signed root-owned key history. The current install key signs the whole
+/// history; retired keys remain usable only until their `not_after_unix`.
+pub const KEY_HISTORY_SCHEMA: &str = "verlinpark.custos_key_history/v1";
+pub const KEY_HISTORY_RELATIVE: &str = "key-history.json";
+pub const KEY_HISTORY_SIGNATURE_DOMAIN: &[u8] = b"VP-CUSTOS-KEY-HISTORY-V1\0";
+/// Maximum entries per key list and total role lists.
+pub const MAX_KEY_HISTORY_ENTRIES: usize = 64;
+pub const MAX_KEY_HISTORY_BYTES: u64 = 128 * 1024;
+/// A retired key can overlap its successor for at most seven days.
+pub const MAX_KEY_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -1224,6 +1235,247 @@ impl DaemonTarget {
             &body,
         ))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustosKeyStatus {
+    Active,
+    Retired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosKeyRecord {
+    pub key_id: String,
+    /// Base64 Ed25519 public key bytes.
+    pub public_key: String,
+    pub status: CustosKeyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosKeyHistory {
+    pub schema: String,
+    pub install_id: String,
+    pub generation: u64,
+    pub updated_at_unix: i64,
+    pub install_keys: Vec<CustosKeyRecord>,
+    pub role_keys: BTreeMap<String, Vec<CustosKeyRecord>>,
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl CustosKeyRecord {
+    pub fn public_key_bytes(&self) -> Option<[u8; 32]> {
+        let bytes = BASE64.decode(&self.public_key).ok()?;
+        let key: [u8; 32] = bytes.try_into().ok()?;
+        (self.key_id == action_install_key_id(&key)).then_some(key)
+    }
+
+    fn status_is_consistent(&self) -> bool {
+        match self.status {
+            CustosKeyStatus::Active => self.not_after_unix.is_none(),
+            CustosKeyStatus::Retired => self.not_after_unix.is_some_and(|until| until > 0),
+            CustosKeyStatus::Revoked => self.not_after_unix.is_none(),
+        }
+    }
+
+    /// A key is usable only while active or inside its one-shot retirement grace.
+    pub fn is_usable(&self, now_unix: i64) -> bool {
+        match self.status {
+            CustosKeyStatus::Active => true,
+            CustosKeyStatus::Retired => self.not_after_unix.is_some_and(|until| until > now_unix),
+            CustosKeyStatus::Revoked => false,
+        }
+    }
+
+    pub fn usable_public_key(&self, now_unix: i64) -> Option<[u8; 32]> {
+        self.is_usable(now_unix)
+            .then(|| self.public_key_bytes())
+            .flatten()
+    }
+}
+
+impl CustosKeyHistory {
+    pub fn is_compatible(&self) -> bool {
+        if self.schema != KEY_HISTORY_SCHEMA
+            || self.install_id.trim().is_empty()
+            || self.generation == 0
+            || self.updated_at_unix <= 0
+            || self.key_id.trim().is_empty()
+        {
+            return false;
+        }
+        if self.install_keys.is_empty()
+            || self.install_keys.len() > MAX_KEY_HISTORY_ENTRIES
+            || self.role_keys.len() != 4
+        {
+            return false;
+        }
+        let mut install_ids = BTreeSet::new();
+        let mut active_install = None;
+        for record in &self.install_keys {
+            if !install_ids.insert(record.key_id.as_str())
+                || !record.status_is_consistent()
+                || record.public_key_bytes().is_none()
+            {
+                return false;
+            }
+            if record.status == CustosKeyStatus::Active {
+                if active_install.is_some() {
+                    return false;
+                }
+                active_install = Some(record.key_id.as_str());
+            }
+        }
+        if active_install != Some(self.key_id.as_str()) {
+            return false;
+        }
+        for role in ["core", "warden", "anchor", "sentinel"] {
+            let Some(records) = self.role_keys.get(role) else {
+                return false;
+            };
+            if records.is_empty() || records.len() > MAX_KEY_HISTORY_ENTRIES {
+                return false;
+            }
+            let mut role_ids = BTreeSet::new();
+            let mut active_roles = 0;
+            for record in records {
+                if !role_ids.insert(record.key_id.as_str())
+                    || !record.status_is_consistent()
+                    || record.public_key_bytes().is_none()
+                {
+                    return false;
+                }
+                if record.status == CustosKeyStatus::Active {
+                    active_roles += 1;
+                }
+            }
+            if active_roles != 1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return the public key for a role/key id if it is active or in grace.
+    pub fn role_public_key(&self, role: &str, key_id: &str, now_unix: i64) -> Option<[u8; 32]> {
+        self.role_keys
+            .get(role)?
+            .iter()
+            .find(|record| record.key_id == key_id && record.is_usable(now_unix))
+            .and_then(|record| record.usable_public_key(now_unix))
+    }
+
+    /// Return the install public key if it is active or in grace.
+    pub fn install_public_key(&self, key_id: &str, now_unix: i64) -> Option<[u8; 32]> {
+        self.install_keys
+            .iter()
+            .find(|record| record.key_id == key_id && record.is_usable(now_unix))
+            .and_then(|record| record.usable_public_key(now_unix))
+    }
+
+    pub fn active_install_key_id(&self) -> Option<&str> {
+        self.install_keys
+            .iter()
+            .find(|record| record.status == CustosKeyStatus::Active)
+            .map(|record| record.key_id.as_str())
+    }
+
+    pub fn active_role_key_id(&self, role: &str) -> Option<&str> {
+        self.role_keys
+            .get(role)?
+            .iter()
+            .find(|record| record.status == CustosKeyStatus::Active)
+            .map(|record| record.key_id.as_str())
+    }
+}
+
+pub fn key_history_message(history: &CustosKeyHistory) -> Result<Vec<u8>, serde_json::Error> {
+    let mut unsigned = history.clone();
+    unsigned.signature = None;
+    let body = canonical_action_json(&unsigned)?;
+    let mut message = Vec::with_capacity(KEY_HISTORY_SIGNATURE_DOMAIN.len() + body.len());
+    message.extend_from_slice(KEY_HISTORY_SIGNATURE_DOMAIN);
+    message.extend_from_slice(&body);
+    Ok(message)
+}
+
+pub fn key_history_signature_valid(
+    history: &CustosKeyHistory,
+    install_public_key: &[u8; 32],
+) -> bool {
+    if !history.is_compatible() || history.key_id != action_install_key_id(install_public_key) {
+        return false;
+    }
+    let Some(signature) = history.signature.as_deref() else {
+        return false;
+    };
+    let Ok(signature) = BASE64.decode(signature) else {
+        return false;
+    };
+    if signature.len() != 64 {
+        return false;
+    }
+    let Ok(message) = key_history_message(history) else {
+        return false;
+    };
+    UnparsedPublicKey::new(&ED25519, install_public_key)
+        .verify(&message, &signature)
+        .is_ok()
+}
+
+fn key_history_metadata_valid(
+    is_regular_file: bool,
+    is_symlink: bool,
+    len: u64,
+    uid: u32,
+    mode: u32,
+    require_root_owner: bool,
+) -> bool {
+    if !is_regular_file || is_symlink || len > MAX_KEY_HISTORY_BYTES {
+        return false;
+    }
+    if require_root_owner && uid != 0 {
+        return false;
+    }
+    mode & 0o022 == 0
+}
+
+/// Read and verify the published key history against the current install key.
+pub fn read_verified_key_history(
+    path: &Path,
+    require_root_owner: bool,
+    install_public_key: &[u8; 32],
+) -> Option<CustosKeyHistory> {
+    let link_metadata = fs::symlink_metadata(path).ok()?;
+    let file_type = link_metadata.file_type();
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (uid, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.uid(), metadata.mode())
+    };
+    #[cfg(not(unix))]
+    let (uid, mode) = (0, 0o644);
+    if !key_history_metadata_valid(
+        file_type.is_file(),
+        file_type.is_symlink(),
+        metadata.len(),
+        uid,
+        mode,
+        require_root_owner,
+    ) {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let history: CustosKeyHistory = serde_json::from_slice(&bytes).ok()?;
+    key_history_signature_valid(&history, install_public_key).then_some(history)
 }
 
 /// One fixed CUSTOS peer service that the root executor may restart.
@@ -2599,6 +2851,93 @@ mod tests {
         let message = advanced_marker_message(&marker).unwrap();
         marker.signature = Some(BASE64.encode(pair.sign(&message).as_ref()));
         (marker, key)
+    }
+
+    #[test]
+    fn key_history_signature_covers_status_and_grace() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let public: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let role_public = [8u8; 32];
+        let new_role_public = [9u8; 32];
+        let record = |key: &[u8; 32], status, not_after_unix| CustosKeyRecord {
+            key_id: action_install_key_id(key),
+            public_key: BASE64.encode(key),
+            status,
+            not_after_unix,
+        };
+        let mut role_keys = std::collections::BTreeMap::new();
+        role_keys.insert(
+            "core".to_string(),
+            vec![
+                record(&role_public, CustosKeyStatus::Retired, Some(1_800_000_060)),
+                record(&new_role_public, CustosKeyStatus::Active, None),
+            ],
+        );
+        for (role, key) in [
+            ("warden", &[10u8; 32]),
+            ("anchor", &[11u8; 32]),
+            ("sentinel", &[12u8; 32]),
+        ] {
+            role_keys.insert(
+                role.to_string(),
+                vec![record(key, CustosKeyStatus::Active, None)],
+            );
+        }
+        let mut history = CustosKeyHistory {
+            schema: KEY_HISTORY_SCHEMA.into(),
+            install_id: "install".into(),
+            generation: 1,
+            updated_at_unix: 1_800_000_000,
+            install_keys: vec![record(&public, CustosKeyStatus::Active, None)],
+            role_keys,
+            key_id: action_install_key_id(&public),
+            signature: None,
+        };
+        let message = key_history_message(&history).unwrap();
+        history.signature = Some(BASE64.encode(pair.sign(&message).as_ref()));
+        assert!(key_history_signature_valid(&history, &public));
+        assert_eq!(
+            history.role_public_key("core", &action_install_key_id(&role_public), 1_800_000_000),
+            Some(role_public)
+        );
+        assert!(
+            history
+                .role_public_key("core", &action_install_key_id(&role_public), 1_800_000_061)
+                .is_none()
+        );
+        assert_eq!(
+            history.role_public_key(
+                "core",
+                &action_install_key_id(&new_role_public),
+                1_800_000_061
+            ),
+            Some(new_role_public)
+        );
+        let mut tampered = history.clone();
+        tampered.generation = 2;
+        assert!(!key_history_signature_valid(&tampered, &public));
+
+        let mut wrong_signer = history.clone();
+        wrong_signer.key_id = action_install_key_id(&new_role_public);
+        assert!(!key_history_signature_valid(&wrong_signer, &public));
+
+        let mut duplicate = history.clone();
+        duplicate.install_keys.push(record(
+            &public,
+            CustosKeyStatus::Retired,
+            Some(1_800_000_060),
+        ));
+        assert!(!duplicate.is_compatible());
+
+        let mut expired_active = history.clone();
+        expired_active.role_keys.get_mut("warden").unwrap()[0].not_after_unix = Some(1_800_000_060);
+        assert!(!expired_active.is_compatible());
+
+        let mut no_active = history.clone();
+        no_active.role_keys.get_mut("anchor").unwrap()[0].status = CustosKeyStatus::Retired;
+        no_active.role_keys.get_mut("anchor").unwrap()[0].not_after_unix = Some(1_800_000_060);
+        assert!(!no_active.is_compatible());
     }
 
     #[test]

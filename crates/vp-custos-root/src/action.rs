@@ -55,7 +55,7 @@ use crate::intent::{IntentPayload, IntentVerifier, Role, SignedIntent, VerifiedI
 use crate::layout::{DIR_ROOT_MODE, LayoutError, RootLayout, validate_existing_dir};
 use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
 use crate::runner::{CommandRequest, CommandRunner};
-use crate::runtime::{RuntimeError, load_trust_store};
+use crate::runtime::{RuntimeError, load_trust_store_at};
 
 /// Short attestation lifetime. It is additionally capped by the intent expiry.
 pub const ACTION_ATTESTATION_TTL_SECS: i64 = 120;
@@ -129,7 +129,12 @@ pub fn verify_action_intent(
     let target_hash = target
         .target_hash_for_action(action.id())
         .map_err(|error| ActionError::Canonical(error.to_string()))?;
-    let trust = load_trust_store(layout, expected_uid)?;
+    let trust = load_trust_store_at(
+        layout,
+        expected_uid,
+        Some(record.install_id.as_str()),
+        now_unix,
+    )?;
     let verifier = IntentVerifier::new(trust, record.epoch, target_hash.clone())?;
     let verified = verifier.verify(signed, now_unix)?;
     if verified.payload.action_id != action.id() {

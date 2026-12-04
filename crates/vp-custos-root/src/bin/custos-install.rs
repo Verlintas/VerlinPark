@@ -14,10 +14,13 @@ use vp_custos_root::install::{
 };
 use vp_custos_root::installer::{
     InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
+    read_install_record,
 };
 use vp_custos_root::intent::Role;
+use vp_custos_root::key_history;
 use vp_custos_root::key_rotation::{RotateInstallKeyOptions, rotate_install_key};
 use vp_custos_root::layout::RootLayout;
+use vp_custos_root::marker::read_seed;
 use vp_custos_root::peer_watch::{
     DEFAULT_COOLDOWN_SECS, DEFAULT_STALE_SECS, PeerAutoRestartConfig,
     write_config as write_peer_config,
@@ -51,6 +54,9 @@ fn run() -> Result<(), String> {
         "peer-auto-restart" => peer_auto_restart_command(args),
         "rotate-role" => rotate_role_command(args),
         "rotate-install-key" => rotate_install_key_command(args),
+        "key-history" => key_history_command(args),
+        "revoke-role-key" => revoke_role_key_command(args),
+        "revoke-install-key" => revoke_install_key_command(args),
         "uninstall" => uninstall_command(args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -273,6 +279,7 @@ fn rotate_role_command(mut args: Vec<String>) -> Result<(), String> {
     let role =
         take_value(&mut args, "--role").ok_or_else(|| "rotate-role requires --role".to_string())?;
     let role = parse_role(&role)?;
+    let grace_secs = parse_grace(&mut args)?;
     let (layout, locations) = parse_common(&mut args)?;
     reject_leftovers(&args)?;
     let outcome = rotate_role_key(
@@ -282,6 +289,7 @@ fn rotate_role_command(mut args: Vec<String>) -> Result<(), String> {
             expected_uid: 0,
             role,
             now_unix: unix_now(),
+            grace_secs,
             role_uid_override: None,
         },
         &RealOwnership,
@@ -312,6 +320,7 @@ fn rotate_install_key_command(mut args: Vec<String>) -> Result<(), String> {
     if !yes {
         return Err("rotate-install-key requires --yes".to_string());
     }
+    let grace_secs = parse_grace(&mut args)?;
     let (layout, locations) = parse_common(&mut args)?;
     reject_leftovers(&args)?;
     let outcome = rotate_install_key(
@@ -320,6 +329,7 @@ fn rotate_install_key_command(mut args: Vec<String>) -> Result<(), String> {
             locations,
             expected_uid: 0,
             now_unix: unix_now(),
+            grace_secs,
         },
         &RealOwnership,
     )
@@ -336,6 +346,131 @@ fn rotate_install_key_command(mut args: Vec<String>) -> Result<(), String> {
         println!("new-epoch: {}", outcome.new_epoch);
         println!("marker-invalidated: {}", outcome.marker_invalidated);
         println!("selftest-required: {}", outcome.selftest_required);
+    }
+    Ok(())
+}
+
+fn parse_grace(args: &mut Vec<String>) -> Result<u64, String> {
+    let grace = take_value(args, "--grace-secs")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| "--grace-secs must be u64".to_string())
+        })
+        .transpose()?
+        .unwrap_or(0);
+    if grace > vp_protocol::custos::MAX_KEY_GRACE_SECS {
+        return Err(format!(
+            "--grace-secs must not exceed {}",
+            vp_protocol::custos::MAX_KEY_GRACE_SECS
+        ));
+    }
+    Ok(grace)
+}
+
+fn key_history_command(mut args: Vec<String>) -> Result<(), String> {
+    let json = take_switch(&mut args, "--json");
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let history = key_history::load(&layout, 0)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "CUSTOS key history is not installed".to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&history).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("generation: {}", history.generation);
+        println!("key-id: {}", history.key_id);
+        for record in &history.install_keys {
+            println!(
+                "install-key: {} {}",
+                record.key_id,
+                format!("{:?}", record.status).to_lowercase()
+            );
+        }
+        for (role, records) in &history.role_keys {
+            for record in records {
+                println!(
+                    "role-key: {role} {} {}",
+                    record.key_id,
+                    format!("{:?}", record.status).to_lowercase()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn revoke_role_key_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    if !yes {
+        return Err("revoke-role-key requires --yes".to_string());
+    }
+    let role = take_value(&mut args, "--role")
+        .ok_or_else(|| "revoke-role-key requires --role".to_string())?;
+    let role = parse_role(&role)?;
+    let key_id = take_value(&mut args, "--key-id")
+        .ok_or_else(|| "revoke-role-key requires --key-id".to_string())?;
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let record = read_install_record(&layout, 0).map_err(|error| error.to_string())?;
+    let seed = read_seed(&record.install_key_seed, 0, 0o400).map_err(|error| error.to_string())?;
+    let history = key_history::revoke_role(
+        &layout,
+        &record,
+        seed,
+        role,
+        &key_id,
+        0,
+        unix_now(),
+        &RealOwnership,
+    )
+    .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&history).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("revoked: {key_id}");
+        println!("generation: {}", history.generation);
+    }
+    Ok(())
+}
+
+fn revoke_install_key_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    if !yes {
+        return Err("revoke-install-key requires --yes".to_string());
+    }
+    let key_id = take_value(&mut args, "--key-id")
+        .ok_or_else(|| "revoke-install-key requires --key-id".to_string())?;
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let record = read_install_record(&layout, 0).map_err(|error| error.to_string())?;
+    let seed = read_seed(&record.install_key_seed, 0, 0o400).map_err(|error| error.to_string())?;
+    let history = key_history::revoke_install(
+        &layout,
+        &record,
+        seed,
+        &key_id,
+        0,
+        unix_now(),
+        &RealOwnership,
+    )
+    .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&history).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("revoked: {key_id}");
+        println!("generation: {}", history.generation);
     }
     Ok(())
 }
@@ -422,11 +557,40 @@ fn print_help() {
            vault-repair --yes [--restart-services] [--json] [paths...]\n\
            vault-auto-repair (--enable|--disable) [--restart-services] --yes [--json] [paths...]\n\
            peer-auto-restart (--enable|--disable) [--stale-secs N] [--cooldown-secs N] --yes [--json] [paths...]\n\
-           rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
-           rotate-install-key --yes [--json] [paths...]\n\
+           rotate-role --role <core|warden|anchor|sentinel> --yes [--grace-secs N] [--json] [paths...]\n\
+           rotate-install-key --yes [--grace-secs N] [--json] [paths...]\n\
+           key-history [--json] [paths...]\n\
+           revoke-role-key --role R --key-id ID --yes [--json] [paths...]\n\
+           revoke-install-key --key-id ID --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\
          \n\
          install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\
          read-only preflight and writes nothing. No command touches ~/Library."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_grace;
+
+    #[test]
+    fn grace_flag_is_bounded_and_optional() {
+        let mut args = Vec::new();
+        assert_eq!(parse_grace(&mut args).unwrap(), 0);
+        let mut args = vec!["--grace-secs".to_string(), "3600".to_string()];
+        assert_eq!(parse_grace(&mut args).unwrap(), 3600);
+        assert!(args.is_empty());
+        let mut args = vec![
+            "--grace-secs".to_string(),
+            vp_protocol::custos::MAX_KEY_GRACE_SECS.to_string(),
+        ];
+        assert_eq!(
+            parse_grace(&mut args).unwrap(),
+            vp_protocol::custos::MAX_KEY_GRACE_SECS
+        );
+        let mut args = vec!["--grace-secs".to_string(), "604801".to_string()];
+        assert!(parse_grace(&mut args).is_err());
+        let mut args = vec!["--grace-secs".to_string(), "soon".to_string()];
+        assert!(parse_grace(&mut args).is_err());
+    }
 }

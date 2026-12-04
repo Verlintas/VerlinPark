@@ -6,8 +6,9 @@ RPR-01–RPR-07, L3a–L3d, project/daemon REC-03 safe mode, REC-04
 stop-all-sessions, daemon-side Advanced marker signature verification,
 independent daemon 2-of-3 quorum verification, a root-owned baseline
 vault/local generation anchor, explicit vault repair with opt-in fixed-service
-restart, opt-in automatic vault repair, explicit role/install-key rotation,
-receipt inspection/retention, manual SELF-04 peer-service restart, and opt-in
+restart, opt-in automatic vault repair, explicit role/install-key rotation with
+signed key history/bounded grace/local revocation, receipt
+inspection/retention, manual SELF-04 peer-service restart, and opt-in
 automatic peer-role restart) are implemented; the remaining L4 restart/restore
 actions and automatic repair outside the CUSTOS baseline are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
@@ -60,8 +61,9 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
 ## v2 amendment (2026-11-29)
 
 - CUSTOS has two product surfaces: **Observer** (default, no admin, read-only)
-  and **CUSTOS Advanced** (one explicit admin installation, all L2–L4
-  capabilities enabled by default with evidence/quorum gates).
+  and **CUSTOS Advanced** (one explicit admin installation, all implemented
+  L2/L3 capabilities plus REC-03/REC-04 enabled by default with
+  evidence/quorum gates; L4 restart/restore remains unimplemented).
 - Advanced is a **local-only Tier C** guardian: root monitor/executor,
   independent `_custos_*` role users/keys, 2-of-3 signed intents, root-owned
   audit/vault, local monotonic generation anchor. It does not require Apple
@@ -95,15 +97,18 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   detects drift and an explicit `vault-repair --yes` restores baseline files
   (optionally restarting the fixed affected CUSTOS services); the monitor can
   opt into the same repair through `vault-auto-repair --enable` behind a shared
-  install lock. `rotate-role --yes` and `rotate-install-key --yes` replace keys
-  and require a new SELFTEST marker for the install key. Receipts can be listed
-  and pruned under an explicit retention window. SELF-04 restarts one fixed
-  CUSTOS peer service through the root executor; the monitor can opt into stale
-  peer-role restart from fixed heartbeats. Automatic repair outside the
-  baseline, running-image/start-time-confirmed peer recovery, receipt bundle/replay, and online
-  overlap/remote revocation are not implemented. The remaining L4
-  restart/restore actions remain unimplemented until their
-  fault-injection/shadow/rollback gates pass.
+  install lock. `rotate-role --yes` and `rotate-install-key --yes` replace keys,
+  accept a bounded `--grace-secs` overlap, and write a signed
+  `public/keys/key-history.json`; a new SELFTEST marker is required for the
+  install key, and retired keys can be explicitly revoked. Receipts can be
+  listed and logically deleted from SQLite under an explicit retention window;
+  secure erase remains open. SELF-04 restarts one fixed CUSTOS peer service
+  through the root executor; the monitor can opt into stale peer-role restart
+  from fixed heartbeats. Automatic repair outside the baseline,
+  running-image/start-time-confirmed peer recovery, receipt bundle/replay,
+  remote revocation/transparency, and history-generation anti-rollback are not
+  implemented. The remaining L4 restart/restore actions remain unimplemented
+  until their fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 
@@ -937,9 +942,12 @@ separate OS user or privileged LaunchDaemon, which remains Advanced-only.
   secrets, or absolute user paths.
 - Bounded retention; export is part of the diagnostic bundle; a developer
   verification tool can check the chain.
-- Replay reconstructs decisions; it never re-executes side effects.
-- Every L2–L4 action is idempotent by `(action, target, evidence_hash)` within
-  its cooldown; duplicate detection suppresses repeats.
+- Replay reconstructs decisions; it never re-executes side effects. Decision
+  replay is a design goal; current receipts are not event-backed or
+  bundle-replayable.
+- The implemented scoped actions deduplicate by `intent_id` within their
+  receipt lifetime; duplicate detection suppresses repeats. Evidence-hash
+  idempotency remains a design goal.
 - Self-heal entries record the tampered path hash, quarantine location, baseline
   source, restored hash, peer restart, and postcondition. Audit-gap entries
   record `tamper_detected` and the last verified head; they never fabricate

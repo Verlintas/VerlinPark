@@ -82,6 +82,22 @@ pub fn read_status(layout: &RootLayout, expected_uid: u32) -> RootStatus {
             None
         }
     };
+    if let Some(record) = &record {
+        match crate::key_history::load(layout, expected_uid) {
+            Ok(Some(history)) => {
+                if history.install_id != record.install_id {
+                    issues.push("key history install id does not match the install record".into());
+                }
+                if history.active_install_key_id() != Some(record.install_key_id.as_str()) {
+                    issues.push(
+                        "key history active install key does not match the install record".into(),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => issues.push(format!("key history: {error}")),
+        }
+    }
     let marker = match read_signed_marker(layout, expected_uid) {
         Ok(marker) => Some(marker),
         Err(error) if !marker_present => {

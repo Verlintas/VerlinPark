@@ -52,7 +52,8 @@ run after the quorum, so both layers must pass.
 - The daemon now verifies the role quorum independently, but the role public
   keys are still published by the root executor into a root-owned directory.
   The daemon does not have a separate root-owned vault or key registry.
-- There is no key rotation, revocation, transparency log, or remote attestation
+- ADR-0261/0262 add explicit rotation and ADR-0268 adds local grace
+  overlap/revocation. There is no transparency log or remote attestation
   in this slice.
 - The root executor remains the first verifier and the source of the action
   request; this is defense in depth, not a second independent transport.

@@ -446,6 +446,12 @@ impl InstallerPlan {
                 "public signed Advanced marker",
             ),
             directory(
+                &layout.public_keys_dir(),
+                DIR_ROOT_MODE,
+                "root:wheel",
+                "published verification keys and signed key history",
+            ),
+            directory(
                 &layout.observations_dir(),
                 DIR_ROOT_MODE,
                 "root:wheel",
@@ -557,6 +563,12 @@ impl InstallerPlan {
                 FILE_PUBLIC_KEY_MODE,
                 "root:wheel",
                 "trusted marker-signing public key",
+            ),
+            file(
+                &layout.published_key_history(),
+                FILE_MARKER_MODE,
+                "root:wheel",
+                "signed role and install key lifecycle history",
             ),
             file(
                 &layout.install_key_seed(),

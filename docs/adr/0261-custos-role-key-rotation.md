@@ -1,6 +1,7 @@
 # ADR-0261 — CUSTOS explicit role-key rotation
 
-Status: Accepted (2026-12-04)
+Status: Accepted (2026-12-04). Superseded in part by ADR-0268: the old key may
+remain valid for a bounded grace window and can be explicitly revoked.
 
 ## Context
 
@@ -45,10 +46,11 @@ hold the old seed in memory; it must be restarted to sign with the new key.
 
 ## Limits
 
-- No grace period or multi-generation overlap: in-flight intents signed with the
-  old role key fail closed and must be re-signed.
-- No install-key rotation/revocation, remote revocation list, transparency log,
-  or hardware-backed key.
+- The immediate-revocation behavior above is the `--grace-secs 0` case.
+  ADR-0268 adds a bounded grace window and explicit local revocation; in-flight
+  intents outside that window still fail closed.
+- Install-key rotation is ADR-0262. Remote revocation lists, transparency logs,
+  and hardware-backed keys remain open.
 - Key rotation is an explicit admin CLI action and is not itself authorized by a
   2-of-3 intent.
 - Service restart and running-image proof are not automated.
@@ -57,5 +59,5 @@ hold the old seed in memory; it must be restarted to sign with the new key.
 ## Consequences
 
 An operator can replace one compromised role key without hand-editing root
-state, and the daemon immediately verifies the new published key. Install-key
-rotation/revocation, key overlap, and remote revocation remain open.
+state, and the daemon immediately verifies the new published key. ADR-0268 adds
+bounded overlap and local revocation; remote revocation remains open.

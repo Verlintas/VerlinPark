@@ -92,12 +92,14 @@ V1 must complete the coding loop:
 12. The macOS app can drive the workflow on the owner's real machine.
 13. The operator can inspect any Agent from the Collab team graph and open a
     direct operator channel to that Agent, not only to the Leader.
-14. CUSTOS ships in V1: the default Observer and the opt-in CUSTOS Advanced
-    root guardian (the current CUSTOS design, including the remaining L4
-    restart/restore actions, automatic repair outside the CUSTOS baseline,
-    running-image/start-time-confirmed peer recovery, and online key overlap/remote revocation).
-    "CUSTOS Advanced" is not "VP Advanced"; the latter is the future private
-    product/fork and is out of V1 scope.
+14. CUSTOS ships in V1 when the default Observer and the opt-in CUSTOS
+    Advanced root guardian meet the current CUSTOS design, including the
+    remaining L4 restart/restore actions, automatic repair outside the CUSTOS
+    baseline, running-image/start-time-confirmed peer recovery, remote
+    revocation/transparency, and history-generation anti-rollback. Local key
+    overlap/grace/revocation is implemented. "CUSTOS Advanced" is not "VP
+    Advanced"; the latter is the future private product/fork and is out of V1
+    scope.
 
 V1 is complete when the owner can use this loop on a real project without
 requiring the operator to hand-edit database rows, manually repair Git state,
@@ -509,9 +511,11 @@ signed root-owned baseline vault plus local generation anchor, and
 under bounded roots (with opt-in restart of affected fixed CUSTOS services),
 the monitor can opt into automatic verified repair via
 `vault-auto-repair --enable`, `custos-install rotate-role --yes` replaces a
-role key, and `custos-install rotate-install-key --yes` replaces the install
-key and requires a new SELFTEST marker, receipts can be listed/pruned under an
-explicit retention window, SELF-04 restarts one fixed CUSTOS peer service, and
+role key, `custos-install rotate-install-key --yes` replaces the install key
+and requires a new SELFTEST marker, both rotations write a signed key history
+with an optional bounded grace overlap and explicit local revocation, receipts
+can be listed/logically deleted under an explicit retention window, SELF-04
+restarts one fixed CUSTOS peer service, and
 the monitor can opt into automatic stale-peer restart; all are test-covered but
 not VM-drilled
 (ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265/0266/0267).

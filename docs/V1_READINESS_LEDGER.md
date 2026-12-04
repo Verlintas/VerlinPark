@@ -1,7 +1,7 @@
 # VerlinPark V1 readiness ledger
 
 - Status: Active
-- Date: 2026-11-27
+- Date: 2026-12-04
 - Owner: Verlintas
 - Scope: single-project coding V1
 - Plan: [V1_FINAL_PLAN.md](V1_FINAL_PLAN.md)
@@ -453,7 +453,10 @@ for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
 install was performed; the remaining L4 daemon restart / verified-restore
-actions, automatic vault self-heal, and key rotation/revocation remain open.
+actions, automatic repair outside the CUSTOS baseline, remote
+revocation/transparency, and history-generation anti-rollback remain open.
+Explicit role/install-key rotation, bounded local grace overlap, and explicit
+local revocation are implemented (ADR-0268).
 
 Direction:
 
@@ -616,7 +619,9 @@ Phase 1 backend slice implemented now:
   1–8 voting-only distinct roles, published `keys/<role>.pub` key ids, and
   Ed25519 signatures, requiring at least 2 voting roles. The install-key
   attestation is still verified afterward. Role keys are root-published copies;
-  rotation/revocation remain open;
+  ADR-0268 adds a signed `public/keys/key-history.json`, bounded retired-key
+  grace overlap, and explicit local revocation. Remote revocation/transparency
+  remain open;
 - root-owned baseline vault and local generation anchor (ADR-0259, implemented
   and test-covered, not VM-drilled): the installer stores the four helper
   binaries, six plists, install record, and epoch as `0400` content-addressed
@@ -649,16 +654,19 @@ Phase 1 backend slice implemented now:
   VM-drilled): `custos-install rotate-role --role ... --yes` validates the
   existing seed/public key, writes a new role seed (`0400`, role owner) and
   public key (`0444`, root), republishes `public/keys`, and appends a
-  `key.rotated` audit entry. Old intents fail closed and the role daemon needs
-  a restart. The install key/marker/epoch are unchanged. Key overlap/grace and
-  remote revocation remain open;
-- explicit install-key rotation (ADR-0262, implemented and test-covered, not
-  VM-drilled): `custos-install rotate-install-key --yes` replaces the install
-  seed/public key, bumps the epoch, rewrites the install record/epoch, removes
-  the stale marker, rewrites the signed vault/anchor, republishes `public/keys`,
-  and audits `install-key.rotated`. SELFTEST-01 must re-sign the marker; actions
-  fail closed until then. Online overlap/grace, remote revocation/transparency,
-  and escrow remain open;
+  `key.rotated` audit entry. With `--grace-secs 0` old intents fail closed
+  immediately; ADR-0268 permits a bounded overlap and writes the signed key
+  history. The role daemon needs a restart. The install key/marker/epoch are
+  unchanged. Remote revocation/transparency and history-generation
+  anti-rollback remain open;
+- explicit install-key rotation (ADR-0262/0268, implemented and test-covered,
+  not VM-drilled): `custos-install rotate-install-key --yes` replaces the
+  install seed/public key, bumps the epoch, rewrites the install record/epoch,
+  removes the stale marker, rewrites the signed vault/anchor, republishes
+  `public/keys`, writes the signed key history with an optional bounded grace
+  window, and audits `install-key.rotated`. SELFTEST-01 must re-sign the marker;
+  actions fail closed until then. Remote revocation/transparency, escrow, and
+  history-generation anti-rollback remain open;
 - isolated Observer socket smoke (2026-12-04): `custosd` ran in a temporary
   data dir with a temporary Unix socket; `custos ping/status/health/charter/
   diagnostics` answered, the empty DB reported `database missing`, and
@@ -697,19 +705,22 @@ Phase 1 backend slice implemented now:
 
 Still open: the remaining L4 daemon restart / verified-restore actions,
 automatic repair outside the CUSTOS baseline and remote anchoring, a
-primary-machine install (not recommended), online key overlap/grace, remote
-revocation/transparency, receipt bundle/replay/`db-rebuild` projection and
-secure erase, automatic peer recovery, action-specific
+primary-machine install (not recommended), remote revocation/transparency and
+history-generation anti-rollback, receipt bundle/replay/`db-rebuild` projection
+and secure erase, automatic peer recovery, action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
-Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,073 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
-(2 ignored); `vp-protocol` 335; `vp-store` 449; `vp-daemon` 91; `vp-cli` 200
-+ 10 backup integration + 1 module governance; `vp-custos` 74;
-`vp-custos-root` 95 lib + 2 bin; workspace clippy and fmt pass. The full app
+Verification: `cargo test --workspace --no-fail-fast`
+5,085 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,810 lib
+(2 ignored); `vp-protocol` 336; `vp-store` 449; `vp-daemon` 91; `vp-cli` 200
++ 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
+observe-CLI + 1 module governance; `vp-custos-root` 102 lib + 3 bin; workspace
+clippy and fmt pass. The key-history batch added signed history, bounded
+role/install-key grace, explicit local revocation, and daemon/root history
+verification (ADR-0268). The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1170,15 +1181,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,073 passed / 0 failed / 6 ignored (79 test binaries) |
-| `vp-core` lib | 2,807 passed / 2 ignored |
-| `vp-protocol` | 335 passed |
+| `cargo test --workspace --no-fail-fast` | 5,085 passed / 0 failed / 6 ignored (79 test binaries) |
+| `vp-core` lib | 2,810 passed / 2 ignored |
+| `vp-protocol` | 336 passed |
 | `vp-store` | 449 passed plus module governance |
 | `vp-daemon` | 91 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
-| `vp-custos` | 74 passed |
-| `vp-custos-root` | 95 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation, receipt inspection/retention, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
+| `vp-custos-root` | 102 lib + 3 bin passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation, receipt inspection/retention, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

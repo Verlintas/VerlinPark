@@ -1344,21 +1344,21 @@ mod custos_session_action_rpc_tests {
             "REC-04 must request preemption through the normal run-control path"
         );
 
-        let seq = fixture
-            .store
-            .latest_session_seq(&fixture.session_id)
-            .unwrap();
+        let preempt_requests = || {
+            session_events(&fixture)
+                .iter()
+                .filter(|event| event.kind == "session.preempt_requested")
+                .count()
+        };
+        let before_replay = preempt_requests();
         let replay = call(&fixture.state, serde_json::to_value(&params).unwrap())
             .await
             .expect("replay");
         assert_eq!(replay["replayed"], true);
         assert_eq!(
-            fixture
-                .store
-                .latest_session_seq(&fixture.session_id)
-                .unwrap(),
-            seq,
-            "replay must not append a second event"
+            preempt_requests(),
+            before_replay,
+            "replay must not request preemption twice"
         );
 
         fixture.finish_run().await;

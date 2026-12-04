@@ -22,7 +22,7 @@ use crate::installer::{
     EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
     ROLE_BINARY, read_install_record,
 };
-use crate::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent, TrustStore};
+use crate::intent::{Ed25519Signer, IntentPayload, IntentVerifier, Role, SignedIntent, TrustStore};
 use crate::layout::RootLayout;
 use crate::marker::read_seed;
 use crate::runner::{CommandRequest, FakeResponse, FakeRunner};
@@ -685,6 +685,8 @@ fn uninstall_purge_without_users_allows_reinstall() {
     assert!(!fixture.layout.install_record().exists());
     assert!(!fixture.layout.advanced_marker().exists());
     assert!(!fixture.layout.keys_dir().exists());
+    assert!(!fixture.layout.published_key_history().exists());
+    assert!(!fixture.layout.published_install_key_public().exists());
     assert!(!fixture.layout.audit_dir().exists());
     assert!(
         fixture
@@ -1143,6 +1145,306 @@ fn vault_repair_restarts_only_affected_fixed_services() {
 }
 
 #[test]
+fn install_writes_signed_key_history_and_rotation_grace() {
+    let (fixture, ownership, record) = install_fixture();
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .expect("history")
+        .expect("present");
+    assert_eq!(history.generation, 1);
+    let install_key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
+        .expect("install key");
+    assert!(vp_protocol::custos::key_history_signature_valid(
+        &history,
+        &install_key
+    ));
+    assert!(
+        history
+            .install_public_key(&record.install_key_id, NOW)
+            .is_some()
+    );
+
+    let old_public = fs::read(&record.role(Role::Core).unwrap().public_key_path).unwrap();
+    let old_key: [u8; 32] = old_public.as_slice().try_into().expect("32-byte key");
+    let old_key_id = crate::intent::key_id_for_public_key(&old_key);
+    let rotate = rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 3600,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate core");
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .unwrap();
+    assert!(history.role_public_key("core", &old_key_id, NOW).is_some());
+    assert!(
+        history
+            .role_public_key("core", &old_key_id, NOW + 3601)
+            .is_none()
+    );
+    assert!(
+        history
+            .role_public_key("core", &rotate.new_key_id, NOW)
+            .is_some()
+    );
+
+    let seed = crate::marker::read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    let revoked = crate::key_history::revoke_role(
+        &fixture.layout,
+        &record,
+        seed,
+        Role::Core,
+        &old_key_id,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .unwrap();
+    assert!(revoked.role_public_key("core", &old_key_id, NOW).is_none());
+}
+
+#[test]
+fn root_trust_store_accepts_rotated_role_key_only_in_grace() {
+    let (fixture, _ownership, record) = install_fixture();
+    let old_public = crate::marker::load_public_key(
+        &record.role(Role::Core).unwrap().public_key_path,
+        fixture.uid,
+    )
+    .unwrap();
+    let old_id = crate::intent::key_id_for_public_key(&old_public);
+    let rotate = rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 60,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate core");
+
+    let trust = crate::runtime::load_trust_store_at(
+        &fixture.layout,
+        fixture.uid,
+        Some(record.install_id.as_str()),
+        NOW,
+    )
+    .expect("trust during grace");
+    assert!(trust.get(&old_id).is_some());
+    assert!(trust.get(&rotate.new_key_id).is_some());
+
+    let expired = crate::runtime::load_trust_store_at(
+        &fixture.layout,
+        fixture.uid,
+        Some(record.install_id.as_str()),
+        NOW + 61,
+    )
+    .expect("trust after grace");
+    assert!(expired.get(&old_id).is_none());
+    assert!(expired.get(&rotate.new_key_id).is_some());
+}
+
+#[test]
+fn root_intent_verifier_accepts_old_role_signature_only_in_grace() {
+    let (fixture, _ownership, record) = install_fixture();
+    let core = record.role(Role::Core).unwrap();
+    let warden = record.role(Role::Warden).unwrap();
+    let core_seed = read_seed(&core.private_key_path, fixture.uid, 0o400).unwrap();
+    let warden_seed = read_seed(&warden.private_key_path, fixture.uid, 0o400).unwrap();
+    rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 60,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate core");
+    let payload = IntentPayload {
+        version: 1,
+        intent_id: "11".repeat(16),
+        action_id: "RPR-01".into(),
+        epoch: record.epoch,
+        issued_at_unix: NOW - 10,
+        expires_at_unix: NOW + 60,
+        target_hash: "ab".repeat(32),
+        nonce: "22".repeat(16),
+    };
+    let signatures = [
+        Ed25519Signer::from_seed(Role::Core, core_seed)
+            .unwrap()
+            .sign_payload(&payload)
+            .unwrap(),
+        Ed25519Signer::from_seed(Role::Warden, warden_seed)
+            .unwrap()
+            .sign_payload(&payload)
+            .unwrap(),
+    ];
+    let intent = SignedIntent::new(payload, signatures.to_vec());
+    let trust = crate::runtime::load_trust_store_at(
+        &fixture.layout,
+        fixture.uid,
+        Some(record.install_id.as_str()),
+        NOW,
+    )
+    .expect("trust during grace");
+    let verifier = IntentVerifier::new(trust, record.epoch, "ab".repeat(32)).unwrap();
+    assert!(verifier.verify(&intent, NOW).is_ok());
+
+    let expired = crate::runtime::load_trust_store_at(
+        &fixture.layout,
+        fixture.uid,
+        Some(record.install_id.as_str()),
+        NOW + 61,
+    )
+    .expect("trust after grace");
+    let verifier = IntentVerifier::new(expired, record.epoch, "ab".repeat(32)).unwrap();
+    assert!(verifier.verify(&intent, NOW + 61).is_err());
+}
+
+#[test]
+fn install_key_rotation_retires_old_key_with_grace() {
+    let (fixture, _ownership, record) = install_fixture();
+    let old_id = record.install_key_id.clone();
+    let outcome = crate::key_rotation::rotate_install_key(
+        &crate::key_rotation::RotateInstallKeyOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            now_unix: NOW,
+            grace_secs: 60,
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate install key");
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .expect("history")
+        .expect("present");
+    assert!(history.install_public_key(&old_id, NOW).is_some());
+    assert!(history.install_public_key(&old_id, NOW + 61).is_none());
+    assert!(
+        history
+            .install_public_key(&outcome.new_key_id, NOW)
+            .is_some()
+    );
+    assert_eq!(
+        history.active_install_key_id(),
+        Some(outcome.new_key_id.as_str())
+    );
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+}
+
+#[test]
+fn invalid_key_history_is_not_silently_reinitialized() {
+    let (fixture, ownership, record) = install_fixture();
+    fs::write(fixture.layout.published_key_history(), b"not a key history").unwrap();
+    let seed = read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    let error = crate::key_history::ensure_initial(
+        &fixture.layout,
+        &record,
+        seed,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect_err("invalid history must fail closed");
+    assert!(matches!(
+        error,
+        crate::key_history::KeyHistoryError::Invalid(_)
+    ));
+    assert_eq!(
+        fs::read(fixture.layout.published_key_history()).unwrap(),
+        b"not a key history"
+    );
+}
+
+#[test]
+fn verify_reports_invalid_key_history_as_degraded() {
+    let (fixture, _ownership, _record) = install_fixture();
+    fs::write(fixture.layout.published_key_history(), b"tampered").unwrap();
+    let mut options = UninstallOptions::production(fixture.layout.clone());
+    options.locations = fixture.locations.clone();
+    options.expected_uid = fixture.uid;
+    let verification = verify_installation(&options).expect("verification");
+    assert!(!verification.installed);
+    assert_eq!(verification.status.state, AdvancedState::Degraded);
+    assert!(
+        verification
+            .issues
+            .iter()
+            .any(|issue| issue.contains("key history")),
+        "{:?}",
+        verification.issues
+    );
+}
+
+#[test]
+fn revoked_role_key_cannot_be_reactivated() {
+    let (fixture, ownership, record) = install_fixture();
+    let old_public = crate::marker::load_public_key(
+        &record.role(Role::Core).unwrap().public_key_path,
+        fixture.uid,
+    )
+    .unwrap();
+    let old_id = crate::intent::key_id_for_public_key(&old_public);
+    rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 60,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate core");
+    let seed = read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    crate::key_history::revoke_role(
+        &fixture.layout,
+        &record,
+        seed,
+        Role::Core,
+        &old_id,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect("revoke old core key");
+    let error = crate::key_history::rotate_role(
+        &fixture.layout,
+        &record,
+        seed,
+        Role::Core,
+        &old_public,
+        60,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect_err("revoked key must not be reused");
+    assert!(matches!(
+        error,
+        crate::key_history::KeyHistoryError::Invalid(_)
+    ));
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+}
+
+#[test]
 fn rotate_install_key_replaces_key_epoch_vault_and_publication() {
     let (fixture, _ownership, record) = install_fixture();
     let old_seed = fs::read(&record.install_key_seed).expect("old seed");
@@ -1153,6 +1455,7 @@ fn rotate_install_key_replaces_key_epoch_vault_and_publication() {
             locations: fixture.locations.clone(),
             expected_uid: fixture.uid,
             now_unix: NOW,
+            grace_secs: 0,
         },
         &RecordingOwnership::default(),
     )
@@ -1192,6 +1495,7 @@ fn rotate_role_replaces_seed_public_key_and_published_copy() {
             expected_uid: fixture.uid,
             role: Role::Core,
             now_unix: NOW,
+            grace_secs: 0,
             role_uid_override: Some(fixture.uid),
         },
         &RecordingOwnership::default(),

@@ -6,9 +6,10 @@ REC-04, daemon-side Advanced marker signature verification, independent daemon
 quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
 automatic vault repair, explicit role-key rotation, explicit install-key
-rotation, receipt inspection/retention, and manual SELF-04 peer-service
+rotation, signed key history with bounded grace overlap and explicit local
+revocation, receipt inspection/retention, and manual SELF-04 peer-service
 restart and opt-in automatic peer-role restart implemented** (ADR-0235 /
-ADR-0247–ADR-0267); **v2 direction accepted**: CUSTOS Observer by
+ADR-0247–ADR-0268); **v2 direction accepted**: CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
@@ -22,8 +23,12 @@ drifted/missing baseline files under bounded roots (with opt-in restart of the
 fixed affected CUSTOS services), the monitor can opt into automatic verified
 repair via `vault-auto-repair --enable`, `rotate-role --yes` replaces one role
 key and republishes it, and `rotate-install-key --yes` replaces the install key,
-bumps the epoch, and requires a new SELFTEST marker. Receipts can be listed and
-pruned under an explicit retention window, `SELF-04` requests a restart of one
+bumps the epoch, and requires a new SELFTEST marker. Both rotations accept a
+bounded `--grace-secs` overlap and write a signed `public/keys/key-history.json`
+that the daemon and root trust store verify; `key-history`, `revoke-role-key`,
+and `revoke-install-key` provide inspection and explicit local revocation
+(ADR-0268). Receipts can be listed and logically deleted from SQLite under an
+explicit retention window; secure erase remains open. `SELF-04` requests a restart of one
 fixed CUSTOS peer service, and `peer-auto-restart --enable` lets the monitor
 restart stale roles. The remaining L4 actions (daemon restart and verified
 restore) are open. The admission gate
@@ -39,8 +44,10 @@ then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
 remaining L4 restart/restore actions, automatic repair outside the CUSTOS
-baseline, receipt bundle/replay, online key overlap/grace, remote revocation,
-running-image/start-time-confirmed peer recovery, and release signing remain open.
+baseline, receipt bundle/replay, remote revocation/transparency and
+history-generation anti-rollback, running-image/start-time-confirmed peer
+recovery, and release signing remain open. Local key overlap/grace/revocation is
+implemented (ADR-0268).
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
@@ -91,7 +98,7 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 4,999 passed / 0 failed / 6 ignored
+- Rust workspace tests: 5,085 passed / 0 failed / 6 ignored
 - Swift tests: 572 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
@@ -761,15 +768,16 @@ The overwrite is limited to Custos-owned files. It never overwrites VerlinPark
 source, project policy, user documents, worktrees, or database rows. Audit-chain
 tamper is recorded as an explicit gap; missing entries are not fabricated.
 
-### 16.3 Daemon restart and verified restore are authorized
+### 16.3 Daemon restart and verified restore are authorized (design; not implemented)
 
-- `REC-01` daemon restart is automatic with 2-of-3 quorum and the Article 7
-  preconditions; crash loops stop after the cap and enter safe mode.
-- `REC-02` verified backup restore is automatic with 2-of-3 quorum: DB
-  unopenable/corrupt, backup verifies, anchor generation acceptable, fresh
-  directory on the same volume, corrupt original preserved, atomic rename swap,
-  post-restore integrity check. One attempt per failure fingerprint; a second
-  failure enters safe mode.
+- `REC-01` daemon restart is planned to be automatic with 2-of-3 quorum and the
+  Article 7 preconditions; crash loops stop after the cap and enter safe mode.
+  This action is not implemented.
+- `REC-02` verified backup restore is planned to be automatic with 2-of-3
+  quorum: DB unopenable/corrupt, backup verifies, anchor generation acceptable,
+  fresh directory on the same volume, corrupt original preserved, atomic rename
+  swap, post-restore integrity check. One attempt per failure fingerprint; a
+  second failure enters safe mode. This action is not implemented.
 
 ### 16.4 Capacity-aware, calibration-based process probe
 
@@ -946,8 +954,9 @@ ADR-0235 adds `crates/vp-custos` with `custosd` and `custos`:
 - separate `custos/custos.discovery.json` (0600), not the daemon token;
 - no mutation method, token, TCP listener, agent tool, or provider key.
 
-Tests: 66 unit + 4 integration + 1 module-governance; full Rust workspace
-4,781 passed / 0 failed / 6 ignored; full Swift suite 673 passed / 0 failed.
+Tests: `vp-custos` 74 unit + 4 observe-CLI integration + 1 module-governance;
+`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,085 passed / 0 failed /
+6 ignored; full Swift suite 704 passed / 0 failed (572 app + 132 helper).
 The SwiftUI window is a normal GUI with the `Custos` wordmark as the only ASCII
 art: graphical diamond, nine dimension rows (including vault/process shadows), counts, ring line, local
 diagnostics sheet, and a read-only menu-bar item that only opens/closes the

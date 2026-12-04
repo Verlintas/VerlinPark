@@ -21,15 +21,18 @@
 //! - `REC-04`: request cooperative preemption of every locally live session.
 //!
 //! The root executor verifies the 2-of-3 intent and signs a short-lived
-//! install-key attestation. The daemon verifies that attestation against
-//! `public/keys/install.pub` and compares the Advanced marker's install id,
-//! epoch, and root key id.
+//! install-key attestation. The daemon independently verifies the carried
+//! 2-of-3 quorum, the attestation, the Advanced marker's install id/epoch/root
+//! key id, and the install-key signature. When a signed
+//! `public/keys/key-history.json` exists, role and install keys resolve through
+//! its active/retired-grace records; a missing history keeps the legacy
+//! current-key behavior, while a present-but-invalid history fails closed.
 //!
 //! Explicit limitations:
 //!
-//! - the daemon does **not** independently verify the 2-of-3 quorum; the root
-//!   executor enforces quorum and the daemon trusts the install key as the root
-//!   action authority;
+//! - retired install keys are accepted only inside their signed grace window
+//!   and only for an epoch at or before the current marker epoch; a revoked key
+//!   is never accepted;
 //! - `CTN-01`/`CTN-02` call the existing operator pause/preempt paths. Pause is
 //!   cooperative at a turn/tool boundary; preemption may interrupt a provider
 //!   stream between chunks, but neither path kills a process or bypasses
@@ -71,7 +74,7 @@ use vp_protocol::custos::{
     CUSTOS_TASK_RETRY_CAP, CUSTOS_TASK_RETRY_MISSING, CUSTOS_TASK_RETRY_NOT_TRANSIENT,
     CUSTOS_TASK_RETRY_POLICY_OFF, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, CustosSignedIntent, DAEMON_POSTCONDITION_SAFE_MODE,
-    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
+    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED, KEY_HISTORY_RELATIVE,
     MAX_ACTION_ATTESTATION_TTL_SECS, MAX_ACTION_CLOCK_SKEW_SECS, MAX_CUSTOS_INTENT_SIGNATURES,
     MAX_CUSTOS_INTENT_TTL_SECS, MAX_SCRATCH_CLEANUP_BYTES, MAX_SCRATCH_CLEANUP_ENTRIES,
     MERGE_ENTRY_POSTCONDITION_QUARANTINED, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
@@ -81,7 +84,7 @@ use vp_protocol::custos::{
     SCRATCH_POSTCONDITION_CLEANED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
     SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED, STALE_SCRATCH_SECS,
     SessionTarget, TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED,
-    action_install_key_id, custos_intent_hash, read_public_key,
+    action_install_key_id, custos_intent_hash, read_public_key, read_verified_key_history,
 };
 use vp_protocol::types::Session;
 use vp_store::store::{
@@ -657,6 +660,72 @@ fn read_install_public_key(guard: &CustosGuard) -> Result<[u8; 32], CustosAction
     Ok(key)
 }
 
+fn role_public_key(
+    guard: &CustosGuard,
+    role: vp_protocol::custos::CustosIntentRole,
+    key_id: &str,
+    install_id: &str,
+    now_unix: i64,
+) -> Result<[u8; 32], CustosActionError> {
+    let history_path = guard.public_keys_dir().join(KEY_HISTORY_RELATIVE);
+    let install_key = read_install_public_key(guard)?;
+    if fs::symlink_metadata(&history_path).is_ok() {
+        let history =
+            read_verified_key_history(&history_path, guard.require_root_owner(), &install_key)
+                .ok_or_else(|| invalid("CUSTOS key history is missing or invalid"))?;
+        if history.install_id != install_id {
+            return Err(invalid("key history install id does not match the intent"));
+        }
+        return history
+            .role_public_key(role.as_str(), key_id, now_unix)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "role key {} is not active and has no valid grace window",
+                    role.as_str()
+                ))
+            });
+    }
+    let path = guard
+        .public_keys_dir()
+        .join(format!("{}.pub", role.as_str()));
+    let key = read_public_key(&path, guard.require_root_owner()).ok_or_else(|| {
+        invalid(format!(
+            "published {} role key is missing or not readable",
+            role.as_str()
+        ))
+    })?;
+    if key_id != action_install_key_id(&key) {
+        return Err(invalid(format!(
+            "signed intent {} key id does not match the published key",
+            role.as_str()
+        )));
+    }
+    Ok(key)
+}
+
+fn attestation_public_key(
+    guard: &CustosGuard,
+    key_id: &str,
+    install_id: &str,
+    now_unix: i64,
+) -> Result<[u8; 32], CustosActionError> {
+    let current = read_install_public_key(guard)?;
+    if key_id == action_install_key_id(&current) {
+        return Ok(current);
+    }
+    let history_path = guard.public_keys_dir().join(KEY_HISTORY_RELATIVE);
+    let history = read_verified_key_history(&history_path, guard.require_root_owner(), &current)
+        .ok_or_else(|| invalid("install key is not current and key history is invalid"))?;
+    if history.install_id != install_id {
+        return Err(invalid(
+            "key history install id does not match the attestation",
+        ));
+    }
+    history
+        .install_public_key(key_id, now_unix)
+        .ok_or_else(|| invalid("install key is revoked or outside its grace window"))
+}
+
 fn verify_intent_quorum(
     guard: &CustosGuard,
     intent: &CustosSignedIntent,
@@ -717,21 +786,13 @@ fn verify_intent_quorum(
         if roles.contains(&signature.role) {
             return Err(invalid("signed intent contains a duplicate role"));
         }
-        let path = guard
-            .public_keys_dir()
-            .join(format!("{}.pub", signature.role.as_str()));
-        let key = read_public_key(&path, guard.require_root_owner()).ok_or_else(|| {
-            invalid(format!(
-                "published {} role key is missing or not readable",
-                signature.role.as_str()
-            ))
-        })?;
-        if signature.key_id != action_install_key_id(&key) {
-            return Err(invalid(format!(
-                "signed intent {} key id does not match the published key",
-                signature.role.as_str()
-            )));
-        }
+        let key = role_public_key(
+            guard,
+            signature.role,
+            &signature.key_id,
+            &attestation.install_id,
+            now_unix,
+        )?;
         let signature_bytes = BASE64
             .decode(&signature.signature)
             .map_err(|_| invalid("signed intent role signature is not base64"))?;
@@ -758,6 +819,30 @@ fn verify_intent_quorum(
     Ok(())
 }
 
+fn validate_attestation_epoch(
+    marker_epoch: Option<u64>,
+    attestation_epoch: u64,
+    current_key: bool,
+) -> Result<(), CustosActionError> {
+    if current_key {
+        if marker_epoch != Some(attestation_epoch) {
+            return Err(invalid("attestation epoch does not match the marker"));
+        }
+        return Ok(());
+    }
+    // A retired install key may only attest an epoch at or before the current
+    // marker epoch. The marker itself is signed by the current install key.
+    match marker_epoch {
+        Some(marker_epoch) if attestation_epoch <= marker_epoch => Ok(()),
+        Some(_) => Err(invalid(
+            "retired install key attested an epoch newer than the marker",
+        )),
+        None => Err(invalid(
+            "historical install key requires an epoch-bound Advanced marker",
+        )),
+    }
+}
+
 fn verify_attestation(
     guard: &CustosGuard,
     target: &CustosActionTarget,
@@ -776,9 +861,6 @@ fn verify_attestation(
     }
     if marker.install_id != attestation.install_id {
         return Err(invalid("attestation install id does not match the marker"));
-    }
-    if marker.epoch != Some(attestation.epoch) {
-        return Err(invalid("attestation epoch does not match the marker"));
     }
     if !target.matches_action(&attestation.action_id) {
         return Err(target_mismatch(
@@ -804,18 +886,29 @@ fn verify_attestation(
         }
         (false, None) => {}
     }
-    let key = read_install_public_key(guard)?;
-    let key_id = action_install_key_id(&key);
-    if marker.root_key_id != key_id {
+    let current_key = read_install_public_key(guard)?;
+    let current_key_id = action_install_key_id(&current_key);
+    if marker.root_key_id != current_key_id {
         return Err(invalid(
             "marker root key id does not match the published install key",
         ));
     }
-    if attestation.key_id != key_id {
+    let key = attestation_public_key(
+        guard,
+        &attestation.key_id,
+        &attestation.install_id,
+        now_unix,
+    )?;
+    if attestation.key_id != action_install_key_id(&key) {
         return Err(invalid(
-            "attestation key id does not match the published install key",
+            "attestation key id does not match an active or in-grace install key",
         ));
     }
+    validate_attestation_epoch(
+        marker.epoch,
+        attestation.epoch,
+        attestation.key_id == current_key_id,
+    )?;
     let signature = attestation
         .signature
         .as_deref()
@@ -2930,6 +3023,249 @@ mod tests {
             report.task_queue_matches,
             "task queue drift after RPR-02: {:?}",
             report.mismatches
+        );
+    }
+
+    #[test]
+    fn key_history_accepts_only_active_or_in_grace_roles() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        use vp_protocol::custos::{
+            CustosIntentRole, CustosKeyHistory, CustosKeyRecord, CustosKeyStatus,
+            KEY_HISTORY_RELATIVE, KEY_HISTORY_SCHEMA, key_history_message,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let public = temp.path().join("public");
+        let keys = public.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        let install = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let install_public: [u8; 32] = install.public_key().as_ref().try_into().unwrap();
+        fs::write(keys.join("install.pub"), install_public).unwrap();
+        let old = Ed25519KeyPair::from_seed_unchecked(&[21u8; 32]).unwrap();
+        let new = Ed25519KeyPair::from_seed_unchecked(&[22u8; 32]).unwrap();
+        let old_public: [u8; 32] = old.public_key().as_ref().try_into().unwrap();
+        let new_public: [u8; 32] = new.public_key().as_ref().try_into().unwrap();
+        let now = 1_800_000_000i64;
+        let record =
+            |key: &[u8; 32], status: CustosKeyStatus, until: Option<i64>| CustosKeyRecord {
+                key_id: action_install_key_id(key),
+                public_key: BASE64.encode(key),
+                status,
+                not_after_unix: until,
+            };
+        let mut role_keys = std::collections::BTreeMap::new();
+        role_keys.insert(
+            "core".to_string(),
+            vec![
+                record(&old_public, CustosKeyStatus::Retired, Some(now + 60)),
+                record(&new_public, CustosKeyStatus::Active, None),
+            ],
+        );
+        for (role, key) in [
+            ("warden", &[23u8; 32]),
+            ("anchor", &[24u8; 32]),
+            ("sentinel", &[25u8; 32]),
+        ] {
+            role_keys.insert(
+                role.to_string(),
+                vec![record(key, CustosKeyStatus::Active, None)],
+            );
+        }
+        let mut history = CustosKeyHistory {
+            schema: KEY_HISTORY_SCHEMA.into(),
+            install_id: "install-test".into(),
+            generation: 1,
+            updated_at_unix: now,
+            install_keys: vec![record(&install_public, CustosKeyStatus::Active, None)],
+            role_keys,
+            key_id: action_install_key_id(&install_public),
+            signature: None,
+        };
+        let message = key_history_message(&history).unwrap();
+        history.signature = Some(BASE64.encode(install.sign(&message).as_ref()));
+        let path = keys.join(KEY_HISTORY_RELATIVE);
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+        let guard = CustosGuard::at(public.join("advanced.json"), false);
+        assert_eq!(
+            role_public_key(
+                &guard,
+                CustosIntentRole::Core,
+                &action_install_key_id(&old_public),
+                "install-test",
+                now,
+            )
+            .unwrap(),
+            old_public
+        );
+        assert!(
+            role_public_key(
+                &guard,
+                CustosIntentRole::Core,
+                &action_install_key_id(&old_public),
+                "install-test",
+                now + 61,
+            )
+            .is_err()
+        );
+
+        history.role_keys.get_mut("core").unwrap()[0].status = CustosKeyStatus::Revoked;
+        history.role_keys.get_mut("core").unwrap()[0].not_after_unix = None;
+        let message = key_history_message(&history).unwrap();
+        history.signature = Some(BASE64.encode(install.sign(&message).as_ref()));
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(
+            role_public_key(
+                &guard,
+                CustosIntentRole::Core,
+                &action_install_key_id(&old_public),
+                "install-test",
+                now,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            role_public_key(
+                &guard,
+                CustosIntentRole::Core,
+                &action_install_key_id(&new_public),
+                "install-test",
+                now,
+            )
+            .unwrap(),
+            new_public
+        );
+
+        history.signature = Some(BASE64.encode([0u8; 64]));
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(
+            role_public_key(
+                &guard,
+                CustosIntentRole::Core,
+                &action_install_key_id(&new_public),
+                "install-test",
+                now,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn attestation_epoch_is_exact_for_current_and_bounded_for_historical_keys() {
+        assert!(validate_attestation_epoch(Some(7), 7, true).is_ok());
+        assert!(validate_attestation_epoch(Some(8), 7, true).is_err());
+        assert!(validate_attestation_epoch(None, 7, true).is_err());
+        assert!(validate_attestation_epoch(Some(8), 7, false).is_ok());
+        assert!(validate_attestation_epoch(Some(8), 8, false).is_ok());
+        assert!(validate_attestation_epoch(Some(8), 9, false).is_err());
+        assert!(validate_attestation_epoch(None, 7, false).is_err());
+    }
+
+    #[test]
+    fn attestation_public_key_resolves_active_and_in_grace_history_entries() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        use vp_protocol::custos::{
+            CustosKeyHistory, CustosKeyRecord, CustosKeyStatus, KEY_HISTORY_RELATIVE,
+            KEY_HISTORY_SCHEMA, key_history_message,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let public = temp.path().join("public");
+        let keys = public.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        let current = Ed25519KeyPair::from_seed_unchecked(&[31u8; 32]).unwrap();
+        let current_public: [u8; 32] = current.public_key().as_ref().try_into().unwrap();
+        let old = [32u8; 32];
+        let revoked = [33u8; 32];
+        fs::write(keys.join("install.pub"), current_public).unwrap();
+        let now = 1_800_000_000i64;
+        let record = |key: &[u8; 32], status, until| CustosKeyRecord {
+            key_id: action_install_key_id(key),
+            public_key: BASE64.encode(key),
+            status,
+            not_after_unix: until,
+        };
+        let mut role_keys = std::collections::BTreeMap::new();
+        for (role, key) in [
+            ("core", &[41u8; 32]),
+            ("warden", &[42u8; 32]),
+            ("anchor", &[43u8; 32]),
+            ("sentinel", &[44u8; 32]),
+        ] {
+            role_keys.insert(
+                role.to_string(),
+                vec![record(key, CustosKeyStatus::Active, None)],
+            );
+        }
+        let mut history = CustosKeyHistory {
+            schema: KEY_HISTORY_SCHEMA.into(),
+            install_id: "install-test".into(),
+            generation: 2,
+            updated_at_unix: now,
+            install_keys: vec![
+                record(&current_public, CustosKeyStatus::Active, None::<i64>),
+                record(&old, CustosKeyStatus::Retired, Some(now + 60)),
+                record(&revoked, CustosKeyStatus::Revoked, None),
+            ],
+            role_keys,
+            key_id: action_install_key_id(&current_public),
+            signature: None,
+        };
+        let message = key_history_message(&history).unwrap();
+        history.signature = Some(BASE64.encode(current.sign(&message).as_ref()));
+        let path = keys.join(KEY_HISTORY_RELATIVE);
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+        let guard = CustosGuard::at(public.join("advanced.json"), false);
+
+        assert_eq!(
+            attestation_public_key(
+                &guard,
+                &action_install_key_id(&current_public),
+                "install-test",
+                now,
+            )
+            .unwrap(),
+            current_public
+        );
+        assert_eq!(
+            attestation_public_key(&guard, &action_install_key_id(&old), "install-test", now)
+                .unwrap(),
+            old
+        );
+        assert!(
+            attestation_public_key(
+                &guard,
+                &action_install_key_id(&old),
+                "install-test",
+                now + 61,
+            )
+            .is_err()
+        );
+        assert!(
+            attestation_public_key(
+                &guard,
+                &action_install_key_id(&revoked),
+                "install-test",
+                now,
+            )
+            .is_err()
+        );
+        history.install_id = "other-install".into();
+        let message = key_history_message(&history).unwrap();
+        history.signature = Some(BASE64.encode(current.sign(&message).as_ref()));
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(
+            attestation_public_key(&guard, &action_install_key_id(&old), "install-test", now)
+                .is_err()
+        );
+        assert_eq!(
+            attestation_public_key(
+                &guard,
+                &action_install_key_id(&current_public),
+                "install-test",
+                now,
+            )
+            .unwrap(),
+            current_public
         );
     }
 }
