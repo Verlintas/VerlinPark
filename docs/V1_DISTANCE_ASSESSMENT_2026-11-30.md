@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair + role/install-key rotation; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation test-covered only | **Partial** | L4 restart/verified restore, automatic vault self-heal/service restart, online key overlap/remote revocation, VM drills, primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + role/install-key rotation; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation test-covered only | **Partial** | L4 restart/verified restore, automatic vault self-heal, online key overlap/remote revocation, VM drills, primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -109,21 +109,20 @@ containment, `CTN-03`/`CTN-07` process stop + expired GUI-lease release, and
 dispatch freeze, project/daemon `REC-03` safe mode, `REC-04` cooperative
 stop-all-sessions, daemon-side Advanced marker verification, independent daemon
 2-of-3 quorum verification, a signed root-owned baseline vault/local generation
-anchor, explicit vault repair, and explicit role/install-key rotation are now
-executable (2026-12-04 update;
+anchor, explicit vault repair (with opt-in fixed-service restart), and explicit
+role/install-key rotation are now executable (2026-12-04 update;
 L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation are test-covered but not
-VM-drilled). L4 daemon restart/verified restore, automatic vault self-heal/
-service restart, online key overlap/remote revocation, replayable receipts, GC,
-and action fault injection are absent. This is a CUSTOS implementation phase,
-not a release checklist.
+VM-drilled). L4 daemon restart/verified restore, automatic vault self-heal,
+online key overlap/remote revocation, replayable receipts, GC, and action fault
+injection are absent. This is a CUSTOS implementation phase, not a release
+checklist.
 
 ### Consequence for V1
 
 CUSTOS is not yet V1-deliverable. If the current design is V1 (as clarified),
 V1 cannot be tagged until the remaining CUSTOS L4 restart/restore actions,
-automatic vault self-heal/service restart, online key overlap/remote
-revocation, receipts, and primary-machine acceptance are implemented and
-drilled. The Observer real-machine pass is the
+automatic vault self-heal, online key overlap/remote revocation, receipts, and
+primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
 first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
 
 ## Must-close S0/S1 before V1
@@ -180,9 +179,9 @@ Stop adding unrelated features. Freeze the resolved V1 scope, then close evidenc
    waivers/non-goals).
 4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
    CUSTOS design as its own phase: L4 daemon restart/verified restore,
-   automatic vault self-heal/service restart, online key overlap/remote
-   revocation, replayable receipts, GC, and action fault injection. Do not call
-   the current slice delivered.
+   automatic vault self-heal, online key overlap/remote revocation, replayable
+   receipts, GC, and action fault injection. Do not call the current slice
+   delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault
    injection; fix findings.
 6. Dogfood daily on the target for the stated period; keep the ledger current.

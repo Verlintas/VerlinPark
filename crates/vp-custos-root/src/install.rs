@@ -2118,6 +2118,83 @@ pub fn repair_installation(
     })
 }
 
+/// Restart only the fixed CUSTOS LaunchDaemons affected by repaired baseline
+/// files. No arbitrary command, PID, or plist path is accepted. Changed plists
+/// are reloaded with bootout/bootstrap; binary-only changes use kickstart.
+pub fn restart_repaired_services(
+    options: &VaultRepairOptions,
+    repaired: &[PathBuf],
+    runner: &dyn CommandRunner,
+) -> Result<Vec<String>, InstallError> {
+    let mut labels = Vec::new();
+    for path in repaired {
+        if path == &options.layout.bin_dir().join(MONITOR_BINARY) {
+            push_label(&mut labels, "com.verlintas.custos-root-monitor");
+        } else if path == &options.layout.bin_dir().join(EXECUTOR_BINARY) {
+            push_label(&mut labels, "com.verlintas.custos-root-executor");
+        } else if path == &options.layout.bin_dir().join(ROLE_BINARY) {
+            for role in Role::ALL {
+                push_label(
+                    &mut labels,
+                    &format!("com.verlintas.custos-{}", role.as_str()),
+                );
+            }
+        } else if let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && let Some(label) = name.strip_suffix(".plist")
+            && path.parent() == Some(options.locations.launch_daemons_dir.as_path())
+            && daemon_labels().iter().any(|known| known == label)
+        {
+            push_label(&mut labels, label);
+        }
+    }
+    for label in &labels {
+        let plist = options
+            .locations
+            .launch_daemons_dir
+            .join(format!("{label}.plist"));
+        if repaired.iter().any(|path| path == &plist) {
+            let _ = runner.run(&CommandRequest::new(
+                LAUNCHCTL,
+                vec!["bootout".to_string(), format!("system/{label}")],
+            ));
+            run_ok(
+                runner,
+                LAUNCHCTL,
+                vec![
+                    "bootstrap".to_string(),
+                    "system".to_string(),
+                    plist.display().to_string(),
+                ],
+                "launchctl bootstrap repaired service",
+            )?;
+        } else {
+            run_ok(
+                runner,
+                LAUNCHCTL,
+                vec![
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    format!("system/{label}"),
+                ],
+                "launchctl kickstart repaired service",
+            )?;
+        }
+        run_ok(
+            runner,
+            LAUNCHCTL,
+            vec!["print".to_string(), format!("system/{label}")],
+            "launchctl print repaired service",
+        )?;
+    }
+    Ok(labels)
+}
+
+fn push_label(labels: &mut Vec<String>, label: &str) {
+    if !labels.iter().any(|existing| existing == label) {
+        labels.push(label.to_string());
+    }
+}
+
 pub fn verify_installation(
     options: &UninstallOptions,
 ) -> Result<InstallVerification, InstallError> {

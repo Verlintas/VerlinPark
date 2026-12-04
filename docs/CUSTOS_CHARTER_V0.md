@@ -5,9 +5,9 @@ Observer and a partial CUSTOS Advanced slice (SELFTEST-01, the full L2 catalog
 RPR-01–RPR-07, L3a–L3d, project/daemon REC-03 safe mode, REC-04
 stop-all-sessions, daemon-side Advanced marker signature verification,
 independent daemon 2-of-3 quorum verification, a root-owned baseline
-vault/local generation anchor, explicit vault repair, and explicit
-role/install-key rotation) are implemented; the remaining L4 restart/restore
-actions and automatic vault self-heal/service restart are not. The embedded canonical draft still says
+vault/local generation anchor, explicit vault repair with opt-in fixed-service
+restart, and explicit role/install-key rotation) are implemented; the remaining
+L4 restart/restore actions and automatic vault self-heal are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**
@@ -90,10 +90,11 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   daemon verifies the Advanced marker signature and the carried 2-of-3 action
   intent independently of the root executor. The installer also writes a
   signed root-owned baseline vault and local generation anchor; verification
-  detects drift and an explicit `vault-repair --yes` restores baseline files;
+  detects drift and an explicit `vault-repair --yes` restores baseline files
+  (optionally restarting the fixed affected CUSTOS services);
   `rotate-role --yes` and `rotate-install-key --yes` replace keys and require a
-  new SELFTEST marker for the install key. Automatic self-heal/service restart
-  and online overlap/remote revocation are not implemented. The remaining L4
+  new SELFTEST marker for the install key. Automatic self-heal and online
+  overlap/remote revocation are not implemented. The remaining L4
   restart/restore actions remain unimplemented until their
   fault-injection/shadow/rollback gates pass.
 

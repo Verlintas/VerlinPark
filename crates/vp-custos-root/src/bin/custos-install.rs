@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use vp_custos_root::install::{
     InstallOptions, RealOwnership, RotateRoleOptions, UninstallOptions, VaultRepairOptions,
-    install, repair_installation, rotate_role_key, uninstall, unix_now, verify_installation,
+    install, repair_installation, restart_repaired_services, rotate_role_key, uninstall, unix_now,
+    verify_installation,
 };
 use vp_custos_root::installer::{
     InstallFlags, InstallLocations, InstallerPlan, LAUNCH_DAEMONS_DIR, ROLE_STATE_ROOT,
@@ -136,6 +137,7 @@ fn verify_command(mut args: Vec<String>) -> Result<(), String> {
 fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
     let yes = take_switch(&mut args, "--yes");
     let json = take_switch(&mut args, "--json");
+    let restart_services = take_switch(&mut args, "--restart-services");
     if !yes {
         return Err("vault-repair requires --yes".to_string());
     }
@@ -148,10 +150,20 @@ fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
     };
     let outcome =
         repair_installation(&options, &RealOwnership).map_err(|error| error.to_string())?;
+    let restarted = if restart_services {
+        restart_repaired_services(&options, &outcome.repaired, &RealRunner)
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&outcome).map_err(|error| error.to_string())?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "repair": outcome,
+                "restarted_services": restarted,
+            }))
+            .map_err(|error| error.to_string())?
         );
     } else {
         println!("entries: {}", outcome.entries);
@@ -160,7 +172,13 @@ fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
         for path in &outcome.repaired {
             println!("repaired-path: {}", path.display());
         }
-        println!("services: not restarted automatically");
+        if restart_services {
+            for label in &restarted {
+                println!("restarted-service: {label}");
+            }
+        } else {
+            println!("services: not restarted automatically");
+        }
     }
     Ok(())
 }
@@ -320,7 +338,7 @@ fn print_help() {
            plan [--root PATH] [--launch-daemons PATH] [--role-state-root PATH] [--json]\n\
            install (--dry-run|--yes) [--upgrade] [--source-dir DIR] [paths...]\n\
            verify [paths...]\n\
-           vault-repair --yes [--json] [paths...]\n\
+           vault-repair --yes [--restart-services] [--json] [paths...]\n\
            rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
            rotate-install-key --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\

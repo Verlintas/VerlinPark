@@ -14,7 +14,7 @@ use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
 use crate::install::{
     DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, RotateRoleOptions, SW_VERS,
     UninstallOptions, VaultRepairOptions, atomic_write_file, install, repair_installation,
-    rotate_role_key, uninstall, verify_installation,
+    restart_repaired_services, rotate_role_key, uninstall, verify_installation,
 };
 use crate::installer::{
     EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
@@ -883,6 +883,57 @@ fn vault_repair_restores_a_tampered_baseline_file() {
     let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
         .expect("install key");
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());
+}
+
+#[test]
+fn vault_repair_restarts_only_affected_fixed_services() {
+    let (fixture, _ownership, _record) = install_fixture();
+    let runner = FakeRunner::new();
+    let options = VaultRepairOptions {
+        layout: fixture.layout.clone(),
+        locations: fixture.locations.clone(),
+        expected_uid: fixture.uid,
+    };
+    let role_binary = fixture.layout.bin_dir().join(ROLE_BINARY);
+    let labels = restart_repaired_services(&options, &[role_binary], &runner).expect("restart");
+    assert_eq!(labels.len(), 4);
+    let calls = runner.calls();
+    assert!(calls.iter().any(|call| {
+        call.program == LAUNCHCTL
+            && call.args
+                == vec![
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    "system/com.verlintas.custos-core".to_string(),
+                ]
+    }));
+    assert!(calls.iter().any(|call| {
+        call.program == LAUNCHCTL
+            && call.args
+                == vec![
+                    "print".to_string(),
+                    "system/com.verlintas.custos-sentinel".to_string(),
+                ]
+    }));
+
+    let runner = FakeRunner::new();
+    let plist = fixture
+        .locations
+        .launch_daemons_dir
+        .join("com.verlintas.custos-root-monitor.plist");
+    let labels = restart_repaired_services(&options, std::slice::from_ref(&plist), &runner)
+        .expect("restart");
+    assert_eq!(labels, vec!["com.verlintas.custos-root-monitor"]);
+    let calls = runner.calls();
+    assert!(calls.iter().any(|call| {
+        call.program == LAUNCHCTL
+            && call.args
+                == vec![
+                    "bootstrap".to_string(),
+                    "system".to_string(),
+                    plist.display().to_string(),
+                ]
+    }));
 }
 
 #[test]

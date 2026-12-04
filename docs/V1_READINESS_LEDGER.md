@@ -444,9 +444,9 @@ worktree/merge-entry quarantine, L3d project dispatch freeze, project/daemon
 `REC-03` safe mode, `REC-04` cooperative stop-all-sessions, daemon-side
 Advanced marker signature verification, independent daemon 2-of-3 quorum
 verification, a signed root-owned baseline vault/local generation anchor,
-explicit vault repair, explicit role-key rotation, and explicit install-key
-rotation are implemented. A disposable macOS 15 arm64 VM installed the ring
-(97 checks), kept it installed
+explicit vault repair (including opt-in fixed-service restart), explicit
+role-key rotation, and explicit install-key rotation are implemented. A
+disposable macOS 15 arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
@@ -629,9 +629,13 @@ Phase 1 backend slice implemented now:
   blob, and the anchor before writing, restricts every path to the Advanced
   root/LaunchDaemon/role-state roots, refuses symlinks/directories/non-files,
   and atomically restores drifted/missing sources with manifest mode and
-  `root:wheel` ownership. A corrupt blob fails before any write. Services are
-  not restarted automatically; automatic self-heal, service restart/running-
-  image proof, and remote anchoring remain open;
+  `root:wheel` ownership. A corrupt blob fails before any write;
+- post-repair fixed-service restart (ADR-0263, implemented and test-covered,
+  not VM-drilled): `vault-repair --restart-services` maps repaired files to the
+  closed CUSTOS service catalog, uses `kickstart` for binaries and
+  `bootout`/`bootstrap`/`print` for changed plists, and never accepts an
+  arbitrary PID/path. Explicit opt-in, not automatic self-heal; it does not
+  restart the VerlinPark daemon/GUI helpers or prove the running image;
 - explicit role-key rotation (ADR-0261, implemented and test-covered, not
   VM-drilled): `custos-install rotate-role --role ... --yes` validates the
   existing seed/public key, writes a new role seed (`0400`, role owner) and
@@ -656,8 +660,8 @@ Phase 1 backend slice implemented now:
   primary-machine install was performed.
 
 Still open: the remaining L4 daemon restart / verified-restore actions,
-automatic vault self-heal/service restart and remote anchoring, a
-primary-machine install (not recommended), online key overlap/grace, remote
+automatic vault self-heal and remote anchoring, a primary-machine install (not
+recommended), online key overlap/grace, remote
 revocation/transparency, receipt bundle/replay/`db-rebuild` projection,
 action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
@@ -666,10 +670,10 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=2`
-5,064 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
+5,065 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,807 lib
 (2 ignored); `vp-protocol` 334; `vp-store` 448; `vp-daemon` 91; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74;
-`vp-custos-root` 88 lib + 2 bin; workspace clippy and fmt pass. The full app
+`vp-custos-root` 89 lib + 2 bin; workspace clippy and fmt pass. The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1130,15 +1134,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,064 passed / 0 failed / 6 ignored (79 test binaries) |
+| `cargo test --workspace --no-fail-fast -- --test-threads=2` | 5,065 passed / 0 failed / 6 ignored (79 test binaries) |
 | `vp-core` lib | 2,807 passed / 2 ignored |
 | `vp-protocol` | 334 passed |
 | `vp-store` | 448 passed plus module governance |
 | `vp-daemon` | 91 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 passed |
-| `vp-custos-root` | 88 lib + 2 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair, and explicit role/install-key rotation implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 89 lib + 2 bin passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, and explicit role/install-key rotation implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

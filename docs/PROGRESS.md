@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-04 CUSTOS post-repair fixed-service restart
+
+- Added ADR-0263. `custos-install vault-repair --yes --restart-services`
+  restarts only the fixed CUSTOS services affected by repaired files.
+- `bin/custos-monitor` maps to the root monitor, `custos-executor` to the root
+  executor, `custos-role` to all four role daemons, and an exact
+  `com.verlintas.custos-*.plist` to that label. Other files restart nothing.
+- Binary changes use `launchctl kickstart -k`; changed plists use best-effort
+  `bootout`, `bootstrap`, and `print`. Labels are fixed/deduplicated; no PID or
+  arbitrary path.
+- Limits: explicit opt-in, not automatic self-heal; does not restart the
+  VerlinPark daemon/GUI helpers; no health proof that the running image is the
+  repaired one; test-covered only, no VM drill or root installation.
+- Tests: **5,065 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS explicit install-key rotation
 
 - Added ADR-0262. `custos-install rotate-install-key --yes` replaces the
