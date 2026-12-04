@@ -8,6 +8,21 @@
 
 ---
 
+## 2026-12-04 isolated CUSTOS Observer socket smoke
+
+- Ran `custosd --data-dir <temp> --socket <temp>/custos.sock` in an isolated
+  temporary directory (no LaunchAgent install, no real data directory).
+- `custos ping`, `status --json`, `health --json`, `charter --json`, and
+  `diagnostics --json` all answered. The empty DB reported `database missing`
+  as expected; `advanced_installed=false` and the draft charter hash matched.
+- Diagnostics wrote standard/forensic ZIPs to the default Downloads diagnostics
+  folder (not the temp data dir); both files were removed after the smoke.
+- This is not primary-machine Observer acceptance: no user LaunchAgent was
+  installed, no persistent socket/ring was verified, and no real project data
+  was probed.
+
+---
+
 ## 2026-12-04 CUSTOS receipt inspection and retention
 
 - Added ADR-0265. `custos.receipts.list` / `vp custos-receipts` returns up to

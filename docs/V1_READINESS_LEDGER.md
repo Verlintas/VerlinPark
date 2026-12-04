@@ -658,6 +658,13 @@ Phase 1 backend slice implemented now:
   and audits `install-key.rotated`. SELFTEST-01 must re-sign the marker; actions
   fail closed until then. Online overlap/grace, remote revocation/transparency,
   and escrow remain open;
+- isolated Observer socket smoke (2026-12-04): `custosd` ran in a temporary
+  data dir with a temporary Unix socket; `custos ping/status/health/charter/
+  diagnostics` answered, the empty DB reported `database missing`, and
+  `advanced_installed=false`. Diagnostics wrote to the default Downloads
+  diagnostics folder and both ZIPs were removed after the smoke. No LaunchAgent
+  install, persistent socket/ring, or real project probe was performed, so this
+  is not primary-machine Observer acceptance;
 - receipt inspection/retention (ADR-0265, implemented and test-covered at the
   store layer, not VM-drilled): `custos.receipts.list` / `vp custos-receipts`
   returns bounded newest receipts with a status filter; `custos.receipts.prune`
