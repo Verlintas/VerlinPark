@@ -615,6 +615,8 @@ pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 pub const CUSTOS_ACTION_REC_03: &str = "REC-03";
 /// Request cooperative preemption of every locally live session.
 pub const CUSTOS_ACTION_REC_04: &str = "REC-04";
+/// Restart one fixed CUSTOS peer service.
+pub const CUSTOS_ACTION_SELF_04: &str = "SELF-04";
 /// Signed install-key attestation schema.
 pub const ACTION_ATTESTATION_SCHEMA: &str = "verlinpark.custos_action_attestation/v1";
 /// Domain separator for action attestation signatures.
@@ -641,6 +643,8 @@ pub const ACTION_MERGE_ENTRY_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-MERGE-ENTRY-TARG
 pub const ACTION_PROJECT_DISPATCH_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-PROJECT-DISPATCH-TARGET-V1\0";
 /// Domain separator for a daemon-scoped target.
 pub const ACTION_DAEMON_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-DAEMON-TARGET-V1\0";
+/// Domain separator for a fixed CUSTOS service target.
+pub const ACTION_SERVICE_TARGET_DOMAIN: &[u8] = b"VP-CUSTOS-SERVICE-TARGET-V1\0";
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
 /// Maximum accepted attestation lifetime.
@@ -694,6 +698,8 @@ pub const PROJECT_POSTCONDITION_SAFE_MODE: &str = "project_safe_mode";
 pub const DAEMON_POSTCONDITION_SAFE_MODE: &str = "daemon_safe_mode";
 /// Cooperative preemption was requested for all locally live sessions.
 pub const DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED: &str = "sessions_stop_requested";
+/// One fixed CUSTOS peer service restart was requested.
+pub const SERVICE_POSTCONDITION_RESTART_REQUESTED: &str = "service_restart_requested";
 pub const PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE: &str = "dispatch_freeze";
 pub const PROJECT_CONTAINMENT_MODE_SAFE_MODE: &str = "safe_mode";
 
@@ -1220,6 +1226,74 @@ impl DaemonTarget {
     }
 }
 
+/// One fixed CUSTOS peer service that the root executor may restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustosService {
+    RootMonitor,
+    Core,
+    Warden,
+    Anchor,
+    Sentinel,
+}
+
+impl CustosService {
+    pub const ALL: [Self; 5] = [
+        Self::RootMonitor,
+        Self::Core,
+        Self::Warden,
+        Self::Anchor,
+        Self::Sentinel,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RootMonitor => "root-monitor",
+            Self::Core => "core",
+            Self::Warden => "warden",
+            Self::Anchor => "anchor",
+            Self::Sentinel => "sentinel",
+        }
+    }
+
+    pub fn launch_label(self) -> &'static str {
+        match self {
+            Self::RootMonitor => "com.verlintas.custos-root-monitor",
+            Self::Core => "com.verlintas.custos-core",
+            Self::Warden => "com.verlintas.custos-warden",
+            Self::Anchor => "com.verlintas.custos-anchor",
+            Self::Sentinel => "com.verlintas.custos-sentinel",
+        }
+    }
+}
+
+/// One fixed CUSTOS service restart target. The root executor never accepts
+/// itself as a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTarget {
+    pub service: CustosService,
+}
+
+impl ServiceTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        canonical_action_json(self)
+    }
+
+    pub fn target_hash_for_action(&self, action_id: &str) -> Result<String, serde_json::Error> {
+        let body = canonical_action_json(self)?;
+        Ok(hash_action_target_body(
+            ACTION_SERVICE_TARGET_DOMAIN,
+            action_id,
+            &body,
+        ))
+    }
+}
+
 /// One daemon-wide safe-mode row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustosDaemonContainment {
@@ -1367,6 +1441,7 @@ pub enum CustosActionTarget {
     MergeEntry(MergeEntryQuarantineTarget),
     ProjectDispatch(ProjectDispatchTarget),
     Daemon(DaemonTarget),
+    Service(ServiceTarget),
 }
 
 impl CustosActionTarget {
@@ -1383,6 +1458,7 @@ impl CustosActionTarget {
             Self::MergeEntry(target) => target.validate(),
             Self::ProjectDispatch(target) => target.validate(),
             Self::Daemon(target) => target.validate(),
+            Self::Service(target) => target.validate(),
         }
     }
 
@@ -1399,6 +1475,7 @@ impl CustosActionTarget {
             Self::MergeEntry(target) => &target.session_id,
             Self::ProjectDispatch(_) => "",
             Self::Daemon(_) => "",
+            Self::Service(_) => "",
         }
     }
 
@@ -1419,6 +1496,7 @@ impl CustosActionTarget {
             Self::MergeEntry(target) => target.target_hash_for_action(action_id),
             Self::ProjectDispatch(target) => target.target_hash_for_action(action_id),
             Self::Daemon(target) => target.target_hash_for_action(action_id),
+            Self::Service(target) => target.target_hash_for_action(action_id),
         }
     }
 
@@ -1448,6 +1526,7 @@ impl CustosActionTarget {
                     CUSTOS_ACTION_CTN_06 | CUSTOS_ACTION_REC_03
                 )
                 | (Self::Daemon(_), CUSTOS_ACTION_REC_03 | CUSTOS_ACTION_REC_04)
+                | (Self::Service(_), CUSTOS_ACTION_SELF_04)
         )
     }
 }
@@ -1538,6 +1617,13 @@ impl Serialize for CustosActionTarget {
                 let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
                 if let Some(object) = value.as_object_mut() {
                     object.insert("kind".to_string(), Value::String("daemon".to_string()));
+                }
+                value.serialize(serializer)
+            }
+            Self::Service(target) => {
+                let mut value = serde_json::to_value(target).map_err(serde::ser::Error::custom)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("kind".to_string(), Value::String("service".to_string()));
                 }
                 value.serialize(serializer)
             }
@@ -1638,6 +1724,14 @@ impl<'de> Deserialize<'de> for CustosActionTarget {
                     .map_err(serde::de::Error::custom)?;
                 target.validate().map_err(serde::de::Error::custom)?;
                 Ok(Self::Daemon(target))
+            }
+            Some("service") => {
+                let mut object = object.clone();
+                object.remove("kind");
+                let target: ServiceTarget = serde_json::from_value(Value::Object(object))
+                    .map_err(serde::de::Error::custom)?;
+                target.validate().map_err(serde::de::Error::custom)?;
+                Ok(Self::Service(target))
             }
             // Tagged runtime-lease targets are accepted for forward
             // compatibility. The canonical serialized form stays bare so the
@@ -2978,6 +3072,28 @@ mod tests {
         assert_ne!(
             parsed.target_hash_for_action(CUSTOS_ACTION_REC_03).unwrap(),
             parsed.target_hash_for_action(CUSTOS_ACTION_REC_04).unwrap()
+        );
+    }
+
+    #[test]
+    fn service_target_is_tagged_and_only_accepts_self_04() {
+        let target = CustosActionTarget::Service(ServiceTarget {
+            service: CustosService::Core,
+        });
+        let value = serde_json::to_value(&target).unwrap();
+        assert_eq!(value["kind"], "service");
+        assert_eq!(value["service"], "core");
+        let parsed: CustosActionTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, target);
+        assert!(parsed.matches_action(CUSTOS_ACTION_SELF_04));
+        assert!(!parsed.matches_action(CUSTOS_ACTION_REC_04));
+        assert_eq!(parsed.session_id(), "");
+        assert_eq!(
+            parsed
+                .target_hash_for_action(CUSTOS_ACTION_SELF_04)
+                .unwrap()
+                .len(),
+            64
         );
     }
 

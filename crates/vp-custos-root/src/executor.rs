@@ -71,6 +71,8 @@ pub const CTN_07: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_07;
 pub const REC_03: &str = vp_protocol::custos::CUSTOS_ACTION_REC_03;
 /// Recovery action: request cooperative preemption of all locally live sessions.
 pub const REC_04: &str = vp_protocol::custos::CUSTOS_ACTION_REC_04;
+/// Self-heal action: restart one fixed CUSTOS peer service.
+pub const SELF_04: &str = vp_protocol::custos::CUSTOS_ACTION_SELF_04;
 
 /// Closed action catalog for the root executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,7 @@ pub enum RootAction {
     Ctn07,
     Rec03,
     Rec04,
+    Self04,
 }
 
 impl RootAction {
@@ -114,6 +117,7 @@ impl RootAction {
             CTN_07 => Some(Self::Ctn07),
             REC_03 => Some(Self::Rec03),
             REC_04 => Some(Self::Rec04),
+            SELF_04 => Some(Self::Self04),
             _ => None,
         }
     }
@@ -137,6 +141,7 @@ impl RootAction {
             Self::Ctn07 => CTN_07,
             Self::Rec03 => REC_03,
             Self::Rec04 => REC_04,
+            Self::Self04 => SELF_04,
         }
     }
 
@@ -163,13 +168,19 @@ impl RootAction {
         )
     }
 
+    /// Whether this action is executed locally by the root executor (no daemon
+    /// RPC).
+    pub fn is_local_action(self) -> bool {
+        matches!(self, Self::Self04)
+    }
+
     /// Closed target pairing. A lease target is only valid for RPR-01, a plan
     /// task claim only for RPR-02, a plan-task retry only for RPR-05, a session
     /// run only for RPR-03, a process target only for RPR-07/CTN-03, a worktree
     /// only for CTN-04, a merge entry only for CTN-05, a project dispatch
-    /// target only for CTN-06/REC-03, a daemon target for REC-03/REC-04, a GUI
-    /// lease only for CTN-07, and a session target only for RPR-04/RPR-06 or
-    /// CTN-01/CTN-02.
+    /// target only for CTN-06/REC-03, a daemon target for REC-03/REC-04, a
+    /// service target only for SELF-04, a GUI lease only for CTN-07, and a
+    /// session target only for RPR-04/RPR-06 or CTN-01/CTN-02.
     pub fn accepts_target(self, target: &vp_protocol::custos::CustosActionTarget) -> bool {
         target.matches_action(self.id())
     }

@@ -21,28 +21,31 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01,
     CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
     CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
+    CustosActionReceipt, CustosActionTarget, CustosService, DAEMON_POSTCONDITION_SAFE_MODE,
     DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, DaemonTarget, GUI_POSTCONDITION_RELEASED,
     GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
     PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
     ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
-    SCRATCH_POSTCONDITION_CLEANED, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
-    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
-    WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget, action_install_key_id,
-    custos_intent_hash,
+    SCRATCH_POSTCONDITION_CLEANED, SERVICE_POSTCONDITION_RESTART_REQUESTED, ServiceTarget,
+    SessionRunTarget, SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
+    TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget,
+    action_install_key_id, custos_intent_hash,
 };
 use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
 
-use crate::action::{apply_action, parse_target_json, target_helper, verify_action_intent};
+use crate::action::{
+    apply_action, apply_local_service_restart, parse_target_json, target_helper,
+    verify_action_intent,
+};
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
     CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, REC_03, REC_04, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05,
-    RPR_06, RPR_07, RootAction, SELFTEST_01,
+    RPR_06, RPR_07, RootAction, SELF_04, SELFTEST_01,
 };
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
@@ -50,6 +53,7 @@ use crate::installer::{
 use crate::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent};
 use crate::layout::RootLayout;
 use crate::marker::MarkerKey;
+use crate::runner::FakeRunner;
 
 const NOW: i64 = 1_800_000_000;
 const EPOCH: u64 = 7;
@@ -256,6 +260,12 @@ impl Fixture {
 
     fn daemon_safe_mode(&self) -> CustosActionTarget {
         CustosActionTarget::Daemon(DaemonTarget {})
+    }
+
+    fn service(&self) -> CustosActionTarget {
+        CustosActionTarget::Service(ServiceTarget {
+            service: CustosService::Core,
+        })
     }
 
     fn signed_intent(&self, target: &CustosActionTarget) -> SignedIntent {
@@ -641,6 +651,7 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::from_id(CTN_07), Some(RootAction::Ctn07));
     assert_eq!(RootAction::from_id(REC_03), Some(RootAction::Rec03));
     assert_eq!(RootAction::from_id(REC_04), Some(RootAction::Rec04));
+    assert_eq!(RootAction::from_id(SELF_04), Some(RootAction::Self04));
     assert_eq!(
         RootAction::from_id(SELFTEST_01),
         Some(RootAction::Selftest01)
@@ -698,7 +709,10 @@ fn action_catalog_and_target_helper_are_closed() {
     assert_eq!(RootAction::Ctn07.id(), CTN_07);
     assert_eq!(RootAction::Rec03.id(), REC_03);
     assert_eq!(RootAction::Rec04.id(), REC_04);
+    assert_eq!(RootAction::Self04.id(), SELF_04);
     assert!(RootAction::Rec04.is_daemon_action());
+    assert!(!RootAction::Self04.is_daemon_action());
+    assert!(RootAction::Self04.is_local_action());
     assert!(RootAction::Rpr02.is_daemon_action());
     assert!(RootAction::Rpr04.is_daemon_action());
     assert!(RootAction::Rpr06.is_daemon_action());
@@ -772,6 +786,12 @@ fn action_catalog_and_target_helper_are_closed() {
     let parsed = parse_target_json(stop_helper["target"].as_str().expect("target")).expect("parse");
     assert_eq!(parsed, daemon_stop);
     assert!(target_helper(REC_04, &fixture.session()).is_err());
+    let service = fixture.service();
+    let service_helper = target_helper(SELF_04, &service).expect("service helper");
+    let parsed =
+        parse_target_json(service_helper["target"].as_str().expect("target")).expect("parse");
+    assert_eq!(parsed, service);
+    assert!(target_helper(SELF_04, &fixture.session()).is_err());
 }
 
 #[test]
@@ -1399,6 +1419,56 @@ fn transport_rpc_and_receipt_failures_fail_closed_without_audit() {
         let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
         assert_eq!(chain.entries, 0, "{behavior:?}");
     }
+}
+
+#[test]
+fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let runner = FakeRunner::new();
+    let outcome = apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect("restart service");
+    assert_eq!(outcome.receipt.action_id, SELF_04);
+    assert_eq!(outcome.receipt.status, "requested");
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("service"));
+    assert_eq!(outcome.receipt.target_ref.as_deref(), Some("core"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(SERVICE_POSTCONDITION_RESTART_REQUESTED)
+    );
+    let calls = runner.calls();
+    assert!(calls.iter().any(|call| {
+        call.program == "/bin/launchctl"
+            && call.args
+                == vec![
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    "system/com.verlintas.custos-core".to_string(),
+                ]
+    }));
+    assert!(calls.iter().any(|call| {
+        call.program == "/bin/launchctl"
+            && call.args
+                == vec![
+                    "print".to_string(),
+                    "system/com.verlintas.custos-core".to_string(),
+                ]
+    }));
+    let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+    assert_eq!(chain.entries, 1);
+    assert_eq!(
+        parse_target_json(&serde_json::to_string(&target).unwrap()).unwrap(),
+        target
+    );
 }
 
 #[test]

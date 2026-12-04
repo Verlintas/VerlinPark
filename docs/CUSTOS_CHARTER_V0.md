@@ -6,9 +6,10 @@ RPR-01–RPR-07, L3a–L3d, project/daemon REC-03 safe mode, REC-04
 stop-all-sessions, daemon-side Advanced marker signature verification,
 independent daemon 2-of-3 quorum verification, a root-owned baseline
 vault/local generation anchor, explicit vault repair with opt-in fixed-service
-restart, opt-in automatic vault repair, explicit role/install-key rotation, and
-receipt inspection/retention) are implemented; the remaining L4 restart/restore
-actions and automatic repair outside the CUSTOS baseline are not. The embedded canonical draft still says
+restart, opt-in automatic vault repair, explicit role/install-key rotation,
+receipt inspection/retention, and manual SELF-04 peer-service restart) are
+implemented; the remaining L4 restart/restore actions and automatic repair
+outside the CUSTOS baseline are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
 new signed charter revision. The current runtime exposes the tier explicitly
 and never claims the draft text is current authority.**
@@ -96,10 +97,12 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   opt into the same repair through `vault-auto-repair --enable` behind a shared
   install lock. `rotate-role --yes` and `rotate-install-key --yes` replace keys
   and require a new SELFTEST marker for the install key. Receipts can be listed
-  and pruned under an explicit retention window. Automatic repair outside the
-  baseline, receipt bundle/replay, and online overlap/remote revocation are not
-  implemented. The remaining L4 restart/restore actions remain unimplemented
-  until their fault-injection/shadow/rollback gates pass.
+  and pruned under an explicit retention window. SELF-04 restarts one fixed
+  CUSTOS peer service through the root executor. Automatic repair outside the
+  baseline, automatic peer recovery, receipt bundle/replay, and online
+  overlap/remote revocation are not implemented. The remaining L4
+  restart/restore actions remain unimplemented until their
+  fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets
 

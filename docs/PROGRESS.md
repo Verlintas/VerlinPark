@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-04 CUSTOS manual SELF-04 peer-service restart
+
+- Added ADR-0266. `SELF-04` has a closed `service` target:
+  `root-monitor`, `core`, `warden`, `anchor`, or `sentinel`; the root executor
+  is not representable.
+- `custos-executor apply --action SELF-04 --service ... --target ... --yes`
+  verifies the 2-of-3 intent, runs fixed `launchctl kickstart -k system/<label>`
+  and `print`, records a local `requested` receipt
+  (`service_restart_requested`), and appends root audit. No daemon RPC, PID, or
+  arbitrary label is used.
+- Limits: `kickstart`/`print` is not health/new-PID proof; not automatic
+  peer-watchdog recovery; does not restart the VerlinPark daemon/GUI helpers;
+  test-covered only, no VM drill or root install.
+- Tests: **5,071 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS action fault-injection matrix
 
 - Added a root action fault-injection test across every action class: RPR-01/02/

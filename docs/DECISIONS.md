@@ -269,6 +269,7 @@
 | [0263](adr/0263-custos-post-repair-service-restart.md) | CUSTOS `vault-repair --restart-services` removes/reloads only the fixed CUSTOS services affected by repaired baseline files; no arbitrary PID/path or automatic self-heal | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
 | [0264](adr/0264-custos-opt-in-auto-vault-repair.md) | CUSTOS root monitor can opt into automatic verified vault repair and fixed-service restart via a root-owned policy file, guarded by a shared install lock and audited | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
 | [0265](adr/0265-custos-receipt-inspection-and-retention.md) | CUSTOS adds bounded receipt listing plus explicit retention pruning (dry-run/keep-latest/confirm); receipts remain non-event-backed operational state | Accepted (2026-12-04) | CUSTOS/Operations |
+| [0266](adr/0266-custos-self-04-peer-service-restart.md) | CUSTOS `SELF-04` restarts one fixed CUSTOS peer service locally through the root executor; the executor itself is not a target | Accepted (2026-12-04) | CUSTOS/Recovery |
 
 ---
 

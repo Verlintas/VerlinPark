@@ -31,16 +31,17 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07,
     CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
     CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
-    CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt,
-    CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
+    CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_SELF_04, CustosActionApplyParams, CustosActionAttestation,
+    CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
     DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
     MAX_ACTION_TARGET_JSON_BYTES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
     PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
     PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
     RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
-    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
+    SERVICE_POSTCONDITION_RESTART_REQUESTED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED,
+    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
     WORKTREE_POSTCONDITION_QUARANTINED,
 };
 use vp_protocol::discovery::Discovery;
@@ -53,6 +54,7 @@ use crate::installer::InstallRecord;
 use crate::intent::{IntentPayload, IntentVerifier, Role, SignedIntent, VerifiedIntent};
 use crate::layout::{DIR_ROOT_MODE, LayoutError, RootLayout, validate_existing_dir};
 use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
+use crate::runner::{CommandRequest, CommandRunner};
 use crate::runtime::{RuntimeError, load_trust_store};
 
 /// Short attestation lifetime. It is additionally capped by the intent expiry.
@@ -96,7 +98,7 @@ pub fn verify_action_intent(
 ) -> Result<(String, VerifiedIntent), ActionError> {
     let action = RootAction::from_id(&signed.payload.action_id)
         .ok_or_else(|| ActionError::UnsupportedAction(signed.payload.action_id.clone()))?;
-    if !action.is_daemon_action() {
+    if !action.is_daemon_action() && !action.is_local_action() {
         return Err(ActionError::UnsupportedAction(action.id().to_string()));
     }
     if !action.accepts_target(target) {
@@ -117,6 +119,7 @@ pub fn verify_action_intent(
                 RootAction::Ctn06 => "project dispatch",
                 RootAction::Rec03 => "project dispatch or daemon",
                 RootAction::Rec04 => "daemon",
+                RootAction::Self04 => "CUSTOS service",
                 RootAction::Ctn07 => "GUI lease",
                 RootAction::Selftest01 => "self-test",
             }
@@ -299,6 +302,84 @@ fn protocol_intent(signed: &SignedIntent) -> vp_protocol::custos::CustosSignedIn
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalActionOutcome {
+    pub receipt: CustosActionReceipt,
+    pub audit: AuditRecord,
+    pub receipt_sha256: String,
+}
+
+/// Restart one fixed CUSTOS peer service without contacting the VerlinPark
+/// daemon. The service label is closed by `CustosService`; the root executor is
+/// deliberately not a target.
+pub fn apply_local_service_restart(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    now_unix: i64,
+    runner: &dyn CommandRunner,
+) -> Result<LocalActionOutcome, ActionError> {
+    let (target_hash, verified) =
+        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
+    let CustosActionTarget::Service(service_target) = target else {
+        return Err(ActionError::Target(
+            "SELF-04 requires a service target".into(),
+        ));
+    };
+    let label = service_target.service.launch_label();
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec![
+                "kickstart".to_string(),
+                "-k".to_string(),
+                format!("system/{label}"),
+            ],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec!["print".to_string(), format!("system/{label}")],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let receipt = CustosActionReceipt::new_scoped(
+        "",
+        "service",
+        Some(service_target.service.as_str()),
+        CUSTOS_ACTION_SELF_04,
+        &target_hash,
+        &signed.payload.intent_id,
+        "requested",
+        SERVICE_POSTCONDITION_RESTART_REQUESTED,
+        now_unix,
+    );
+    let receipt_bytes = canonical_json(&receipt)?;
+    let receipt_sha256 = sha256_hex(&receipt_bytes);
+    let audit = append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: "action.requested".to_string(),
+            action_id: CUSTOS_ACTION_SELF_04.to_string(),
+            intent_id: signed.payload.intent_id.clone(),
+            epoch: record.epoch,
+            target_hash: target_hash.clone(),
+            signer_roles: verified.signer_roles,
+            receipt_file: format!("local-service:{label}"),
+            receipt_sha256: receipt_sha256.clone(),
+        },
+    )?;
+    Ok(LocalActionOutcome {
+        receipt,
+        audit,
+        receipt_sha256,
+    })
+}
+
 /// Full root action. The injectable transport keeps tests offline and makes the
 /// exact request/attestation observable.
 #[allow(clippy::too_many_arguments)]
@@ -313,6 +394,11 @@ pub fn apply_action(
     timeout: Duration,
     transport: &dyn DaemonTransport,
 ) -> Result<ActionOutcome, ActionError> {
+    if signed.payload.action_id == CUSTOS_ACTION_SELF_04 {
+        return Err(ActionError::UnsupportedAction(
+            "SELF-04 is a local action; use apply_local_service_restart".to_string(),
+        ));
+    }
     let (target_hash, verified) =
         verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
     let attestation = sign_action_attestation(
@@ -632,6 +718,11 @@ fn validate_receipt(
                 return Err(ActionError::ReceiptMismatch);
             }
         }
+        CustosActionTarget::Service(_) => {
+            return Err(ActionError::UnsupportedAction(
+                "SELF-04 uses a local receipt".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -643,7 +734,7 @@ pub fn target_helper(
 ) -> Result<serde_json::Value, ActionError> {
     let action = RootAction::from_id(action_id)
         .ok_or_else(|| ActionError::UnsupportedAction(action_id.to_string()))?;
-    if !action.is_daemon_action() {
+    if !action.is_daemon_action() && !action.is_local_action() {
         return Err(ActionError::UnsupportedAction(action_id.to_string()));
     }
     if !action.accepts_target(target) {
@@ -680,6 +771,8 @@ pub enum ActionError {
     ReceiptStatus(String),
     #[error("daemon discovery is invalid: {0}")]
     Discovery(String),
+    #[error("service restart command failed: {0}")]
+    Runner(String),
     #[error(transparent)]
     Client(#[from] ActionClientError),
     #[error(transparent)]

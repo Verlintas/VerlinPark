@@ -17,7 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use vp_custos_root::action::{
-    apply_action, parse_target_json, target_helper, verify_action_intent,
+    apply_action, apply_local_service_restart, parse_target_json, target_helper,
+    verify_action_intent,
 };
 use vp_custos_root::audit::verify_audit_chain;
 use vp_custos_root::daemon_client::{DEFAULT_ACTION_TIMEOUT, TcpDaemonTransport};
@@ -26,12 +27,14 @@ use vp_custos_root::executor::{
 };
 use vp_custos_root::installer::read_install_record;
 use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
+use vp_custos_root::runner::RealRunner;
 use vp_custos_root::runtime::{load_intent, load_intent_file, load_trust_store};
 use vp_custos_root::status::read_status;
 use vp_protocol::custos::{
-    CustosActionTarget, DaemonTarget, GuiLeaseTarget, MergeEntryQuarantineTarget,
+    CustosActionTarget, CustosService, DaemonTarget, GuiLeaseTarget, MergeEntryQuarantineTarget,
     PlanTaskClaimTarget, PlanTaskRetryTarget, ProjectDispatchTarget, RuntimeLeaseTarget,
-    SessionRunTarget, SessionTarget, SupervisedProcessTarget, WorktreeQuarantineTarget,
+    ServiceTarget, SessionRunTarget, SessionTarget, SupervisedProcessTarget,
+    WorktreeQuarantineTarget,
 };
 
 fn main() -> ExitCode {
@@ -147,7 +150,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Ctn06
         | RootAction::Ctn07
         | RootAction::Rec03
-        | RootAction::Rec04 => {
+        | RootAction::Rec04
+        | RootAction::Self04 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
             if execute {
@@ -202,6 +206,39 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
     }
     .map_err(|error| error.to_string())?;
     let target = parse_target_json(&target_json).map_err(|error| error.to_string())?;
+    if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_SELF_04 {
+        let outcome = apply_local_service_restart(
+            &layout,
+            0,
+            &record,
+            &signed,
+            &target,
+            unix_now(),
+            &RealRunner,
+        )
+        .map_err(|error| error.to_string())?;
+        println!("applied: true");
+        println!("status: {}", outcome.receipt.status);
+        println!("action: {}", outcome.receipt.action_id);
+        println!("intent: {}", outcome.receipt.intent_id);
+        if let Some(kind) = &outcome.receipt.target_kind {
+            println!("target-kind: {kind}");
+        }
+        if let Some(reference) = &outcome.receipt.target_ref {
+            println!("target-ref: {reference}");
+        }
+        if let Some(postcondition) = &outcome.receipt.postcondition {
+            println!("postcondition: {postcondition}");
+        }
+        println!("receipt-sha256: {}", outcome.receipt_sha256);
+        println!("audit-seq: {}", outcome.audit.entry.seq);
+        println!("audit-hash: {}", outcome.audit.hash);
+        println!(
+            "receipt: {}",
+            serde_json::to_string(&outcome.receipt).map_err(|error| error.to_string())?
+        );
+        return Ok(());
+    }
     let outcome = apply_action(
         &layout,
         0,
@@ -350,6 +387,21 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
                 return Err("REC-04 requires --daemon".to_string());
             }
             CustosActionTarget::Daemon(DaemonTarget {})
+        }
+        RootAction::Self04 => {
+            let service = match take_required(&mut args, "--service")?.as_str() {
+                "root-monitor" => CustosService::RootMonitor,
+                "core" => CustosService::Core,
+                "warden" => CustosService::Warden,
+                "anchor" => CustosService::Anchor,
+                "sentinel" => CustosService::Sentinel,
+                other => {
+                    return Err(format!(
+                        "unknown --service {other:?}; use root-monitor, core, warden, anchor, or sentinel"
+                    ));
+                }
+            };
+            CustosActionTarget::Service(ServiceTarget { service })
         }
         RootAction::Rec03 => {
             let daemon_scope = take_switch(&mut args, "--daemon");
@@ -527,6 +579,7 @@ fn print_help() {
            target --action CTN-07 --lease LEASE_ID --generation N --session ID --expires-at RFC3339 [--surface gui]\n\
            target --action REC-03 (--project PROJECT_ID | --daemon)\n\
            target --action REC-04 --daemon\n\
+           target --action SELF-04 --service <root-monitor|core|warden|anchor|sentinel>\n\
            audit-verify [--root DIR]\n\
            status [--root DIR]\n\
            daemon [--root DIR]\n\
@@ -546,6 +599,8 @@ fn print_help() {
          one worktree/branch or merge entry from integration. CTN-06 freezes\n\
          new project dispatch/admission. REC-03 enters project/daemon safe mode\n\
          (no dispatch, no merge, read-only tools). REC-04 requests cooperative\n\
+         stop-all-sessions. SELF-04 restarts one fixed CUSTOS peer service\n\
+         through launchctl and never targets the root executor itself.\n\
          preemption of all locally live sessions. CTN-07 releases only an\n\
          expired GUI lease."
     );
