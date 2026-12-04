@@ -8,6 +8,19 @@
 
 ---
 
+## 2026-12-04 CUSTOS action fault-injection matrix
+
+- Added a root action fault-injection test across every action class: RPR-01/02/
+  03/04/05/06/07, CTN-01/02/03/04/05/06/07, REC-03 project/daemon, and REC-04.
+- Each action is exercised with a transport failure and a mismatched receipt;
+  both must fail closed and append no root audit entry.
+- This covers transport/receipt faults, not daemon-side partial effects,
+  process crashes, or filesystem faults.
+- Tests: **5,069 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 isolated CUSTOS Observer socket smoke
 
 - Ran `custosd --data-dir <temp> --socket <temp>/custos.sock` in an isolated

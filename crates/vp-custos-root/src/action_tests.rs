@@ -1402,6 +1402,52 @@ fn transport_rpc_and_receipt_failures_fail_closed_without_audit() {
 }
 
 #[test]
+fn every_action_class_fails_closed_on_transport_and_receipt_faults() {
+    type TargetFn = fn(&Fixture) -> CustosActionTarget;
+    let cases: Vec<(&str, TargetFn)> = vec![
+        (RPR_01, |f| f.lease()),
+        (RPR_02, |f| f.plan_task()),
+        (RPR_03, |f| f.session_run()),
+        (RPR_04, |f| f.session()),
+        (RPR_05, |f| f.task_retry()),
+        (RPR_06, |f| f.session()),
+        (RPR_07, |f| f.process()),
+        ("CTN-01", |f| f.session()),
+        ("CTN-02", |f| f.session()),
+        (CTN_03, |f| f.process()),
+        (CTN_04, |f| f.worktree()),
+        (CTN_05, |f| f.merge_entry()),
+        (CTN_06, |f| f.project_dispatch()),
+        ("CTN-07", |f| f.gui_lease()),
+        (REC_03, |f| f.project_dispatch()),
+        (REC_03, |f| f.daemon_safe_mode()),
+        (REC_04, |f| f.daemon_safe_mode()),
+    ];
+    for (action, target_fn) in cases {
+        for behavior in [Behavior::TransportError, Behavior::WrongReceipt] {
+            let fixture = Fixture::new();
+            let target = target_fn(&fixture);
+            let signed = fixture.signed_intent_with(&target, action, NOW - 10, NOW + 60);
+            let transport = fixture.transport(behavior.clone());
+            apply_action(
+                &fixture.layout,
+                fixture.uid,
+                &fixture.record,
+                &signed,
+                &target,
+                &fixture.data_dir,
+                NOW,
+                Duration::from_millis(500),
+                &transport,
+            )
+            .expect_err("fault must fail closed");
+            let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+            assert_eq!(chain.entries, 0, "{action} {behavior:?}");
+        }
+    }
+}
+
+#[test]
 fn discovery_must_be_private_regular_and_bounded() {
     let fixture = Fixture::new();
     let path = fixture.data_dir.join("run/daemon.json");
