@@ -514,9 +514,10 @@ the monitor can opt into automatic verified repair via
 role key, `custos-install rotate-install-key --yes` replaces the install key
 and requires a new SELFTEST marker, both rotations write a signed key history
 with an optional bounded grace overlap and explicit local revocation, receipts
-can be listed/logically deleted under an explicit retention window and are
-mirrored in a hash-chained evidence log that `db-rebuild` replays and backups
-include, SELF-04 restarts one fixed CUSTOS peer service, and
+can be listed/logically deleted under an explicit retention window, mirrored in
+a hash-chained evidence log that `db-rebuild` replays and backups include,
+exported/imported as hash-verified evidence bundles, and erased/compacted from
+the active log, SELF-04 restarts one fixed CUSTOS peer service, and
 the monitor can opt into automatic stale-peer restart; all are test-covered but
 not VM-drilled
 (ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265/0266/0267/0268/0269).

@@ -10,7 +10,7 @@
 //! from SQLite at startup. A mirror record that exists while SQLite has neither
 //! the receipt nor a tombstone fails closed instead of resurrecting evidence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -21,7 +21,10 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use vp_protocol::custos::{CustosActionReceipt, CustosReceiptMirrorStatus};
+use vp_protocol::custos::{
+    CustosActionReceipt, CustosReceiptBundle, CustosReceiptBundleImportResult,
+    CustosReceiptMirrorStatus, CustosReceiptTombstone, RECEIPT_BUNDLE_SCHEMA,
+};
 
 use super::Store;
 use super::lease::format_time;
@@ -78,6 +81,8 @@ struct MirrorManifest {
     records: u64,
     tombstones: u64,
     head_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_head_hash: Option<String>,
     updated_at_unix: i64,
 }
 
@@ -361,6 +366,7 @@ impl Store {
         &self,
         records: &[MirrorRecord],
         generation: u64,
+        previous_head_hash: Option<String>,
     ) -> Result<()> {
         self.ensure_receipt_mirror_dir()?;
         let tombstones = records
@@ -377,6 +383,7 @@ impl Store {
             records: records.len() as u64,
             tombstones,
             head_hash: head,
+            previous_head_hash,
             updated_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
         };
         let bytes = serde_json::to_vec_pretty(&manifest)
@@ -466,7 +473,7 @@ impl Store {
             .manifest
             .map(|manifest| manifest.generation.saturating_add(1))
             .unwrap_or(1);
-        self.write_receipt_mirror_manifest(&records, generation)
+        self.write_receipt_mirror_manifest(&records, generation, None)
     }
 
     /// Append one committed receipt to the mirror. Failure is logged and left
@@ -737,6 +744,10 @@ impl Store {
                     .as_ref()
                     .map(|manifest| manifest.generation.saturating_add(1))
                     .unwrap_or(1),
+                snapshot
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.head_hash.clone()),
             )?;
         }
         let db = self.read_receipt_db_state()?;
@@ -824,11 +835,242 @@ impl Store {
                 &snapshot.records,
                 snapshot
                     .manifest
+                    .as_ref()
                     .map(|manifest| manifest.generation.saturating_add(1))
                     .unwrap_or(1),
+                snapshot
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.head_hash.clone()),
             )?;
         }
         self.custos_receipt_mirror_status()
+    }
+
+    /// Export a bounded, content-addressed receipt evidence bundle. The live
+    /// receipt table is not changed. A bundle larger than the limit fails
+    /// rather than silently truncating evidence.
+    pub fn export_custos_receipt_bundle(&self, limit: u32) -> Result<CustosReceiptBundle> {
+        if !(1..=5000).contains(&limit) {
+            bail!("CUSTOS receipt bundle limit must be between 1 and 5000");
+        }
+        let db = self.read_receipt_db_state()?;
+        let live: Vec<CustosActionReceipt> = db
+            .receipts
+            .iter()
+            .filter(|(intent_id, _)| !db.tombstones.contains_key(*intent_id))
+            .map(|(_, row)| row.receipt.clone())
+            .collect();
+        if live.len() > limit as usize || db.tombstones.len() > limit as usize {
+            bail!(
+                "CUSTOS receipt bundle would contain {} receipts and {} tombstones, above limit {}; prune or export in smaller batches",
+                live.len(),
+                db.tombstones.len(),
+                limit
+            );
+        }
+        let tombstones = db
+            .tombstones
+            .iter()
+            .map(|(intent_id, tombstone)| CustosReceiptTombstone {
+                intent_id: intent_id.clone(),
+                erased_at_unix: tombstone.erased_at_unix,
+                reason: tombstone.reason.clone(),
+                content_sha256: tombstone.content_sha256.clone(),
+            })
+            .collect();
+        let mut bundle = CustosReceiptBundle {
+            schema: RECEIPT_BUNDLE_SCHEMA.to_string(),
+            exported_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
+            receipts: live,
+            tombstones,
+            content_sha256: String::new(),
+        };
+        bundle.content_sha256 = bundle
+            .content_hash()
+            .context("hashing CUSTOS receipt bundle")?;
+        if !bundle.verify_content_hash() {
+            bail!("CUSTOS receipt bundle failed its own integrity check");
+        }
+        Ok(bundle)
+    }
+
+    /// Store an imported receipt bundle as isolated evidence. It never enters
+    /// `custos_action_receipts`, so it cannot satisfy local idempotency.
+    pub fn import_custos_receipt_bundle(
+        &self,
+        bundle: &CustosReceiptBundle,
+    ) -> Result<CustosReceiptBundleImportResult> {
+        if !bundle.verify_content_hash() {
+            bail!("CUSTOS receipt bundle content hash is invalid");
+        }
+        let mut seen = BTreeSet::new();
+        for receipt in &bundle.receipts {
+            if !seen.insert(receipt.intent_id.as_str()) {
+                bail!(
+                    "CUSTOS receipt bundle contains duplicate intent {}",
+                    receipt.intent_id
+                );
+            }
+        }
+        for tombstone in &bundle.tombstones {
+            if !seen.insert(tombstone.intent_id.as_str()) {
+                bail!(
+                    "CUSTOS receipt bundle contains conflicting intent {}",
+                    tombstone.intent_id
+                );
+            }
+        }
+        let bundle_sha256 = bundle.content_sha256.clone();
+        let payload =
+            serde_json::to_string(bundle).context("serializing imported CUSTOS receipt bundle")?;
+        let conn = self.lock()?;
+        let imported = conn.execute(
+            "INSERT OR IGNORE INTO custos_imported_receipt_bundles
+             (bundle_sha256, imported_at, exported_at_unix, receipts, tombstones, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                bundle_sha256,
+                OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
+                bundle.exported_at_unix,
+                bundle.receipts.len() as u64,
+                bundle.tombstones.len() as u64,
+                payload
+            ],
+        )? > 0;
+        Ok(CustosReceiptBundleImportResult {
+            bundle_sha256,
+            receipts: bundle.receipts.len() as u64,
+            tombstones: bundle.tombstones.len() as u64,
+            imported,
+        })
+    }
+
+    /// Rewrite the mirror with only the latest record per intent. This removes
+    /// older present payloads from the active log; it is not a secure wipe of
+    /// filesystem free pages, WAL, or prior backups.
+    pub fn compact_custos_receipt_mirror(&self) -> Result<CustosReceiptMirrorStatus> {
+        let _guard = self
+            .mirror_lock
+            .lock()
+            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
+        let snapshot = self.read_receipt_mirror()?;
+        if snapshot.manifest_stale {
+            bail!("CUSTOS receipt mirror manifest is stale; run receipt reconcile first");
+        }
+        if snapshot.records.is_empty() {
+            return self.custos_receipt_mirror_status();
+        }
+        let mut latest: BTreeMap<String, MirrorRecord> = BTreeMap::new();
+        for record in snapshot.records.iter().cloned() {
+            latest.insert(record.body.intent_id.clone(), record);
+        }
+        let mut kept: Vec<MirrorRecord> = latest.into_values().collect();
+        kept.sort_by_key(|record| record.body.seq);
+        let mut records = Vec::with_capacity(kept.len());
+        let mut prev_hash = GENESIS_HASH.to_string();
+        for (index, mut record) in kept.into_iter().enumerate() {
+            record.body.seq = index as u64 + 1;
+            record.content_hash = content_hash(&record.body)?;
+            record.prev_hash = prev_hash.clone();
+            record.hash = record_hash(&record.body, &prev_hash)?;
+            prev_hash = record.hash.clone();
+            records.push(record);
+        }
+        self.ensure_receipt_mirror_dir()?;
+        let path = self.receipt_mirror_log();
+        let temp = path.with_extension("jsonl.tmp");
+        let _ = fs::remove_file(&temp);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+            .with_context(|| format!("creating {}", temp.display()))?;
+        for record in &records {
+            let line = serde_json::to_vec(record)
+                .context("serializing compacted CUSTOS receipt mirror record")?;
+            file.write_all(&line)
+                .with_context(|| format!("writing {}", temp.display()))?;
+            file.write_all(b"\n")
+                .with_context(|| format!("writing {}", temp.display()))?;
+        }
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temp.display()))?;
+        fs::rename(&temp, &path)
+            .with_context(|| format!("renaming {} to {}", temp.display(), path.display()))?;
+        if let Ok(dir) = File::open(self.receipt_mirror_dir()) {
+            let _ = dir.sync_all();
+        }
+        let previous_head = snapshot.records.last().map(|record| record.hash.clone());
+        self.write_receipt_mirror_manifest(
+            &records,
+            snapshot
+                .manifest
+                .as_ref()
+                .map(|manifest| manifest.generation.saturating_add(1))
+                .unwrap_or(1),
+            previous_head,
+        )?;
+        self.custos_receipt_mirror_status()
+    }
+
+    /// Explicitly erase one receipt: commit a content-free tombstone, delete
+    /// the live row, append the tombstone, and compact the mirror. The
+    /// tombstone still prevents a rebuild from resurrecting the receipt.
+    pub fn erase_custos_receipt(&self, intent_id: &str) -> Result<CustosReceiptMirrorStatus> {
+        if intent_id.trim().is_empty() {
+            bail!("CUSTOS receipt intent id must not be empty");
+        }
+        let now = OffsetDateTime::now_utc();
+        let now_text = format_time(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT result_json FROM custos_action_receipts WHERE intent_id = ?1",
+                params![intent_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let existing_tombstone = tx
+            .query_row(
+                "SELECT content_sha256 FROM custos_receipt_tombstones WHERE intent_id = ?1",
+                params![intent_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let content_sha256 = match (row.as_deref(), existing_tombstone.as_deref()) {
+            (Some(result_json), _) => receipt_tombstone_content_sha256(result_json),
+            (None, Some(content_sha256)) => content_sha256.to_string(),
+            (None, None) => bail!("CUSTOS receipt or tombstone {intent_id} was not found"),
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO custos_receipt_tombstones
+             (intent_id, erased_at, reason, content_sha256, mirrored)
+             VALUES (?1, ?2, 'operator_erase', ?3, 0)",
+            params![intent_id, now_text, content_sha256],
+        )?;
+        tx.execute(
+            "DELETE FROM custos_action_receipts WHERE intent_id = ?1",
+            params![intent_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_tombstones_mirror(&[(
+            intent_id.to_string(),
+            now.unix_timestamp(),
+            "operator_erase".to_string(),
+            content_sha256,
+        )])?;
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE custos_receipt_tombstones SET mirrored = 1 WHERE intent_id = ?1",
+            params![intent_id],
+        )?;
+        drop(conn);
+        self.compact_custos_receipt_mirror()
+            .with_context(|| "receipt tombstone recorded but mirror compaction failed")
     }
 
     /// Replay the mirror into a rebuilt/short database. Existing receipts are
@@ -1191,5 +1433,133 @@ mod tests {
         let (project_id, scope) = store.custos_receipt_scope(&daemon).unwrap();
         assert_eq!(scope, "daemon");
         assert!(project_id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use crate::store::custos_project_action::CustosDaemonActionRequest;
+    use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use vp_protocol::custos::{ACTION_STATUS_APPLIED, CUSTOS_ACTION_REC_03};
+
+    fn request(intent: &str, now: i64) -> CustosDaemonActionRequest {
+        CustosDaemonActionRequest {
+            action_id: CUSTOS_ACTION_REC_03.to_string(),
+            intent_id: intent.to_string(),
+            intent_hash: "11".repeat(32),
+            target_hash: "22".repeat(32),
+            status: ACTION_STATUS_APPLIED.to_string(),
+            postcondition: "daemon_safe_mode".to_string(),
+            now_unix: now,
+        }
+    }
+
+    #[test]
+    fn receipt_bundle_round_trips_as_isolated_evidence() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store
+            .record_custos_daemon_action(&request(
+                &"aa".repeat(16),
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ))
+            .unwrap();
+        let mut bundle = store.export_custos_receipt_bundle(10).unwrap();
+        assert!(bundle.verify_content_hash());
+        assert_eq!(bundle.receipts.len(), 1);
+
+        let target_temp = TempDir::new().unwrap();
+        let target = Store::open(target_temp.path()).unwrap();
+        let imported = target.import_custos_receipt_bundle(&bundle).unwrap();
+        assert!(imported.imported);
+        assert_eq!(imported.receipts, 1);
+        assert!(
+            target
+                .list_custos_action_receipts(10, None)
+                .unwrap()
+                .is_empty()
+        );
+        let replay = target.import_custos_receipt_bundle(&bundle).unwrap();
+        assert!(!replay.imported);
+
+        bundle.receipts[0].status = "postcondition_failed".into();
+        assert!(!bundle.verify_content_hash());
+        assert!(target.import_custos_receipt_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn receipt_bundle_refuses_to_truncate_evidence() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store
+            .record_custos_daemon_action(&request(
+                &"bb".repeat(16),
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ))
+            .unwrap();
+        assert!(store.export_custos_receipt_bundle(0).is_err());
+        let bundle = store.export_custos_receipt_bundle(1).unwrap();
+        assert_eq!(bundle.receipts.len(), 1);
+        assert!(
+            store
+                .export_custos_receipt_bundle(1)
+                .unwrap()
+                .tombstones
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use crate::store::custos_project_action::CustosDaemonActionRequest;
+    use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use vp_protocol::custos::{ACTION_STATUS_APPLIED, CUSTOS_ACTION_REC_03};
+
+    #[test]
+    fn explicit_erase_removes_receipt_payload_and_keeps_a_tombstone() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let intent = "aa".repeat(16);
+        store
+            .record_custos_daemon_action(&CustosDaemonActionRequest {
+                action_id: CUSTOS_ACTION_REC_03.to_string(),
+                intent_id: intent.clone(),
+                intent_hash: "11".repeat(32),
+                target_hash: "22".repeat(32),
+                status: ACTION_STATUS_APPLIED.to_string(),
+                postcondition: "daemon_safe_mode".to_string(),
+                now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.list_custos_action_receipts(10, None).unwrap().len(),
+            1
+        );
+        let status = store.erase_custos_receipt(&intent).unwrap();
+        assert_eq!(status.db_receipts, 0);
+        assert_eq!(status.db_tombstones, 1);
+        assert_eq!(status.tombstones, 1);
+        assert_eq!(status.drift, 0);
+        assert!(
+            store
+                .list_custos_action_receipts(10, None)
+                .unwrap()
+                .is_empty()
+        );
+        let log = fs::read_to_string(store.receipt_mirror_log()).unwrap();
+        assert!(!log.contains("target_hash"));
+        assert!(log.contains(&intent));
+        assert_eq!(store.replay_custos_receipt_mirror().unwrap(), 1);
+        assert!(
+            store
+                .list_custos_action_receipts(10, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

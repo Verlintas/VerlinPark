@@ -47,7 +47,15 @@ pub(super) fn ensure_custos_action_schema(conn: &Connection) -> Result<()> {
             mirrored       INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_custos_receipt_tombstones_pending
-            ON custos_receipt_tombstones(mirrored);",
+            ON custos_receipt_tombstones(mirrored);
+        CREATE TABLE IF NOT EXISTS custos_imported_receipt_bundles (
+            bundle_sha256  TEXT PRIMARY KEY,
+            imported_at    TEXT NOT NULL,
+            exported_at_unix INTEGER NOT NULL,
+            receipts       INTEGER NOT NULL,
+            tombstones     INTEGER NOT NULL,
+            payload_json   TEXT NOT NULL
+        );",
     )?;
     Ok(())
 }

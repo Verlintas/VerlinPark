@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, dedicated receipt bundle export/import and secure erase/compaction, remote revocation/history anti-rollback, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04), primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/erase-compact + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, signed/anchored receipt evidence and true cryptographic erasure, remote revocation/history anti-rollback, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04), primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -117,8 +117,8 @@ executable (2026-12-04 update;
 L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart
 are test-covered but not VM-drilled). L4 daemon restart/verified restore,
 automatic repair outside the CUSTOS baseline, remote revocation/transparency,
-history-generation anti-rollback, dedicated receipt bundle export/import,
-secure receipt erase/compaction, health-confirmed peer recovery, and deeper
+history-generation anti-rollback, signed/anchored receipt evidence and true
+cryptographic erasure, health-confirmed peer recovery, and deeper
 fault injection are absent. The hash-chained receipt mirror, retention
 tombstones, startup reconcile, `db-rebuild` replay, and backup inclusion are
 implemented (ADR-0269). This is a CUSTOS implementation
@@ -129,8 +129,8 @@ phase, not a release checklist.
 CUSTOS is not yet V1-deliverable. If the current design is V1 (as clarified),
 V1 cannot be tagged until the remaining CUSTOS L4 restart/restore actions,
 automatic repair outside the baseline, running-image/start-time-confirmed peer recovery, online
-key overlap/remote revocation, dedicated receipt bundle export/import and
-secure erase, and primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
+key overlap/remote revocation, signed/anchored receipt evidence and true
+cryptographic erasure, and primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
 first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
 
 ## Must-close S0/S1 before V1

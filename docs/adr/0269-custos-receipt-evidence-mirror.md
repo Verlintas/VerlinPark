@@ -83,6 +83,35 @@ the same checksum/path allowlist as projects, session mirrors, and artifacts.
   `custos-receipts-reconcile --yes`; the human renderer has explicit receipt
   list/status/prune shapes.
 
+### Evidence bundle
+
+`custos.receipts.export` returns a bounded current-state bundle containing live
+receipts and content-free tombstones. It fails instead of truncating when the
+requested limit is exceeded. The bundle has schema
+`verlinpark.custos_receipt_bundle/v1` and a domain-separated SHA-256 over the
+canonical body; the CLI writes it as private JSON and refuses to overwrite
+without `--force`.
+
+`custos.receipts.import` requires `confirm:true`, verifies schema/hash/bounds
+and duplicate intent ids, and stores the bundle in
+`custos_imported_receipt_bundles` keyed by content hash. Imported evidence never
+enters `custos_action_receipts`, so it cannot satisfy local idempotency.
+Re-importing the same hash is idempotent.
+
+### Erase and compaction
+
+`custos.receipts.erase` requires an explicit intent id and confirmation. It
+commits an `operator_erase` tombstone and deletes the live row, appends the
+tombstone, and compacts the mirror to the latest record per intent. This removes
+older present payloads from the active log; it is not a secure wipe of
+filesystem free pages, WAL, or prior backups.
+
+`custos.receipts.compact` rewrites the active mirror with the latest record per
+intent, re-chains it, and records the previous head in the new manifest. It
+requires confirmation and does not change SQLite receipt rows.
+
+CLI: `custos-receipts-export`, `-import`, `-erase`, `-compact`.
+
 ## Security properties
 
 - The mirror stores receipt metadata only: no prompts, file content, secrets,
@@ -100,9 +129,12 @@ the same checksum/path allowlist as projects, session mirrors, and artifacts.
 - The hash chain is unkeyed and local. A root-level attacker who can rewrite
   both SQLite and the mirror is not detected; it is not a transparency log,
   remote attestation, or signed evidence bundle.
-- No dedicated export/import bundle with an external content hash, no secure
-  erase/compaction of old mirror lines, and no WAL/free-page/backup erasure yet.
-  Prune is a logical tombstone, not a cryptographic erase.
+- Bundle hashes are unsigned SHA-256 commitments, not signatures or external
+  attestations. A verifier must obtain the expected hash through a trusted
+  channel to detect a wholesale bundle replacement.
+- Erase/compaction removes payloads from the active mirror but does not wipe
+  SQLite free pages, WAL, filesystem blocks, or prior backups. Prune and erase
+  are logical tombstone semantics, not cryptographic erasure.
 - The mirror appends are not part of the receipt SQLite transaction. A crash can
   leave the mirror behind; startup/rebuild reconciliation repairs that case.
   There is no exactly-once mirror write across a crash.
@@ -115,5 +147,6 @@ the same checksum/path allowlist as projects, session mirrors, and artifacts.
 
 Receipt evidence now survives `db-rebuild` and backup/restore without becoming a
 session event or a second authorization source. Retention leaves durable
-tombstones. Bundle portability, authenticated evidence, and secure erasure
+tombstones, bundles provide portable hash-verified evidence, and erase/compact
+removes active-log payloads. Signed/anchored evidence and true secure erasure
 remain separate work.

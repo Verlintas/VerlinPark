@@ -1412,6 +1412,31 @@ mod custos_session_action_rpc_tests {
         .await
         .expect("reconcile");
         assert_eq!(status["pending_tombstones"], 0);
+
+        let exported = call_method(
+            &fixture.state,
+            "custos.receipts.export",
+            json!({"limit": 10}),
+        )
+        .await
+        .expect("export");
+        let bundle = exported["bundle"].clone();
+        let error = call_method(
+            &fixture.state,
+            "custos.receipts.import",
+            json!({"bundle": bundle.clone()}),
+        )
+        .await
+        .expect_err("import must require confirmation");
+        assert_eq!(typed_code(&error), "CUSTOS_RECEIPT_IMPORT_CONFIRM_REQUIRED");
+        let imported = call_method(
+            &fixture.state,
+            "custos.receipts.import",
+            json!({"bundle": bundle, "confirm": true}),
+        )
+        .await
+        .expect("import");
+        assert_eq!(imported["imported"], true);
     }
 
     #[tokio::test]

@@ -557,6 +557,84 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosReceiptsExport {
+            output,
+            limit,
+            force,
+        } => {
+            if output.exists() && !force {
+                bail!(
+                    "{} already exists; pass --force to replace it",
+                    output.display()
+                );
+            }
+            let response = rpc(
+                &discovery,
+                "custos.receipts.export",
+                json!({"limit": limit}),
+            )
+            .await?;
+            let bundle = response
+                .get("bundle")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("daemon returned no receipt bundle"))?;
+            let bytes = serde_json::to_vec_pretty(&bundle)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&output)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            serde_json::json!({
+                "output": output.to_string_lossy(),
+                "bytes": bytes.len(),
+                "bundle_sha256": bundle.get("content_sha256").and_then(serde_json::Value::as_str),
+            })
+        }
+        Command::CustosReceiptsImport { input, yes } => {
+            if !yes {
+                bail!("custos-receipts-import requires --yes");
+            }
+            let bytes = std::fs::read(&input)?;
+            let bundle: vp_protocol::custos::CustosReceiptBundle = serde_json::from_slice(&bytes)?;
+            rpc(
+                &discovery,
+                "custos.receipts.import",
+                json!({"bundle": bundle, "confirm": true}),
+            )
+            .await?
+        }
+        Command::CustosReceiptsErase { intent_id, yes } => {
+            if !yes {
+                bail!("custos-receipts-erase requires --yes");
+            }
+            rpc(
+                &discovery,
+                "custos.receipts.erase",
+                json!({"intent_id": intent_id, "confirm": true}),
+            )
+            .await?
+        }
+        Command::CustosReceiptsCompact { yes } => {
+            if !yes {
+                bail!("custos-receipts-compact requires --yes");
+            }
+            rpc(
+                &discovery,
+                "custos.receipts.compact",
+                json!({"confirm": true}),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

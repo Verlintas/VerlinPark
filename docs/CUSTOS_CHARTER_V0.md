@@ -105,7 +105,7 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   listed and logically deleted from SQLite under an explicit retention window;
   a hash-chained evidence mirror supports startup reconciliation and
   `db-rebuild` replay, and retention leaves content-free tombstones. Secure
-  erase/compaction and dedicated receipt bundle export/import remain open.
+  true cryptographic erasure and signed/anchored receipt evidence remain open.
   SELF-04 restarts one fixed CUSTOS peer service through the root executor; the
   monitor can opt into stale peer-role restart from fixed heartbeats. Automatic
   repair outside the baseline, running-image/start-time-confirmed peer

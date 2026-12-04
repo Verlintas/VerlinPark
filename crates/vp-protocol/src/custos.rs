@@ -658,6 +658,8 @@ pub const MAX_KEY_HISTORY_BYTES: u64 = 128 * 1024;
 pub const MAX_KEY_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// Daemon receipt schema returned by `custos.action.apply`.
 pub const ACTION_RECEIPT_SCHEMA: &str = "verlinpark.custos_action_receipt/v1";
+pub const RECEIPT_BUNDLE_SCHEMA: &str = "verlinpark.custos_receipt_bundle/v1";
+pub const RECEIPT_BUNDLE_SIGNATURE_DOMAIN: &[u8] = b"VP-CUSTOS-RECEIPT-BUNDLE-V1\0";
 /// Maximum accepted attestation lifetime.
 pub const MAX_ACTION_ATTESTATION_TTL_SECS: i64 = 300;
 /// Accepted clock skew for a not-yet-valid attestation.
@@ -2215,6 +2217,116 @@ pub struct CustosReceiptReconcileParams {
     pub confirm: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptEraseParams {
+    pub intent_id: String,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptCompactParams {
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptTombstone {
+    pub intent_id: String,
+    pub erased_at_unix: i64,
+    pub reason: String,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptBundle {
+    pub schema: String,
+    pub exported_at_unix: i64,
+    pub receipts: Vec<CustosActionReceipt>,
+    pub tombstones: Vec<CustosReceiptTombstone>,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptBundleExportParams {
+    #[serde(default = "default_bundle_limit")]
+    pub limit: u32,
+}
+
+fn default_bundle_limit() -> u32 {
+    1000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosReceiptBundleExportResult {
+    pub bundle: CustosReceiptBundle,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosReceiptBundleImportParams {
+    pub bundle: CustosReceiptBundle,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosReceiptBundleImportResult {
+    pub bundle_sha256: String,
+    pub receipts: u64,
+    pub tombstones: u64,
+    pub imported: bool,
+}
+
+impl CustosReceiptBundle {
+    pub fn message(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut unsigned = self.clone();
+        unsigned.content_sha256.clear();
+        let body = canonical_action_json(&unsigned)?;
+        let mut message = Vec::with_capacity(RECEIPT_BUNDLE_SIGNATURE_DOMAIN.len() + body.len());
+        message.extend_from_slice(RECEIPT_BUNDLE_SIGNATURE_DOMAIN);
+        message.extend_from_slice(&body);
+        Ok(message)
+    }
+
+    pub fn content_hash(&self) -> Result<String, serde_json::Error> {
+        let message = self.message()?;
+        Ok(sha256_hex(&message))
+    }
+
+    pub fn is_compatible(&self) -> bool {
+        self.schema == RECEIPT_BUNDLE_SCHEMA
+            && self.receipts.len() <= 5000
+            && self.tombstones.len() <= 5000
+            && self.receipts.iter().all(|receipt| {
+                !receipt.intent_id.is_empty()
+                    && receipt.target_hash.len() == 64
+                    && matches!(
+                        receipt.status.as_str(),
+                        ACTION_STATUS_REQUESTED
+                            | ACTION_STATUS_APPLIED
+                            | ACTION_STATUS_POSTCONDITION_FAILED
+                    )
+            })
+            && self.tombstones.iter().all(|tombstone| {
+                !tombstone.intent_id.is_empty() && tombstone.content_sha256.len() == 64
+            })
+            && !self.content_sha256.is_empty()
+    }
+
+    pub fn verify_content_hash(&self) -> bool {
+        self.is_compatible()
+            && self
+                .content_hash()
+                .is_ok_and(|hash| hash == self.content_sha256)
+    }
+}
+
 /// Bounded daemon receipt. It contains no lease token, daemon discovery token,
 /// install seed, or signature body. Session actions leave `lease_id` empty and
 /// `generation` zero; `postcondition` is the honest observation label
@@ -3536,6 +3648,42 @@ mod tests {
         let parsed: CustosActionReceipt = serde_json::from_value(value).unwrap();
         assert!(parsed.target_kind.is_none());
         assert!(parsed.target_ref.is_none());
+    }
+
+    #[test]
+    fn receipt_bundle_hash_covers_receipts_and_tombstones() {
+        let receipt = CustosActionReceipt::new_scoped(
+            "session",
+            "session",
+            Some("session"),
+            CUSTOS_ACTION_CTN_01,
+            &"11".repeat(32),
+            &"22".repeat(16),
+            ACTION_STATUS_REQUESTED,
+            "pause_requested",
+            1_800_000_000,
+        );
+        let mut bundle = CustosReceiptBundle {
+            schema: RECEIPT_BUNDLE_SCHEMA.into(),
+            exported_at_unix: 1_800_000_000,
+            receipts: vec![receipt],
+            tombstones: vec![CustosReceiptTombstone {
+                intent_id: "33".repeat(16),
+                erased_at_unix: 1_800_000_001,
+                reason: "retention".into(),
+                content_sha256: "44".repeat(32),
+            }],
+            content_sha256: String::new(),
+        };
+        bundle.content_sha256 = bundle.content_hash().unwrap();
+        assert!(bundle.verify_content_hash());
+        let mut tampered = bundle.clone();
+        tampered.receipts[0].status = ACTION_STATUS_APPLIED.into();
+        assert!(!tampered.verify_content_hash());
+        let mut duplicate = bundle.clone();
+        duplicate.tombstones[0].intent_id = duplicate.receipts[0].intent_id.clone();
+        duplicate.content_sha256 = duplicate.content_hash().unwrap();
+        assert!(duplicate.verify_content_hash());
     }
 
     #[test]

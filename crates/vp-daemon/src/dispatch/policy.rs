@@ -5,7 +5,9 @@ use vp_protocol::custos::{
     CustosDaemonContainmentClearResult, CustosDaemonContainmentListParams,
     CustosDaemonContainmentListResult, CustosProjectContainmentClearParams,
     CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
-    CustosProjectContainmentListResult, CustosReceiptListParams, CustosReceiptListResult,
+    CustosProjectContainmentListResult, CustosReceiptBundleExportParams,
+    CustosReceiptBundleExportResult, CustosReceiptBundleImportParams, CustosReceiptCompactParams,
+    CustosReceiptEraseParams, CustosReceiptListParams, CustosReceiptListResult,
     CustosReceiptPruneParams, CustosReceiptPruneResult, CustosReceiptReconcileParams,
 };
 
@@ -51,6 +53,97 @@ pub(super) async fn handle(
                 Ok(Ok(status)) => RpcResponse::success(id, status),
                 Ok(Err(error)) => internal_error(id, error),
                 Err(error) => internal_error(id, error.into()),
+            }
+        }
+        "custos.receipts.export" => {
+            match parse_params::<CustosReceiptBundleExportParams>(request.params) {
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.export_custos_receipt_bundle(params.limit)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(bundle)) => {
+                            RpcResponse::success(id, CustosReceiptBundleExportResult { bundle })
+                        }
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.receipts.import" => {
+            match parse_params::<CustosReceiptBundleImportParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.receipts.import requires explicit confirmation",
+                        json!({"code": "CUSTOS_RECEIPT_IMPORT_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.import_custos_receipt_bundle(&params.bundle)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(result)) => RpcResponse::success(id, result),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.receipts.erase" => match parse_params::<CustosReceiptEraseParams>(request.params) {
+            Ok(params) if !params.confirm => RpcResponse::error(
+                id,
+                RpcError::with_data(
+                    codes::INVALID_PARAMS,
+                    "custos.receipts.erase requires explicit confirmation",
+                    json!({"code": "CUSTOS_RECEIPT_ERASE_CONFIRM_REQUIRED"}),
+                ),
+            ),
+            Ok(params) => {
+                let store = state.engine.store().clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    store.erase_custos_receipt(&params.intent_id)
+                })
+                .await;
+                match result {
+                    Ok(Ok(status)) => RpcResponse::success(id, status),
+                    Ok(Err(error)) => internal_error(id, error),
+                    Err(error) => internal_error(id, error.into()),
+                }
+            }
+            Err(response) => response_with_id(id, response),
+        },
+        "custos.receipts.compact" => {
+            match parse_params::<CustosReceiptCompactParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.receipts.compact requires explicit confirmation",
+                        json!({"code": "CUSTOS_RECEIPT_COMPACT_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(_) => {
+                    let store = state.engine.store().clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || store.compact_custos_receipt_mirror())
+                            .await;
+                    match result {
+                        Ok(Ok(status)) => RpcResponse::success(id, status),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
             }
         }
         "custos.receipts.reconcile" => {

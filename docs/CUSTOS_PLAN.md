@@ -7,10 +7,10 @@ quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
 automatic vault repair, explicit role-key rotation, explicit install-key
 rotation, signed key history with bounded grace overlap and explicit local
-revocation, receipt inspection/retention with a hash-chained evidence mirror
-and `db-rebuild` replay, and manual SELF-04 peer-service
-restart and opt-in automatic peer-role restart implemented** (ADR-0235 /
-ADR-0247–ADR-0268); **v2 direction accepted**: CUSTOS Observer by
+revocation, receipt inspection/retention with a hash-chained evidence mirror,
+`db-rebuild` replay, hash-verified bundle export/import, and active-log
+erase/compaction, and manual SELF-04 peer-service restart and opt-in automatic
+peer-role restart implemented** (ADR-0235 / ADR-0247–ADR-0269); **v2 direction accepted**: CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
@@ -45,7 +45,7 @@ then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
 remaining L4 restart/restore actions, automatic repair outside the CUSTOS
-baseline, dedicated receipt bundle export/import and secure erase/compaction,
+baseline, signed/anchored receipt evidence and true cryptographic erasure,
 remote revocation/transparency and history-generation anti-rollback,
 running-image/start-time-confirmed peer recovery, and release signing remain
 open. Receipt mirror/`db-rebuild` replay is implemented (ADR-0269). Local key overlap/grace/revocation is
@@ -100,7 +100,7 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 5,092 passed / 0 failed / 6 ignored
+- Rust workspace tests: 5,096 passed / 0 failed / 6 ignored
 - Swift tests: 572 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
@@ -957,7 +957,7 @@ ADR-0235 adds `crates/vp-custos` with `custosd` and `custos`:
 - no mutation method, token, TCP listener, agent tool, or provider key.
 
 Tests: `vp-custos` 74 unit + 4 observe-CLI integration + 1 module-governance;
-`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,092 passed / 0 failed /
+`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,096 passed / 0 failed /
 6 ignored; full Swift suite 704 passed / 0 failed (572 app + 132 helper).
 The SwiftUI window is a normal GUI with the `Custos` wordmark as the only ASCII
 art: graphical diamond, nine dimension rows (including vault/process shadows), counts, ring line, local

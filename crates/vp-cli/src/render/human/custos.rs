@@ -6,6 +6,31 @@
 use serde_json::Value;
 
 pub(crate) fn print(value: &Value) -> bool {
+    if value.get("output").is_some()
+        && value.get("bytes").is_some()
+        && value.get("bundle_sha256").is_some()
+    {
+        println!(
+            "wrote CUSTOS receipt bundle {} ({} bytes, sha256 {})",
+            value["output"].as_str().unwrap_or("?"),
+            value["bytes"].as_u64().unwrap_or(0),
+            value["bundle_sha256"].as_str().unwrap_or("?")
+        );
+        return true;
+    }
+    if value.get("bundle_sha256").is_some()
+        && value.get("receipts").is_some()
+        && value.get("imported").is_some()
+    {
+        println!(
+            "CUSTOS receipt bundle {} imported={} receipts={} tombstones={}",
+            value["bundle_sha256"].as_str().unwrap_or("?"),
+            value["imported"].as_bool().unwrap_or(false),
+            value["receipts"].as_u64().unwrap_or(0),
+            value["tombstones"].as_u64().unwrap_or(0)
+        );
+        return true;
+    }
     if value.get("mirror_valid").is_some() && value.get("db_receipts").is_some() {
         println!(
             "receipt mirror: present={} valid={} manifest_stale={}",

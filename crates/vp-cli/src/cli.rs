@@ -2483,6 +2483,43 @@ pub(crate) enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Export a content-addressed CUSTOS receipt evidence bundle.
+    #[command(name = "custos-receipts-export")]
+    CustosReceiptsExport {
+        /// Output JSON file.
+        #[arg(long)]
+        output: PathBuf,
+        /// Maximum receipts/tombstones; fails rather than truncating.
+        #[arg(long, default_value_t = 1000)]
+        limit: u32,
+        /// Replace an existing output file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import a CUSTOS receipt evidence bundle as isolated evidence.
+    #[command(name = "custos-receipts-import")]
+    CustosReceiptsImport {
+        /// Input JSON bundle.
+        #[arg(long)]
+        input: PathBuf,
+        /// Explicit confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Erase one CUSTOS receipt and compact its mirror payload.
+    #[command(name = "custos-receipts-erase")]
+    CustosReceiptsErase {
+        #[arg(long)]
+        intent_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Compact the CUSTOS receipt mirror to its latest record per intent.
+    #[command(name = "custos-receipts-compact")]
+    CustosReceiptsCompact {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },
