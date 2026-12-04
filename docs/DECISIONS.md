@@ -267,6 +267,7 @@
 | [0261](adr/0261-custos-role-key-rotation.md) | CUSTOS `custos-install rotate-role --yes` replaces one role key, republishes `public/keys`, and audits the rotation; old intents fail closed and the role daemon needs a restart | Accepted (2026-12-04) | CUSTOS/Security |
 | [0262](adr/0262-custos-install-key-rotation.md) | CUSTOS `custos-install rotate-install-key --yes` replaces the install key, bumps the epoch, removes the stale marker, rewrites the vault/anchor, republishes keys, and audits; SELFTEST-01 must re-sign the marker | Accepted (2026-12-04) | CUSTOS/Security |
 | [0263](adr/0263-custos-post-repair-service-restart.md) | CUSTOS `vault-repair --restart-services` removes/reloads only the fixed CUSTOS services affected by repaired baseline files; no arbitrary PID/path or automatic self-heal | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
+| [0264](adr/0264-custos-opt-in-auto-vault-repair.md) | CUSTOS root monitor can opt into automatic verified vault repair and fixed-service restart via a root-owned policy file, guarded by a shared install lock and audited | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
 
 ---
 

@@ -8,6 +8,25 @@
 
 ---
 
+## 2026-12-04 CUSTOS opt-in automatic vault repair
+
+- Added ADR-0264. `custos-install vault-auto-repair (--enable|--disable) --yes
+  [--restart-services]` writes a root-owned `state/vault-auto-repair.json`.
+- The root monitor checks it about every 60s. When enabled it takes a shared
+  `state/install.lock`, skips if an installer holds the exclusive lock, runs the
+  verified repair path, optionally restarts the fixed affected CUSTOS services,
+  and appends `vault.auto_repaired` when anything was restored.
+- No file/disabled/lock-held is a no-op. The installer now holds an exclusive
+  advisory install lock across its mutation phase.
+- Limits: opt-in because auto-repair can revert intentional manual baseline
+  changes; same-host flock only; no SQLite/Git/audit repair; no VerlinPark
+  daemon/GUI restart or running-image health proof; test-covered only, no VM
+  drill or root installation.
+- Tests: **5,067 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS post-repair fixed-service restart
 
 - Added ADR-0263. `custos-install vault-repair --yes --restart-services`

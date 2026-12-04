@@ -19,6 +19,7 @@ use vp_custos_root::intent::Role;
 use vp_custos_root::key_rotation::{RotateInstallKeyOptions, rotate_install_key};
 use vp_custos_root::layout::RootLayout;
 use vp_custos_root::runner::RealRunner;
+use vp_custos_root::vault_watch::{VaultAutoRepairConfig, write_config};
 
 fn main() -> ExitCode {
     match run() {
@@ -42,6 +43,7 @@ fn run() -> Result<(), String> {
         "install" => install_command(args),
         "verify" => verify_command(args),
         "vault-repair" => vault_repair_command(args),
+        "vault-auto-repair" => vault_auto_repair_command(args),
         "rotate-role" => rotate_role_command(args),
         "rotate-install-key" => rotate_install_key_command(args),
         "uninstall" => uninstall_command(args),
@@ -179,6 +181,35 @@ fn vault_repair_command(mut args: Vec<String>) -> Result<(), String> {
         } else {
             println!("services: not restarted automatically");
         }
+    }
+    Ok(())
+}
+
+fn vault_auto_repair_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    let enable = take_switch(&mut args, "--enable");
+    let disable = take_switch(&mut args, "--disable");
+    let restart_services = take_switch(&mut args, "--restart-services");
+    if !yes {
+        return Err("vault-auto-repair requires --yes".to_string());
+    }
+    if enable == disable {
+        return Err("choose exactly one of --enable or --disable".to_string());
+    }
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let config = VaultAutoRepairConfig::new(enable, restart_services, unix_now());
+    write_config(&layout, &config, 0, &RealOwnership).map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("enabled: {}", config.enabled);
+        println!("restart-services: {}", config.restart_services);
+        println!("path: {}", layout.vault_auto_repair_config().display());
     }
     Ok(())
 }
@@ -339,6 +370,7 @@ fn print_help() {
            install (--dry-run|--yes) [--upgrade] [--source-dir DIR] [paths...]\n\
            verify [paths...]\n\
            vault-repair --yes [--restart-services] [--json] [paths...]\n\
+           vault-auto-repair (--enable|--disable) [--restart-services] --yes [--json] [paths...]\n\
            rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
            rotate-install-key --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\

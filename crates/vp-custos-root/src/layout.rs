@@ -169,6 +169,17 @@ impl RootLayout {
         self.state_dir().join("anchor.json")
     }
 
+    /// Advisory install lock. Installer holds it exclusively; the monitor
+    /// tries a shared lock before automatic vault repair.
+    pub fn install_lock(&self) -> PathBuf {
+        self.state_dir().join("install.lock")
+    }
+
+    /// Opt-in automatic vault repair policy for the root monitor.
+    pub fn vault_auto_repair_config(&self) -> PathBuf {
+        self.state_dir().join("vault-auto-repair.json")
+    }
+
     pub fn advanced_marker(&self) -> PathBuf {
         self.public_dir().join("advanced.json")
     }
@@ -272,6 +283,8 @@ impl RootLayout {
             (self.epoch_file(), FILE_PRIVATE_MODE),
             (self.anchor_file(), FILE_PRIVATE_MODE),
             (self.vault_manifest(), FILE_PRIVATE_MODE),
+            (self.install_lock(), FILE_PRIVATE_MODE),
+            (self.vault_auto_repair_config(), FILE_PRIVATE_MODE),
             (self.install_key_public(), FILE_PUBLIC_KEY_MODE),
             (self.install_key_seed(), 0o400),
             (self.advanced_marker(), FILE_MARKER_MODE),

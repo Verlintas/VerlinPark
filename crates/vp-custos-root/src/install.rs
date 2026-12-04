@@ -160,6 +160,7 @@ pub fn install(
         runner,
         ownership,
         tx: Transaction::default(),
+        _install_lock: None,
     };
     match installer.apply() {
         Ok(record) => {
@@ -457,6 +458,7 @@ struct Installer<'a> {
     runner: &'a dyn CommandRunner,
     ownership: &'a dyn Ownership,
     tx: Transaction,
+    _install_lock: Option<File>,
 }
 
 impl Installer<'_> {
@@ -470,6 +472,7 @@ impl Installer<'_> {
             }
         }
         self.create_base_directories()?;
+        self.acquire_install_lock()?;
         if self.options.upgrade {
             let backup = self.options.layout.state_dir().join(format!(
                 "install-backup-{}-{}",
@@ -489,6 +492,42 @@ impl Installer<'_> {
         let record = self.write_install_record(roles, install_key)?;
         self.write_vault_and_anchor(&record, install_seed)?;
         Ok(record)
+    }
+
+    fn acquire_install_lock(&mut self) -> Result<(), InstallError> {
+        let path = self.options.layout.install_lock();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(FILE_PRIVATE_MODE)
+            .open(&path)
+            .map_err(|source| InstallError::Io {
+                context: "open install lock",
+                path: path.clone(),
+                source,
+            })?;
+        file.set_permissions(fs::Permissions::from_mode(FILE_PRIVATE_MODE))
+            .map_err(|source| InstallError::Io {
+                context: "set install lock mode",
+                path: path.clone(),
+                source,
+            })?;
+        self.ownership
+            .chown(&path, self.options.expected_uid, 0)
+            .map_err(|source| InstallError::Io {
+                context: "chown install lock",
+                path: path.clone(),
+                source,
+            })?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| {
+            InstallError::Preflight(
+                "another CUSTOS install or vault repair is in progress".to_string(),
+            )
+        })?;
+        self._install_lock = Some(file);
+        Ok(())
     }
 
     fn create_base_directories(&mut self) -> Result<(), InstallError> {

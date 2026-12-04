@@ -2,12 +2,14 @@
 //! recording `Ownership`; paths are temporary directories.
 
 use std::fs;
+use std::fs::OpenOptions;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use fs2::FileExt;
 use tempfile::TempDir;
 
 use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
@@ -883,6 +885,68 @@ fn vault_repair_restores_a_tampered_baseline_file() {
     let key = crate::marker::load_public_key(&record.install_key_public, fixture.uid)
         .expect("install key");
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &key).is_ok());
+}
+
+#[test]
+fn automatic_vault_repair_is_opt_in_and_restores_drift() {
+    use crate::vault_watch;
+    let (fixture, ownership, _record) = install_fixture();
+    let runner = FakeRunner::new();
+    let disabled =
+        vault_watch::auto_repair_once(&fixture.layout, fixture.uid, NOW, &ownership, &runner)
+            .expect("disabled");
+    assert_eq!(disabled.skipped.as_deref(), Some("disabled"));
+
+    vault_watch::write_config(
+        &fixture.layout,
+        &vault_watch::VaultAutoRepairConfig::new(true, true, NOW),
+        fixture.uid,
+        &ownership,
+    )
+    .expect("enable");
+    let binary = fixture.layout.bin_dir().join(ROLE_BINARY);
+    let original = fs::read(&binary).expect("binary");
+    fs::write(&binary, b"tampered").expect("tamper");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("mode");
+    let outcome =
+        vault_watch::auto_repair_once(&fixture.layout, fixture.uid, NOW + 1, &ownership, &runner)
+            .expect("auto repair");
+    assert!(outcome.repaired.contains(&binary));
+    assert_eq!(fs::read(&binary).expect("restored"), original);
+    assert_eq!(outcome.restarted.len(), 4);
+    assert!(!runner.calls().is_empty());
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+}
+
+#[test]
+fn automatic_vault_repair_skips_while_install_lock_is_held() {
+    use crate::vault_watch;
+    let (fixture, ownership, _record) = install_fixture();
+    vault_watch::write_config(
+        &fixture.layout,
+        &vault_watch::VaultAutoRepairConfig::new(true, false, NOW),
+        fixture.uid,
+        &ownership,
+    )
+    .expect("enable");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(fixture.layout.install_lock())
+        .expect("lock");
+    lock.try_lock_exclusive().expect("exclusive");
+    let outcome = vault_watch::auto_repair_once(
+        &fixture.layout,
+        fixture.uid,
+        NOW,
+        &ownership,
+        &FakeRunner::new(),
+    )
+    .expect("skip");
+    assert_eq!(outcome.skipped.as_deref(), Some("install_in_progress"));
+    lock.unlock().expect("unlock");
 }
 
 #[test]

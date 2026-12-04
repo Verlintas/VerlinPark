@@ -16,7 +16,10 @@ use std::time::Duration;
 use serde::Serialize;
 
 use vp_custos_root::audit::{AuditEvent, append_audit};
+use vp_custos_root::install::RealOwnership;
 use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
+use vp_custos_root::runner::RealRunner;
+use vp_custos_root::vault_watch::auto_repair_once;
 
 #[derive(Serialize)]
 struct Observation<'a> {
@@ -63,7 +66,15 @@ fn run() -> Result<(), String> {
     }
     record_audit(&layout, "monitor.start", "starting")?;
     let stop_path = layout.state_dir().join("monitor.stop");
+    let mut ticks = 0u64;
     loop {
+        if ticks.is_multiple_of(12)
+            && let Err(error) =
+                auto_repair_once(&layout, 0, unix_now(), &RealOwnership, &RealRunner)
+        {
+            eprintln!("custos-monitor: automatic vault repair skipped: {error}");
+        }
+        ticks = ticks.saturating_add(1);
         let observation = Observation {
             schema: "verlinpark.custos_observation/v1",
             pid: std::process::id(),
@@ -154,6 +165,7 @@ fn print_help() {
          \n\
          Options: [--root DIR] [--once]\n\
          Writes public/observations/monitor.json and audit start/stop entries.\n\
-         No signals, actions, network, or process scanning."
+         Opt-in state/vault-auto-repair.json enables baseline repair and fixed-\n\
+         service restart; it is disabled by default. No network or process scan."
     );
 }
