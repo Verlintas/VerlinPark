@@ -50,6 +50,7 @@ pub mod installer;
 pub mod intent;
 pub mod key_history;
 pub mod key_rotation;
+pub mod key_rotation_journal;
 pub mod layout;
 pub mod marker;
 pub mod peer_watch;

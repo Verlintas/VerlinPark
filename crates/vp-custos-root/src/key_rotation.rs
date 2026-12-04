@@ -63,6 +63,25 @@ pub fn rotate_install_key(
     ownership: &dyn Ownership,
 ) -> Result<RotateInstallKeyOutcome, InstallError> {
     let record = read_install_record(&options.layout, options.expected_uid)?;
+    if let crate::key_rotation_journal::RotationRecovery::Completed {
+        old_key_id,
+        new_key_id,
+    } = crate::key_rotation_journal::recover_install_rotation(
+        &options.layout,
+        &record,
+        options.expected_uid,
+        options.now_unix,
+        ownership,
+    )? {
+        return Ok(RotateInstallKeyOutcome {
+            old_key_id,
+            new_key_id,
+            old_epoch: record.epoch.saturating_sub(1),
+            new_epoch: record.epoch,
+            marker_invalidated: true,
+            selftest_required: true,
+        });
+    }
     // Legacy installs may not have `public/keys`; publish the still-current
     // keys before any history fallback needs that directory.
     crate::action::publish_public_keys(&options.layout, options.expected_uid)?;
@@ -81,7 +100,17 @@ pub fn rotate_install_key(
         ));
     }
     let snapshot = snapshot(&options.layout)?;
-    let old_history = crate::key_history::load(&options.layout, options.expected_uid)?;
+    let old_history = match crate::key_history::load(&options.layout, options.expected_uid)? {
+        Some(history) => history,
+        None => crate::key_history::ensure_initial(
+            &options.layout,
+            &record,
+            old_seed,
+            options.expected_uid,
+            options.now_unix,
+            ownership,
+        )?,
+    };
     let old_key_id = old_key.key_id().to_string();
     let new_seed = generate_seed().map_err(InstallError::Marker)?;
     let new_key = MarkerKey::from_seed(new_seed).map_err(InstallError::Marker)?;
@@ -98,6 +127,22 @@ pub fn rotate_install_key(
     updated.upgraded_from_epoch = Some(record.epoch);
     let record_bytes = serde_json::to_vec_pretty(&updated)
         .map_err(|error| InstallError::Preflight(format!("serialize install record: {error}")))?;
+    crate::key_rotation_journal::write_journal(
+        &options.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Install,
+        None,
+        record.epoch,
+        new_epoch,
+        &old_public,
+        &new_public,
+        Some(old_history.clone()),
+        options.grace_secs,
+        old_seed,
+        options.now_unix,
+        options.expected_uid,
+        ownership,
+    )?;
 
     let result = (|| -> Result<(), InstallError> {
         write(
@@ -142,7 +187,7 @@ pub fn rotate_install_key(
         crate::key_history::rotate_install_key(
             &options.layout,
             &updated,
-            old_history.clone(),
+            Some(old_history.clone()),
             &old_public,
             old_seed,
             &new_public,
@@ -176,8 +221,10 @@ pub fn rotate_install_key(
     if let Err(error) = result {
         restore(&options.layout, &snapshot, options.expected_uid, ownership);
         let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error);
     }
+    crate::key_rotation_journal::clear_journal(&options.layout)?;
     Ok(RotateInstallKeyOutcome {
         old_key_id,
         new_key_id,

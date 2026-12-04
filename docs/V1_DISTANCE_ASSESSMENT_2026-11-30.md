@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/erase-compact + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, signed/anchored receipt evidence and true cryptographic erasure, remote revocation/history anti-rollback, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04), primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/erase-compact + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, signed/anchored receipt evidence and true cryptographic erasure, remote revocation/history anti-rollback, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04/key-history/receipts/SELF-04/peer-restart), primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -118,7 +118,7 @@ L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-0
 are test-covered but not VM-drilled). L4 daemon restart/verified restore,
 automatic repair outside the CUSTOS baseline, remote revocation/transparency,
 history-generation anti-rollback, signed/anchored receipt evidence and true
-cryptographic erasure, health-confirmed peer recovery, and deeper
+cryptographic erasure, health-confirmed peer recovery, and deeper daemon-side
 fault injection are absent. The hash-chained receipt mirror, retention
 tombstones, startup reconcile, `db-rebuild` replay, and backup inclusion are
 implemented (ADR-0269). This is a CUSTOS implementation
@@ -128,7 +128,7 @@ phase, not a release checklist.
 
 CUSTOS is not yet V1-deliverable. If the current design is V1 (as clarified),
 V1 cannot be tagged until the remaining CUSTOS L4 restart/restore actions,
-automatic repair outside the baseline, running-image/start-time-confirmed peer recovery, online
+automatic repair outside the baseline, running-image/start-time-confirmed peer recovery, cross-host
 key overlap/remote revocation, signed/anchored receipt evidence and true
 cryptographic erasure, and primary-machine acceptance are implemented and drilled. The Observer real-machine pass is the
 first CUSTOS gate; the Advanced/Guardian remainder is the larger one.
@@ -188,8 +188,9 @@ Stop adding unrelated features. Freeze the resolved V1 scope, then close evidenc
 4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
    CUSTOS design as its own phase: L4 daemon restart/verified restore,
    automatic repair outside the baseline, running-image/start-time-confirmed peer recovery,
-   remote revocation/transparency and history-generation anti-rollback, receipt
-   bundle/replay, secure erase, and deeper fault injection. Do not call the current slice delivered.
+   remote revocation/transparency and history-generation anti-rollback,
+   signed/anchored receipt evidence, secure erase, and deeper daemon-side
+   fault injection. Do not call the current slice delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault
    injection; fix findings.
 6. Dogfood daily on the target for the stated period; keep the ledger current.
@@ -210,8 +211,9 @@ required for the personal V1 and should not delay it.
   new architecture phase.
 - **Full CUSTOS design (V1 scope)**: materially farther. The remaining L4
   restart/restore actions, default-on/non-baseline automatic repair, remote
-  revocation/transparency and history anti-rollback, replayable receipts,
-  secure erase, remaining VM drills, and broader action fault injection are a
+  revocation/transparency and history anti-rollback, signed/anchored receipt
+  evidence, secure erase, remaining VM drills, and broader daemon-side action
+  fault injection are a
   second implementation program. Explicit repair, opt-in automatic repair,
   role/install-key rotation with bounded local grace/revocation, receipt
   retention, and the L2/L3 actions are implemented. Do not call V1 close until

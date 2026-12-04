@@ -7,9 +7,10 @@ stop-all-sessions, daemon-side Advanced marker signature verification,
 independent daemon 2-of-3 quorum verification, a root-owned baseline
 vault/local generation anchor, explicit vault repair with opt-in fixed-service
 restart, opt-in automatic vault repair, explicit role/install-key rotation with
-signed key history/bounded grace/local revocation, receipt
-inspection/retention with a hash-chained mirror and rebuild replay, manual
-SELF-04 peer-service restart, and opt-in
+signed key history/bounded grace/local revocation with a signed
+pending-rotation journal, receipt inspection/retention with a hash-chained
+mirror/rebuild replay and a read-only Manage Dash card, manual SELF-04
+peer-service restart, and opt-in
 automatic peer-role restart) are implemented; the remaining L4 restart/restore
 actions and automatic repair outside the CUSTOS baseline are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
@@ -946,8 +947,9 @@ separate OS user or privileged LaunchDaemon, which remains Advanced-only.
 - Bounded retention; export is part of the diagnostic bundle; a developer
   verification tool can check the chain.
 - Replay reconstructs decisions; it never re-executes side effects. Decision
-  replay is a design goal; current receipts are not event-backed or
-  bundle-replayable.
+  replay is a design goal. Receipts are not session events; the ADR-0269
+  mirror supports startup and `db-rebuild` replay, and exported receipt
+  bundles are isolated evidence rather than decision replay.
 - The implemented scoped actions deduplicate by `intent_id` within their
   receipt lifetime; duplicate detection suppresses repeats. Evidence-hash
   idempotency remains a design goal.

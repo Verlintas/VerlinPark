@@ -96,8 +96,8 @@ artifacts.
 ### Evidence bundle
 
 `custos.receipts.export` returns a bounded current-state bundle containing live
-receipts and content-free tombstones. It fails instead of truncating when the
-requested limit is exceeded. The bundle has schema
+receipts and content-free tombstones. It fails instead of truncating when
+either list exceeds the requested limit. The bundle has schema
 `verlinpark.custos_receipt_bundle/v1` and a domain-separated SHA-256 over the
 canonical body; the CLI writes it as private JSON and refuses to overwrite
 without `--force`.
@@ -154,7 +154,8 @@ CLI: `custos-receipts-export`, `-import`, `-erase`, `-compact`.
   There is no exactly-once mirror write across a crash.
 - Reconcile/append are serialized with the in-process mirror lock, but this is
   same-host SQLite/process coordination, not cross-host fencing.
-- `unknown` scope is used for legacy/manual receipts whose session is gone.
+- `unknown` scope is used when a legacy/manual receipt has no session id; a
+  missing session row keeps scope `session` with an empty project id.
 - Test-covered only; no VM drill or primary-machine installation.
 
 ## Consequences

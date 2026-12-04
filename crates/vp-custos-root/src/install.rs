@@ -1946,6 +1946,25 @@ pub fn rotate_role_key(
     let installed = record.role(options.role).ok_or_else(|| {
         InstallError::Preflight(format!("role {} is not installed", options.role))
     })?;
+    if let crate::key_rotation_journal::RotationRecovery::Completed {
+        old_key_id,
+        new_key_id,
+    } = crate::key_rotation_journal::recover_role_rotation(
+        &options.layout,
+        &record,
+        options.expected_uid,
+        options.now_unix,
+        ownership,
+    )? {
+        return Ok(RotateRoleOutcome {
+            role: options.role,
+            old_key_id,
+            new_key_id,
+            public_path: installed.public_key_path.clone(),
+            private_path: installed.private_key_path.clone(),
+            services_restart_required: true,
+        });
+    }
     let role_dir = installed
         .private_key_path
         .parent()
@@ -1967,7 +1986,7 @@ pub fn rotate_role_key(
         options.expected_uid,
         0o400,
     )?;
-    crate::key_history::ensure_initial(
+    let old_history = crate::key_history::ensure_initial(
         &options.layout,
         &record,
         install_seed,
@@ -1982,6 +2001,22 @@ pub fn rotate_role_key(
         .map_err(|error| InstallError::Preflight(error.to_string()))?;
     let new_public = new_signer.public_key_bytes();
     let new_key_id = crate::intent::key_id_for_public_key(&new_public);
+    crate::key_rotation_journal::write_journal(
+        &options.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Role,
+        Some(options.role),
+        record.epoch,
+        record.epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        options.grace_secs,
+        old_seed,
+        options.now_unix,
+        options.expected_uid,
+        ownership,
+    )?;
 
     atomic_write_file(
         &installed.private_key_path,
@@ -2019,6 +2054,7 @@ pub fn rotate_role_key(
             },
             ownership,
         );
+        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error);
     }
     if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
@@ -2040,6 +2076,7 @@ pub fn rotate_role_key(
             ownership,
         );
         let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
     if let Err(error) = crate::key_history::rotate_role(
@@ -2071,6 +2108,7 @@ pub fn rotate_role_key(
             ownership,
         );
         let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
     let target_hash = crate::canonical::sha256_hex(
@@ -2115,8 +2153,10 @@ pub fn rotate_role_key(
             ownership,
         );
         let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
+    crate::key_rotation_journal::clear_journal(&options.layout)?;
     Ok(RotateRoleOutcome {
         role: options.role,
         old_key_id,
@@ -2473,6 +2513,8 @@ pub enum InstallError {
     Audit(#[from] crate::audit::AuditError),
     #[error(transparent)]
     KeyHistory(#[from] crate::key_history::KeyHistoryError),
+    #[error(transparent)]
+    KeyRotationJournal(#[from] crate::key_rotation_journal::KeyRotationJournalError),
     #[error("{context}: {path}: {source}")]
     Io {
         context: &'static str,

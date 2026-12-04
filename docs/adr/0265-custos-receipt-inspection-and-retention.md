@@ -1,13 +1,17 @@
 # ADR-0265 — CUSTOS action-receipt inspection and retention
 
-Status: Accepted (2026-12-04)
+Status: Accepted (2026-12-04). Extended by ADR-0269: receipts gain a
+hash-chained evidence mirror, retention tombstones, `db-rebuild` replay,
+backup inclusion, bundle export/import, and active-log erase/compaction.
+SQLite remains authoritative and receipts remain non-event-backed operational
+state.
 
 ## Context
 
 `custos_action_receipts` stores the idempotency evidence for every scoped
 action. There was no bounded operator listing and no retention sweep, so the
-table only grew. Receipts are not event-backed projections and are not rebuilt
-by `db-rebuild` or session bundles.
+table only grew. Receipts are not event-backed projections and were not rebuilt
+by `db-rebuild` or session bundles at the time of this decision.
 
 ## Decision
 
@@ -31,10 +35,12 @@ enable unintended replay; the operator still chooses the window.
 
 ## Limits
 
-- This does not make receipts event-backed; `session.replay`, bundles, and
-  `db-rebuild` do not reconstruct them.
-- Pruning removes the idempotency record. Reusing a pruned intent id after the
-  action window is an operator error and is not prevented by the database.
+- This does not make receipts event-backed. ADR-0269 later adds a hash-chained
+  mirror, `db-rebuild` replay, backup inclusion, and bundle export/import;
+  signed/anchored evidence remains open.
+- Pruning removes the idempotency record but ADR-0269 writes a tombstone barrier;
+  a retried pruned/erased intent is rejected until it uses a new intent id.
+  Secure erasure and WAL/free-page cleanup remain open.
 - No per-status/per-action retention policy, secure erase, WAL/free-page wipe,
   or backup erasure.
 - Same-host SQLite only; no remote receipt store or attestation.
@@ -44,5 +50,5 @@ enable unintended replay; the operator still chooses the window.
 ## Consequences
 
 Operators can inspect bounded receipt evidence and apply an explicit retention
-window without hand-editing SQLite. Receipt bundle/replay and cryptographic
-evidence export remain open.
+window without hand-editing SQLite. ADR-0269 later adds receipt bundles and
+rebuild replay; signed/anchored evidence and cryptographic erasure remain open.

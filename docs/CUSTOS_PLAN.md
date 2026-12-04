@@ -7,10 +7,11 @@ quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
 automatic vault repair, explicit role-key rotation, explicit install-key
 rotation, signed key history with bounded grace overlap and explicit local
-revocation, receipt inspection/retention with a hash-chained evidence mirror,
-`db-rebuild` replay, hash-verified bundle export/import, and active-log
-erase/compaction, and manual SELF-04 peer-service restart and opt-in automatic
-peer-role restart implemented** (ADR-0235 / ADR-0247–ADR-0269); **v2 direction accepted**: CUSTOS Observer by
+revocation plus a signed pending-rotation journal/recovery, receipt
+inspection/retention with a hash-chained evidence mirror, `db-rebuild` replay,
+hash-verified bundle export/import, active-log erase/compaction, a read-only
+Manage Dash receipt card, and manual SELF-04 peer-service restart and opt-in
+automatic peer-role restart implemented** (ADR-0235 / ADR-0247–ADR-0269); **v2 direction accepted**: CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
@@ -43,13 +44,14 @@ disposable macOS 15 arm64 VM installed the
 ring (97 checks), kept it installed (82 checks), live-applied RPR-01 (`applied`
 then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
-L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
-remaining L4 restart/restore actions, automatic repair outside the CUSTOS
-baseline, signed/anchored receipt evidence and true cryptographic erasure,
-remote revocation/transparency and history-generation anti-rollback,
-running-image/start-time-confirmed peer recovery, and release signing remain
-open. Receipt mirror/`db-rebuild` replay is implemented (ADR-0269). Local key overlap/grace/revocation is
-implemented (ADR-0268).
+L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled; the
+key-history, receipt, SELF-04, and peer-restart batches are also test-covered
+without a VM drill. The remaining L4 restart/restore actions, automatic repair
+outside the CUSTOS baseline, signed/anchored receipt evidence and true
+cryptographic erasure, remote revocation/transparency and history-generation
+anti-rollback, running-image/start-time-confirmed peer recovery, and release
+signing remain open. Receipt mirror/`db-rebuild` replay is implemented
+(ADR-0269). Local key overlap/grace/revocation is implemented (ADR-0268).
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
@@ -100,12 +102,20 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 5,097 passed / 0 failed / 6 ignored
-- Swift tests: 572 app + 132 helper passed
+- Rust workspace tests: 5,099 passed / 0 failed / 6 ignored
+- Swift tests: 586 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
-Recent commits:
+Recent commits (newest first):
 
+- `93d781e` — CUSTOS key-rotation recovery journal and receipt UI
+- `22675ca6` — align CUSTOS receipt mirror security notes with recovery behavior
+- `f0be9fd3` — harden CUSTOS receipt lifecycle recovery and isolation
+- `ccbe0a83` — serialize CUSTOS receipt mirror status reads
+- `b72122bc` — CUSTOS signed key history and revocation lifecycle
+- `bd961a73` — CUSTOS receipt evidence mirror and `db-rebuild` replay
+- `b8c967f2` — CUSTOS receipt bundles and explicit erase/compaction
+- `45cd8022` — CUSTOS action fault-injection matrix
 - `98935ff` — cooperative CUSTOS L3a CTN-01/CTN-02 containment
 - `c7e4a10` — scoped CUSTOS L2a RPR-01 daemon action bridge
 - `3107d15` — CUSTOS Observer/Advanced setup card
@@ -957,8 +967,8 @@ ADR-0235 adds `crates/vp-custos` with `custosd` and `custos`:
 - no mutation method, token, TCP listener, agent tool, or provider key.
 
 Tests: `vp-custos` 74 unit + 4 observe-CLI integration + 1 module-governance;
-`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,097 passed / 0 failed /
-6 ignored; full Swift suite 704 passed / 0 failed (572 app + 132 helper).
+`vp-custos-root` 104 lib + 3 bin; full Rust workspace 5,099 passed / 0 failed /
+6 ignored; full Swift suite 718 passed / 0 failed (586 app + 132 helper).
 The SwiftUI window is a normal GUI with the `Custos` wordmark as the only ASCII
 art: graphical diamond, nine dimension rows (including vault/process shadows), counts, ring line, local
 diagnostics sheet, and a read-only menu-bar item that only opens/closes the

@@ -15,15 +15,16 @@ use tempfile::TempDir;
 use crate::executor::{ExecutorConfig, MarkerContext, RootExecutor, SELFTEST_01};
 use crate::install::{
     DSCL, ID_BIN, InstallOptions, LAUNCHCTL, Ownership, PLUTIL, RotateRoleOptions, SW_VERS,
-    UninstallOptions, VaultRepairOptions, atomic_write_file, install, repair_installation,
-    restart_repaired_services, rotate_role_key, uninstall, verify_installation,
+    UninstallOptions, VaultRepairOptions, WriteSpec, atomic_write_file, install,
+    repair_installation, restart_repaired_services, rotate_role_key, uninstall,
+    verify_installation,
 };
 use crate::installer::{
     EXECUTOR_BINARY, INSTALLER_BINARY, InstallLocations, InstallerPlan, MONITOR_BINARY,
     ROLE_BINARY, read_install_record,
 };
 use crate::intent::{Ed25519Signer, IntentPayload, IntentVerifier, Role, SignedIntent, TrustStore};
-use crate::layout::RootLayout;
+use crate::layout::{FILE_MARKER_MODE, FILE_PRIVATE_MODE, FILE_PUBLIC_KEY_MODE, RootLayout};
 use crate::marker::read_seed;
 use crate::runner::{CommandRequest, FakeResponse, FakeRunner};
 use crate::status::{AdvancedState, CustosTier, read_status};
@@ -1478,6 +1479,7 @@ fn rotate_install_key_replaces_key_epoch_vault_and_publication() {
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &new_key).is_ok());
     let old_key: [u8; 32] = old_public.try_into().expect("old key bytes");
     assert!(crate::vault::verify_vault(&fixture.layout, fixture.uid, &old_key).is_err());
+    assert!(!fixture.layout.pending_key_rotation().exists());
     crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
     assert!(outcome.new_epoch > outcome.old_epoch);
 }
@@ -1514,7 +1516,199 @@ fn rotate_role_replaces_seed_public_key_and_published_copy() {
         fs::read(fixture.layout.published_role_key(Role::Core)).expect("published"),
         new_public
     );
+    assert!(!fixture.layout.pending_key_rotation().exists());
     crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+}
+
+#[test]
+fn interrupted_role_rotation_is_recovered_from_the_signed_journal() {
+    let (fixture, ownership, record) = install_fixture();
+    let installed = record.role(Role::Core).expect("core role");
+    let old_seed = read_seed(&installed.private_key_path, fixture.uid, 0o400).unwrap();
+    let old_public =
+        crate::marker::load_public_key(&installed.public_key_path, fixture.uid).unwrap();
+    let old_history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let new_public = crate::marker::MarkerKey::from_seed([9u8; 32])
+        .unwrap()
+        .public_key_bytes();
+    crate::key_rotation_journal::write_journal(
+        &fixture.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Role,
+        Some(Role::Core),
+        record.epoch,
+        record.epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        60,
+        old_seed,
+        NOW,
+        fixture.uid,
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &installed.public_key_path,
+        &fixture.layout.keys_dir(),
+        &new_public,
+        WriteSpec {
+            mode: FILE_PUBLIC_KEY_MODE,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted role public write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    assert!(fixture.layout.pending_key_rotation().exists());
+    let recovery = crate::key_rotation_journal::recover_role_rotation(
+        &fixture.layout,
+        &record,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .unwrap();
+    assert!(matches!(
+        recovery,
+        crate::key_rotation_journal::RotationRecovery::Completed { .. }
+    ));
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    assert_eq!(
+        history.active_role_key_id("core"),
+        Some(crate::intent::key_id_for_public_key(&new_public).as_str())
+    );
+    assert!(
+        history
+            .role_public_key(
+                "core",
+                &crate::intent::key_id_for_public_key(&old_public),
+                NOW
+            )
+            .is_some()
+    );
+    assert!(!fixture.layout.pending_key_rotation().exists());
+}
+
+#[test]
+fn interrupted_install_rotation_is_recovered_from_the_signed_journal() {
+    let (fixture, ownership, record) = install_fixture();
+    let old_seed = read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    let old_public =
+        crate::marker::load_public_key(&record.install_key_public, fixture.uid).unwrap();
+    let old_history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let new_seed = [10u8; 32];
+    let new_key = crate::marker::MarkerKey::from_seed(new_seed).unwrap();
+    let new_public = new_key.public_key_bytes();
+    let new_key_id = new_key.key_id().to_string();
+    let new_epoch = record.epoch + 1;
+    let mut updated = record.clone();
+    updated.epoch = new_epoch;
+    updated.installed_at_unix = NOW;
+    updated.build_hash = crate::marker::build_hash();
+    updated.charter_hash = crate::marker::charter_hash();
+    updated.install_key_id = new_key_id.clone();
+    updated.selftest_target_hash =
+        crate::marker::selftest_target_hash(&record.install_id, new_epoch, &new_key_id);
+    updated.upgraded_from_epoch = Some(record.epoch);
+    crate::key_rotation_journal::write_journal(
+        &fixture.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Install,
+        None,
+        record.epoch,
+        new_epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        60,
+        old_seed,
+        NOW,
+        fixture.uid,
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &fixture.layout.install_key_seed(),
+        &fixture.layout.keys_dir(),
+        &new_seed,
+        WriteSpec {
+            mode: 0o400,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted install seed write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &fixture.layout.install_key_public(),
+        &fixture.layout.keys_dir(),
+        &new_public,
+        WriteSpec {
+            mode: FILE_PUBLIC_KEY_MODE,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted install public write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &fixture.layout.install_record(),
+        fixture.layout.root(),
+        &serde_json::to_vec_pretty(&updated).unwrap(),
+        WriteSpec {
+            mode: FILE_MARKER_MODE,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted install record write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &fixture.layout.epoch_file(),
+        &fixture.layout.state_dir(),
+        format!("{new_epoch}\n").as_bytes(),
+        WriteSpec {
+            mode: FILE_PRIVATE_MODE,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted epoch write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    let recovery = crate::key_rotation_journal::recover_install_rotation(
+        &fixture.layout,
+        &updated,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .unwrap();
+    assert!(matches!(
+        recovery,
+        crate::key_rotation_journal::RotationRecovery::Completed { .. }
+    ));
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    assert_eq!(history.active_install_key_id(), Some(new_key_id.as_str()));
+    assert!(
+        history
+            .install_public_key(&record.install_key_id, NOW)
+            .is_some()
+    );
+    assert!(!fixture.layout.pending_key_rotation().exists());
 }
 
 #[test]

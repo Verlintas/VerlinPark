@@ -431,7 +431,7 @@ Tests: **4,686 Rust passed / 0 failed / 6 ignored**; `vp-store` 436; Swift
 659; clippy/fmt/SwiftFormat/xcodebuild pass. Remaining carried groups are
 listed below; Phase 0/2 live and scale evidence is still required.
 
-## CUSTOS v2 direction and Phase 1 (2026-11-30 update)
+## CUSTOS v2 direction and Phase 1 (2026-12-04 update)
 
 ADR-0247 splits CUSTOS into **Observer** (default, no admin, read-only) and
 **CUSTOS Advanced** (one explicit admin install, all capabilities at once).
@@ -679,8 +679,9 @@ Phase 1 backend slice implemented now:
   returns bounded newest receipts with a status filter; `custos.receipts.prune`
   / `vp custos-receipts-prune` deletes older receipts while keeping the newest
   N, with confirm/dry-run. Receipts remain non-event-backed operational state;
-  session bundle/replay/`db-rebuild` reconstruction, per-status retention, and
-  secure erase remain open;
+  ADR-0269 later adds the evidence mirror, tombstones, `db-rebuild` replay,
+  backup inclusion, bundles, and erase/compact; per-status retention and
+  secure cryptographic erase remain open;
 - manual SELF-04 peer-service restart (ADR-0266, implemented and test-covered,
   not VM-drilled): a signed action targets one of the fixed CUSTOS services
   except the root executor, runs `launchctl kickstart -k` + `print`, records a
@@ -708,27 +709,30 @@ automatic repair outside the CUSTOS baseline and remote anchoring, a
 primary-machine install (not recommended), remote revocation/transparency and
 history-generation anti-rollback, signed/anchored receipt evidence and true
 cryptographic erasure (the receipt mirror, retention tombstones, startup
-reconcile, and `db-rebuild` replay are implemented by ADR-0269), automatic peer
-recovery, action-specific
-fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
+reconcile, and `db-rebuild` replay are implemented by ADR-0269),
+running-image/start-time-confirmed peer recovery, deeper daemon-side action
+fault injection beyond the implemented transport/receipt matrix, and a live
+tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,097 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
+5,099 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
 (2 ignored); `vp-protocol` 337; `vp-store` 458; `vp-daemon` 92; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
-observe-CLI + 1 module governance; `vp-custos-root` 102 lib + 3 bin; workspace
+observe-CLI + 1 module governance; `vp-custos-root` 104 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
 role/install-key grace, explicit local revocation, and daemon/root history
 verification (ADR-0268). The receipt batch added scope columns, retention
 tombstones, a hash-chained mirror, startup reconcile, `db-rebuild` replay,
-backup inclusion, and status/verify/reconcile surfaces (ADR-0269). The full app
-suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
+backup inclusion, hash-verified bundle export/import, erase/compact, and
+status/verify/reconcile surfaces (ADR-0269). The full app
+suite passed 718 tests (586 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
-L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
-primary-machine install was performed.
+L2b–L3d/REC-03/REC-04, key-history, receipt, SELF-04, and peer-restart actions
+are test-covered only, not VM-drilled, and no primary-machine install was
+performed.
 
 ## Tool-call reliability hardening (2026-11-29)
 
@@ -1185,15 +1189,16 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,097 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,099 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
 | `vp-core` lib | 2,811 passed / 2 ignored |
 | `vp-protocol` | 337 passed |
 | `vp-store` | 458 passed plus module governance |
 | `vp-daemon` | 92 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
-| `vp-custos-root` | 102 lib + 3 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/erase-compact, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
+| `vp-custos-root` | 104 lib + 3 bin passed |
+| `xcodebuild test` | 586 app + 132 helper passed, including 14 new receipt model/protocol tests; SwiftFormat passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation/signed pending-rotation journal recovery, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/erase-compact and the read-only Manage Dash receipt card, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

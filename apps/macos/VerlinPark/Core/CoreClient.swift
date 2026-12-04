@@ -918,6 +918,30 @@ actor CoreClient {
         .decode(ProjectCustosPolicyResultView.self)
     }
 
+    /// Read-only daemon-wide CUSTOS receipt mirror status. `verify` returns the
+    /// same shape but is not called here; this card never mutates or repairs.
+    func custosReceiptsStatus() async throws -> CustosReceiptMirrorStatusView {
+        try await request(method: "custos.receipts.status", params: [:])
+            .decode(CustosReceiptMirrorStatusView.self)
+    }
+
+    /// Bounded newest-first receipts. The daemon caps the limit at 500 and
+    /// rejects unknown status filters; the card asks for a small read window.
+    func custosReceiptsList(
+        limit: Int = 20,
+        status: String? = nil
+    ) async throws -> [CustosActionReceiptView] {
+        var params: [String: JSONValue] = [
+            "limit": .number(Double(max(1, min(500, limit)))),
+        ]
+        if let status, !status.isEmpty {
+            params["status"] = .string(status)
+        }
+        return try await request(method: "custos.receipts.list", params: params)
+            .decode(CustosReceiptListResultView.self)
+            .receipts
+    }
+
     func checkpointSession(sessionID: String, label: String?) async throws -> SessionCheckpoint {
         try await request(
             method: "session.checkpoint",

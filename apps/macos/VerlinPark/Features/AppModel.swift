@@ -242,6 +242,14 @@ final class AppModel {
     var custosSaveBusy = false
     var custosSaveError: CustosSetupIssue?
     var custosSaveNotice: String?
+    // Daemon-wide CUSTOS receipt evidence. These are read-only mirrors of the
+    // two explicit inspection RPCs; no retention or repair action is exposed.
+    var custosReceiptsStatus: CustosReceiptMirrorStatusView?
+    var custosReceiptsStatusError: CustosSetupIssue?
+    var custosReceipts: [CustosActionReceiptView] = []
+    var custosReceiptsListError: CustosSetupIssue?
+    var custosReceiptsBusy = false
+    var custosReceiptsLoaded = false
     // Resource-pause banner state. The banner itself is derived from events;
     // these only carry the explicit resume request outcome.
     var resourcePauseBusy = false
@@ -828,6 +836,7 @@ final class AppModel {
     private let budgetRPC: any BudgetRPC
     private let collabAgentRPC: any CollabAgentRPC
     private let custosSetupRPC: any CustosSetupRPC
+    private let custosReceiptsRPC: any CustosReceiptsRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
     private let secretStore: any SecretStore
@@ -877,7 +886,8 @@ final class AppModel {
         secretAccount: String = "provider.apiKey",
         budgetRPC: (any BudgetRPC)? = nil,
         collabAgentRPC: (any CollabAgentRPC)? = nil,
-        custosSetupRPC: (any CustosSetupRPC)? = nil
+        custosSetupRPC: (any CustosSetupRPC)? = nil,
+        custosReceiptsRPC: (any CustosReceiptsRPC)? = nil
     ) {
         let core = CoreClient()
         self.core = core
@@ -888,6 +898,7 @@ final class AppModel {
         }
         self.collabAgentRPC = collabAgentRPC ?? core
         self.custosSetupRPC = custosSetupRPC ?? core
+        self.custosReceiptsRPC = custosReceiptsRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
     }
@@ -1184,6 +1195,17 @@ final class AppModel {
         custosSaveNotice = nil
     }
 
+    /// Daemon-wide evidence is cleared on disconnect so a reconnect does not
+    /// keep presenting an old mirror row as current.
+    private func resetCustosReceiptsState() {
+        custosReceiptsStatus = nil
+        custosReceiptsStatusError = nil
+        custosReceipts = []
+        custosReceiptsListError = nil
+        custosReceiptsBusy = false
+        custosReceiptsLoaded = false
+    }
+
     private func resetLongTaskState() {
         longTaskRefreshTask?.cancel()
         steeringMessages = []
@@ -1347,6 +1369,7 @@ final class AppModel {
                     guard let self else { return }
                     self.connection = .failed(error.localizedDescription)
                     self.lastError = error.localizedDescription
+                    self.resetCustosReceiptsState()
                     self.scheduleReconnect()
                 }
             }
@@ -5877,6 +5900,45 @@ final class AppModel {
 
     func reloadCustosStatus() async {
         await loadCustosStatus(force: true)
+    }
+
+    // MARK: - Daemon-wide CUSTOS receipt evidence
+
+    /// Read-only status plus a bounded newest-first receipt list. A status
+    /// failure clears the old status and list rather than presenting prior
+    /// evidence as current; a list-only failure still shows the valid status.
+    func loadCustosReceipts(force: Bool = false) async {
+        if !force, custosReceiptsLoaded {
+            return
+        }
+        guard !custosReceiptsBusy else { return }
+        custosReceiptsBusy = true
+        custosReceiptsLoaded = true
+        custosReceiptsStatusError = nil
+        custosReceiptsListError = nil
+        defer { custosReceiptsBusy = false }
+
+        do {
+            let status = try await custosReceiptsRPC.custosReceiptsStatus()
+            custosReceiptsStatus = status
+        } catch {
+            custosReceiptsStatus = nil
+            custosReceipts = []
+            custosReceiptsStatusError = CustosSetupIssue.from(error)
+            return
+        }
+
+        do {
+            let receipts = try await custosReceiptsRPC.custosReceiptsList(limit: 20, status: nil)
+            custosReceipts = Array(receipts.prefix(20))
+        } catch {
+            custosReceipts = []
+            custosReceiptsListError = CustosSetupIssue.from(error)
+        }
+    }
+
+    func reloadCustosReceipts() async {
+        await loadCustosReceipts(force: true)
     }
 
     private func applyCustosStatus(_ status: ProjectCustosStatusView) {

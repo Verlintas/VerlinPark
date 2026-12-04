@@ -1,6 +1,9 @@
 # 0247 — CUSTOS v2: local deterministic guardian, Observer and Advanced
 
-- Status: Accepted (owner direction)
+- Status: Accepted (owner direction). Implementation note: ADR-0248–0269
+  implement L2/L3, project/daemon REC-03, REC-04, key history/revocation, and
+  receipt evidence; L4 restart/restore and the remaining shadow/fault gates
+  are still open.
 - Date: 2026-11-29
 - Scope: CUSTOS product split, local trust model, diagnosis/action model,
   distribution constraints
@@ -148,8 +151,10 @@ Apple trust claim.
   non-root rollback, not admin/root rollback.
 - Observer is still only an observer; its limits are visible and gated before
   risky unattended work.
-- L2–L4 remain unimplemented until their action-specific fault injection,
-  shadow evidence, and rollback tests pass.
+- When accepted, L2–L4 remained unimplemented until their action-specific
+  fault injection, shadow evidence, and rollback tests passed. L2/L3 and the
+  scoped recovery actions are now implemented; L4 restart/restore remains
+  gated.
 
 ## Implementation phases
 

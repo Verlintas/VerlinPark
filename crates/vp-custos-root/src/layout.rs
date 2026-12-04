@@ -175,6 +175,10 @@ impl RootLayout {
 
     /// Advisory install lock. Installer holds it exclusively; the monitor
     /// tries a shared lock before automatic vault repair.
+    pub fn pending_key_rotation(&self) -> PathBuf {
+        self.state_dir().join("key-rotation.json")
+    }
+
     pub fn install_lock(&self) -> PathBuf {
         self.state_dir().join("install.lock")
     }

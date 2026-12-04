@@ -72,6 +72,12 @@ pub fn read_status(layout: &RootLayout, expected_uid: u32) -> RootStatus {
     if let Err(error) = layout.validate(expected_uid, true) {
         issues.push(error.to_string());
     }
+    if fs::symlink_metadata(layout.pending_key_rotation()).is_ok() {
+        issues.push(
+            "an interrupted key rotation journal is pending; re-run rotate-role or rotate-install-key to recover"
+                .to_string(),
+        );
+    }
     let record = match read_install_record(layout, expected_uid) {
         Ok(record) => Some(record),
         Err(LayoutError::Missing { .. }) if !record_present => None,

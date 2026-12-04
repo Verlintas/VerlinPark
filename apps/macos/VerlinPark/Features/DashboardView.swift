@@ -508,6 +508,7 @@ struct DashboardView: View {
                 DashboardNoProjectCard(detail: "Select a project to edit policies.")
             }
         case .diagnostics:
+            CustosReceiptsCard()
             DaemonSupervisionCard()
             DoctorCard()
         }
@@ -597,6 +598,7 @@ struct DashboardView: View {
             await model.loadGuiPolicy()
             await model.loadA2AStatus()
         case .diagnostics:
+            await model.reloadCustosReceipts()
             await model.runDoctor()
         }
     }
