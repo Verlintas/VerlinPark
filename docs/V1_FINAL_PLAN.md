@@ -510,8 +510,9 @@ under bounded roots (with opt-in restart of affected fixed CUSTOS services),
 the monitor can opt into automatic verified repair via
 `vault-auto-repair --enable`, `custos-install rotate-role --yes` replaces a
 role key, and `custos-install rotate-install-key --yes` replaces the install
-key and requires a new SELFTEST marker; all are test-covered but not VM-drilled
-(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264).
+key and requires a new SELFTEST marker, and receipts can be listed/pruned under
+an explicit retention window; all are test-covered but not VM-drilled
+(ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265).
 Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.

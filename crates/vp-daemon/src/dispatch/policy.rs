@@ -5,7 +5,8 @@ use vp_protocol::custos::{
     CustosDaemonContainmentClearResult, CustosDaemonContainmentListParams,
     CustosDaemonContainmentListResult, CustosProjectContainmentClearParams,
     CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
-    CustosProjectContainmentListResult,
+    CustosProjectContainmentListResult, CustosReceiptListParams, CustosReceiptListResult,
+    CustosReceiptPruneParams, CustosReceiptPruneResult,
 };
 
 pub(super) async fn handle(
@@ -23,6 +24,59 @@ pub(super) async fn handle(
                 Ok(receipt) => RpcResponse::success(id, receipt),
                 Err(error) => custos_action_error(id, error),
             },
+            Err(response) => response_with_id(id, response),
+        },
+        "custos.receipts.list" => match parse_params::<CustosReceiptListParams>(request.params) {
+            Ok(params) => {
+                let store = state.engine.store().clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    store.list_custos_action_receipts(params.limit, params.status.as_deref())
+                })
+                .await;
+                match result {
+                    Ok(Ok(receipts)) => {
+                        RpcResponse::success(id, CustosReceiptListResult { receipts })
+                    }
+                    Ok(Err(error)) => internal_error(id, error),
+                    Err(error) => internal_error(id, error.into()),
+                }
+            }
+            Err(response) => response_with_id(id, response),
+        },
+        "custos.receipts.prune" => match parse_params::<CustosReceiptPruneParams>(request.params) {
+            Ok(params) if !params.confirm => RpcResponse::error(
+                id,
+                RpcError::with_data(
+                    codes::INVALID_PARAMS,
+                    "custos.receipts.prune requires explicit confirmation",
+                    json!({"code": "CUSTOS_RECEIPT_PRUNE_CONFIRM_REQUIRED"}),
+                ),
+            ),
+            Ok(params) => {
+                let dry_run = params.dry_run;
+                let store = state.engine.store().clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    store.prune_custos_action_receipts(
+                        time::OffsetDateTime::now_utc(),
+                        params.older_than_days,
+                        params.keep_latest,
+                        dry_run,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok((candidates, deleted))) => RpcResponse::success(
+                        id,
+                        CustosReceiptPruneResult {
+                            candidates,
+                            deleted,
+                            dry_run,
+                        },
+                    ),
+                    Ok(Err(error)) => internal_error(id, error),
+                    Err(error) => internal_error(id, error.into()),
+                }
+            }
             Err(response) => response_with_id(id, response),
         },
         "custos.containment.list" => {

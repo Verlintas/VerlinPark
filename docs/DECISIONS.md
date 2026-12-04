@@ -268,6 +268,7 @@
 | [0262](adr/0262-custos-install-key-rotation.md) | CUSTOS `custos-install rotate-install-key --yes` replaces the install key, bumps the epoch, removes the stale marker, rewrites the vault/anchor, republishes keys, and audits; SELFTEST-01 must re-sign the marker | Accepted (2026-12-04) | CUSTOS/Security |
 | [0263](adr/0263-custos-post-repair-service-restart.md) | CUSTOS `vault-repair --restart-services` removes/reloads only the fixed CUSTOS services affected by repaired baseline files; no arbitrary PID/path or automatic self-heal | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
 | [0264](adr/0264-custos-opt-in-auto-vault-repair.md) | CUSTOS root monitor can opt into automatic verified vault repair and fixed-service restart via a root-owned policy file, guarded by a shared install lock and audited | Accepted (2026-12-04) | CUSTOS/Recovery/Operations |
+| [0265](adr/0265-custos-receipt-inspection-and-retention.md) | CUSTOS adds bounded receipt listing plus explicit retention pruning (dry-run/keep-latest/confirm); receipts remain non-event-backed operational state | Accepted (2026-12-04) | CUSTOS/Operations |
 
 ---
 

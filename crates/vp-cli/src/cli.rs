@@ -2444,6 +2444,32 @@ pub(crate) enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// List bounded CUSTOS action receipts.
+    #[command(name = "custos-receipts")]
+    CustosReceipts {
+        /// Maximum receipts.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Filter by status: requested, applied, or postcondition_failed.
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Prune old CUSTOS action receipts.
+    #[command(name = "custos-receipts-prune")]
+    CustosReceiptsPrune {
+        /// Retention window in days (1-3650).
+        #[arg(long)]
+        older_than_days: u32,
+        /// Always keep the newest N receipts.
+        #[arg(long, default_value_t = 100)]
+        keep_latest: u32,
+        /// Count candidates without deleting.
+        #[arg(long)]
+        dry_run: bool,
+        /// Explicit confirmation for deletion.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

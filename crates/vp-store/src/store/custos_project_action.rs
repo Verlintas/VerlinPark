@@ -3,7 +3,7 @@
 //! The containment row lives in `custos_containment`; this module only records
 //! the idempotency receipt, which has no session id and emits no session event.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use time::OffsetDateTime;
 
@@ -237,5 +237,130 @@ impl Store {
             receipt,
             replayed: false,
         })
+    }
+}
+
+impl Store {
+    /// List bounded CUSTOS action receipts, newest first.
+    pub fn list_custos_action_receipts(
+        &self,
+        limit: u32,
+        status: Option<&str>,
+    ) -> Result<Vec<CustosActionReceipt>> {
+        if let Some(status) = status
+            && !matches!(status, "requested" | "applied" | "postcondition_failed")
+        {
+            bail!("unknown CUSTOS receipt status {status:?}");
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT result_json FROM custos_action_receipts
+             WHERE (?1 IS NULL OR status = ?1)
+             ORDER BY created_at DESC, intent_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![status, i64::from(limit.clamp(1, 500))], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut receipts = Vec::new();
+        for row in rows {
+            let text = row?;
+            receipts.push(serde_json::from_str::<CustosActionReceipt>(&text)?);
+        }
+        Ok(receipts)
+    }
+
+    /// Delete terminal receipts older than the retention window, keeping the
+    /// newest `keep_latest` rows. Returns `(candidates, deleted)`.
+    pub fn prune_custos_action_receipts(
+        &self,
+        now: OffsetDateTime,
+        older_than_days: u32,
+        keep_latest: u32,
+        dry_run: bool,
+    ) -> Result<(u64, u64)> {
+        if !(1..=3650).contains(&older_than_days) {
+            bail!("older_than_days must be between 1 and 3650");
+        }
+        if keep_latest > 10_000 {
+            bail!("keep_latest must not exceed 10000");
+        }
+        let cutoff = now
+            .checked_sub(time::Duration::days(i64::from(older_than_days)))
+            .ok_or_else(|| anyhow!("receipt retention cutoff is out of range"))?;
+        let cutoff = format_time(cutoff)?;
+        let predicate = "created_at < ?1
+            AND intent_id NOT IN (
+                SELECT intent_id FROM custos_action_receipts
+                ORDER BY created_at DESC, intent_id DESC LIMIT ?2
+            )";
+        let mut conn = self.lock()?;
+        let candidates: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM custos_action_receipts WHERE {predicate}"),
+            params![cutoff, i64::from(keep_latest)],
+            |row| row.get(0),
+        )?;
+        if dry_run || candidates == 0 {
+            return Ok((candidates.max(0) as u64, 0));
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            &format!("DELETE FROM custos_action_receipts WHERE {predicate}"),
+            params![cutoff, i64::from(keep_latest)],
+        )?;
+        tx.commit()?;
+        Ok((candidates.max(0) as u64, deleted as u64))
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use tempfile::TempDir;
+    use time::OffsetDateTime;
+
+    #[test]
+    fn receipts_list_and_prune_keep_the_newest_rows() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let now = OffsetDateTime::now_utc();
+        for (index, days) in [(1u8, 10i64), (2, 5), (3, 0)] {
+            let at = now - time::Duration::days(days);
+            store
+                .record_custos_daemon_action(&CustosDaemonActionRequest {
+                    action_id: vp_protocol::custos::CUSTOS_ACTION_REC_03.to_string(),
+                    intent_id: format!("intent-{index}"),
+                    intent_hash: "22".repeat(32),
+                    target_hash: "11".repeat(32),
+                    status: "applied".to_string(),
+                    postcondition: vp_protocol::custos::DAEMON_POSTCONDITION_SAFE_MODE.to_string(),
+                    now_unix: at.unix_timestamp(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.list_custos_action_receipts(10, None).unwrap().len(),
+            3
+        );
+        assert_eq!(
+            store
+                .list_custos_action_receipts(10, Some("applied"))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store.prune_custos_action_receipts(now, 1, 1, true).unwrap(),
+            (2, 0)
+        );
+        assert_eq!(
+            store
+                .prune_custos_action_receipts(now, 1, 1, false)
+                .unwrap(),
+            (2, 2)
+        );
+        let remaining = store.list_custos_action_receipts(10, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].intent_id, "intent-3");
     }
 }

@@ -1809,6 +1809,45 @@ pub struct CustosActionApplyParams {
     pub intent: Option<CustosSignedIntent>,
 }
 
+fn default_receipt_limit() -> u32 {
+    100
+}
+
+fn default_receipt_keep_latest() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosReceiptListParams {
+    #[serde(default = "default_receipt_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosReceiptListResult {
+    pub receipts: Vec<CustosActionReceipt>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosReceiptPruneParams {
+    pub older_than_days: u32,
+    #[serde(default = "default_receipt_keep_latest")]
+    pub keep_latest: u32,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosReceiptPruneResult {
+    pub candidates: u64,
+    pub deleted: u64,
+    pub dry_run: bool,
+}
+
 /// Bounded daemon receipt. It contains no lease token, daemon discovery token,
 /// install seed, or signature body. Session actions leave `lease_id` empty and
 /// `generation` zero; `postcondition` is the honest observation label

@@ -511,6 +511,35 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosReceipts { limit, status } => {
+            rpc(
+                &discovery,
+                "custos.receipts.list",
+                json!({"limit": limit, "status": status}),
+            )
+            .await?
+        }
+        Command::CustosReceiptsPrune {
+            older_than_days,
+            keep_latest,
+            dry_run,
+            yes,
+        } => {
+            if !yes && !dry_run {
+                bail!("custos-receipts-prune requires --yes (or --dry-run)");
+            }
+            rpc(
+                &discovery,
+                "custos.receipts.prune",
+                json!({
+                    "older_than_days": older_than_days,
+                    "keep_latest": keep_latest,
+                    "dry_run": dry_run,
+                    "confirm": true,
+                }),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

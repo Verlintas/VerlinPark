@@ -1,7 +1,7 @@
 # VerlinPark Status
 
 > 最后更新：2026-12-03
-> 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247–0264：SELFTEST-01、完整 L2 RPR-01–RPR-07、完整 L3、project/daemon REC-03 safe mode、REC-04 stop-all-sessions、daemon 侧 marker 签名与 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + explicit/opt-in automatic vault repair + role/install-key rotation）；下一阶段为剩余 L4 restart/restore、non-baseline automatic repair、online key overlap/remote revocation 与主机验收。
+> 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247–0265：SELFTEST-01、完整 L2 RPR-01–RPR-07、完整 L3、project/daemon REC-03 safe mode、REC-04 stop-all-sessions、daemon 侧 marker 签名与 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + explicit/opt-in automatic vault repair + role/install-key rotation + receipt inspection/retention）；下一阶段为剩余 L4 restart/restore、non-baseline automatic repair、receipt bundle/replay、online key overlap/remote revocation 与主机验收。
 
 ## 1. 一句话
 
@@ -12,8 +12,8 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 | 项 | 当前值 |
 |---|---:|
 | Rust crates | 11（新增 `vp-custos`） |
-| ADR | 264 |
-| 最近全量 Rust 测试 | 5,067 passed / 0 failed / 6 ignored |
+| ADR | 265 |
+| 最近全量 Rust 测试 | 5,068 passed / 0 failed / 6 ignored |
 | Swift | 673 passed，`xcodebuild test` 通过 |
 | Live provider | DeepSeek `deepseek-flash` 流式/provider-test/完整 Leader 写文件通过；小前缀 cache 97.1–97.4% |
 | 当前分支 | `m3-round`（本轮审查前不合并） |
@@ -33,7 +33,7 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 - M3.4：`vp-cli/src/main.rs` 27,823 行 → 1,160 行 parent + `cli`/`dispatch`/`render`/`rpc`/`tests` modules；CLI 行为不变。
 - M3.5：`vp-store` 8 个大模块、`vp-core` plan/memory/service-merge、`vp-daemon/main.rs` 完成二级拆分；新增 store/CLI/daemon module-governance 测试。
 - M3.6：`vp-cli/render.rs`、`vp-cli/dispatch.rs`、`vp-daemon/dispatch.rs` 按输出域/命令族/路由族拆分；行为与协议不变。
-- CUSTOS：Observer 与部分 CUSTOS Advanced。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、完整 L2（`RPR-01`–`RPR-07`）、完整 L3（`CTN-01` pause、`CTN-02` preempt、`CTN-03` verified process-group stop、`CTN-04` worktree/branch quarantine、`CTN-05` merge-entry quarantine、`CTN-06` project dispatch freeze、`CTN-07` expired GUI-lease release）、project/daemon `REC-03` safe mode、`REC-04` cooperative stop-all-sessions、daemon 侧 Advanced marker 签名验证与独立 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + `custos-install vault-repair --yes` 显式恢复（可选 `--restart-services`）+ `vault-auto-repair --enable` opt-in monitor 自动修复 + `custos-install rotate-role --yes` role key rotation 与 `custos-install rotate-install-key --yes` install-key rotation；`REC-03`/`REC-04` 使用 daemon target 与 install-key attestation，daemon 同时验证 root-signed intent 的 voting-role 签名。L2b–L3d/REC-03/REC-04/marker/quorum/vault-repair/auto-repair/key-rotation 只有测试覆盖，未做 VM drill。剩余 L4 daemon restart / verified restore、non-baseline automatic repair、online key overlap/remote revocation 仍未实现；Observer 尚未在主机安装验收。
+- CUSTOS：Observer 与部分 CUSTOS Advanced。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、完整 L2（`RPR-01`–`RPR-07`）、完整 L3（`CTN-01` pause、`CTN-02` preempt、`CTN-03` verified process-group stop、`CTN-04` worktree/branch quarantine、`CTN-05` merge-entry quarantine、`CTN-06` project dispatch freeze、`CTN-07` expired GUI-lease release）、project/daemon `REC-03` safe mode、`REC-04` cooperative stop-all-sessions、daemon 侧 Advanced marker 签名验证与独立 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + `custos-install vault-repair --yes` 显式恢复（可选 `--restart-services`）+ `vault-auto-repair --enable` opt-in monitor 自动修复 + `custos-install rotate-role --yes` role key rotation 与 `custos-install rotate-install-key --yes` install-key rotation，以及 `custos.receipts.list/prune` / `vp custos-receipts*` receipt inspection/retention；`REC-03`/`REC-04` 使用 daemon target 与 install-key attestation，daemon 同时验证 root-signed intent 的 voting-role 签名。L2b–L3d/REC-03/REC-04/marker/quorum/vault-repair/auto-repair/key-rotation/receipts 只有测试覆盖，未做 VM drill。剩余 L4 daemon restart / verified restore、non-baseline automatic repair、receipt bundle/replay、online key overlap/remote revocation 仍未实现；Observer 尚未在主机安装验收。
 
 ## 4. 本轮新增
 

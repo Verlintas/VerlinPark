@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-04 CUSTOS receipt inspection and retention
+
+- Added ADR-0265. `custos.receipts.list` / `vp custos-receipts` returns up to
+  500 newest receipts, optionally filtered by `requested`, `applied`, or
+  `postcondition_failed`.
+- `custos.receipts.prune` / `vp custos-receipts-prune` deletes receipts older
+  than a 1–3650 day window while keeping the newest N (≤10,000) rows. The RPC
+  requires confirmation; the CLI requires `--yes` unless `--dry-run`.
+- Prune is an immediate SQLite transaction and reports candidate/deleted counts.
+  Receipts remain operational idempotency state, not event-backed projections.
+- Limits: no session bundle/replay/`db-rebuild` reconstruction, no per-status
+  retention, no secure erase/WAL wipe/backup erasure; test-covered at the store
+  layer only; no VM drill or root installation.
+- Tests: **5,068 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS opt-in automatic vault repair
 
 - Added ADR-0264. `custos-install vault-auto-repair (--enable|--disable) --yes

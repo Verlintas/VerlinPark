@@ -5,9 +5,9 @@ full L2 action catalog (L2a–L2d), L3a, L3b, L3c, L3d, project/daemon REC-03,
 REC-04, daemon-side Advanced marker signature verification, independent daemon
 quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
-automatic vault repair, explicit role-key rotation, and explicit install-key
-rotation implemented** (ADR-0235 / ADR-0247–ADR-0264); **v2 direction
-accepted**: CUSTOS Observer by
+automatic vault repair, explicit role-key rotation, explicit install-key
+rotation, and receipt inspection/retention implemented** (ADR-0235 /
+ADR-0247–ADR-0265); **v2 direction accepted**: CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
@@ -21,8 +21,9 @@ drifted/missing baseline files under bounded roots (with opt-in restart of the
 fixed affected CUSTOS services), the monitor can opt into automatic verified
 repair via `vault-auto-repair --enable`, `rotate-role --yes` replaces one role
 key and republishes it, and `rotate-install-key --yes` replaces the install key,
-bumps the epoch, and requires a new SELFTEST marker. The remaining L4 actions
-(daemon restart and verified restore) are open. The admission gate
+bumps the epoch, and requires a new SELFTEST marker. Receipts can be listed and
+pruned under an explicit retention window. The remaining L4 actions (daemon
+restart and verified restore) are open. The admission gate
 is enforced in the daemon; Manage Dash → Policies has a project setup card;
 `vp-custos-root` has an executable SELFTEST-01 installer, the L2 actions
 RPR-01–RPR-07, cooperative L3a CTN-01/CTN-02, L3b CTN-03 process stop +
@@ -35,8 +36,8 @@ then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
 remaining L4 restart/restore actions, automatic repair outside the CUSTOS
-baseline, online key overlap/grace, remote revocation, and release signing
-remain open.
+baseline, receipt bundle/replay, online key overlap/grace, remote revocation,
+and release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault
