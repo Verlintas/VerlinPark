@@ -130,10 +130,12 @@ CLI: `custos-receipts-export`, `-import`, `-erase`, `-compact`.
   lease tokens, discovery tokens, or seed material.
 - Pruned receipts leave a content-free tombstone in SQLite and the mirror, so a
   later rebuild cannot resurrect them.
-- A corrupt/ahead mirror fails closed; a merely missing/behind mirror is
-  backfilled from SQLite.
+- A corrupt/truncated mirror fails closed; a missing/behind mirror is
+  backfilled from SQLite; mirror-only evidence is preserved and replayed at
+  startup/rebuild rather than silently deleted.
 - The mirror is not another authority for action execution. It never satisfies
-  `load_custos_receipt_tx` and is never used by the action verifier.
+  `load_custos_receipt_tx` directly, imported evidence is isolated, and replay
+  restores rows into SQLite before they can affect idempotency.
 - Imported backups restore the mirror as data, not as authorization.
 
 ## Limits
