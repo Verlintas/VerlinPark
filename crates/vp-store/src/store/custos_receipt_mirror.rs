@@ -796,6 +796,10 @@ impl Store {
 
     /// Compare SQLite and the mirror without writing anything.
     pub fn custos_receipt_mirror_status(&self) -> Result<CustosReceiptMirrorStatus> {
+        let _guard = self
+            .receipt_mirror_lock
+            .lock()
+            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
         let snapshot = match self.read_receipt_mirror() {
             Ok(snapshot) => snapshot,
             Err(error) => {
