@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-04 CUSTOS opt-in automatic peer-role restart
+
+- Added ADR-0267. `peer-auto-restart (--enable|--disable) --yes
+  [--stale-secs N] [--cooldown-secs N]` writes a root-owned policy; disabled by
+  default (120s stale / 300s cooldown defaults).
+- The root monitor checks fixed role heartbeats about every 60s. Missing,
+  malformed, non-alive, pid-zero, or stale heartbeats trigger fixed
+  `launchctl kickstart -k system/com.verlintas.custos-<role>` + `print`, an
+  in-memory cooldown, and `peer.restart_requested` audit. Monitor/executor are
+  never restarted by this path.
+- Limits: heartbeat heuristic, not health/PID proof; cooldown is in-memory and
+  resets on monitor restart; no VerlinPark daemon/GUI restart; test-covered
+  only, no VM drill or root installation.
+- Tests: **5,072 Rust passed / 0 failed / 6 ignored** (79 test binaries);
+  `cargo fmt --check` and full clippy pass. Swift unchanged.
+
+---
+
 ## 2026-12-04 CUSTOS manual SELF-04 peer-service restart
 
 - Added ADR-0266. `SELF-04` has a closed `service` target:

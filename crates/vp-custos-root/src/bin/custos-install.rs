@@ -18,6 +18,10 @@ use vp_custos_root::installer::{
 use vp_custos_root::intent::Role;
 use vp_custos_root::key_rotation::{RotateInstallKeyOptions, rotate_install_key};
 use vp_custos_root::layout::RootLayout;
+use vp_custos_root::peer_watch::{
+    DEFAULT_COOLDOWN_SECS, DEFAULT_STALE_SECS, PeerAutoRestartConfig,
+    write_config as write_peer_config,
+};
 use vp_custos_root::runner::RealRunner;
 use vp_custos_root::vault_watch::{VaultAutoRepairConfig, write_config};
 
@@ -44,6 +48,7 @@ fn run() -> Result<(), String> {
         "verify" => verify_command(args),
         "vault-repair" => vault_repair_command(args),
         "vault-auto-repair" => vault_auto_repair_command(args),
+        "peer-auto-restart" => peer_auto_restart_command(args),
         "rotate-role" => rotate_role_command(args),
         "rotate-install-key" => rotate_install_key_command(args),
         "uninstall" => uninstall_command(args),
@@ -214,6 +219,51 @@ fn vault_auto_repair_command(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn peer_auto_restart_command(mut args: Vec<String>) -> Result<(), String> {
+    let yes = take_switch(&mut args, "--yes");
+    let json = take_switch(&mut args, "--json");
+    let enable = take_switch(&mut args, "--enable");
+    let disable = take_switch(&mut args, "--disable");
+    let stale_secs = take_value(&mut args, "--stale-secs")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| "--stale-secs must be u64".to_string())
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_STALE_SECS);
+    let cooldown_secs = take_value(&mut args, "--cooldown-secs")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| "--cooldown-secs must be u64".to_string())
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_COOLDOWN_SECS);
+    if !yes {
+        return Err("peer-auto-restart requires --yes".to_string());
+    }
+    if enable == disable {
+        return Err("choose exactly one of --enable or --disable".to_string());
+    }
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let config = PeerAutoRestartConfig::new(enable, stale_secs, cooldown_secs, unix_now());
+    write_peer_config(&layout, &config, 0, &RealOwnership).map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("enabled: {}", config.enabled);
+        println!("stale-secs: {}", config.stale_secs);
+        println!("cooldown-secs: {}", config.cooldown_secs);
+        println!("path: {}", layout.peer_auto_restart_config().display());
+    }
+    Ok(())
+}
+
 fn rotate_role_command(mut args: Vec<String>) -> Result<(), String> {
     let yes = take_switch(&mut args, "--yes");
     let json = take_switch(&mut args, "--json");
@@ -371,6 +421,7 @@ fn print_help() {
            verify [paths...]\n\
            vault-repair --yes [--restart-services] [--json] [paths...]\n\
            vault-auto-repair (--enable|--disable) [--restart-services] --yes [--json] [paths...]\n\
+           peer-auto-restart (--enable|--disable) [--stale-secs N] [--cooldown-secs N] --yes [--json] [paths...]\n\
            rotate-role --role <core|warden|anchor|sentinel> --yes [--json] [paths...]\n\
            rotate-install-key --yes [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\

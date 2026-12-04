@@ -7,8 +7,8 @@ quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
 automatic vault repair, explicit role-key rotation, explicit install-key
 rotation, receipt inspection/retention, and manual SELF-04 peer-service
-restart implemented** (ADR-0235 / ADR-0247–ADR-0266); **v2 direction
-accepted**: CUSTOS Observer by
+restart and opt-in automatic peer-role restart implemented** (ADR-0235 /
+ADR-0247–ADR-0267); **v2 direction accepted**: CUSTOS Observer by
 default and CUSTOS Advanced as a one-time, local-only root guardian with
 L2–L4. Project-scoped and daemon-wide `REC-03` safe mode are implemented
 (read-only tools, no dispatch, no merge, conservative RPC allowlist), `REC-04`
@@ -23,9 +23,10 @@ fixed affected CUSTOS services), the monitor can opt into automatic verified
 repair via `vault-auto-repair --enable`, `rotate-role --yes` replaces one role
 key and republishes it, and `rotate-install-key --yes` replaces the install key,
 bumps the epoch, and requires a new SELFTEST marker. Receipts can be listed and
-pruned under an explicit retention window, and `SELF-04` requests a restart of
-one fixed CUSTOS peer service. The remaining L4 actions (daemon restart and
-verified restore) are open. The admission gate
+pruned under an explicit retention window, `SELF-04` requests a restart of one
+fixed CUSTOS peer service, and `peer-auto-restart --enable` lets the monitor
+restart stale roles. The remaining L4 actions (daemon restart and verified
+restore) are open. The admission gate
 is enforced in the daemon; Manage Dash → Policies has a project setup card;
 `vp-custos-root` has an executable SELFTEST-01 installer, the L2 actions
 RPR-01–RPR-07, cooperative L3a CTN-01/CTN-02, L3b CTN-03 process stop +
@@ -39,7 +40,7 @@ then `replayed: true`), live-paused one session and preempted another
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled. The
 remaining L4 restart/restore actions, automatic repair outside the CUSTOS
 baseline, receipt bundle/replay, online key overlap/grace, remote revocation,
-automatic peer recovery, and release signing remain open.
+health-confirmed peer recovery, and release signing remain open.
 Process sampling is read-only shadow evidence and never signals; sealed one-way
 notices are delivered at turn boundaries and route to the owning agent/task when
 `supervised_process_owners` is present (Leader fallback otherwise); the hash vault

@@ -180,6 +180,11 @@ impl RootLayout {
         self.state_dir().join("vault-auto-repair.json")
     }
 
+    /// Opt-in automatic peer-role restart policy for the root monitor.
+    pub fn peer_auto_restart_config(&self) -> PathBuf {
+        self.state_dir().join("peer-auto-restart.json")
+    }
+
     pub fn advanced_marker(&self) -> PathBuf {
         self.public_dir().join("advanced.json")
     }
@@ -285,6 +290,7 @@ impl RootLayout {
             (self.vault_manifest(), FILE_PRIVATE_MODE),
             (self.install_lock(), FILE_PRIVATE_MODE),
             (self.vault_auto_repair_config(), FILE_PRIVATE_MODE),
+            (self.peer_auto_restart_config(), FILE_PRIVATE_MODE),
             (self.install_key_public(), FILE_PUBLIC_KEY_MODE),
             (self.install_key_seed(), 0o400),
             (self.advanced_marker(), FILE_MARKER_MODE),

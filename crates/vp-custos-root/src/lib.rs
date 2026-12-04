@@ -50,6 +50,7 @@ pub mod intent;
 pub mod key_rotation;
 pub mod layout;
 pub mod marker;
+pub mod peer_watch;
 pub mod runner;
 pub mod runtime;
 pub mod status;

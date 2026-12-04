@@ -950,6 +950,74 @@ fn automatic_vault_repair_skips_while_install_lock_is_held() {
 }
 
 #[test]
+fn peer_auto_restart_is_opt_in_and_respects_cooldown() {
+    use crate::peer_watch;
+    let (fixture, ownership, _record) = install_fixture();
+    let mut last = std::collections::HashMap::new();
+    let disabled = peer_watch::restart_stale_peers(
+        &fixture.layout,
+        fixture.uid,
+        NOW,
+        &mut last,
+        &FakeRunner::new(),
+    )
+    .expect("disabled");
+    assert_eq!(disabled.skipped.as_deref(), Some("disabled"));
+
+    peer_watch::write_config(
+        &fixture.layout,
+        &peer_watch::PeerAutoRestartConfig::new(true, 60, 300, NOW),
+        fixture.uid,
+        &ownership,
+    )
+    .expect("enable");
+    for role in Role::ALL {
+        let at = if role == Role::Core { NOW - 600 } else { NOW };
+        let path = fixture
+            .locations
+            .role_state_root
+            .join(role.as_str())
+            .join("heartbeat.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "verlinpark.custos_role_heartbeat/v1",
+                "role": role.as_str(),
+                "pid": 42,
+                "unix": at,
+                "state": "alive",
+            }))
+            .expect("heartbeat"),
+        )
+        .expect("write heartbeat");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+    let runner = FakeRunner::new();
+    let outcome =
+        peer_watch::restart_stale_peers(&fixture.layout, fixture.uid, NOW, &mut last, &runner)
+            .expect("restart stale");
+    assert_eq!(
+        outcome.restarted,
+        vec!["com.verlintas.custos-core".to_string()]
+    );
+    assert!(runner.calls().iter().any(|call| {
+        call.program == "/bin/launchctl"
+            && call.args
+                == vec![
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    "system/com.verlintas.custos-core".to_string(),
+                ]
+    }));
+    crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+
+    let second =
+        peer_watch::restart_stale_peers(&fixture.layout, fixture.uid, NOW + 10, &mut last, &runner)
+            .expect("cooldown");
+    assert!(second.restarted.is_empty());
+}
+
+#[test]
 fn vault_repair_restarts_only_affected_fixed_services() {
     let (fixture, _ownership, _record) = install_fixture();
     let runner = FakeRunner::new();

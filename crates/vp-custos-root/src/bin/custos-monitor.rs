@@ -5,6 +5,7 @@
 //! ends the process through the normal launchd/process default; a clean loop
 //! exit via `state/monitor.stop` records the stop entry.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -18,6 +19,7 @@ use serde::Serialize;
 use vp_custos_root::audit::{AuditEvent, append_audit};
 use vp_custos_root::install::RealOwnership;
 use vp_custos_root::layout::{ADVANCED_ROOT, RootLayout};
+use vp_custos_root::peer_watch::restart_stale_peers;
 use vp_custos_root::runner::RealRunner;
 use vp_custos_root::vault_watch::auto_repair_once;
 
@@ -67,12 +69,19 @@ fn run() -> Result<(), String> {
     record_audit(&layout, "monitor.start", "starting")?;
     let stop_path = layout.state_dir().join("monitor.stop");
     let mut ticks = 0u64;
+    let mut last_peer_restarts: HashMap<String, i64> = HashMap::new();
     loop {
-        if ticks.is_multiple_of(12)
-            && let Err(error) =
+        if ticks.is_multiple_of(12) {
+            if let Err(error) =
                 auto_repair_once(&layout, 0, unix_now(), &RealOwnership, &RealRunner)
-        {
-            eprintln!("custos-monitor: automatic vault repair skipped: {error}");
+            {
+                eprintln!("custos-monitor: automatic vault repair skipped: {error}");
+            }
+            if let Err(error) =
+                restart_stale_peers(&layout, 0, unix_now(), &mut last_peer_restarts, &RealRunner)
+            {
+                eprintln!("custos-monitor: automatic peer restart skipped: {error}");
+            }
         }
         ticks = ticks.saturating_add(1);
         let observation = Observation {
@@ -166,6 +175,7 @@ fn print_help() {
          Options: [--root DIR] [--once]\n\
          Writes public/observations/monitor.json and audit start/stop entries.\n\
          Opt-in state/vault-auto-repair.json enables baseline repair and fixed-\n\
-         service restart; it is disabled by default. No network or process scan."
+         service restart; state/peer-auto-restart.json enables stale peer-role\n\
+         restart. Both are disabled by default. No network or process scan."
     );
 }
