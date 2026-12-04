@@ -252,14 +252,14 @@ impl Store {
     }
 
     /// Delete terminal receipts older than the retention window, keeping the
-    /// newest `keep_latest` rows. Returns `(candidates, deleted)`.
+    /// newest `keep_latest` rows. Returns `(candidates, deleted, mirror_pending)`.
     pub fn prune_custos_action_receipts(
         &self,
         now: OffsetDateTime,
         older_than_days: u32,
         keep_latest: u32,
         dry_run: bool,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<(u64, u64, u64)> {
         if !(1..=3650).contains(&older_than_days) {
             bail!("older_than_days must be between 1 and 3650");
         }
@@ -279,7 +279,8 @@ impl Store {
             )";
         let mut conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT intent_id, result_json FROM custos_action_receipts WHERE {predicate}"
+            "SELECT intent_id, result_json FROM custos_action_receipts
+             WHERE {predicate} LIMIT 1000"
         ))?;
         let rows = stmt.query_map(params![cutoff, i64::from(keep_latest)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -289,7 +290,7 @@ impl Store {
             candidates.push(row?);
         }
         if dry_run || candidates.is_empty() {
-            return Ok((candidates.len() as u64, 0));
+            return Ok((candidates.len() as u64, 0, 0));
         }
         let tombstones: Vec<(String, String)> = candidates
             .iter()
@@ -339,6 +340,7 @@ impl Store {
                 Vec::new()
             }
         };
+        let mirror_pending = candidates.len() as u64 - mirrored.len() as u64;
         if !mirrored.is_empty() {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
@@ -350,7 +352,11 @@ impl Store {
             }
             tx.commit()?;
         }
-        Ok((candidates.len() as u64, candidates.len() as u64))
+        Ok((
+            candidates.len() as u64,
+            candidates.len() as u64,
+            mirror_pending,
+        ))
     }
 }
 
@@ -392,13 +398,13 @@ mod receipt_tests {
         );
         assert_eq!(
             store.prune_custos_action_receipts(now, 1, 1, true).unwrap(),
-            (2, 0)
+            (2, 0, 0)
         );
         assert_eq!(
             store
                 .prune_custos_action_receipts(now, 1, 1, false)
                 .unwrap(),
-            (2, 2)
+            (2, 2, 0)
         );
         let remaining = store.list_custos_action_receipts(10, None).unwrap();
         assert_eq!(remaining.len(), 1);

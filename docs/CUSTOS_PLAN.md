@@ -100,7 +100,7 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 5,096 passed / 0 failed / 6 ignored
+- Rust workspace tests: 5,097 passed / 0 failed / 6 ignored
 - Swift tests: 572 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
@@ -957,7 +957,7 @@ ADR-0235 adds `crates/vp-custos` with `custosd` and `custos`:
 - no mutation method, token, TCP listener, agent tool, or provider key.
 
 Tests: `vp-custos` 74 unit + 4 observe-CLI integration + 1 module-governance;
-`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,096 passed / 0 failed /
+`vp-custos-root` 102 lib + 3 bin; full Rust workspace 5,097 passed / 0 failed /
 6 ignored; full Swift suite 704 passed / 0 failed (572 app + 132 helper).
 The SwiftUI window is a normal GUI with the `Custos` wordmark as the only ASCII
 art: graphical diamond, nine dimension rows (including vault/process shadows), counts, ring line, local

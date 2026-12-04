@@ -91,12 +91,22 @@ pub(crate) fn print(value: &Value) -> bool {
         {
             println!("CUSTOS receipt prune candidates: {candidates} (dry run)");
         } else {
-            println!("CUSTOS receipt prune candidates={candidates} deleted={deleted}");
+            println!(
+                "CUSTOS receipt prune candidates={candidates} deleted={deleted} mirror_pending={}",
+                value
+                    .get("mirror_pending")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
         }
         return true;
     }
 
-    if let Some(receipts) = value.get("receipts").and_then(Value::as_array) {
+    if value
+        .as_object()
+        .is_some_and(|object| object.len() == 1 && object.contains_key("receipts"))
+        && let Some(receipts) = value.get("receipts").and_then(Value::as_array)
+    {
         println!("CUSTOS receipts: {}", receipts.len());
         for receipt in receipts {
             println!(

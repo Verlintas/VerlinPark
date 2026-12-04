@@ -193,11 +193,12 @@ pub(super) async fn handle(
                 })
                 .await;
                 match result {
-                    Ok(Ok((candidates, deleted))) => RpcResponse::success(
+                    Ok(Ok((candidates, deleted, mirror_pending))) => RpcResponse::success(
                         id,
                         CustosReceiptPruneResult {
                             candidates,
                             deleted,
+                            mirror_pending,
                             dry_run,
                         },
                     ),

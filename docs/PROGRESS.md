@@ -16,8 +16,9 @@
 - Receipts are appended after commit to a hash-chained
   `custos/receipts/receipts.jsonl` plus a 0600 `manifest.json` (directory 0700,
   100k-record/64-MiB bounds). A failed append is repaired from SQLite at daemon
-  startup; a corrupt/ahead mirror fails closed, a behind/missing manifest is
-  recoverable.
+  startup; a corrupt/truncated mirror fails closed, a behind/stale manifest or
+  one unterminated tail record is recoverable, and mirror-only evidence is
+  preserved and replayed at startup/rebuild.
 - `db-rebuild` reconciles before moving the database and replays the folded
   latest record per intent into the new database; a newer present record can
   restore, and a newer tombstone keeps a pruned receipt gone. `RebuildReport`
@@ -30,8 +31,10 @@
   `vp custos-receipts-*` commands, with explicit human rendering.
 - Bundles are bounded, domain-hash-verified current-state evidence (live
   receipts plus content-free tombstones); import stores them in an isolated
-  `custos_imported_receipt_bundles` table and never in the live idempotency
-  table. Export fails instead of truncating. Erase commits an
+  `custos_imported_receipt_bundles` table plus a content-addressed
+  `custos/receipts/imported/<sha256>.json` file and never in the live
+  idempotency table. Backups include the imported files and `db-rebuild`
+  restores the isolated table from them. Export fails instead of truncating. Erase commits an
   `operator_erase` tombstone, deletes the live row, and compacts the mirror to
   the latest record per intent; compact can also be run explicitly.
 - Limits: the chain and bundle are unkeyed/tamper-evident only, not signed or
@@ -39,9 +42,9 @@
   a secure wipe of SQLite free pages, WAL, filesystem blocks, or prior backups;
   no cross-host fencing; mirror append is not in the SQLite transaction and can
   lag until reconciliation. Test-covered only; no VM drill or root installation.
-- Tests: **5,096 Rust passed / 0 failed / 6 ignored** (79 test binaries,
+- Tests: **5,097 Rust passed / 0 failed / 6 ignored** (79 test binaries,
   single-threaded; two unrelated `vp-store` timing tests flaked only under
-  parallel load and passed alone); `vp-store` 457, `vp-core` 2,811 (+2
+  parallel load and passed alone); `vp-store` 458, `vp-core` 2,811 (+2
   ignored), `vp-daemon` 92, `vp-protocol` 337; `cargo fmt --check` and full
   clippy pass. Swift unchanged.
 

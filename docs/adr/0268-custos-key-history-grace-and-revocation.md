@@ -125,6 +125,12 @@ history as legacy-compatible, but an invalid history as a degraded install.
   both the root tooling and daemon understand it.
 - Install-key rotation removes the marker, so actions fail closed until
   SELFTEST-01 runs and writes a new marker.
+- A `kill -9` in the narrow window after the install seed/public/record swap but
+  before the history rewrite can leave a history signed by the old key while
+  the published install key is new. The normal error paths restore the snapshot,
+  but there is no rotation journal/`--resume` for a killed process yet; recovery
+  is an explicit root restore of the pre-rotation files. Role rotation has the
+  analogous seed/public-vs-history window.
 - The current key is accepted without reading the history; quorum verification
   still reads it in production. A deployment that disables quorum loses that
   additional consistency check.

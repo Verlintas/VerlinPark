@@ -544,7 +544,18 @@ pub(super) async fn dispatch(
             rpc(&discovery, "custos.receipts.status", json!({})).await?
         }
         Command::CustosReceiptsVerify => {
-            rpc(&discovery, "custos.receipts.verify", json!({})).await?
+            let status = rpc(&discovery, "custos.receipts.verify", json!({})).await?;
+            if status["mirror_valid"].as_bool() != Some(true)
+                || status["drift"].as_u64().unwrap_or(0) > 0
+            {
+                bail!(
+                    "CUSTOS receipt mirror verification failed: valid={} drift={} issues={}",
+                    status["mirror_valid"],
+                    status["drift"],
+                    status["issues"]
+                );
+            }
+            status
         }
         Command::CustosReceiptsReconcile { yes } => {
             if !yes {

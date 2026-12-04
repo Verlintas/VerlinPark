@@ -8,11 +8,12 @@
 //! SQLite remains authoritative while it is healthy. The mirror is written
 //! after the receipt transaction commits; a failed mirror append is repaired
 //! from SQLite at startup. A mirror record that exists while SQLite has neither
-//! the receipt nor a tombstone fails closed instead of resurrecting evidence.
+//! the receipt nor a tombstone is reported as drift and preserved; startup and
+//! `db-rebuild` replay it rather than deleting evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -262,6 +263,15 @@ impl Store {
         self.receipt_mirror_dir().join("manifest.json")
     }
 
+    fn imported_bundles_dir(&self) -> PathBuf {
+        self.receipt_mirror_dir().join("imported")
+    }
+
+    fn imported_bundle_path(&self, bundle_sha256: &str) -> PathBuf {
+        self.imported_bundles_dir()
+            .join(format!("{bundle_sha256}.json"))
+    }
+
     fn ensure_receipt_mirror_dir(&self) -> Result<()> {
         let dir = self.receipt_mirror_dir();
         match fs::symlink_metadata(&dir) {
@@ -282,6 +292,96 @@ impl Store {
         }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting permissions on {}", dir.display()))?;
+        Ok(())
+    }
+
+    fn ensure_imported_bundles_dir(&self) -> Result<()> {
+        self.ensure_receipt_mirror_dir()?;
+        let dir = self.imported_bundles_dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    bail!(
+                        "CUSTOS imported receipt bundle directory is unsafe: {}",
+                        dir.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", dir.display()));
+            }
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", dir.display()))?;
+        Ok(())
+    }
+
+    fn write_imported_bundle_file(&self, bundle_sha256: &str, payload: &[u8]) -> Result<()> {
+        self.ensure_imported_bundles_dir()?;
+        let path = self.imported_bundle_path(bundle_sha256);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    bail!("CUSTOS imported bundle path is unsafe: {}", path.display());
+                }
+                let existing =
+                    fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                if existing != payload {
+                    bail!("CUSTOS imported bundle {bundle_sha256} conflicts with its file");
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        }
+        let temp = path.with_extension("json.tmp");
+        let _ = fs::remove_file(&temp);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+            .with_context(|| format!("creating {}", temp.display()))?;
+        file.write_all(payload)
+            .with_context(|| format!("writing {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temp.display()))?;
+        fs::rename(&temp, &path)
+            .with_context(|| format!("renaming {} to {}", temp.display(), path.display()))?;
+        if let Ok(dir) = File::open(self.imported_bundles_dir()) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    fn truncate_torn_mirror_tail(&self) -> Result<()> {
+        let path = self.receipt_mirror_log();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+            return Ok(());
+        }
+        let end = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {} for tail repair", path.display()))?;
+        file.set_len(end as u64)
+            .with_context(|| format!("truncating {} to {end}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", path.display()))?;
         Ok(())
     }
 
@@ -315,12 +415,23 @@ impl Store {
         if metadata.len() > MAX_MIRROR_BYTES {
             bail!("CUSTOS receipt mirror log exceeds {MAX_MIRROR_BYTES} bytes");
         }
-        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        // A crash during append can leave one unterminated trailing record.
+        // Ignore that uncommitted tail; reconcile/compact rewrites the file.
+        let torn_tail = !bytes.is_empty() && bytes.last() != Some(&b'\n');
+        let valid_end = if torn_tail {
+            bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map(|index| index + 1)
+                .unwrap_or(0)
+        } else {
+            bytes.len()
+        };
         let mut records = Vec::new();
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut seq = 1u64;
-        for line in BufReader::new(file).lines() {
-            let line = line.with_context(|| format!("reading {}", path.display()))?;
+        for line in bytes[..valid_end].split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
             }
@@ -330,14 +441,14 @@ impl Store {
             if seq > MAX_MIRROR_RECORDS {
                 bail!("CUSTOS receipt mirror exceeds {MAX_MIRROR_RECORDS} records");
             }
-            let record: MirrorRecord = serde_json::from_str(&line)
+            let record: MirrorRecord = serde_json::from_slice(line)
                 .with_context(|| format!("parsing CUSTOS receipt mirror record {seq}"))?;
             validate_record(&record, seq, &prev_hash)?;
             prev_hash = record.hash.clone();
             records.push(record);
             seq += 1;
         }
-        let mut manifest_stale = false;
+        let mut manifest_stale = torn_tail;
         if let Some(manifest) = &manifest {
             if manifest.records > records.len() as u64 {
                 bail!("CUSTOS receipt mirror is truncated below its manifest");
@@ -347,10 +458,12 @@ impl Store {
             } else {
                 &records[(manifest.records - 1) as usize].hash
             };
-            if manifest.head_hash != manifest_head {
-                bail!("CUSTOS receipt mirror manifest head does not match the record chain");
+            if manifest.head_hash != manifest_head || manifest.records != records.len() as u64 {
+                // Compaction writes the manifest before the log rename, and
+                // append writes the log before the manifest. Either order can
+                // leave a valid chain with a stale manifest.
+                manifest_stale = true;
             }
-            manifest_stale = manifest.records != records.len() as u64;
         } else if !records.is_empty() {
             manifest_stale = true;
         }
@@ -413,14 +526,18 @@ impl Store {
         self.append_receipt_mirror_records(vec![body])
     }
 
-    fn append_receipt_mirror_records(&self, mut bodies: Vec<MirrorBody>) -> Result<()> {
+    fn append_receipt_mirror_records(&self, bodies: Vec<MirrorBody>) -> Result<()> {
+        let _guard = self
+            .receipt_mirror_lock
+            .lock()
+            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
+        self.append_receipt_mirror_records_locked(bodies)
+    }
+
+    fn append_receipt_mirror_records_locked(&self, mut bodies: Vec<MirrorBody>) -> Result<()> {
         if bodies.is_empty() {
             return Ok(());
         }
-        let _guard = self
-            .mirror_lock
-            .lock()
-            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
         let snapshot = self.read_receipt_mirror()?;
         if snapshot.manifest_stale {
             // A stale manifest can be repaired, but only by an explicit
@@ -428,6 +545,10 @@ impl Store {
             bail!("CUSTOS receipt mirror manifest is stale; run receipt reconcile");
         }
         let mut records = snapshot.records;
+        let mut latest: BTreeMap<String, MirrorRecord> = BTreeMap::new();
+        for record in &records {
+            latest.insert(record.body.intent_id.clone(), record.clone());
+        }
         let mut prev_hash = records
             .last()
             .map(|record| record.hash.clone())
@@ -435,6 +556,13 @@ impl Store {
         let start = records.len();
         for body in &mut bodies {
             body.schema = MIRROR_SCHEMA.to_string();
+            if let Some(existing) = latest.get(&body.intent_id)
+                && existing.body.state == body.state
+                && existing.body.content_sha256 == body.content_sha256
+                && existing.body.erased_at_unix == body.erased_at_unix
+            {
+                continue;
+            }
             body.seq = records.len() as u64 + 1;
             if body.seq > MAX_MIRROR_RECORDS {
                 bail!("CUSTOS receipt mirror is full");
@@ -448,10 +576,34 @@ impl Store {
                 hash: hash.clone(),
             };
             prev_hash = hash;
+            latest.insert(body.intent_id.clone(), record.clone());
             records.push(record);
+        }
+        if records.len() == start {
+            return Ok(());
         }
         self.ensure_receipt_mirror_dir()?;
         let path = self.receipt_mirror_log();
+        let mut encoded = Vec::with_capacity(records.len() - start);
+        let mut added_bytes = 0u64;
+        for record in &records[start..] {
+            let line =
+                serde_json::to_vec(record).context("serializing CUSTOS receipt mirror record")?;
+            if line.len() as u64 > MAX_RECORD_BYTES {
+                bail!("CUSTOS receipt mirror record exceeds its size bound");
+            }
+            added_bytes = added_bytes
+                .checked_add(line.len() as u64 + 1)
+                .ok_or_else(|| anyhow!("CUSTOS receipt mirror byte count overflowed"))?;
+            encoded.push(line);
+        }
+        let existing_bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if existing_bytes.saturating_add(added_bytes) > MAX_MIRROR_BYTES {
+            bail!("CUSTOS receipt mirror would exceed {MAX_MIRROR_BYTES} bytes");
+        }
+        if records.len() as u64 > MAX_MIRROR_RECORDS {
+            bail!("CUSTOS receipt mirror exceeds {MAX_MIRROR_RECORDS} records");
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true).mode(0o600);
         let mut file = options
@@ -459,10 +611,8 @@ impl Store {
             .with_context(|| format!("opening {}", path.display()))?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("setting permissions on {}", path.display()))?;
-        for record in &records[start..] {
-            let line =
-                serde_json::to_vec(record).context("serializing CUSTOS receipt mirror record")?;
-            file.write_all(&line)
+        for line in &encoded {
+            file.write_all(line)
                 .with_context(|| format!("writing {}", path.display()))?;
             file.write_all(b"\n")
                 .with_context(|| format!("writing {}", path.display()))?;
@@ -512,13 +662,15 @@ impl Store {
             reason: None,
             content_sha256: Some(content_sha256),
         };
-        if let Err(error) = self.append_receipt_mirror_record(body) {
+        if let Err(error) = self.append_receipt_mirror_record(body.clone()) {
             tracing::warn!(%error, intent_id = %receipt.intent_id, "failed to append CUSTOS receipt mirror");
             // A stale manifest or a mirror that is merely behind SQLite can be
             // repaired from the committed row. This is best-effort; the next
             // startup reconcile performs the same repair.
             if let Err(error) = self.reconcile_custos_receipt_mirror() {
                 tracing::warn!(%error, "failed to reconcile CUSTOS receipt mirror after append failure");
+            } else if let Err(error) = self.append_receipt_mirror_record(body) {
+                tracing::warn!(%error, intent_id = %receipt.intent_id, "failed to append CUSTOS receipt mirror after reconcile");
             }
         }
     }
@@ -526,6 +678,17 @@ impl Store {
     /// Append a bounded batch of content-free tombstones under one mirror
     /// lock and one manifest write.
     pub(crate) fn append_custos_receipt_tombstones_mirror(
+        &self,
+        tombstones: &[(String, i64, String, String)],
+    ) -> Result<()> {
+        let _guard = self
+            .receipt_mirror_lock
+            .lock()
+            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
+        self.append_custos_receipt_tombstones_mirror_locked(tombstones)
+    }
+
+    fn append_custos_receipt_tombstones_mirror_locked(
         &self,
         tombstones: &[(String, i64, String, String)],
     ) -> Result<()> {
@@ -549,7 +712,7 @@ impl Store {
                 },
             )
             .collect();
-        self.append_receipt_mirror_records(bodies)
+        self.append_receipt_mirror_records_locked(bodies)
     }
 
     fn custos_receipt_scope(&self, receipt: &CustosActionReceipt) -> Result<(String, String)> {
@@ -735,7 +898,14 @@ impl Store {
     /// Backfill missing mirror records from SQLite and drain pending
     /// tombstones. Mirror-only evidence fails closed rather than disappearing.
     pub fn reconcile_custos_receipt_mirror(&self) -> Result<CustosReceiptMirrorStatus> {
+        let _guard = self
+            .receipt_mirror_lock
+            .lock()
+            .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
         let snapshot = self.read_receipt_mirror()?;
+        if snapshot.manifest_stale {
+            self.truncate_torn_mirror_tail()?;
+        }
         if snapshot.manifest_stale && !snapshot.records.is_empty() {
             self.write_receipt_mirror_manifest(
                 &snapshot.records,
@@ -752,22 +922,16 @@ impl Store {
         }
         let db = self.read_receipt_db_state()?;
         let folded = Self::fold_receipt_mirror(&snapshot);
-        let db_empty = db.receipts.is_empty() && db.tombstones.is_empty();
-        for (intent_id, record) in &folded {
-            if !db_empty
-                && !db.receipts.contains_key(intent_id)
-                && !db.tombstones.contains_key(intent_id)
-            {
-                bail!(
-                    "CUSTOS receipt mirror contains {intent_id}, but SQLite has neither a receipt nor a tombstone; refusing to erase evidence automatically"
-                );
-            }
-            if db.receipts.contains_key(intent_id) && record.body.state == MirrorState::Erased {
-                bail!("CUSTOS receipt {intent_id} exists after a mirror tombstone");
-            }
-        }
+        // Mirror-only evidence is reported as drift and left intact. The
+        // caller may replay it after a database loss; reconcile never deletes
+        // it automatically.
         let mut present_batch = Vec::new();
         for (intent_id, row) in &db.receipts {
+            if db.tombstones.contains_key(intent_id) {
+                // An explicit tombstone is the barrier; replay removes the
+                // matching live row rather than re-appending its payload.
+                continue;
+            }
             let needs_append = match folded.get(intent_id) {
                 Some(record) if record.body.state == MirrorState::Present => {
                     record.body.content_sha256.as_deref() != Some(row.content_sha256.as_str())
@@ -792,7 +956,7 @@ impl Store {
                 });
             }
         }
-        self.append_receipt_mirror_records(present_batch)?;
+        self.append_receipt_mirror_records_locked(present_batch)?;
         let mut tombstone_batch = Vec::new();
         for (intent_id, tombstone) in &db.tombstones {
             let needs_append = match folded.get(intent_id) {
@@ -810,7 +974,7 @@ impl Store {
                 ));
             }
         }
-        self.append_custos_receipt_tombstones_mirror(&tombstone_batch)?;
+        self.append_custos_receipt_tombstones_mirror_locked(&tombstone_batch)?;
         let pending: Vec<String> = db
             .tombstones
             .iter()
@@ -844,6 +1008,7 @@ impl Store {
                     .map(|manifest| manifest.head_hash.clone()),
             )?;
         }
+        drop(_guard);
         self.custos_receipt_mirror_status()
     }
 
@@ -923,7 +1088,10 @@ impl Store {
         }
         let bundle_sha256 = bundle.content_sha256.clone();
         let payload =
-            serde_json::to_string(bundle).context("serializing imported CUSTOS receipt bundle")?;
+            serde_json::to_vec(bundle).context("serializing imported CUSTOS receipt bundle")?;
+        self.write_imported_bundle_file(&bundle_sha256, &payload)?;
+        let payload =
+            String::from_utf8(payload).context("imported CUSTOS receipt bundle is not UTF-8")?;
         let conn = self.lock()?;
         let imported = conn.execute(
             "INSERT OR IGNORE INTO custos_imported_receipt_bundles
@@ -951,14 +1119,15 @@ impl Store {
     /// filesystem free pages, WAL, or prior backups.
     pub fn compact_custos_receipt_mirror(&self) -> Result<CustosReceiptMirrorStatus> {
         let _guard = self
-            .mirror_lock
+            .receipt_mirror_lock
             .lock()
             .map_err(|_| anyhow!("CUSTOS receipt mirror lock poisoned"))?;
         let snapshot = self.read_receipt_mirror()?;
         if snapshot.manifest_stale {
-            bail!("CUSTOS receipt mirror manifest is stale; run receipt reconcile first");
+            self.truncate_torn_mirror_tail()?;
         }
         if snapshot.records.is_empty() {
+            drop(_guard);
             return self.custos_receipt_mirror_status();
         }
         let mut latest: BTreeMap<String, MirrorRecord> = BTreeMap::new();
@@ -981,28 +1150,40 @@ impl Store {
         let path = self.receipt_mirror_log();
         let temp = path.with_extension("jsonl.tmp");
         let _ = fs::remove_file(&temp);
+        let mut encoded = Vec::with_capacity(records.len());
+        let mut total_bytes = 0u64;
+        for record in &records {
+            let line = serde_json::to_vec(record)
+                .context("serializing compacted CUSTOS receipt mirror record")?;
+            if line.len() as u64 > MAX_RECORD_BYTES {
+                bail!("compacted CUSTOS receipt mirror record exceeds its size bound");
+            }
+            total_bytes = total_bytes
+                .checked_add(line.len() as u64 + 1)
+                .ok_or_else(|| anyhow!("compacted CUSTOS receipt mirror byte count overflowed"))?;
+            encoded.push(line);
+        }
+        if total_bytes > MAX_MIRROR_BYTES {
+            bail!("compacted CUSTOS receipt mirror would exceed {MAX_MIRROR_BYTES} bytes");
+        }
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&temp)
             .with_context(|| format!("creating {}", temp.display()))?;
-        for record in &records {
-            let line = serde_json::to_vec(record)
-                .context("serializing compacted CUSTOS receipt mirror record")?;
-            file.write_all(&line)
+        for line in &encoded {
+            file.write_all(line)
                 .with_context(|| format!("writing {}", temp.display()))?;
             file.write_all(b"\n")
                 .with_context(|| format!("writing {}", temp.display()))?;
         }
         file.sync_all()
             .with_context(|| format!("syncing {}", temp.display()))?;
-        fs::rename(&temp, &path)
-            .with_context(|| format!("renaming {} to {}", temp.display(), path.display()))?;
-        if let Ok(dir) = File::open(self.receipt_mirror_dir()) {
-            let _ = dir.sync_all();
-        }
         let previous_head = snapshot.records.last().map(|record| record.hash.clone());
+        // Manifest first: if the process dies before the log rename, the new
+        // manifest is at most a stale head over the old, still-valid chain and
+        // reconcile can rewrite it. The log rename is the atomic commit point.
         self.write_receipt_mirror_manifest(
             &records,
             snapshot
@@ -1012,6 +1193,12 @@ impl Store {
                 .unwrap_or(1),
             previous_head,
         )?;
+        fs::rename(&temp, &path)
+            .with_context(|| format!("renaming {} to {}", temp.display(), path.display()))?;
+        if let Ok(dir) = File::open(self.receipt_mirror_dir()) {
+            let _ = dir.sync_all();
+        }
+        drop(_guard);
         self.custos_receipt_mirror_status()
     }
 
@@ -1073,6 +1260,51 @@ impl Store {
             .with_context(|| "receipt tombstone recorded but mirror compaction failed")
     }
 
+    /// Restore content-addressed imported evidence bundles into the isolated
+    /// bundle table after a rebuild. Invalid bundle files fail closed.
+    pub fn restore_imported_custos_receipt_bundles(&self) -> Result<u64> {
+        let dir = self.imported_bundles_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", dir.display()));
+            }
+        };
+        let mut restored = 0u64;
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(hash) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if !valid_hash(hash) {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if meta.len() > 8 * 1024 * 1024 || meta.mode() & 0o077 != 0 {
+                bail!("CUSTOS imported bundle is oversized or group/other accessible: {name}");
+            }
+            let bytes = fs::read(entry.path())
+                .with_context(|| format!("reading {}", entry.path().display()))?;
+            let bundle: CustosReceiptBundle = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing imported bundle {name}"))?;
+            if bundle.content_sha256 != hash || !bundle.verify_content_hash() {
+                bail!("CUSTOS imported bundle {name} failed its content hash check");
+            }
+            self.import_custos_receipt_bundle(&bundle)?;
+            restored += 1;
+            if restored >= 10_000 {
+                bail!("CUSTOS imported bundle directory exceeds its 10000-file bound");
+            }
+        }
+        Ok(restored)
+    }
+
     /// Replay the mirror into a rebuilt/short database. Existing receipts are
     /// compared, never overwritten. Used by `db-rebuild`.
     pub fn replay_custos_receipt_mirror(&self) -> Result<u64> {
@@ -1122,10 +1354,15 @@ impl Store {
                         )
                         .optional()?;
                     if let Some(tombstone) = tombstone {
-                        if tombstone == content {
-                            continue;
+                        if tombstone != content {
+                            bail!("CUSTOS receipt {intent_id} conflicts with a tombstone");
                         }
-                        bail!("CUSTOS receipt {intent_id} conflicts with a tombstone");
+                        // An explicit tombstone wins over a re-created row.
+                        tx.execute(
+                            "DELETE FROM custos_action_receipts WHERE intent_id = ?1",
+                            params![intent_id],
+                        )?;
+                        continue;
                     }
                     tx.execute(
                         "INSERT INTO custos_action_receipts
@@ -1320,10 +1557,10 @@ mod tests {
         store
             .record_custos_daemon_action(&daemon_request(&"cc".repeat(16), now.unix_timestamp()))
             .unwrap();
-        let (candidates, deleted) = store
+        let (candidates, deleted, mirror_pending) = store
             .prune_custos_action_receipts(now, 1, 0, false)
             .unwrap();
-        assert_eq!((candidates, deleted), (1, 1));
+        assert_eq!((candidates, deleted, mirror_pending), (1, 1, 0));
         let receipts = store.list_custos_action_receipts(10, None).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].intent_id, "cc".repeat(16));
@@ -1380,6 +1617,30 @@ mod tests {
         assert_eq!(status.records, 1);
         assert_eq!(status.drift, 0);
         assert!(status.mirror_valid);
+    }
+
+    #[test]
+    fn stale_manifest_is_recoverable_without_losing_records() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store
+            .record_custos_daemon_action(&daemon_request(
+                &"ac".repeat(16),
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ))
+            .unwrap();
+        let manifest = store.receipt_mirror_manifest();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["head_hash"] = serde_json::json!("00".repeat(32));
+        fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        let status = store.custos_receipt_mirror_status().unwrap();
+        assert!(!status.mirror_valid);
+        assert_eq!(status.records, 1);
+        let recovered = store.reconcile_custos_receipt_mirror().unwrap();
+        assert!(recovered.mirror_valid);
+        assert_eq!(recovered.records, 1);
+        assert_eq!(recovered.drift, 0);
     }
 
     #[test]
@@ -1483,10 +1744,23 @@ mod bundle_tests {
         );
         let replay = target.import_custos_receipt_bundle(&bundle).unwrap();
         assert!(!replay.imported);
+        drop(target);
+        fs::remove_file(target_temp.path().join("verlinpark.db")).unwrap();
+        let rebuilt = Store::open(target_temp.path()).unwrap();
+        assert_eq!(
+            rebuilt.restore_imported_custos_receipt_bundles().unwrap(),
+            1
+        );
+        assert!(
+            !rebuilt
+                .import_custos_receipt_bundle(&bundle)
+                .unwrap()
+                .imported
+        );
 
         bundle.receipts[0].status = "postcondition_failed".into();
         assert!(!bundle.verify_content_hash());
-        assert!(target.import_custos_receipt_bundle(&bundle).is_err());
+        assert!(rebuilt.import_custos_receipt_bundle(&bundle).is_err());
     }
 
     #[test]
@@ -1550,6 +1824,20 @@ mod erase_tests {
                 .list_custos_action_receipts(10, None)
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            store
+                .record_custos_daemon_action(&CustosDaemonActionRequest {
+                    action_id: CUSTOS_ACTION_REC_03.to_string(),
+                    intent_id: intent.clone(),
+                    intent_hash: "11".repeat(32),
+                    target_hash: "22".repeat(32),
+                    status: ACTION_STATUS_APPLIED.to_string(),
+                    postcondition: "daemon_safe_mode".to_string(),
+                    now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+                })
+                .is_err(),
+            "an erased intent id must not be reusable"
         );
         let log = fs::read_to_string(store.receipt_mirror_log()).unwrap();
         assert!(!log.contains("target_hash"));

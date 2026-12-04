@@ -2983,8 +2983,7 @@ impl Store {
             "headers",
             "TEXT NOT NULL DEFAULT '{}'",
         )?;
-        // One-time backfill for the agent event index; events are authoritative.
-        super::agent_events::backfill_agent_event_index(&conn)?;
+        super::agent_events::backfill_agent_event_index(&conn)?; // one-time index backfill
         super::schema_custos_action::ensure_custos_action_schema(&conn)?;
         super::schema_custos_containment::ensure_custos_containment_schema(&conn)?; // containment registry
         let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;
@@ -2993,6 +2992,7 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             data_dir,
             mirror_lock: Arc::new(Mutex::new(())),
+            receipt_mirror_lock: Arc::new(Mutex::new(())),
             manifest_lock: Arc::new(Mutex::new(())),
             daemon_identity,
         })

@@ -1746,6 +1746,7 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     data_dir: PathBuf,
     mirror_lock: Arc<Mutex<()>>,
+    receipt_mirror_lock: Arc<Mutex<()>>,
     manifest_lock: Arc<Mutex<()>>,
     daemon_identity: DaemonIdentity,
 }

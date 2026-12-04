@@ -107,6 +107,17 @@ async fn run_daemon(data_dir: PathBuf, port: Option<u16>) -> Result<()> {
                 issues = ?status.issues,
                 "reconciled CUSTOS receipt mirror with warnings"
             );
+            if status.mirror_valid {
+                match store.replay_custos_receipt_mirror() {
+                    Ok(replayed) => tracing::warn!(
+                        replayed,
+                        "replayed CUSTOS receipt evidence after SQLite drift"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to replay CUSTOS receipt mirror")
+                    }
+                }
+            }
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "failed to reconcile CUSTOS receipt mirror"),

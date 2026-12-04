@@ -1319,10 +1319,10 @@ impl CustosKeyHistory {
         {
             return false;
         }
-        let mut install_ids = BTreeSet::new();
+        let mut all_ids = BTreeSet::new();
         let mut active_install = None;
         for record in &self.install_keys {
-            if !install_ids.insert(record.key_id.as_str())
+            if !all_ids.insert(record.key_id.as_str())
                 || !record.status_is_consistent()
                 || record.public_key_bytes().is_none()
             {
@@ -1345,10 +1345,9 @@ impl CustosKeyHistory {
             if records.is_empty() || records.len() > MAX_KEY_HISTORY_ENTRIES {
                 return false;
             }
-            let mut role_ids = BTreeSet::new();
             let mut active_roles = 0;
             for record in records {
-                if !role_ids.insert(record.key_id.as_str())
+                if !all_ids.insert(record.key_id.as_str())
                     || !record.status_is_consistent()
                     || record.public_key_bytes().is_none()
                 {
@@ -2193,6 +2192,8 @@ pub struct CustosReceiptPruneParams {
 pub struct CustosReceiptPruneResult {
     pub candidates: u64,
     pub deleted: u64,
+    #[serde(default)]
+    pub mirror_pending: u64,
     pub dry_run: bool,
 }
 
@@ -3071,6 +3072,11 @@ mod tests {
         no_active.role_keys.get_mut("anchor").unwrap()[0].status = CustosKeyStatus::Retired;
         no_active.role_keys.get_mut("anchor").unwrap()[0].not_after_unix = Some(1_800_000_060);
         assert!(!no_active.is_compatible());
+
+        let mut cross_role = history.clone();
+        let core_active = cross_role.role_keys["core"][1].clone();
+        cross_role.role_keys.get_mut("warden").unwrap()[0] = core_active;
+        assert!(!cross_role.is_compatible());
     }
 
     #[test]

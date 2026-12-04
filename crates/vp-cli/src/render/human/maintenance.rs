@@ -26,7 +26,7 @@ pub(super) fn print(value: &Value) -> bool {
     }
     if value.get("dry_run").is_some() && value.get("projects").is_some() {
         println!(
-            "db rebuild{}: projects={} sessions={} events={} receipts={} backup={}",
+            "db rebuild{}: projects={} sessions={} events={} receipts={} bundles={} backup={}",
             if value["dry_run"].as_bool().unwrap_or(false) {
                 " (dry run)"
             } else {
@@ -36,6 +36,7 @@ pub(super) fn print(value: &Value) -> bool {
             value["sessions"].as_u64().unwrap_or(0),
             value["events"].as_u64().unwrap_or(0),
             value["receipts"].as_u64().unwrap_or(0),
+            value["imported_bundles"].as_u64().unwrap_or(0),
             value["backup"].as_str().unwrap_or("none")
         );
         for warning in value["skipped"].as_array().into_iter().flatten() {

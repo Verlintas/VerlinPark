@@ -1271,6 +1271,18 @@ pub(super) fn load_custos_receipt_tx(
         )
         .optional()?;
     let Some((status, result_json)) = row else {
+        let erased = tx
+            .query_row(
+                "SELECT 1 FROM custos_receipt_tombstones WHERE intent_id = ?1",
+                params![intent_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if erased.is_some() {
+            return Err(anyhow!(
+                "CUSTOS receipt {intent_id} was explicitly erased; request a new intent id"
+            ));
+        }
         return Ok(None);
     };
     let receipt: CustosActionReceipt = serde_json::from_str(&result_json)

@@ -15,6 +15,7 @@ pub struct RebuildReport {
     pub sessions: usize,
     pub events: usize,
     pub receipts: u64,
+    pub imported_bundles: u64,
     pub skipped: Vec<String>,
     pub backup: Option<String>,
 }
@@ -70,6 +71,7 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         sessions: prepared.len(),
         events,
         receipts: 0,
+        imported_bundles: 0,
         skipped: skipped.clone(),
         backup: None,
     };
@@ -91,7 +93,7 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
     }
 
     let backup = backup_database(data_dir)?;
-    let result: Result<(usize, u64, Vec<String>)> = async {
+    let result: Result<(usize, u64, u64, Vec<String>)> = async {
         let store = Store::open(data_dir)?;
         for snapshot in &snapshots {
             store.insert_project_snapshot(&snapshot.project)?;
@@ -572,11 +574,12 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
             }
         }
         let receipts = engine.store().replay_custos_receipt_mirror()?;
+        let imported_bundles = engine.store().restore_imported_custos_receipt_bundles()?;
         engine.record_project_manifest().await?;
-        Ok((sessions, receipts, skipped))
+        Ok((sessions, receipts, imported_bundles, skipped))
     }
     .await;
-    let (sessions, receipts, skipped) = match result {
+    let (sessions, receipts, imported_bundles, skipped) = match result {
         Ok(result) => result,
         Err(error) => {
             if let Some(backup) = &backup
@@ -590,6 +593,7 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
     Ok(RebuildReport {
         sessions,
         receipts,
+        imported_bundles,
         skipped,
         backup: backup.map(|path| path.to_string_lossy().to_string()),
         ..report

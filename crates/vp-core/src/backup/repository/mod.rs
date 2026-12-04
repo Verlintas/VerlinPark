@@ -446,7 +446,6 @@ pub fn create_repository_backup(
     let stage = ScratchPath::directory(&staging_root, "snapshot")?;
     let database = data_canonical.join(DATABASE_FILENAME);
     validate_database_source(&database)?;
-    vp_store::snapshot_database(&database, &stage.path.join(DATABASE_FILENAME))?;
 
     let mut relatives = BTreeSet::new();
     relatives.insert(DATABASE_FILENAME.to_string());
@@ -460,6 +459,7 @@ pub fn create_repository_backup(
         classify_archive_path(relative)?;
         copy_private(&data_canonical.join(relative), &stage.path.join(relative))?;
     }
+    vp_store::snapshot_database(&database, &stage.path.join(DATABASE_FILENAME))?;
 
     let mut entries = Vec::with_capacity(relatives.len());
     let mut dispositions: BTreeMap<String, BlobDisposition> = BTreeMap::new();

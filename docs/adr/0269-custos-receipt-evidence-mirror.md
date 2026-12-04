@@ -53,10 +53,17 @@ signed, authenticated, or externally anchored.
 - Startup and `custos.receipts.reconcile` compare SQLite with the folded mirror.
   Missing records are appended. A mirror that is only behind is repaired. A
   mirror that contains evidence SQLite neither has as a receipt nor as a
-  tombstone fails closed instead of being deleted automatically.
-- A manifest that is behind the log is recoverable and rewritten by reconcile.
-  A truncated log, bad hash, bad content hash, bad sequence, or manifest ahead
-  of the log fails closed.
+  tombstone is reported as drift and preserved; the daemon replays it at
+  startup, and `db-rebuild` replays it into the new database. Reconcile never
+  deletes mirror-only evidence automatically.
+- A manifest that is behind the log, or a single unterminated trailing record
+  from a crash during append, is recoverable: reconcile truncates the torn tail
+  and rewrites the manifest. A truncated log below the manifest, bad hash, bad
+  content hash, or bad sequence fails closed. Record/byte caps are enforced
+  before append and before compaction.
+- Compaction writes the new manifest first and the new log with an atomic
+  rename; a crash between those steps leaves a stale-but-recoverable manifest
+  over the old valid log. A generation rewrite records the previous head.
 - An empty database with a non-empty mirror is treated as the rebuild case:
   reconcile reports the drift without deleting the mirror, and `db-rebuild`
   replays it.
@@ -69,8 +76,11 @@ new database. A tombstone wins over an older present record; a present record
 newer than a tombstone restores. Existing different rows are never overwritten.
 `RebuildReport` and the CLI report a receipt count.
 
-v1 ZIP and v2/v3 repository backups include the mirror log and manifest through
-the same checksum/path allowlist as projects, session mirrors, and artifacts.
+`db-rebuild` also restores imported bundles from
+`custos/receipts/imported/` into the isolated bundle table. v1 ZIP and v2/v3
+repository backups include the mirror log, manifest, and imported bundle files
+through the same checksum/path allowlist as projects, session mirrors, and
+artifacts.
 
 ### Surfaces
 
@@ -94,9 +104,11 @@ without `--force`.
 
 `custos.receipts.import` requires `confirm:true`, verifies schema/hash/bounds
 and duplicate intent ids, and stores the bundle in
-`custos_imported_receipt_bundles` keyed by content hash. Imported evidence never
-enters `custos_action_receipts`, so it cannot satisfy local idempotency.
-Re-importing the same hash is idempotent.
+`custos_imported_receipt_bundles` keyed by content hash plus a content-addressed
+`custos/receipts/imported/<sha256>.json` file. Imported evidence never enters
+`custos_action_receipts`, so it cannot satisfy local idempotency. Re-importing
+the same hash is idempotent. `db-rebuild` restores the isolated bundle table
+from those files, and backups include the directory.
 
 ### Erase and compaction
 

@@ -36,6 +36,7 @@ const CUSTOS_DIR: &str = "custos";
 const CUSTOS_RECEIPTS_DIR: &str = "receipts";
 const CUSTOS_RECEIPT_LOG: &str = "receipts.jsonl";
 const CUSTOS_RECEIPT_MANIFEST: &str = "manifest.json";
+const CUSTOS_IMPORTED_DIR: &str = "imported";
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -149,8 +150,11 @@ pub fn create_backup(
     }
 
     let scratch = ScratchPath::directory(&output_parent, "backup")?;
-    vp_store::snapshot_database(&database, &scratch.path.join(DATABASE_FILENAME))?;
 
+    // Copy derived mirrors before the SQLite snapshot. A receipt committed
+    // between the two copies then leaves the mirror behind, which reconcile
+    // can repair; the reverse order can leave mirror-only evidence that is
+    // harder to distinguish from corruption.
     let mut relatives = BTreeSet::new();
     relatives.insert(DATABASE_FILENAME.to_string());
     relatives.extend(collect_backup_sources(data_dir, include_artifacts)?);
@@ -160,6 +164,7 @@ pub fn create_backup(
         }
         copy_private(&data_dir.join(relative), &scratch.path.join(relative))?;
     }
+    vp_store::snapshot_database(&database, &scratch.path.join(DATABASE_FILENAME))?;
 
     let mut entries = Vec::with_capacity(relatives.len());
     for relative in relatives {
@@ -644,6 +649,44 @@ fn collect_backup_sources(data_dir: &Path, include_artifacts: bool) -> Result<Ve
         }
     }
 
+    let imported = data_dir
+        .join(CUSTOS_DIR)
+        .join(CUSTOS_RECEIPTS_DIR)
+        .join(CUSTOS_IMPORTED_DIR);
+    match fs::symlink_metadata(&imported) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing to archive symlinked {}", imported.display());
+        }
+        Ok(meta) if meta.is_dir() => {
+            for entry in fs::read_dir(&imported)
+                .with_context(|| format!("reading {}", imported.display()))?
+            {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() || !file_type.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(hash) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if !is_sha256_hex(hash) {
+                    continue;
+                }
+                sources.insert(format!(
+                    "{CUSTOS_DIR}/{CUSTOS_RECEIPTS_DIR}/{CUSTOS_IMPORTED_DIR}/{name}"
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", imported.display()));
+        }
+    }
+
     let sessions = data_dir.join(SESSIONS_DIR);
     match fs::symlink_metadata(&sessions) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -913,6 +956,11 @@ fn classify_archive_path(path: &str) -> Result<ArchiveKind> {
         [SESSIONS_DIR, id, "events.jsonl"] if safe_component(id) => Ok(ArchiveKind::Session),
         [CUSTOS_DIR, CUSTOS_RECEIPTS_DIR, name]
             if *name == CUSTOS_RECEIPT_LOG || *name == CUSTOS_RECEIPT_MANIFEST =>
+        {
+            Ok(ArchiveKind::ReceiptMirror)
+        }
+        [CUSTOS_DIR, CUSTOS_RECEIPTS_DIR, CUSTOS_IMPORTED_DIR, name]
+            if name.strip_suffix(".json").is_some_and(is_sha256_hex) =>
         {
             Ok(ArchiveKind::ReceiptMirror)
         }
@@ -1321,11 +1369,17 @@ mod tests {
         let data = TempDir::new().unwrap();
         let output = TempDir::new().unwrap();
         let mirror_dir = data.path().join(CUSTOS_DIR).join(CUSTOS_RECEIPTS_DIR);
-        fs::create_dir_all(&mirror_dir).unwrap();
+        fs::create_dir_all(mirror_dir.join(CUSTOS_IMPORTED_DIR)).unwrap();
         fs::write(mirror_dir.join(CUSTOS_RECEIPT_LOG), b"{\"test\":true}\n").unwrap();
         fs::write(
             mirror_dir.join(CUSTOS_RECEIPT_MANIFEST),
             b"{\"test\":true}\n",
+        )
+        .unwrap();
+        let imported_name = format!("{}.json", "ab".repeat(32));
+        fs::write(
+            mirror_dir.join(CUSTOS_IMPORTED_DIR).join(&imported_name),
+            b"{\"bundle\":true}\n",
         )
         .unwrap();
         let (store, _) = seed_data_dir(data.path());
@@ -1343,11 +1397,25 @@ mod tests {
                 .iter()
                 .any(|name| name == "custos/receipts/manifest.json")
         );
+        assert!(
+            names
+                .iter()
+                .any(|name| { name == &format!("custos/receipts/imported/{imported_name}") })
+        );
         let restored = output.path().join("restored");
         restore_backup(&archive, &restored, false).unwrap();
         assert_eq!(
             fs::read(restored.join("custos/receipts/receipts.jsonl")).unwrap(),
             b"{\"test\":true}\n"
+        );
+        assert_eq!(
+            fs::read(
+                restored
+                    .join("custos/receipts/imported")
+                    .join(&imported_name)
+            )
+            .unwrap(),
+            b"{\"bundle\":true}\n"
         );
     }
 

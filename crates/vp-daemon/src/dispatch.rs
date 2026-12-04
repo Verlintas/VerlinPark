@@ -420,6 +420,9 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "orchestration.replay"
             | "project.fork.forest"
             | "custos.action.apply"
+            | "custos.receipts.status"
+            | "custos.receipts.verify"
+            | "custos.receipts.export"
             | "custos.daemon_containment.list"
             | "custos.daemon_containment.clear"
             | "custos.containment.list"
@@ -445,8 +448,6 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
         ".forecast",
         ".preview",
         ".diff",
-        ".verify",
-        ".export",
     ]
     .iter()
     .any(|suffix| method.ends_with(suffix))
