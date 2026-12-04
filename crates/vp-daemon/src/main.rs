@@ -100,6 +100,17 @@ async fn run_daemon(data_dir: PathBuf, port: Option<u16>) -> Result<()> {
     let _lock_file = acquire_instance_lock(&data_dir)?;
 
     let store = Store::open(&data_dir)?;
+    match store.reconcile_custos_receipt_mirror() {
+        Ok(status) if status.drift > 0 || !status.issues.is_empty() => {
+            tracing::warn!(
+                drift = status.drift,
+                issues = ?status.issues,
+                "reconciled CUSTOS receipt mirror with warnings"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "failed to reconcile CUSTOS receipt mirror"),
+    }
     let engine = Engine::new(store);
     let recovered = engine.recover_interrupted_sessions().await?;
     if recovered > 0 {

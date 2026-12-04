@@ -6785,6 +6785,7 @@ mod continuation_lease;
 mod coordination;
 mod custos_containment;
 mod custos_project_action;
+mod custos_receipt_mirror;
 pub mod employment;
 mod gate;
 pub mod identity_memory;

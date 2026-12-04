@@ -706,21 +706,25 @@ Phase 1 backend slice implemented now:
 Still open: the remaining L4 daemon restart / verified-restore actions,
 automatic repair outside the CUSTOS baseline and remote anchoring, a
 primary-machine install (not recommended), remote revocation/transparency and
-history-generation anti-rollback, receipt bundle/replay/`db-rebuild` projection
-and secure erase, automatic peer recovery, action-specific
+history-generation anti-rollback, dedicated receipt bundle export/import and
+secure erase/compaction (the receipt mirror, retention tombstones, startup
+reconcile, and `db-rebuild` replay are implemented by ADR-0269), automatic peer
+recovery, action-specific
 fault injection, and a live tool-call success-rate measurement. CTN-01/CTN-02
 and REC-04 are cooperative same-daemon actions, not process kills or
 distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
-Verification: `cargo test --workspace --no-fail-fast`
-5,085 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,810 lib
-(2 ignored); `vp-protocol` 336; `vp-store` 449; `vp-daemon` 91; `vp-cli` 200
+Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
+5,092 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
+(2 ignored); `vp-protocol` 336; `vp-store` 454; `vp-daemon` 92; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 102 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
 role/install-key grace, explicit local revocation, and daemon/root history
-verification (ADR-0268). The full app
+verification (ADR-0268). The receipt batch added scope columns, retention
+tombstones, a hash-chained mirror, startup reconcile, `db-rebuild` replay,
+backup inclusion, and status/verify/reconcile surfaces (ADR-0269). The full app
 suite passed 704 tests (572 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04 actions are test-covered only, not VM-drilled, and no
@@ -1181,15 +1185,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast` | 5,085 passed / 0 failed / 6 ignored (79 test binaries) |
-| `vp-core` lib | 2,810 passed / 2 ignored |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,092 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `vp-core` lib | 2,811 passed / 2 ignored |
 | `vp-protocol` | 336 passed |
-| `vp-store` | 449 passed plus module governance |
-| `vp-daemon` | 91 passed plus module governance |
+| `vp-store` | 454 passed plus module governance |
+| `vp-daemon` | 92 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 102 lib + 3 bin passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation, receipt inspection/retention, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

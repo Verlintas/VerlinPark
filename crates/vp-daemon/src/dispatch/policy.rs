@@ -6,7 +6,7 @@ use vp_protocol::custos::{
     CustosDaemonContainmentListResult, CustosProjectContainmentClearParams,
     CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
     CustosProjectContainmentListResult, CustosReceiptListParams, CustosReceiptListResult,
-    CustosReceiptPruneParams, CustosReceiptPruneResult,
+    CustosReceiptPruneParams, CustosReceiptPruneResult, CustosReceiptReconcileParams,
 };
 
 pub(super) async fn handle(
@@ -43,6 +43,41 @@ pub(super) async fn handle(
             }
             Err(response) => response_with_id(id, response),
         },
+        "custos.receipts.status" | "custos.receipts.verify" => {
+            let store = state.engine.store().clone();
+            let result =
+                tokio::task::spawn_blocking(move || store.custos_receipt_mirror_status()).await;
+            match result {
+                Ok(Ok(status)) => RpcResponse::success(id, status),
+                Ok(Err(error)) => internal_error(id, error),
+                Err(error) => internal_error(id, error.into()),
+            }
+        }
+        "custos.receipts.reconcile" => {
+            match parse_params::<CustosReceiptReconcileParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.receipts.reconcile requires explicit confirmation",
+                        json!({"code": "CUSTOS_RECEIPT_RECONCILE_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(_) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.reconcile_custos_receipt_mirror()
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(status)) => RpcResponse::success(id, status),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
         "custos.receipts.prune" => match parse_params::<CustosReceiptPruneParams>(request.params) {
             Ok(params) if !params.confirm => RpcResponse::error(
                 id,

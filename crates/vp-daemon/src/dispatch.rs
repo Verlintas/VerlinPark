@@ -445,6 +445,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
         ".forecast",
         ".preview",
         ".diff",
+        ".verify",
     ]
     .iter()
     .any(|suffix| method.ends_with(suffix))

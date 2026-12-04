@@ -2194,6 +2194,27 @@ pub struct CustosReceiptPruneResult {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosReceiptMirrorStatus {
+    pub mirror_present: bool,
+    pub mirror_valid: bool,
+    pub manifest_stale: bool,
+    pub records: u64,
+    pub tombstones: u64,
+    pub head_hash: Option<String>,
+    pub db_receipts: u64,
+    pub db_tombstones: u64,
+    pub pending_tombstones: u64,
+    pub drift: u64,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustosReceiptReconcileParams {
+    #[serde(default)]
+    pub confirm: bool,
+}
+
 /// Bounded daemon receipt. It contains no lease token, daemon discovery token,
 /// install seed, or signature body. Session actions leave `lease_id` empty and
 /// `generation` zero; `postcondition` is the honest observation label

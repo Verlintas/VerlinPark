@@ -8,7 +8,8 @@ independent daemon 2-of-3 quorum verification, a root-owned baseline
 vault/local generation anchor, explicit vault repair with opt-in fixed-service
 restart, opt-in automatic vault repair, explicit role/install-key rotation with
 signed key history/bounded grace/local revocation, receipt
-inspection/retention, manual SELF-04 peer-service restart, and opt-in
+inspection/retention with a hash-chained mirror and rebuild replay, manual
+SELF-04 peer-service restart, and opt-in
 automatic peer-role restart) are implemented; the remaining L4 restart/restore
 actions and automatic repair outside the CUSTOS baseline are not. The embedded canonical draft still says
 "V1 is observe-only"; that sentence predates ADR-0247 and must change only in a
@@ -102,12 +103,14 @@ Custos is symbolized as `◇CUSTOS`. The sigil is a seal, not a brand mascot.
   `public/keys/key-history.json`; a new SELFTEST marker is required for the
   install key, and retired keys can be explicitly revoked. Receipts can be
   listed and logically deleted from SQLite under an explicit retention window;
-  secure erase remains open. SELF-04 restarts one fixed CUSTOS peer service
-  through the root executor; the monitor can opt into stale peer-role restart
-  from fixed heartbeats. Automatic repair outside the baseline,
-  running-image/start-time-confirmed peer recovery, receipt bundle/replay,
-  remote revocation/transparency, and history-generation anti-rollback are not
-  implemented. The remaining L4 restart/restore actions remain unimplemented
+  a hash-chained evidence mirror supports startup reconciliation and
+  `db-rebuild` replay, and retention leaves content-free tombstones. Secure
+  erase/compaction and dedicated receipt bundle export/import remain open.
+  SELF-04 restarts one fixed CUSTOS peer service through the root executor; the
+  monitor can opt into stale peer-role restart from fixed heartbeats. Automatic
+  repair outside the baseline, running-image/start-time-confirmed peer
+  recovery, remote revocation/transparency, and history-generation
+  anti-rollback are not implemented. The remaining L4 restart/restore actions remain unimplemented
   until their fault-injection/shadow/rollback gates pass.
 
 ## Article 1 — Mission and protected assets

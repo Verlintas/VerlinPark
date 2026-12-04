@@ -14,6 +14,7 @@ pub struct RebuildReport {
     pub projects: usize,
     pub sessions: usize,
     pub events: usize,
+    pub receipts: u64,
     pub skipped: Vec<String>,
     pub backup: Option<String>,
 }
@@ -68,6 +69,7 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         projects: snapshots.len(),
         sessions: prepared.len(),
         events,
+        receipts: 0,
         skipped: skipped.clone(),
         backup: None,
     };
@@ -75,8 +77,21 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         return Ok(report);
     }
 
+    // Backfill/verify receipt evidence before moving the database. If the old
+    // database cannot be opened, the mirror is still replayed after the
+    // rebuild; a missing mirror simply yields no receipt evidence.
+    if let Ok(receipt_store) = Store::open(data_dir) {
+        let status = receipt_store.reconcile_custos_receipt_mirror()?;
+        if !status.mirror_valid {
+            anyhow::bail!(
+                "CUSTOS receipt mirror is invalid; refusing to rebuild: {:?}",
+                status.issues
+            );
+        }
+    }
+
     let backup = backup_database(data_dir)?;
-    let result: Result<(usize, Vec<String>)> = async {
+    let result: Result<(usize, u64, Vec<String>)> = async {
         let store = Store::open(data_dir)?;
         for snapshot in &snapshots {
             store.insert_project_snapshot(&snapshot.project)?;
@@ -556,11 +571,12 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
                 skipped.push(format!("{project_id}: performance rebuild failed: {error}"));
             }
         }
+        let receipts = engine.store().replay_custos_receipt_mirror()?;
         engine.record_project_manifest().await?;
-        Ok((sessions, skipped))
+        Ok((sessions, receipts, skipped))
     }
     .await;
-    let (sessions, skipped) = match result {
+    let (sessions, receipts, skipped) = match result {
         Ok(result) => result,
         Err(error) => {
             if let Some(backup) = &backup
@@ -573,6 +589,7 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
     };
     Ok(RebuildReport {
         sessions,
+        receipts,
         skipped,
         backup: backup.map(|path| path.to_string_lossy().to_string()),
         ..report
@@ -939,6 +956,18 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            engine
+                .store()
+                .record_custos_daemon_action(&vp_store::store::CustosDaemonActionRequest {
+                    action_id: vp_protocol::custos::CUSTOS_ACTION_REC_03.to_string(),
+                    intent_id: "ab".repeat(16),
+                    intent_hash: "cd".repeat(32),
+                    target_hash: "ef".repeat(32),
+                    status: vp_protocol::custos::ACTION_STATUS_APPLIED.to_string(),
+                    postcondition: "daemon_safe_mode".to_string(),
+                    now_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
+                })
+                .unwrap();
             engine.record_project_manifest().await.unwrap();
             (project.id, session.id)
         };
@@ -946,11 +975,15 @@ mod tests {
         let report = rebuild_database(data.path(), false).await.unwrap();
         assert_eq!(report.projects, 1);
         assert_eq!(report.sessions, 1);
+        assert_eq!(report.receipts, 1);
         assert!(report.events >= 2);
         assert!(report.backup.is_some());
         assert!(report.skipped.is_empty(), "{:?}", report.skipped);
 
         let store = Store::open(data.path()).unwrap();
+        let receipts = store.list_custos_action_receipts(10, None).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].intent_id, "ab".repeat(16));
         let project = store.get_project(&project_id).unwrap().unwrap();
         assert_eq!(project.name, "rebuild");
         let policy = store.get_preemption_policy(&project.id).unwrap();

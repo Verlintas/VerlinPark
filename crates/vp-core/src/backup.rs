@@ -32,6 +32,10 @@ const PROJECTS_FILENAME: &str = "projects.jsonl";
 const SESSIONS_DIR: &str = "sessions";
 const ARTIFACTS_DIR: &str = "artifacts";
 const ARTIFACT_BLOBS_DIR: &str = "blobs";
+const CUSTOS_DIR: &str = "custos";
+const CUSTOS_RECEIPTS_DIR: &str = "receipts";
+const CUSTOS_RECEIPT_LOG: &str = "receipts.jsonl";
+const CUSTOS_RECEIPT_MANIFEST: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -120,6 +124,7 @@ pub fn create_backup(
         || output_canonical == data_canonical.join(PROJECTS_FILENAME)
         || output_canonical.starts_with(data_canonical.join(SESSIONS_DIR))
         || output_canonical.starts_with(data_canonical.join(ARTIFACTS_DIR))
+        || output_canonical.starts_with(data_canonical.join(CUSTOS_DIR))
     {
         bail!(
             "backup output must not replace data-directory contents: {}",
@@ -465,6 +470,7 @@ fn read_restore_plan(archive: &mut ZipArchive<File>) -> Result<RestorePlan> {
                 );
             }
             ArchiveKind::Artifact => artifact_entries += 1,
+            ArchiveKind::ReceiptMirror => {}
             ArchiveKind::Manifest | ArchiveKind::Projects => {}
         }
     }
@@ -615,6 +621,26 @@ fn collect_backup_sources(data_dir: &Path, include_artifacts: bool) -> Result<Ve
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", projects.display()));
+        }
+    }
+
+    for name in [CUSTOS_RECEIPT_LOG, CUSTOS_RECEIPT_MANIFEST] {
+        let path = data_dir
+            .join(CUSTOS_DIR)
+            .join(CUSTOS_RECEIPTS_DIR)
+            .join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to archive symlinked {}", path.display());
+            }
+            Ok(meta) if meta.is_file() => {
+                sources.insert(format!("{CUSTOS_DIR}/{CUSTOS_RECEIPTS_DIR}/{name}"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
         }
     }
 
@@ -861,6 +887,7 @@ enum ArchiveKind {
     Projects,
     Session,
     Artifact,
+    ReceiptMirror,
 }
 
 fn classify_archive_path(path: &str) -> Result<ArchiveKind> {
@@ -884,6 +911,11 @@ fn classify_archive_path(path: &str) -> Result<ArchiveKind> {
         [DATABASE_FILENAME] => Ok(ArchiveKind::Database),
         [PROJECTS_FILENAME] => Ok(ArchiveKind::Projects),
         [SESSIONS_DIR, id, "events.jsonl"] if safe_component(id) => Ok(ArchiveKind::Session),
+        [CUSTOS_DIR, CUSTOS_RECEIPTS_DIR, name]
+            if *name == CUSTOS_RECEIPT_LOG || *name == CUSTOS_RECEIPT_MANIFEST =>
+        {
+            Ok(ArchiveKind::ReceiptMirror)
+        }
         [ARTIFACTS_DIR, ARTIFACT_BLOBS_DIR, name] if safe_component(name) => {
             Ok(ArchiveKind::Artifact)
         }
@@ -1282,6 +1314,41 @@ mod tests {
             "unexpected error: {error:#}"
         );
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn backup_round_trips_the_custos_receipt_mirror() {
+        let data = TempDir::new().unwrap();
+        let output = TempDir::new().unwrap();
+        let mirror_dir = data.path().join(CUSTOS_DIR).join(CUSTOS_RECEIPTS_DIR);
+        fs::create_dir_all(&mirror_dir).unwrap();
+        fs::write(mirror_dir.join(CUSTOS_RECEIPT_LOG), b"{\"test\":true}\n").unwrap();
+        fs::write(
+            mirror_dir.join(CUSTOS_RECEIPT_MANIFEST),
+            b"{\"test\":true}\n",
+        )
+        .unwrap();
+        let (store, _) = seed_data_dir(data.path());
+        let archive = output.path().join("backup.zip");
+        create_backup(data.path(), &archive, false).unwrap();
+        drop(store);
+        let names = zip_names(&archive);
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "custos/receipts/receipts.jsonl")
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "custos/receipts/manifest.json")
+        );
+        let restored = output.path().join("restored");
+        restore_backup(&archive, &restored, false).unwrap();
+        assert_eq!(
+            fs::read(restored.join("custos/receipts/receipts.jsonl")).unwrap(),
+            b"{\"test\":true}\n"
+        );
     }
 
     #[test]

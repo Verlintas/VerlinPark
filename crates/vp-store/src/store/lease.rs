@@ -22,6 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::Store;
+use super::custos_receipt_mirror::insert_custos_receipt_tx;
 use super::{
     RUNTIME_LEASE_COLUMNS, RuntimeLease, ScheduledTask, insert_event_tx, map_scheduled_task,
     now_rfc3339,
@@ -1459,21 +1460,10 @@ impl Store {
                 "status": receipt.status,
             }),
         )?;
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                request.intent_id,
-                request.action_id,
-                receipt.target_hash,
-                receipt.session_id,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         let events = vec![released_event, applied_event];
         for event in &events {
             if let Err(error) = self.append_event_mirror(event) {
@@ -1551,6 +1541,8 @@ impl Store {
             }),
         )?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         if let Err(error) = self.append_event_mirror(&failed_event) {
             tracing::warn!(%error, "failed to append CUSTOS postcondition failure mirror");
         }
@@ -1801,21 +1793,10 @@ impl Store {
                 "claim_age_secs": age_secs,
             }),
         )?;
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                request.intent_id,
-                CUSTOS_ACTION_RPR_02,
-                receipt.target_hash,
-                receipt.session_id,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         let events = vec![retried_event, applied_event];
         for event in &events {
             if let Err(error) = self.append_event_mirror(event) {
@@ -1988,21 +1969,10 @@ impl Store {
                 "session_status": status,
             }),
         )?;
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                request.intent_id,
-                request.action_id,
-                receipt.target_hash,
-                receipt.session_id,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         if let Err(error) = self.append_event_mirror(&event) {
             tracing::warn!(%error, "failed to append CUSTOS scoped action event mirror");
         }
@@ -2131,21 +2101,10 @@ impl Store {
                 "session_status": status,
             }),
         )?;
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-             (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                request.intent_id,
-                request.action_id,
-                receipt.target_hash,
-                receipt.session_id,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         if let Err(error) = self.append_event_mirror(&event) {
             tracing::warn!(%error, "failed to append CUSTOS session action event mirror");
         }

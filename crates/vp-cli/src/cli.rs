@@ -2470,6 +2470,19 @@ pub(crate) enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Verify the durable CUSTOS receipt mirror against SQLite.
+    #[command(name = "custos-receipts-status")]
+    CustosReceiptsStatus,
+    /// Verify the durable CUSTOS receipt mirror without writing.
+    #[command(name = "custos-receipts-verify")]
+    CustosReceiptsVerify,
+    /// Backfill the durable receipt mirror from SQLite and drain tombstones.
+    #[command(name = "custos-receipts-reconcile")]
+    CustosReceiptsReconcile {
+        /// Explicit confirmation for mirror writes.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show a project's default Run Contract policy.
     #[command(name = "project-run-policy")]
     ProjectRunPolicy { project: String },

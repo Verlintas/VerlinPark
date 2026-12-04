@@ -540,6 +540,23 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosReceiptsStatus => {
+            rpc(&discovery, "custos.receipts.status", json!({})).await?
+        }
+        Command::CustosReceiptsVerify => {
+            rpc(&discovery, "custos.receipts.verify", json!({})).await?
+        }
+        Command::CustosReceiptsReconcile { yes } => {
+            if !yes {
+                bail!("custos-receipts-reconcile requires --yes");
+            }
+            rpc(
+                &discovery,
+                "custos.receipts.reconcile",
+                json!({"confirm": true}),
+            )
+            .await?
+        }
         Command::ProjectRunPolicy { project } => {
             rpc(
                 &discovery,

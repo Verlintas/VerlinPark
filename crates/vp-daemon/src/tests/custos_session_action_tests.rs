@@ -1390,6 +1390,31 @@ mod custos_session_action_rpc_tests {
     }
 
     #[tokio::test]
+    async fn receipt_mirror_status_and_reconcile_routes_require_confirmation() {
+        let fixture = Fixture::new().await;
+        let status = call_method(&fixture.state, "custos.receipts.status", json!({}))
+            .await
+            .expect("status");
+        assert_eq!(status["mirror_valid"], true);
+        assert_eq!(status["drift"], 0);
+        let error = call_method(&fixture.state, "custos.receipts.reconcile", json!({}))
+            .await
+            .expect_err("reconcile must require confirmation");
+        assert_eq!(
+            typed_code(&error),
+            "CUSTOS_RECEIPT_RECONCILE_CONFIRM_REQUIRED"
+        );
+        let status = call_method(
+            &fixture.state,
+            "custos.receipts.reconcile",
+            json!({"confirm": true}),
+        )
+        .await
+        .expect("reconcile");
+        assert_eq!(status["pending_tombstones"], 0);
+    }
+
+    #[tokio::test]
     async fn unknown_actions_are_not_routed() {
         let fixture = Fixture::new().await;
         let target = fixture.session_target(None);

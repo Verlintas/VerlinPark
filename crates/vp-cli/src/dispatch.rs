@@ -140,6 +140,9 @@ pub(crate) async fn run_command(
         | Command::CustosDaemonContainment { .. }
         | Command::CustosDaemonContainmentClear { .. }
         | Command::CustosReceipts { .. }
+        | Command::CustosReceiptsStatus
+        | Command::CustosReceiptsVerify
+        | Command::CustosReceiptsReconcile { .. }
         | Command::CustosReceiptsPrune { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }

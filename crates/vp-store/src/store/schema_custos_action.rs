@@ -20,9 +20,34 @@ pub(super) fn ensure_custos_action_schema(conn: &Connection) -> Result<()> {
             status       TEXT NOT NULL,
             result_json  TEXT NOT NULL,
             created_at   TEXT NOT NULL
+        );",
+    )?;
+    super::ensure_column(
+        conn,
+        "custos_action_receipts",
+        "project_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    super::ensure_column(
+        conn,
+        "custos_action_receipts",
+        "scope",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_custos_action_receipts_status
+            ON custos_action_receipts(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_custos_action_receipts_project
+            ON custos_action_receipts(project_id, created_at);
+        CREATE TABLE IF NOT EXISTS custos_receipt_tombstones (
+            intent_id      TEXT PRIMARY KEY,
+            erased_at      TEXT NOT NULL,
+            reason         TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
+            mirrored       INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_custos_action_receipts_status
-            ON custos_action_receipts(status, created_at);",
+        CREATE INDEX IF NOT EXISTS idx_custos_receipt_tombstones_pending
+            ON custos_receipt_tombstones(mirrored);",
     )?;
     Ok(())
 }

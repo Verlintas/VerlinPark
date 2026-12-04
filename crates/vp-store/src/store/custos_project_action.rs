@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 use super::CustosActionStoreError;
 use super::Store;
+use super::custos_receipt_mirror::{insert_custos_receipt_tx, receipt_tombstone_content_sha256};
 use super::lease::{format_time, load_custos_receipt_tx};
 use vp_protocol::custos::{
     ACTION_STATUS_APPLIED, ACTION_STATUS_POSTCONDITION_FAILED, ACTION_STATUS_REQUESTED,
@@ -129,20 +130,10 @@ impl Store {
         if request.status == ACTION_STATUS_POSTCONDITION_FAILED {
             receipt.mark_postcondition_failed(request.now_unix);
         }
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-         (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-         VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
-            params![
-                request.intent_id,
-                request.action_id,
-                receipt.target_hash,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         Ok(CustosProjectActionOutcome {
             receipt,
             replayed: false,
@@ -219,20 +210,10 @@ impl Store {
         if request.status == ACTION_STATUS_POSTCONDITION_FAILED {
             receipt.mark_postcondition_failed(request.now_unix);
         }
-        tx.execute(
-            "INSERT INTO custos_action_receipts
-         (intent_id, action_id, target_hash, session_id, status, result_json, created_at)
-         VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
-            params![
-                request.intent_id,
-                request.action_id,
-                receipt.target_hash,
-                receipt.status,
-                serde_json::to_string(&receipt)?,
-                now_text
-            ],
-        )?;
+        insert_custos_receipt_tx(&tx, &receipt, &now_text)?;
         tx.commit()?;
+        drop(conn);
+        self.append_custos_receipt_mirror(&receipt);
         Ok(CustosProjectActionOutcome {
             receipt,
             replayed: false,
@@ -289,27 +270,87 @@ impl Store {
             .checked_sub(time::Duration::days(i64::from(older_than_days)))
             .ok_or_else(|| anyhow!("receipt retention cutoff is out of range"))?;
         let cutoff = format_time(cutoff)?;
+        let erased_at = format_time(now)?;
         let predicate = "created_at < ?1
+            AND status != 'requested'
             AND intent_id NOT IN (
                 SELECT intent_id FROM custos_action_receipts
                 ORDER BY created_at DESC, intent_id DESC LIMIT ?2
             )";
         let mut conn = self.lock()?;
-        let candidates: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM custos_action_receipts WHERE {predicate}"),
-            params![cutoff, i64::from(keep_latest)],
-            |row| row.get(0),
-        )?;
-        if dry_run || candidates == 0 {
-            return Ok((candidates.max(0) as u64, 0));
+        let mut stmt = conn.prepare(&format!(
+            "SELECT intent_id, result_json FROM custos_action_receipts WHERE {predicate}"
+        ))?;
+        let rows = stmt.query_map(params![cutoff, i64::from(keep_latest)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
         }
+        if dry_run || candidates.is_empty() {
+            return Ok((candidates.len() as u64, 0));
+        }
+        let tombstones: Vec<(String, String)> = candidates
+            .iter()
+            .map(|(intent_id, result_json)| {
+                (
+                    intent_id.clone(),
+                    receipt_tombstone_content_sha256(result_json),
+                )
+            })
+            .collect();
+        drop(stmt);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = tx.execute(
-            &format!("DELETE FROM custos_action_receipts WHERE {predicate}"),
-            params![cutoff, i64::from(keep_latest)],
-        )?;
+        for ((intent_id, _), (_, content_sha256)) in candidates.iter().zip(&tombstones) {
+            tx.execute(
+                "INSERT OR REPLACE INTO custos_receipt_tombstones
+                 (intent_id, erased_at, reason, content_sha256, mirrored)
+                 VALUES (?1, ?2, 'retention', ?3, 0)",
+                params![intent_id, erased_at, content_sha256],
+            )?;
+        }
+        for (intent_id, _) in &candidates {
+            tx.execute(
+                "DELETE FROM custos_action_receipts WHERE intent_id = ?1",
+                params![intent_id],
+            )?;
+        }
         tx.commit()?;
-        Ok((candidates.max(0) as u64, deleted as u64))
+        drop(conn);
+        let batch: Vec<(String, i64, String, String)> = tombstones
+            .iter()
+            .map(|(intent_id, content_sha256)| {
+                (
+                    intent_id.clone(),
+                    now.unix_timestamp(),
+                    "retention".to_string(),
+                    content_sha256.clone(),
+                )
+            })
+            .collect();
+        let mirrored = match self.append_custos_receipt_tombstones_mirror(&batch) {
+            Ok(()) => tombstones
+                .iter()
+                .map(|(intent_id, _)| intent_id.clone())
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to append CUSTOS receipt tombstone batch mirror");
+                Vec::new()
+            }
+        };
+        if !mirrored.is_empty() {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            for intent_id in &mirrored {
+                tx.execute(
+                    "UPDATE custos_receipt_tombstones SET mirrored = 1 WHERE intent_id = ?1",
+                    params![intent_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok((candidates.len() as u64, candidates.len() as u64))
     }
 }
 

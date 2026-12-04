@@ -2,6 +2,7 @@
 
 mod allocation;
 mod briefs;
+mod custos;
 mod delivery;
 mod maintenance;
 mod mcp;
@@ -127,6 +128,9 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
         return;
     }
     if super::budget::print(value) {
+        return;
+    }
+    if custos::print(value) {
         return;
     }
     if briefs::print(value) {

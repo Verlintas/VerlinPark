@@ -272,6 +272,7 @@
 | [0266](adr/0266-custos-self-04-peer-service-restart.md) | CUSTOS `SELF-04` restarts one fixed CUSTOS peer service locally through the root executor; the executor itself is not a target | Accepted (2026-12-04) | CUSTOS/Recovery |
 | [0267](adr/0267-custos-opt-in-peer-auto-restart.md) | CUSTOS root monitor can opt into restarting stale CUSTOS peer roles from fixed heartbeat checks and fixed launchctl labels, with in-memory cooldown and audit | Accepted (2026-12-04) | CUSTOS/Recovery |
 | [0268](adr/0268-custos-key-history-grace-and-revocation.md) | CUSTOS publishes a signed key history; daemon/root accept only active or bounded in-grace retired keys, explicit revocation is local, and a missing history keeps the legacy fallback | Accepted (2026-12-04) | CUSTOS/Security |
+| [0269](adr/0269-custos-receipt-evidence-mirror.md) | CUSTOS adds a hash-chained receipt evidence mirror, retention tombstones, startup reconciliation, `db-rebuild` replay, backup inclusion, and status/verify/reconcile surfaces; SQLite remains authoritative | Accepted (2026-12-04) | CUSTOS/Operations |
 
 ---
 

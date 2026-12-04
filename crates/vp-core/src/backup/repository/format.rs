@@ -797,7 +797,7 @@ pub(crate) fn validate_manifest(
             ArchiveKind::Manifest => {
                 bail!("backup snapshot must not list backup.json as a data entry")
             }
-            ArchiveKind::Projects | ArchiveKind::Session => {}
+            ArchiveKind::Projects | ArchiveKind::Session | ArchiveKind::ReceiptMirror => {}
         }
     }
     if database_entries != 1 {
