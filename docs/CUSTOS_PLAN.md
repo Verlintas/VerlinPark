@@ -110,6 +110,7 @@ proposal. It is intentionally outside the agent tool surface.
 
 Recent commits (newest first):
 
+- `2b2023ac` — key-history generation anti-rollback and imported-bundle card
 - `a323b033` — imported receipt retention and receipt-card filters
 - `b98d9f44` — CUSTOS key-rotation recovery journal and receipt UI
 - `22675ca6` — align CUSTOS receipt mirror security notes with recovery behavior
