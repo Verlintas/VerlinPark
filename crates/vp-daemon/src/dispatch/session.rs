@@ -868,6 +868,13 @@ pub(super) async fn handle(
                 Err(response) => response_with_id(id, response),
             }
         }
+        "session.repro" => match parse_params::<SessionReproParams>(request.params) {
+            Ok(params) => match state.agent.session_repro(&params.session_id).await {
+                Ok(manifest) => RpcResponse::success(id, manifest),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "session.diagnosis" => match parse_params::<SessionDiagnosisParams>(request.params) {
             Ok(params) => match state.engine.session_diagnosis(params).await {
                 Ok(report) => RpcResponse::success(id, report),
@@ -1064,7 +1071,13 @@ pub(super) async fn handle(
         },
         "session.export" => match parse_params::<SessionExportParams>(request.params) {
             Ok(params) => match state.engine.export_session(&params.session_id).await {
-                Ok(bundle) => RpcResponse::success(id, bundle),
+                Ok(mut bundle) => match state.agent.session_repro(&params.session_id).await {
+                    Ok(manifest) => {
+                        bundle.repro = Some(manifest);
+                        RpcResponse::success(id, bundle)
+                    }
+                    Err(error) => internal_error(id, error),
+                },
                 Err(error) => internal_error(id, error),
             },
             Err(response) => response_with_id(id, response),

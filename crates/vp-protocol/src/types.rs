@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::runtime::{PolicySnapshot, RuntimeSnapshot};
+use crate::runtime::{PolicySnapshot, RuntimeSnapshot, SessionReproManifest};
 use crate::test_cache::TestCacheEntry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13151,6 +13151,10 @@ pub struct BundleProgressRound {
 pub struct SessionBundle {
     pub version: u32,
     pub exported_at: String,
+    /// Read-only input manifest. Additive and optional: older bundles decode
+    /// without it, and the manifest is never treated as replay authority.
+    #[serde(default)]
+    pub repro: Option<SessionReproManifest>,
     pub project: Project,
     pub session: Session,
     pub events: Vec<Event>,
@@ -22771,6 +22775,7 @@ mod context_checkpoint_bundle_tests {
         let bundle = SessionBundle {
             version: 1,
             exported_at: "2026-11-11T00:00:00Z".into(),
+            repro: None,
             project: Project {
                 id: "prj-1".into(),
                 name: "p".into(),
@@ -22925,6 +22930,62 @@ mod context_checkpoint_bundle_tests {
         assert!(bundle.context_checkpoints.is_empty());
         assert!(bundle.agent_identities.is_empty());
         assert!(bundle.agent_identity_events.is_empty());
+        assert!(bundle.repro.is_none());
+    }
+
+    #[test]
+    fn session_repro_manifest_round_trips_and_defaults() {
+        let manifest = SessionReproManifest {
+            schema: crate::runtime::SESSION_REPRO_SCHEMA.into(),
+            generated_at: "2026-12-06T00:00:00Z".into(),
+            inputs_only: true,
+            session_id: "ses-1".into(),
+            project_id: "prj-1".into(),
+            session_created_at: "2026-12-06T00:00:00Z".into(),
+            session_status: "idle".into(),
+            objective_sha256: "00".repeat(32),
+            base_commit: Some("abc".into()),
+            branch: Some("main".into()),
+            worktree_head: Some("def".into()),
+            prompt_layout: 3,
+            provider: Some("queue".into()),
+            compatibility: crate::runtime::CompatibilityReport::default(),
+            prompt_prefix: crate::runtime::ReproPromptPrefix {
+                prompt_prefix_hash: Some("prefix".into()),
+                cache_epoch: Some("epoch".into()),
+                tool_bundle: Some("leader".into()),
+                tool_count: Some(49),
+                preamble_tokens_estimate: Some(7000),
+                ..Default::default()
+            },
+            role_models: vec![crate::runtime::ReproRoleModel {
+                role: "leader".into(),
+                model: Some("test-model".into()),
+                prices_configured: true,
+            }],
+            budgets: crate::runtime::ReproBudgets {
+                token_budget: Some(1000),
+                cost_budget_usd: Some(1.5),
+                time_budget_secs: Some(60),
+                unlimited: false,
+            },
+            counts: crate::runtime::ReproCounts {
+                events: 7,
+                usage_entries: 3,
+                artifacts: 1,
+            },
+            warnings: vec!["inputs only; this manifest is not a deterministic replay".into()],
+        };
+        let value = serde_json::to_value(&manifest).unwrap();
+        let decoded: SessionReproManifest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, manifest);
+        let legacy: SessionReproManifest = serde_json::from_value(json!({
+            "schema": crate::runtime::SESSION_REPRO_SCHEMA
+        }))
+        .unwrap();
+        assert!(legacy.inputs_only);
+        assert!(legacy.role_models.is_empty());
+        assert!(legacy.compatibility.stored.is_none());
     }
 
     #[test]

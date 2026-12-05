@@ -12055,6 +12055,7 @@ fn context_checkpoint_bundle_validation_checks_session_and_project() {
     let mut bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project: project.clone(),
         session: session.clone(),
         events: Vec::new(),
@@ -12338,6 +12339,7 @@ fn importing_a_projection_only_bundle_synthesizes_checkpoint_events() {
     let bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project: project.clone(),
         session: session.clone(),
         events: Vec::new(),
@@ -14220,6 +14222,7 @@ fn bundle_import_preserves_supervised_process_lifecycle_rows() {
     let bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project: project.clone(),
         session: session.clone(),
         events: vec![event],
@@ -14334,6 +14337,7 @@ fn supervised_process_bundle_validation_rejects_wrong_session() {
     let bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project,
         session,
         events: Vec::new(),
@@ -16576,6 +16580,7 @@ fn bundle_import_preserves_instruction_state_and_rejects_missing_blobs() {
     let bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project: project.clone(),
         session: session.clone(),
         events: Vec::new(),
@@ -16672,6 +16677,7 @@ fn bundle_import_rejects_a_corrupt_instruction_blob() {
     let bundle = SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project,
         session,
         events: Vec::new(),
@@ -19494,6 +19500,7 @@ fn empty_session_bundle(project: Project, session: Session) -> vp_protocol::type
     vp_protocol::types::SessionBundle {
         version: 1,
         exported_at: now_rfc3339(),
+        repro: None,
         project,
         session,
         events: Vec::new(),

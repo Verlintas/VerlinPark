@@ -728,3 +728,157 @@ pub(crate) fn remote_integration_lines(value: &Value) -> Option<Vec<String>> {
     }
     None
 }
+
+/// Human-readable session reproduction manifest.
+pub(crate) fn repro_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("schema").and_then(Value::as_str) != Some("verlinpark.session_repro/v1") {
+        return None;
+    }
+    let session_id = value.get("session_id").and_then(Value::as_str)?;
+    let prompt = value.get("prompt_prefix").filter(|value| value.is_object());
+    let compatibility = value.get("compatibility").filter(|value| value.is_object());
+    let budgets = value.get("budgets").filter(|value| value.is_object());
+    let counts = value.get("counts").filter(|value| value.is_object());
+
+    let mut lines = vec![format!(
+        "repro: session={session_id} project={} status={} generated={}",
+        value
+            .get("project_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        value
+            .get("session_status")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        value
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    )];
+    lines.push(format!(
+        "  branch={} base={} head={} prompt_layout={} provider={}",
+        value
+            .get("branch")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("-"),
+        short_repro_hash(value.get("base_commit")),
+        short_repro_hash(value.get("worktree_head")),
+        value
+            .get("prompt_layout")
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+        value
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("unconfigured")
+    ));
+    if let Some(compatibility) = compatibility {
+        lines.push(format!(
+            "  runtime: compatibility={} plan_revision={} migration_required={}",
+            compatibility
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            compatibility
+                .get("plan_revision")
+                .and_then(Value::as_u64)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            compatibility
+                .get("migration_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        ));
+    }
+    if let Some(prompt) = prompt {
+        lines.push(format!(
+            "  prompt: prefix={} epoch={} bundle={} tools={} mcp={} preamble~{}tok",
+            short_repro_hash(prompt.get("prompt_prefix_hash")),
+            short_repro_hash(prompt.get("cache_epoch")),
+            prompt
+                .get("tool_bundle")
+                .and_then(Value::as_str)
+                .unwrap_or("-"),
+            repro_number(prompt.get("tool_count")),
+            repro_number(prompt.get("mcp_tool_count")),
+            repro_number(prompt.get("preamble_tokens_estimate"))
+        ));
+        lines.push(format!(
+            "    core={} project={} tools={} volatile={}",
+            short_repro_hash(prompt.get("core_hash")),
+            short_repro_hash(prompt.get("project_hash")),
+            short_repro_hash(prompt.get("tools_hash")),
+            short_repro_hash(prompt.get("volatile_hash"))
+        ));
+    }
+    if let Some(roles) = value.get("role_models").and_then(Value::as_array) {
+        for role in roles.iter().take(6) {
+            let Some(name) = role.get("role").and_then(Value::as_str) else {
+                continue;
+            };
+            lines.push(format!(
+                "  role {name}: model={} prices={}",
+                role.get("model").and_then(Value::as_str).unwrap_or("unset"),
+                if role
+                    .get("prices_configured")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "configured"
+                } else {
+                    "missing"
+                }
+            ));
+        }
+    }
+    if let Some(budgets) = budgets {
+        lines.push(format!(
+            "  budgets: tokens={} usd={} time={}s unlimited={}",
+            repro_number(budgets.get("token_budget")),
+            repro_number(budgets.get("cost_budget_usd")),
+            repro_number(budgets.get("time_budget_secs")),
+            budgets
+                .get("unlimited")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        ));
+    }
+    if let Some(counts) = counts {
+        lines.push(format!(
+            "  counts: events={} usage={} artifacts={}",
+            repro_number(counts.get("events")),
+            repro_number(counts.get("usage_entries")),
+            repro_number(counts.get("artifacts"))
+        ));
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().take(12) {
+            if let Some(warning) = warning.as_str() {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+    }
+    lines.push("  inputs only; not a deterministic replay".to_string());
+    Some(lines)
+}
+
+fn short_repro_hash(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(|value| value.chars().take(12).collect::<String>())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn repro_number(value: Option<&Value>) -> String {
+    value
+        .and_then(|value| {
+            value
+                .as_u64()
+                .map(|value| value.to_string())
+                .or_else(|| value.as_f64().map(|value| format!("{value:.4}")))
+        })
+        .unwrap_or_else(|| "-".to_string())
+}

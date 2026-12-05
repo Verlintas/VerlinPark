@@ -237,6 +237,7 @@ impl Engine {
         Ok(SessionBundle {
             version: 1,
             exported_at: vp_protocol::now_rfc3339(),
+            repro: None,
             project,
             session: data.session,
             events: data.events,

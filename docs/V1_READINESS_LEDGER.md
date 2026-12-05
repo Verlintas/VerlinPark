@@ -718,8 +718,8 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,102 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
-(2 ignored); `vp-protocol` 337; `vp-store` 459; `vp-daemon` 92; `vp-cli` 200
+5,106 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,812 lib
+(2 ignored); `vp-protocol` 338; `vp-store` 459; `vp-daemon` 93; `vp-cli` 201
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 106 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
@@ -728,7 +728,7 @@ verification (ADR-0268). The receipt batch added scope columns, retention
 tombstones, a hash-chained mirror, startup reconcile, `db-rebuild` replay,
 backup inclusion, hash-verified bundle export/import, erase/compact, and
 status/verify/reconcile surfaces (ADR-0269). The full app
-suite passed 735 tests (603 app + 132 helper). The SELFTEST-01, L2a and L3a
+suite passed 744 tests (612 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04, key-history, receipt, SELF-04, and peer-restart actions
 are test-covered only, not VM-drilled, and no primary-machine install was
@@ -1189,15 +1189,15 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,102 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
-| `vp-core` lib | 2,811 passed / 2 ignored |
-| `vp-protocol` | 337 passed |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,106 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `vp-core` lib | 2,812 passed / 2 ignored |
+| `vp-protocol` | 338 passed |
 | `vp-store` | 459 passed plus module governance |
-| `vp-daemon` | 92 passed plus module governance |
-| `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
+| `vp-daemon` | 93 passed plus module governance |
+| `vp-cli` | 201 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 106 lib + 3 bin passed |
-| `xcodebuild test` | 603 app + 132 helper passed, including 31 new receipt model/protocol/imported-bundle tests; SwiftFormat passed |
+| `xcodebuild test` | 612 app + 132 helper passed, including 31 receipt model/protocol/imported-bundle tests and 9 prompt/schema profile tests; SwiftFormat passed |
 | CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation/signed pending-rotation journal recovery/history-generation anti-rollback, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/imported list-prune retention/erase-compact and the read-only Manage Dash receipt card with filter/window/detail, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
@@ -1441,3 +1441,27 @@ run completed both tasks end-to-end:
   `pending_critical_path_p90_can_drive_the_completion_reserve`,
   `running_work_does_not_pause_on_the_completion_reserve`, and
   `critical_path_p90_can_replace_or_tighten_the_proportional_reserve`.
+
+### Session repro manifest and prompt/schema profile (2026-12-06)
+
+- `session.repro` / `vp repro` composes a bounded read-only inputs manifest
+  from existing projections: runtime/policy/prompt/tool hashes and
+  compatibility, branch base/head, provider and per-role model plus
+  pricing-presence booleans, budgets, event/usage/artifact counts, and the
+  objective SHA-256. It appends no event, calls no provider, creates no
+  worktree, and never includes the goal text, prompt, file content, absolute
+  worktree path, or raw prices.
+- `session.export` bundles carry the same optional `repro` field; older bundles
+  decode without it, and the manifest is labeled `inputs_only`, not replay
+  authority.
+- The Efficiency card renders the read-only `session.cache.plan` profile
+  (system vs tool-schema token estimates, stable-prefix chars, derived volatile
+  section share, top sections, tool-bundle counts/target, TTL, breakpoints)
+  without a provider call or mutation.
+- Limits: prompt hashes exist only when `context.prompt_prefix` was observed;
+  role pricing is reported as presence only; a worktree head can be
+  unavailable; there is no deterministic replay, full artifact capture,
+  cross-session manifest, or signed attestation.
+- Evidence: 5,106 Rust passed / 0 failed / 6 ignored; `vp-protocol` 338;
+  `vp-core` 2,812 lib (2 ignored); `vp-cli` 201 unit; `vp-daemon` 93; Swift
+  744 (612 app + 132 helper).

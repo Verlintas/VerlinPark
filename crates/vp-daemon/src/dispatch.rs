@@ -17,7 +17,7 @@ use vp_protocol::remote::{
 };
 use vp_protocol::replay::ControllerReplayParams;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
-use vp_protocol::runtime::{PlanMigrateParams, SessionCompatibilityParams};
+use vp_protocol::runtime::{PlanMigrateParams, SessionCompatibilityParams, SessionReproParams};
 use vp_protocol::scaling::{
     ScalingPolicyParams, ScalingPreviewParams, ScalingStatusParams, SetScalingPolicyParams,
 };
@@ -402,6 +402,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.budget"
             | "session.lineage"
             | "session.compare"
+            | "session.repro"
             | "workspace.tree"
             | "workspace.list"
             | "workspace.search"

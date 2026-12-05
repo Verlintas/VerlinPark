@@ -2785,6 +2785,8 @@ pub(crate) enum Command {
         #[arg(long)]
         run: Option<String>,
     },
+    /// Print a read-only reproduction manifest (inputs only, not a replay).
+    Repro { session: String },
     /// Read-only failure attribution and bounded provenance diagnosis.
     Diagnose {
         session: String,

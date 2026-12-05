@@ -1160,6 +1160,7 @@ fn minimal_bundle(
     vp_protocol::types::SessionBundle {
         version: 1,
         exported_at: vp_protocol::now_rfc3339(),
+        repro: None,
         project,
         session,
         events: Vec::new(),

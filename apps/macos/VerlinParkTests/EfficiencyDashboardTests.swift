@@ -254,6 +254,310 @@ final class EfficiencyDashboardTests: XCTestCase {
         XCTAssertEqual(plan.roles[0].cacheTTL, "1h")
         XCTAssertEqual(plan.roles[0].prefixHash, "prefix")
         XCTAssertEqual(plan.policy?.ttl, "1h")
+        // Legacy payloads predate the prompt/schema profile fields.
+        XCTAssertNil(plan.roles[0].promptLayout)
+        XCTAssertNil(plan.roles[0].stablePrefixHash)
+        XCTAssertNil(plan.roles[0].sectionChars)
+        XCTAssertNil(plan.roles[0].toolBundle)
+        XCTAssertNil(plan.roles[0].toolBundleToolCount)
+        XCTAssertNil(plan.roles[0].toolBundleMCPCount)
+        XCTAssertNil(plan.roles[0].toolBundleTargetLimit)
+        XCTAssertNil(plan.roles[0].toolBundleWithinTarget)
+        XCTAssertNil(plan.roles[0].toolBundleFallback)
+    }
+
+    func testCachePlanDecodesPromptAndSchemaProfileFields() throws {
+        let json = """
+        {
+          "session_id": "session-1",
+          "provider": "anthropic",
+          "roles": [{
+            "role": "leader",
+            "provider": "anthropic",
+            "model": "claude",
+            "cache_breakpoints": 4,
+            "cache_ttl": "1h",
+            "ttl_explicit": true,
+            "automatic": true,
+            "tail_message": false,
+            "tool_breakpoint": true,
+            "core_breakpoint": true,
+            "project_breakpoint": true,
+            "core_hash": "core",
+            "project_hash": "project",
+            "tools_hash": "tools",
+            "volatile_hash": "volatile",
+            "prefix_hash": "prefix",
+            "prompt_layout": 3,
+            "stable_prefix_hash": "stable-prefix",
+            "section_chars": {
+              "core/charter": 900,
+              "project/sources": 400,
+              "session/context": 250,
+              "run/task": 50,
+              "tail/memory": 40
+            },
+            "core_chars": 100,
+            "project_chars": 50,
+            "stable_prefix_chars": 1200,
+            "tool_count": 48,
+            "tool_bundle": "leader",
+            "tool_bundle_hash": "bundle-hash",
+            "tool_bundle_tool_count": 46,
+            "tool_bundle_mcp_count": 2,
+            "tool_bundle_target_limit": 48,
+            "tool_bundle_within_target": true,
+            "tool_bundle_fallback": false,
+            "system_tokens_estimate": 200,
+            "tool_tokens_estimate": 400
+          }]
+        }
+        """
+        let plan = try JSONDecoder().decode(SessionCachePlanResult.self, from: Data(json.utf8))
+        let role = try XCTUnwrap(plan.roles.first)
+        XCTAssertEqual(role.promptLayout, 3)
+        XCTAssertEqual(role.stablePrefixHash, "stable-prefix")
+        XCTAssertEqual(role.sectionChars?["core/charter"], 900)
+        XCTAssertEqual(role.toolBundle, "leader")
+        XCTAssertEqual(role.toolBundleHash, "bundle-hash")
+        XCTAssertEqual(role.toolBundleToolCount, 46)
+        XCTAssertEqual(role.toolBundleMCPCount, 2)
+        XCTAssertEqual(role.toolBundleTargetLimit, 48)
+        XCTAssertEqual(role.toolBundleWithinTarget, true)
+        XCTAssertEqual(role.toolBundleFallback, false)
+        XCTAssertEqual(EfficiencyMetrics.promptLayoutLabel(role.promptLayout), "layout v3")
+        XCTAssertEqual(
+            EfficiencyMetrics.toolBundleSummary(role),
+            "leader · 46 built-in · 2 MCP · within target 48"
+        )
+        XCTAssertEqual(
+            EfficiencyMetrics.volatileSectionShare(role) ?? 0,
+            Double(250 + 50 + 40) / Double(900 + 400 + 250 + 50 + 40),
+            accuracy: 0.0001
+        )
+    }
+
+    func testPromptProfileSortsAndBoundsSectionChars() {
+        let rows = EfficiencyMetrics.topPromptSections(
+            [
+                "core/charter": 100,
+                "project/sources": 300,
+                "session/context": 200,
+                "run/task": 300,
+                "tail/memory": 50,
+                "agent/memory": 25,
+                "core/recipes": 10,
+            ],
+            limit: 5
+        )
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(
+            rows.map(\.key),
+            ["project/sources", "run/task", "session/context", "core/charter", "tail/memory"]
+        )
+        XCTAssertEqual(rows.first?.chars, 300)
+        XCTAssertTrue(EfficiencyMetrics.topPromptSections(["a": 1], limit: 0).isEmpty)
+        XCTAssertTrue(EfficiencyMetrics.topPromptSections(nil).isEmpty)
+    }
+
+    func testPromptSectionLineIsBoundedAndReportsOmittedCount() {
+        let role = makeCachePlanRole(
+            sectionChars: [
+                "core/charter": 900,
+                "project/sources": 400,
+                "session/context": 250,
+                "run/task": 50,
+                "tail/memory": 40,
+                "agent/memory": 25,
+            ]
+        )
+        XCTAssertEqual(
+            EfficiencyMetrics.promptSectionLine(role),
+            "core/charter 900 chars · project/sources 400 chars · session/context 250 chars · run/task 50 chars · tail/memory 40 chars · +1 more"
+        )
+        XCTAssertEqual(EfficiencyMetrics.promptSectionLine(
+            makeCachePlanRole(sectionChars: nil)
+        ), "no section char telemetry")
+    }
+
+    func testVolatileSectionShareUsesLegacyAndV3Keys() {
+        XCTAssertEqual(
+            EfficiencyMetrics.volatileSectionShare(
+                ["core": 100, "project": 50, "volatile": 150]
+            ) ?? 0,
+            150 / 300,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            EfficiencyMetrics.volatileSectionShare(
+                [
+                    "core/charter": 100,
+                    "session/context": 40,
+                    "run/task": 20,
+                    "agent/memory": 10,
+                    "tail/memory": 30,
+                ]
+            ) ?? 0,
+            100 / 200,
+            accuracy: 0.0001
+        )
+        XCTAssertNil(EfficiencyMetrics.volatileSectionShare(["core": 100]))
+        XCTAssertNil(EfficiencyMetrics.volatileSectionShare(nil))
+    }
+
+    func testToolBundleSummaryOmitsMissingFieldsAndFlagsFallback() {
+        XCTAssertEqual(
+            EfficiencyMetrics.toolBundleSummary(
+                makeCachePlanRole(
+                    toolBundle: "leader",
+                    toolBundleToolCount: nil,
+                    toolBundleMCPCount: nil,
+                    toolBundleTargetLimit: nil,
+                    toolBundleWithinTarget: nil,
+                    toolBundleFallback: nil
+                )
+            ),
+            "leader · 20 tools"
+        )
+        XCTAssertEqual(
+            EfficiencyMetrics.toolBundleSummary(
+                makeCachePlanRole(
+                    toolBundle: "coding",
+                    toolBundleToolCount: 30,
+                    toolBundleMCPCount: 3,
+                    toolBundleTargetLimit: 32,
+                    toolBundleWithinTarget: false,
+                    toolBundleFallback: true
+                )
+            ),
+            "coding · 30 built-in · 3 MCP · over target 32 · fallback"
+        )
+        XCTAssertEqual(
+            EfficiencyMetrics.toolBundleSummary(
+                makeCachePlanRole(
+                    toolBundle: nil,
+                    toolBundleToolCount: nil,
+                    toolBundleMCPCount: nil,
+                    toolBundleTargetLimit: nil,
+                    toolBundleWithinTarget: nil,
+                    toolBundleFallback: nil
+                )
+            ),
+            "20 tools"
+        )
+    }
+
+    @MainActor
+    func testCachePlanLoadsOncePerSessionAndRefreshes() async {
+        let fake = FakeCachePlanRPC(plans: [
+            "ses-1": makeCachePlanResult(sessionID: "ses-1"),
+        ])
+        let model = AppModel(cachePlanRPC: fake)
+        model.selectedSessionID = "ses-1"
+
+        await model.loadSessionCachePlan()
+        XCTAssertTrue(model.sessionCachePlanLoaded)
+        XCTAssertEqual(model.sessionCachePlanSessionID, "ses-1")
+        XCTAssertEqual(model.sessionCachePlanRoles.count, 1)
+        XCTAssertEqual(model.sessionCachePlanRoles.first?.role, "leader")
+        XCTAssertNil(model.sessionCachePlanError)
+
+        await model.loadSessionCachePlan()
+        var calls = await fake.requestedSessionIDs
+        XCTAssertEqual(calls, ["ses-1"], "an already-loaded plan is not requested again")
+
+        await model.refreshSessionCachePlan()
+        calls = await fake.requestedSessionIDs
+        XCTAssertEqual(calls, ["ses-1", "ses-1"])
+    }
+
+    @MainActor
+    func testCachePlanEmptyRolesIsLoadedWithoutAnError() async {
+        let emptyPlan = SessionCachePlanResult(
+            sessionID: "ses-1",
+            provider: "anthropic",
+            policy: nil,
+            roles: []
+        )
+        let model = AppModel(cachePlanRPC: FakeCachePlanRPC(plans: ["ses-1": emptyPlan]))
+        model.selectedSessionID = "ses-1"
+
+        await model.loadSessionCachePlan()
+
+        XCTAssertTrue(model.sessionCachePlanLoaded)
+        XCTAssertTrue(model.sessionCachePlanRoles.isEmpty)
+        XCTAssertNil(model.sessionCachePlanError)
+        XCTAssertEqual(model.sessionCachePlanSessionID, "ses-1")
+    }
+
+    @MainActor
+    func testCachePlanFailureIsIsolatedFromEfficiencySnapshot() async throws {
+        let ledger = try decodeLedger(
+            totals: """
+            {
+              "calls": 1,
+              "input_tokens": 1000,
+              "output_tokens": 100,
+              "cache_read_tokens": 600,
+              "cache_write_tokens": 100,
+              "cost_usd": 0.25,
+              "by_role": [],
+              "by_model": [],
+              "by_agent": [],
+              "by_task": []
+            }
+            """
+        )
+        let fake = FakeCachePlanRPC(
+            error: .rpc(code: -32000, message: "prompt plan failed", data: nil)
+        )
+        let model = AppModel(cachePlanRPC: fake)
+        model.selectedSessionID = "ses-1"
+        model.usageLedger = ledger
+        let before = model.efficiencySnapshot
+
+        await model.loadSessionCachePlan()
+
+        XCTAssertNotNil(model.sessionCachePlanError)
+        XCTAssertNil(model.sessionCachePlan)
+        XCTAssertFalse(model.sessionCachePlanBusy)
+        XCTAssertTrue(model.sessionCachePlanLoaded)
+        XCTAssertNotNil(model.efficiencySnapshot, "a plan failure must not clear the snapshot")
+        XCTAssertEqual(
+            model.efficiencySnapshot?.cacheHitRatio ?? 0,
+            before?.cacheHitRatio ?? 0,
+            accuracy: 0.0001
+        )
+    }
+
+    @MainActor
+    func testCachePlanDropsStaleResponseAfterSessionChange() async {
+        let fake = FakeCachePlanRPC(
+            plans: ["ses-1": makeCachePlanResult(sessionID: "ses-1")],
+            delay: .milliseconds(150)
+        )
+        let model = AppModel(cachePlanRPC: fake)
+        model.selectedSessionID = "ses-1"
+
+        let load = Task {
+            await model.loadSessionCachePlan(force: true)
+        }
+        var started = false
+        for _ in 0 ..< 100 {
+            let calls = await fake.requestedSessionIDs
+            if !calls.isEmpty {
+                started = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(started, "the plan request should be in flight before the session changes")
+        model.selectSession("ses-2")
+        await load.value
+
+        XCTAssertNil(model.sessionCachePlan, "a response for the old session must be dropped")
+        XCTAssertNil(model.sessionCachePlanSessionID)
+        XCTAssertFalse(model.sessionCachePlanBusy)
     }
 
     func testSessionCacheCallDecodesLegacyEmptyPayload() throws {
@@ -741,6 +1045,63 @@ final class EfficiencyDashboardTests: XCTestCase {
         XCTAssertNil(snapshot?.compactionCount)
     }
 
+    private func makeCachePlanRole(
+        sectionChars: [String: Int]? = nil,
+        toolBundle: String? = "leader",
+        toolBundleToolCount: Int? = 46,
+        toolBundleMCPCount: Int? = 2,
+        toolBundleTargetLimit: Int? = 48,
+        toolBundleWithinTarget: Bool? = true,
+        toolBundleFallback: Bool? = false
+    ) -> SessionCachePlanRole {
+        SessionCachePlanRole(
+            role: "leader",
+            provider: "anthropic",
+            model: "claude",
+            cacheBreakpoints: 4,
+            cacheTTL: "1h",
+            ttlExplicit: true,
+            automatic: true,
+            tailMessage: false,
+            toolBreakpoint: true,
+            coreBreakpoint: true,
+            projectBreakpoint: true,
+            coreHash: "core",
+            projectHash: "project",
+            toolsHash: "tools",
+            volatileHash: "volatile",
+            prefixHash: "prefix",
+            identityHash: nil,
+            identityID: nil,
+            identityGeneration: nil,
+            promptLayout: 3,
+            stablePrefixHash: "stable-prefix",
+            sectionChars: sectionChars,
+            coreChars: 100,
+            projectChars: 50,
+            stablePrefixChars: 150,
+            toolCount: 20,
+            toolBundle: toolBundle,
+            toolBundleHash: "bundle-hash",
+            toolBundleToolCount: toolBundleToolCount,
+            toolBundleMCPCount: toolBundleMCPCount,
+            toolBundleTargetLimit: toolBundleTargetLimit,
+            toolBundleWithinTarget: toolBundleWithinTarget,
+            toolBundleFallback: toolBundleFallback,
+            systemTokensEstimate: 200,
+            toolTokensEstimate: 400
+        )
+    }
+
+    private func makeCachePlanResult(sessionID: String) -> SessionCachePlanResult {
+        SessionCachePlanResult(
+            sessionID: sessionID,
+            provider: "anthropic",
+            policy: nil,
+            roles: [makeCachePlanRole()]
+        )
+    }
+
     private func decodeLedger(totals: String) throws -> UsageLedgerResult {
         let json = """
         {
@@ -1160,5 +1521,37 @@ final class EfficiencyDashboardTests: XCTestCase {
         XCTAssertEqual(report.promptLayout, 2)
         XCTAssertTrue(report.states.isEmpty)
         XCTAssertNil(report.leaderState)
+    }
+}
+
+private actor FakeCachePlanRPC: CachePlanRPC {
+    private let plans: [String: SessionCachePlanResult]
+    private let error: CoreError?
+    private let delay: Duration?
+
+    private(set) var requestedSessionIDs: [String] = []
+
+    init(
+        plans: [String: SessionCachePlanResult] = [:],
+        error: CoreError? = nil,
+        delay: Duration? = nil
+    ) {
+        self.plans = plans
+        self.error = error
+        self.delay = delay
+    }
+
+    func cachePlan(sessionID: String, roles _: [String]) async throws -> SessionCachePlanResult {
+        requestedSessionIDs.append(sessionID)
+        if let delay {
+            try await Task.sleep(for: delay)
+        }
+        if let error {
+            throw error
+        }
+        guard let plan = plans[sessionID] else {
+            throw CoreError.rpc(code: -32602, message: "missing fake cache plan", data: nil)
+        }
+        return plan
     }
 }

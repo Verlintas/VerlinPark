@@ -5194,10 +5194,22 @@ struct SessionCachePlanRole: Codable, Sendable, Identifiable {
     let identityHash: String?
     let identityID: String?
     let identityGeneration: Int?
+    // Prompt-layout and tool-bundle metadata arrived after the first cache-plan
+    // payload. Each field is optional so older daemons still decode.
+    let promptLayout: Int?
+    let stablePrefixHash: String?
+    let sectionChars: [String: Int]?
     let coreChars: Int
     let projectChars: Int
     let stablePrefixChars: Int
     let toolCount: Int
+    let toolBundle: String?
+    let toolBundleHash: String?
+    let toolBundleToolCount: Int?
+    let toolBundleMCPCount: Int?
+    let toolBundleTargetLimit: Int?
+    let toolBundleWithinTarget: Bool?
+    let toolBundleFallback: Bool?
     let systemTokensEstimate: Int
     let toolTokensEstimate: Int
 
@@ -5221,10 +5233,20 @@ struct SessionCachePlanRole: Codable, Sendable, Identifiable {
         case identityHash = "identity_hash"
         case identityID = "identity_id"
         case identityGeneration = "identity_generation"
+        case promptLayout = "prompt_layout"
+        case stablePrefixHash = "stable_prefix_hash"
+        case sectionChars = "section_chars"
         case coreChars = "core_chars"
         case projectChars = "project_chars"
         case stablePrefixChars = "stable_prefix_chars"
         case toolCount = "tool_count"
+        case toolBundle = "tool_bundle"
+        case toolBundleHash = "tool_bundle_hash"
+        case toolBundleToolCount = "tool_bundle_tool_count"
+        case toolBundleMCPCount = "tool_bundle_mcp_count"
+        case toolBundleTargetLimit = "tool_bundle_target_limit"
+        case toolBundleWithinTarget = "tool_bundle_within_target"
+        case toolBundleFallback = "tool_bundle_fallback"
         case systemTokensEstimate = "system_tokens_estimate"
         case toolTokensEstimate = "tool_tokens_estimate"
     }

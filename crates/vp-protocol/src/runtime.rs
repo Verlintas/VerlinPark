@@ -199,3 +199,140 @@ pub struct PlanMigrateResult {
     #[serde(default)]
     pub event_seq: u64,
 }
+
+// ---------------------------------------------------------------------------
+// Session reproduction manifest
+// ---------------------------------------------------------------------------
+
+/// Stable schema for the read-only session reproduction manifest.
+pub const SESSION_REPRO_SCHEMA: &str = "verlinpark.session_repro/v1";
+
+fn default_inputs_only() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionReproParams {
+    pub session_id: String,
+}
+
+/// One role's configured model and whether its prices are explicit. Prices are
+/// reported as a boolean rather than raw USD values: the manifest is meant to
+/// be shareable, and the usage ledger already records the derived cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproRoleModel {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prices_configured: bool,
+}
+
+/// Latest observed prompt identity for the session. Every hash is derived from
+/// the persisted `context.prompt_prefix` event; nothing here is re-rendered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproPromptPrefix {
+    #[serde(default)]
+    pub prompt_prefix_hash: Option<String>,
+    #[serde(default)]
+    pub stable_prefix_hash: Option<String>,
+    #[serde(default)]
+    pub cache_epoch: Option<String>,
+    #[serde(default)]
+    pub core_hash: Option<String>,
+    #[serde(default)]
+    pub project_hash: Option<String>,
+    #[serde(default)]
+    pub tools_hash: Option<String>,
+    #[serde(default)]
+    pub volatile_hash: Option<String>,
+    #[serde(default)]
+    pub tool_bundle: Option<String>,
+    #[serde(default)]
+    pub tool_bundle_hash: Option<String>,
+    #[serde(default)]
+    pub tool_count: Option<u64>,
+    #[serde(default)]
+    pub mcp_tool_count: Option<u64>,
+    /// Heuristic preamble estimate, never a vendor token count.
+    #[serde(default)]
+    pub preamble_tokens_estimate: Option<u64>,
+    #[serde(default)]
+    pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReproBudgets {
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+    #[serde(default)]
+    pub cost_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub time_budget_secs: Option<u64>,
+    #[serde(default)]
+    pub unlimited: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproCounts {
+    #[serde(default)]
+    pub events: u64,
+    #[serde(default)]
+    pub usage_entries: u64,
+    #[serde(default)]
+    pub artifacts: u64,
+}
+
+/// Read-only package of the deterministic inputs that identify one session.
+///
+/// This is an *inputs* manifest, not a deterministic replay: provider sampling,
+/// live repository state, approvals, and external effects can change. It never
+/// contains prompts, goals, file content, command text, absolute paths, provider
+/// keys, or raw prices.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionReproManifest {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub generated_at: String,
+    /// Always true. Present so a consumer cannot mistake the manifest for a
+    /// replay guarantee. Defaults to true so a partial/legacy payload still
+    /// fails safe.
+    #[serde(default = "default_inputs_only")]
+    pub inputs_only: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub session_created_at: String,
+    #[serde(default)]
+    pub session_status: String,
+    /// SHA-256 of the session objective. The goal text itself stays out of the
+    /// shareable manifest.
+    #[serde(default)]
+    pub objective_sha256: String,
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub worktree_head: Option<String>,
+    #[serde(default)]
+    pub prompt_layout: u32,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub compatibility: CompatibilityReport,
+    #[serde(default)]
+    pub prompt_prefix: ReproPromptPrefix,
+    #[serde(default)]
+    pub role_models: Vec<ReproRoleModel>,
+    #[serde(default)]
+    pub budgets: ReproBudgets,
+    #[serde(default)]
+    pub counts: ReproCounts,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}

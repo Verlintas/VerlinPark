@@ -565,6 +565,7 @@ struct DashboardView: View {
             await model.refreshLongTaskState()
         case .usage:
             await model.loadEfficiency()
+            await model.loadSessionCachePlan(force: true)
             await model.loadProgress()
             await model.loadProjectBudget()
             if model.selectedSessionID != nil {

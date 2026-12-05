@@ -273,6 +273,7 @@
 | [0267](adr/0267-custos-opt-in-peer-auto-restart.md) | CUSTOS root monitor can opt into restarting stale CUSTOS peer roles from fixed heartbeat checks and fixed launchctl labels, with in-memory cooldown and audit | Accepted (2026-12-04) | CUSTOS/Recovery |
 | [0268](adr/0268-custos-key-history-grace-and-revocation.md) | CUSTOS publishes a signed key history; daemon/root accept only active or bounded in-grace retired keys, explicit revocation is local, and a missing history keeps the legacy fallback | Accepted (2026-12-04) | CUSTOS/Security |
 | [0269](adr/0269-custos-receipt-evidence-mirror.md) | CUSTOS adds a hash-chained receipt evidence mirror, retention tombstones, startup reconciliation, `db-rebuild` replay, backup inclusion, and status/verify/reconcile surfaces; SQLite remains authoritative | Accepted (2026-12-04) | CUSTOS/Operations |
+| [0270](adr/0270-session-repro-manifest.md) | `session.repro` and an optional bundle field expose a bounded read-only inputs manifest (runtime/policy/prompt/tool hashes, plan compatibility, model/pricing presence, budgets, counts); it is not replay or approval authority and never includes prompts, goals, paths, or raw prices | Accepted (2026-12-06) | Runtime/Protocol |
 
 ---
 

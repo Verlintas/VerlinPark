@@ -317,6 +317,7 @@ pub(crate) async fn run_command(
         | Command::Resume { .. }
         | Command::ResumePlan { .. }
         | Command::Compatibility { .. }
+        | Command::Repro { .. }
         | Command::Diagnose { .. }
         | Command::Context { .. }
         | Command::Compact { .. }

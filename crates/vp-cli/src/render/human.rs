@@ -133,6 +133,12 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
     if custos::print(value) {
         return;
     }
+    if let Some(lines) = repro_lines(value) {
+        for line in lines {
+            println!("{line}");
+        }
+        return;
+    }
     if briefs::print(value) {
         return;
     }

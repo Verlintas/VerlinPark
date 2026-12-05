@@ -5267,3 +5267,11 @@ actor CoreClient {
 }
 
 extension CoreClient: CollabAgentRPC {}
+
+/// Read-only `session.cache.plan` preview. The UI loads it on demand and never
+/// calls warm, compact, or any other mutation RPC from this path.
+protocol CachePlanRPC: Sendable {
+    func cachePlan(sessionID: String, roles: [String]) async throws -> SessionCachePlanResult
+}
+
+extension CoreClient: CachePlanRPC {}

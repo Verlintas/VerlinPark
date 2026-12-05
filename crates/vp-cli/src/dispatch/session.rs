@@ -567,6 +567,9 @@ pub(super) async fn dispatch(
             }
             rpc(&discovery, "session.compatibility", params).await?
         }
+        Command::Repro { session } => {
+            rpc(&discovery, "session.repro", json!({"session_id": session})).await?
+        }
         Command::Diagnose {
             session,
             task,

@@ -24597,6 +24597,71 @@ async fn cache_plan_reports_the_frozen_bundle_for_each_role() {
 }
 
 #[tokio::test]
+async fn session_repro_manifest_is_read_only_and_bounded() {
+    let dir = TempDir::new().unwrap();
+    let (engine, service, project) = test_service(&dir);
+    set_worker_model_and_prices(&service, "worker-model", 1.0, 2.0, 0.1, 1.5);
+    let session = engine
+        .create_session(project.id.clone(), "repro secret goal".into(), None)
+        .await
+        .unwrap();
+    let before_events = engine.all_events(&session.id).await.unwrap().len();
+    let manifest = service.session_repro(&session.id).await.unwrap();
+    let after_events = engine.all_events(&session.id).await.unwrap().len();
+    assert_eq!(before_events, after_events, "repro must not append events");
+    assert_eq!(manifest.schema, vp_protocol::runtime::SESSION_REPRO_SCHEMA);
+    assert!(manifest.inputs_only);
+    assert_eq!(manifest.session_id, session.id);
+    assert_eq!(manifest.project_id, project.id);
+    assert_eq!(manifest.prompt_layout, session.prompt_layout);
+    assert_eq!(manifest.provider.as_deref(), Some("queue"));
+    assert_eq!(manifest.objective_sha256.len(), 64);
+    assert_eq!(manifest.role_models.len(), 6);
+    let worker = manifest
+        .role_models
+        .iter()
+        .find(|role| role.role == "worker")
+        .expect("worker role");
+    assert_eq!(worker.model.as_deref(), Some("worker-model"));
+    assert!(worker.prices_configured);
+    assert_eq!(manifest.compatibility.session_id, session.id);
+    assert!(
+        manifest
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no context.prompt_prefix"))
+    );
+    assert!(
+        manifest
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not a deterministic replay"))
+    );
+    assert!(
+        manifest
+            .worktree_head
+            .as_deref()
+            .is_some_and(|head| head.len() >= 7),
+        "{:?}",
+        manifest.warnings
+    );
+    assert!(
+        !manifest
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("plan.migrate")),
+        "a session without a plan must not claim plan migration is required"
+    );
+    assert_eq!(manifest.counts.events, before_events as u64);
+    let json = serde_json::to_string(&manifest).unwrap();
+    assert!(
+        !json.contains("repro secret goal"),
+        "goal text must not leak"
+    );
+    assert!(!json.contains("/tmp/"), "absolute paths must not leak");
+}
+
+#[tokio::test]
 async fn verifier_dispatch_denies_a_manual_write_outside_role_policy() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(QueueProvider {

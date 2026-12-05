@@ -115,6 +115,17 @@ struct EfficiencySnapshot: Equatable, Sendable {
     }
 }
 
+/// One prompt section key and its character count. Used by the read-only
+/// prompt/schema profile; the caller bounds the list.
+struct PromptSectionCharRow: Equatable, Sendable, Identifiable {
+    var id: String {
+        key
+    }
+
+    let key: String
+    let chars: Int
+}
+
 /// Pure efficiency math and formatting shared by the dashboard card, the Stage
 /// context popover, and tests.
 enum EfficiencyMetrics {
@@ -323,6 +334,125 @@ enum EfficiencyMetrics {
             compactionLostCacheUSD: cache?.compactionLostCacheUSD,
             toolBundle: cache?.recentCalls.first?.toolBundle
         )
+    }
+
+    // MARK: - Prompt/schema profile
+
+    /// Section keys the daemon hashes as volatile in prompt layout v2/v3.
+    /// `tail/*` keys are also volatile; the legacy v2 key is `volatile`.
+    private static let volatilePromptSectionKeys: Set<String> = [
+        "volatile",
+        "session/context",
+        "session/contract",
+        "run/task",
+        "agent/memory",
+        "tail/memory",
+    ]
+
+    /// Top prompt section keys by character count. Ties are ordered by key so
+    /// the read-only profile does not shuffle between refreshes.
+    static func topPromptSections(
+        _ role: SessionCachePlanRole,
+        limit: Int = 5
+    ) -> [PromptSectionCharRow] {
+        topPromptSections(role.sectionChars, limit: limit)
+    }
+
+    static func topPromptSections(
+        _ chars: [String: Int]?,
+        limit: Int = 5
+    ) -> [PromptSectionCharRow] {
+        guard let chars, !chars.isEmpty, limit > 0 else { return [] }
+        return chars
+            .map { PromptSectionCharRow(key: $0.key, chars: max(0, $0.value)) }
+            .sorted { lhs, rhs in
+                if lhs.chars != rhs.chars {
+                    return lhs.chars > rhs.chars
+                }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.self)
+    }
+
+    /// A compact one-line section profile, bounded to five keys plus a count of
+    /// the omitted rows.
+    static func promptSectionLine(
+        _ role: SessionCachePlanRole,
+        limit: Int = 5
+    ) -> String {
+        let rows = topPromptSections(role, limit: limit)
+        guard !rows.isEmpty else { return "no section char telemetry" }
+        let line = rows
+            .map { "\($0.key) \(charLabel($0.chars))" }
+            .joined(separator: " · ")
+        let total = role.sectionChars?.count ?? rows.count
+        guard total > rows.count else { return line }
+        return "\(line) · +\(total - rows.count) more"
+    }
+
+    /// Derived non-stable share of the reported section characters. It uses
+    /// only daemon fields: the legacy `volatile` key, the v3 volatile hash
+    /// inputs, and `tail/*` keys. It is a section-share heuristic, not a token
+    /// count or a provider measurement.
+    static func volatileSectionShare(_ role: SessionCachePlanRole) -> Double? {
+        volatileSectionShare(role.sectionChars)
+    }
+
+    static func volatileSectionShare(_ chars: [String: Int]?) -> Double? {
+        guard let chars, !chars.isEmpty else { return nil }
+        var total = 0
+        var volatile = 0
+        for (key, raw) in chars {
+            let value = max(0, raw)
+            total += value
+            if volatilePromptSectionKeys.contains(key) || key.hasPrefix("tail/") {
+                volatile += value
+            }
+        }
+        guard total > 0, volatile > 0 else { return nil }
+        return clampRatio(Double(volatile) / Double(total))
+    }
+
+    /// Tool-bundle name, built-in/MCP counts, and target fit when the daemon
+    /// reported them. Missing fields stay unreported rather than guessed.
+    static func toolBundleSummary(_ role: SessionCachePlanRole) -> String {
+        var parts: [String] = []
+        if let bundle = role.toolBundle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundle.isEmpty
+        {
+            parts.append(bundle)
+        }
+        let toolCount = role.toolBundleToolCount
+        if let toolCount {
+            parts.append("\(toolCount) built-in")
+        } else if role.toolCount > 0 {
+            parts.append("\(role.toolCount) tool\(role.toolCount == 1 ? "" : "s")")
+        }
+        if let mcp = role.toolBundleMCPCount {
+            parts.append("\(mcp) MCP")
+        }
+        if let limit = role.toolBundleTargetLimit {
+            if let within = role.toolBundleWithinTarget {
+                parts.append(within ? "within target \(limit)" : "over target \(limit)")
+            } else {
+                parts.append("target \(limit)")
+            }
+        }
+        if role.toolBundleFallback == true {
+            parts.append("fallback")
+        }
+        return parts.isEmpty ? "not reported" : parts.joined(separator: " · ")
+    }
+
+    static func promptLayoutLabel(_ layout: Int?) -> String {
+        guard let layout, layout > 0 else { return "layout —" }
+        return "layout v\(layout)"
+    }
+
+    static func charLabel(_ value: Int?) -> String {
+        guard let value else { return "—" }
+        return "\(tokenLabel(max(0, value))) chars"
     }
 
     // MARK: - Formatting

@@ -21,6 +21,8 @@ mod errors;
 mod http;
 mod metrics;
 mod params;
+#[cfg(test)]
+mod repro_rpc_tests;
 mod server;
 mod sweepers;
 #[cfg(test)]

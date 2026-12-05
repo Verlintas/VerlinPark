@@ -18,6 +18,7 @@ struct EfficiencyCard: View {
                 ratioRow(snapshot)
                 cacheContinuityRow(snapshot)
                 cachePlanRow(snapshot)
+                promptProfileSection
                 cacheBreakdownRows(snapshot)
                 recentCacheRows(snapshot)
                 if let effects = model.sessionEffects, effects.counts.total > 0 {
@@ -66,6 +67,9 @@ struct EfficiencyCard: View {
         }
         .vpHoverLift(scale: 1.003, lift: 1)
         .vpAppear(index: 0)
+        .task(id: model.selectedSessionID) {
+            await model.loadSessionCachePlan()
+        }
     }
 
     private var header: some View {
@@ -88,7 +92,10 @@ struct EfficiencyCard: View {
                 ProgressView().controlSize(.small)
             }
             Button("Refresh") {
-                Task { await model.loadEfficiency() }
+                Task {
+                    await model.loadEfficiency()
+                    await model.refreshSessionCachePlan()
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -323,6 +330,157 @@ struct EfficiencyCard: View {
                 }
             }
         }
+    }
+
+    /// Read-only prompt and tool-schema profile from `session.cache.plan`.
+    /// The section is session-scoped, loads lazily with the card, and never
+    /// warms, compacts, or mutates provider state. Token figures are heuristic
+    /// character estimates, not vendor token counts.
+    @ViewBuilder
+    private var promptProfileSection: some View {
+        if showsPromptProfile {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("PROMPT & SCHEMA PROFILE")
+                        .font(VPTheme.mono(8, weight: .semibold))
+                        .foregroundStyle(VPTheme.textTertiary)
+                    Text("HEURISTIC · NO PROVIDER CALL")
+                        .font(VPTheme.mono(7, weight: .semibold))
+                        .foregroundStyle(VPTheme.accent)
+                    if model.sessionCachePlanBusy {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Spacer(minLength: 0)
+                    Text("session.cache.plan")
+                        .font(VPTheme.mono(7))
+                        .foregroundStyle(VPTheme.textTertiary)
+                }
+                if let error = model.sessionCachePlanError {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(VPTheme.warning)
+                        Text(error)
+                            .font(VPTheme.mono(7))
+                            .foregroundStyle(VPTheme.warning)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .help("This plan failure is isolated from the rest of the efficiency snapshot.")
+                }
+                if model.sessionCachePlanRoles.isEmpty {
+                    Text(promptProfileEmptyLabel)
+                        .font(VPTheme.mono(8))
+                        .foregroundStyle(VPTheme.textTertiary)
+                } else {
+                    ForEach(model.sessionCachePlanRoles.prefix(4)) { role in
+                        promptProfileRole(role)
+                    }
+                    if model.sessionCachePlanRoles.count > 4 {
+                        Text("+\(model.sessionCachePlanRoles.count - 4) more roles")
+                            .font(VPTheme.mono(7))
+                            .foregroundStyle(VPTheme.textTertiary)
+                    }
+                }
+                Text(
+                    "System and tool-schema token figures are heuristic character-based estimates, not vendor token counts. This read-only preview is built from the current prompt and frozen tool bundle and makes no provider call."
+                )
+                .font(VPTheme.mono(7))
+                .foregroundStyle(VPTheme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .background(VPTheme.surfaceRaised.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+        }
+    }
+
+    private var showsPromptProfile: Bool {
+        model.selectedSessionID != nil
+            && (model.sessionCachePlanBusy
+                || model.sessionCachePlanLoaded
+                || model.sessionCachePlanError != nil)
+    }
+
+    private var promptProfileEmptyLabel: String {
+        if model.sessionCachePlanBusy {
+            return "Loading the daemon prompt/schema plan…"
+        }
+        if model.sessionCachePlanError != nil {
+            return "No prompt/schema profile was returned; only this section is affected."
+        }
+        return "The daemon reported no prompt/schema profile for this session."
+    }
+
+    private func promptProfileRole(_ role: SessionCachePlanRole) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(role.role.uppercased())
+                    .font(VPTheme.mono(8, weight: .semibold))
+                    .foregroundStyle(VPTheme.textSecondary)
+                Text("\(role.provider) · \(role.model)")
+                    .font(VPTheme.mono(8))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                profileTag("TTL \(role.cacheTTL.uppercased())")
+                profileTag("\(role.cacheBreakpoints) BP")
+                if let layout = role.promptLayout {
+                    profileTag(EfficiencyMetrics.promptLayoutLabel(layout).uppercased())
+                }
+            }
+            HStack(spacing: 10) {
+                metric(
+                    "System estimate",
+                    EfficiencyMetrics.tokenLabel(role.systemTokensEstimate),
+                    detail: "heuristic chars, not vendor tokens"
+                )
+                metric(
+                    "Tool schema",
+                    EfficiencyMetrics.tokenLabel(role.toolTokensEstimate),
+                    detail: "heuristic schema estimate"
+                )
+                metric(
+                    "Stable prefix",
+                    EfficiencyMetrics.charLabel(role.stablePrefixChars),
+                    detail: "core + project + head"
+                )
+                if let share = EfficiencyMetrics.volatileSectionShare(role) {
+                    metric(
+                        "Volatile/tail",
+                        EfficiencyMetrics.percent(share),
+                        detail: "derived share of section chars"
+                    )
+                }
+            }
+            Text(EfficiencyMetrics.promptSectionLine(role))
+                .font(VPTheme.mono(7))
+                .foregroundStyle(VPTheme.textTertiary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            HStack(spacing: 6) {
+                Text("TOOL BUNDLE")
+                    .font(VPTheme.mono(7, weight: .semibold))
+                    .foregroundStyle(VPTheme.textTertiary)
+                Text(EfficiencyMetrics.toolBundleSummary(role))
+                    .font(VPTheme.mono(7))
+                    .foregroundStyle(
+                        role.toolBundleFallback == true ? VPTheme.warning : VPTheme.textSecondary
+                    )
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(7)
+        .background(VPTheme.surfaceRaised.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func profileTag(_ text: String) -> some View {
+        Text(text)
+            .font(VPTheme.mono(7, weight: .semibold))
+            .foregroundStyle(VPTheme.textTertiary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(VPTheme.textTertiary.opacity(0.10), in: Capsule())
     }
 
     @ViewBuilder

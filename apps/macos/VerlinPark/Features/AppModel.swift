@@ -269,6 +269,15 @@ final class AppModel {
     var resourcePauseError: String?
     var efficiencyBusy = false
     var efficiencyStatus: String?
+    // Read-only `session.cache.plan` preview for the selected session. It is
+    // loaded lazily by the visible Efficiency card or an explicit refresh and
+    // never warms, compacts, or mutates provider state.
+    var sessionCachePlan: SessionCachePlanResult?
+    var sessionCachePlanRoles: [SessionCachePlanRole] = []
+    var sessionCachePlanBusy = false
+    var sessionCachePlanError: String?
+    var sessionCachePlanLoaded = false
+    var sessionCachePlanSessionID: String?
     var shellPolicy = ShellPolicy.allow
     var shellPolicyNetwork = "allow"
     var shellPolicyRestrictHome = false
@@ -849,6 +858,7 @@ final class AppModel {
     private let collabAgentRPC: any CollabAgentRPC
     private let custosSetupRPC: any CustosSetupRPC
     private let custosReceiptsRPC: any CustosReceiptsRPC
+    private let cachePlanRPC: any CachePlanRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
     private let secretStore: any SecretStore
@@ -861,6 +871,7 @@ final class AppModel {
     private var selectionGeneration = 0
     private var projectRunPolicyGeneration = 0
     private var custosSetupGeneration = 0
+    private var sessionCachePlanGeneration = 0
     private var searchGeneration = 0
     private var lastEventSequences: [String: UInt64] = [:]
     private var lastGlobalResyncAt = Date.distantPast
@@ -899,7 +910,8 @@ final class AppModel {
         budgetRPC: (any BudgetRPC)? = nil,
         collabAgentRPC: (any CollabAgentRPC)? = nil,
         custosSetupRPC: (any CustosSetupRPC)? = nil,
-        custosReceiptsRPC: (any CustosReceiptsRPC)? = nil
+        custosReceiptsRPC: (any CustosReceiptsRPC)? = nil,
+        cachePlanRPC: (any CachePlanRPC)? = nil
     ) {
         let core = CoreClient()
         self.core = core
@@ -911,6 +923,7 @@ final class AppModel {
         self.collabAgentRPC = collabAgentRPC ?? core
         self.custosSetupRPC = custosSetupRPC ?? core
         self.custosReceiptsRPC = custosReceiptsRPC ?? core
+        self.cachePlanRPC = cachePlanRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
     }
@@ -1260,9 +1273,22 @@ final class AppModel {
         collabAgentMessageDelivery = nil
     }
 
+    /// Clears the read-only prompt/schema profile. A stale in-flight response
+    /// is fenced by the generation incremented here.
+    private func resetSessionCachePlanState() {
+        sessionCachePlanGeneration &+= 1
+        sessionCachePlan = nil
+        sessionCachePlanRoles = []
+        sessionCachePlanBusy = false
+        sessionCachePlanError = nil
+        sessionCachePlanLoaded = false
+        sessionCachePlanSessionID = nil
+    }
+
     private func resetEfficiencyState() {
         efficiencyRefreshTask?.cancel()
         toolActivityRefreshTask?.cancel()
+        resetSessionCachePlanState()
         sessionBudgetRefreshTask?.cancel()
         sessionBudgetStatus = nil
         sessionBudgetBusy = false
@@ -1389,6 +1415,7 @@ final class AppModel {
                     self.connection = .failed(error.localizedDescription)
                     self.lastError = error.localizedDescription
                     self.resetCustosReceiptsState()
+                    self.resetSessionCachePlanState()
                     self.scheduleReconnect()
                 }
             }
@@ -4772,6 +4799,71 @@ final class AppModel {
         }
 
         await loadToolActivity()
+    }
+
+    /// Loads the read-only prompt/schema profile from `session.cache.plan`.
+    /// The RPC never calls a provider and never warms or mutates cache state.
+    /// A failure is isolated: it records a diagnostic for this section only
+    /// and leaves the rest of the efficiency snapshot untouched.
+    func loadSessionCachePlan(force: Bool = false) async {
+        guard let sessionID = selectedSessionID else {
+            resetSessionCachePlanState()
+            return
+        }
+        if !force, sessionCachePlanLoaded, sessionCachePlanSessionID == sessionID {
+            return
+        }
+        guard !sessionCachePlanBusy else { return }
+        let generation = selectionGeneration
+        sessionCachePlanGeneration &+= 1
+        let planGeneration = sessionCachePlanGeneration
+        sessionCachePlanBusy = true
+        sessionCachePlanError = nil
+        defer {
+            if planGeneration == sessionCachePlanGeneration,
+               isCurrent(sessionID: sessionID, generation: generation)
+            {
+                sessionCachePlanBusy = false
+            }
+        }
+        do {
+            let plan = try await cachePlanRPC.cachePlan(sessionID: sessionID, roles: [])
+            guard planGeneration == sessionCachePlanGeneration,
+                  isCurrent(sessionID: sessionID, generation: generation)
+            else { return }
+            guard plan.sessionID == sessionID else {
+                sessionCachePlan = nil
+                sessionCachePlanRoles = []
+                sessionCachePlanSessionID = sessionID
+                sessionCachePlanLoaded = true
+                sessionCachePlanError =
+                    "The daemon returned a prompt/schema plan for a different session; no local state was changed."
+                return
+            }
+            sessionCachePlan = plan
+            sessionCachePlanRoles = plan.roles
+            sessionCachePlanSessionID = sessionID
+            sessionCachePlanLoaded = true
+            sessionCachePlanError = nil
+        } catch {
+            guard planGeneration == sessionCachePlanGeneration,
+                  isCurrent(sessionID: sessionID, generation: generation)
+            else { return }
+            // Keep the last successful plan for this session; a transient
+            // failure must not clear the rest of the efficiency snapshot.
+            if sessionCachePlanSessionID != sessionID {
+                sessionCachePlan = nil
+                sessionCachePlanRoles = []
+            }
+            sessionCachePlanSessionID = sessionID
+            sessionCachePlanLoaded = true
+            sessionCachePlanError = error.localizedDescription
+        }
+    }
+
+    /// Explicit refresh for the visible prompt/schema profile.
+    func refreshSessionCachePlan() async {
+        await loadSessionCachePlan(force: true)
     }
 
     /// Explicit one-shot OTel projection export for the selected session. This
