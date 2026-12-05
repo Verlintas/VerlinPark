@@ -196,6 +196,7 @@ pub fn write_marker(
 pub fn new_marker(
     install_id: impl Into<String>,
     epoch: u64,
+    key_history_generation: u64,
     created_at_unix: i64,
 ) -> CustosAdvancedMarker {
     CustosAdvancedMarker {
@@ -208,6 +209,7 @@ pub fn new_marker(
         tier: Some("advanced".to_string()),
         epoch: Some(epoch),
         installed_at_unix: Some(created_at_unix),
+        key_history_generation,
         signature: None,
     }
 }

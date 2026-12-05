@@ -254,6 +254,14 @@ final class AppModel {
     var custosReceiptsFilter: CustosReceiptStatusFilter = .all
     var custosReceiptsWindow: CustosReceiptWindow = .twenty
     private var custosReceiptsListGeneration = 0
+    // Imported evidence bundles are a separate read-only list. The section is
+    // independent: its failure never clears the mirror status or receipt rows,
+    // and a mirror failure never clears imported evidence.
+    var custosImportedBundles: [CustosImportedReceiptBundleView] = []
+    var custosImportedBundlesError: CustosSetupIssue?
+    var custosImportedBundlesBusy = false
+    var custosImportedBundlesLoaded = false
+    private var custosImportedBundlesGeneration = 0
     // Resource-pause banner state. The banner itself is derived from events;
     // these only carry the explicit resume request outcome.
     var resourcePauseBusy = false
@@ -1210,6 +1218,11 @@ final class AppModel {
         custosReceiptsBusy = false
         custosReceiptsListBusy = false
         custosReceiptsLoaded = false
+        custosImportedBundlesGeneration &+= 1
+        custosImportedBundles = []
+        custosImportedBundlesError = nil
+        custosImportedBundlesBusy = false
+        custosImportedBundlesLoaded = false
     }
 
     private func resetLongTaskState() {
@@ -5913,8 +5926,11 @@ final class AppModel {
     /// Read-only status plus a bounded newest-first receipt list. A status
     /// failure clears the old status and list rather than presenting prior
     /// evidence as current; a list-only failure still keeps the valid status.
+    /// Imported bundles are loaded independently on every explicit refresh, so
+    /// neither list failure can erase the other section.
     func loadCustosReceipts(force: Bool = false) async {
         if !force, custosReceiptsLoaded {
+            await loadCustosImportedBundles()
             return
         }
         guard !custosReceiptsBusy else { return }
@@ -5933,10 +5949,47 @@ final class AppModel {
             custosReceipts = []
             custosReceiptsListBusy = false
             custosReceiptsStatusError = CustosSetupIssue.from(error)
+            await loadCustosImportedBundles(force: force)
             return
         }
 
         await loadCustosReceiptsList()
+        await loadCustosImportedBundles(force: force)
+    }
+
+    /// Refreshes only the bounded imported evidence bundles. This call is
+    /// deliberately separate from the mirror status and receipt rows: its
+    /// failure replaces only the imported section, never the other two.
+    func loadCustosImportedBundles(force: Bool = false) async {
+        if !force, custosImportedBundlesLoaded {
+            return
+        }
+        guard !custosImportedBundlesBusy else { return }
+        custosImportedBundlesBusy = true
+        custosImportedBundlesLoaded = true
+        custosImportedBundlesGeneration &+= 1
+        let generation = custosImportedBundlesGeneration
+        custosImportedBundlesError = nil
+        defer {
+            if generation == custosImportedBundlesGeneration {
+                custosImportedBundlesBusy = false
+            }
+        }
+
+        do {
+            let bundles = try await custosReceiptsRPC.custosReceiptsImportedList(
+                limit: CustosImportedReceiptWindow.limit
+            )
+            guard generation == custosImportedBundlesGeneration else { return }
+            custosImportedBundles = CustosImportedReceiptBundleView.sortedNewestFirst(
+                bundles,
+                limit: CustosImportedReceiptWindow.limit
+            )
+        } catch {
+            guard generation == custosImportedBundlesGeneration else { return }
+            custosImportedBundles = []
+            custosImportedBundlesError = CustosSetupIssue.from(error)
+        }
     }
 
     /// Refreshes only the receipt rows with the selected filter and window.
@@ -5989,6 +6042,10 @@ final class AppModel {
 
     func reloadCustosReceiptsList() async {
         await loadCustosReceiptsList()
+    }
+
+    func reloadCustosImportedBundles() async {
+        await loadCustosImportedBundles(force: true)
     }
 
     func reloadCustosReceipts() async {

@@ -429,6 +429,8 @@ fn revoke_role_key_command(mut args: Vec<String>) -> Result<(), String> {
         &RealOwnership,
     )
     .map_err(|error| error.to_string())?;
+    key_history::bind_generation(&layout, history.generation, 0, &RealOwnership)
+        .map_err(|error| error.to_string())?;
     if json {
         println!(
             "{}",
@@ -463,6 +465,8 @@ fn revoke_install_key_command(mut args: Vec<String>) -> Result<(), String> {
         &RealOwnership,
     )
     .map_err(|error| error.to_string())?;
+    key_history::bind_generation(&layout, history.generation, 0, &RealOwnership)
+        .map_err(|error| error.to_string())?;
     if json {
         println!(
             "{}",

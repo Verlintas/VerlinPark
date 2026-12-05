@@ -51,7 +51,7 @@ Do **not** tag V1 or call the project V1-ready yet.
 | 72h soak | Not run | **Not done** | live soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | continuous daily owner use on the real target |
 | CUSTOS Observer | Read-only code, tests, DMG binaries | **Partial / V1 blocker** | real-machine LaunchAgent install/status/socket/diagnostics/vault/notice |
-| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/erase-compact + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, signed/anchored receipt evidence and true cryptographic erasure, remote revocation/history anti-rollback, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04/key-history/receipts/SELF-04/peer-restart), primary install |
+| CUSTOS Advanced | SELFTEST + full L2 + full L3 + project/daemon REC-03 safe mode + REC-04 stop-all + verified marker + independent 2-of-3 quorum + baseline vault/anchor + explicit vault repair/service restart + opt-in automatic repair + role/install-key rotation with signed key history/bounded grace/local revocation/signed rotation journal/generation anti-rollback + receipt inspection/retention + hash-chained receipt mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/erase-compact + manual SELF-04 + opt-in automatic peer restart; L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart test-covered only | **Partial** | L4 restart/verified restore, automatic repair outside the baseline, signed/anchored receipt evidence and true cryptographic erasure, remote revocation/transparency, running-image/start-time-confirmed peer recovery, remaining VM drills (L2b–L3d/REC-03/REC-04/key-history/receipts/SELF-04/peer-restart), primary install |
 | Release mechanics | Clean tree; tests green | **Not done** | tag, source archive, version decision, fresh preflight/DMG/root tar, doc freeze |
 
 ## Acceptance scenarios
@@ -117,7 +117,7 @@ executable (2026-12-04 update;
 L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/SELF-04/peer-restart
 are test-covered but not VM-drilled). L4 daemon restart/verified restore,
 automatic repair outside the CUSTOS baseline, remote revocation/transparency,
-history-generation anti-rollback, signed/anchored receipt evidence and true
+signed/anchored receipt evidence and true
 cryptographic erasure, health-confirmed peer recovery, and deeper daemon-side
 fault injection are absent. The hash-chained receipt mirror, retention
 tombstones, startup reconcile, `db-rebuild` replay, and backup inclusion are
@@ -188,7 +188,7 @@ Stop adding unrelated features. Freeze the resolved V1 scope, then close evidenc
 4. CUSTOS Observer primary-machine acceptance. Then implement the remaining
    CUSTOS design as its own phase: L4 daemon restart/verified restore,
    automatic repair outside the baseline, running-image/start-time-confirmed peer recovery,
-   remote revocation/transparency and history-generation anti-rollback,
+   remote revocation/transparency,
    signed/anchored receipt evidence, secure erase, and deeper daemon-side
    fault injection. Do not call the current slice delivered.
 5. Run acceptance scenarios 1–8 on the target, then 72h soak and fault
@@ -211,11 +211,11 @@ required for the personal V1 and should not delay it.
   new architecture phase.
 - **Full CUSTOS design (V1 scope)**: materially farther. The remaining L4
   restart/restore actions, default-on/non-baseline automatic repair, remote
-  revocation/transparency and history anti-rollback, signed/anchored receipt
-  evidence, secure erase, remaining VM drills, and broader daemon-side action
-  fault injection are a
+  revocation/transparency, signed/anchored receipt evidence, secure erase,
+  remaining VM drills, and broader daemon-side action fault injection are a
   second implementation program. Explicit repair, opt-in automatic repair,
-  role/install-key rotation with bounded local grace/revocation, receipt
+  role/install-key rotation with bounded local grace/revocation and local
+  history-generation anti-rollback, receipt
   retention, and the L2/L3 actions are implemented. Do not call V1 close until
   the remaining program is planned and executed.
 - **Public/market release**: not a V1 gate. Developer ID/notarization,

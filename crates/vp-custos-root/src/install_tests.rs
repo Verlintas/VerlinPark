@@ -779,6 +779,7 @@ fn selftest_writes_signed_marker_after_install_only() {
         install_id: record.install_id.clone(),
         expected_key_id: Some(record.install_key_id.clone()),
         key_seed_path: fixture.layout.install_key_seed(),
+        key_history_generation: 1,
     });
     let outcome = executor.execute(&signed, NOW).expect("selftest executes");
     assert_eq!(outcome.marker_path, Some(fixture.layout.advanced_marker()));
@@ -1464,6 +1465,10 @@ fn rotate_install_key_replaces_key_epoch_vault_and_publication() {
     let rotated = read_install_record(&fixture.layout, fixture.uid).expect("record");
     assert_ne!(rotated.install_key_id, record.install_key_id);
     assert_eq!(rotated.epoch, record.epoch + 1);
+    assert!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap() > 1,
+        "install rotation must bind the new history generation"
+    );
     assert_ne!(
         fs::read(&rotated.install_key_seed).expect("new seed"),
         old_seed
@@ -1518,6 +1523,70 @@ fn rotate_role_replaces_seed_public_key_and_published_copy() {
     );
     assert!(!fixture.layout.pending_key_rotation().exists());
     crate::audit::verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+}
+
+#[test]
+fn status_detects_an_older_signed_key_history_generation() {
+    let (fixture, _ownership, _record) = install_fixture();
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        1
+    );
+    let old_history = fs::read(fixture.layout.published_key_history()).unwrap();
+    rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 60,
+            role_uid_override: Some(fixture.uid),
+        },
+        &RecordingOwnership::default(),
+    )
+    .expect("rotate core");
+    assert!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap() > 1,
+        "role rotation must bind the new history generation"
+    );
+    fs::write(fixture.layout.published_key_history(), old_history).unwrap();
+    let status = read_status(&fixture.layout, fixture.uid);
+    assert!(
+        status
+            .issues
+            .iter()
+            .any(|issue| issue.contains("older than the recorded generation")),
+        "{:?}",
+        status.issues
+    );
+}
+
+#[test]
+fn generation_bind_is_monotonic_and_explicit_rollback_is_allowed() {
+    let (fixture, ownership, _record) = install_fixture();
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        1
+    );
+    let error = crate::key_history::bind_generation(&fixture.layout, 0, fixture.uid, &ownership)
+        .expect_err("generation must not move backwards");
+    assert!(
+        error.to_string().contains("cannot move backwards"),
+        "{error}"
+    );
+    crate::key_history::bind_generation(&fixture.layout, 2, fixture.uid, &ownership)
+        .expect("forward bind");
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        2
+    );
+    crate::key_history::restore_generation(&fixture.layout, 1, fixture.uid, &ownership)
+        .expect("explicit rollback");
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -1591,6 +1660,11 @@ fn interrupted_role_rotation_is_recovered_from_the_signed_journal() {
                 NOW
             )
             .is_some()
+    );
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        history.generation,
+        "recovery must bind the recovered history generation"
     );
     assert!(!fixture.layout.pending_key_rotation().exists());
 }
@@ -1708,6 +1782,11 @@ fn interrupted_install_rotation_is_recovered_from_the_signed_journal() {
             .install_public_key(&record.install_key_id, NOW)
             .is_some()
     );
+    assert_eq!(
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        history.generation,
+        "recovery must bind the recovered history generation"
+    );
     assert!(!fixture.layout.pending_key_rotation().exists());
 }
 
@@ -1783,6 +1862,7 @@ fn install_record_status_before_and_after_marker() {
         install_id: record.install_id.clone(),
         expected_key_id: Some(record.install_key_id.clone()),
         key_seed_path: fixture.layout.install_key_seed(),
+        key_history_generation: 1,
     });
     executor.execute(&signed, NOW).expect("selftest");
     let after = read_status(&fixture.layout, fixture.uid);
@@ -1827,6 +1907,7 @@ fn marker_key_cannot_verify_wrong_public_key() {
         install_id: record.install_id.clone(),
         expected_key_id: Some(record.install_key_id.clone()),
         key_seed_path: fixture.layout.install_key_seed(),
+        key_history_generation: 1,
     });
     executor.execute(&signed, NOW).expect("selftest");
     let marker = crate::marker::read_signed_marker(&fixture.layout, fixture.uid).expect("marker");

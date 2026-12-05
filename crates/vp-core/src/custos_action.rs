@@ -819,6 +819,25 @@ fn verify_intent_quorum(
     Ok(())
 }
 
+fn verify_history_generation(
+    guard: &CustosGuard,
+    marker: &vp_protocol::custos::CustosAdvancedMarker,
+) -> Result<(), CustosActionError> {
+    if marker.key_history_generation == 0 {
+        return Ok(());
+    }
+    let history_path = guard.public_keys_dir().join(KEY_HISTORY_RELATIVE);
+    let install = read_install_public_key(guard)?;
+    let history = read_verified_key_history(&history_path, guard.require_root_owner(), &install)
+        .ok_or_else(|| invalid("CUSTOS key history is missing or invalid"))?;
+    if history.generation < marker.key_history_generation {
+        return Err(invalid(
+            "CUSTOS key history generation is older than the signed marker",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_attestation_epoch(
     marker_epoch: Option<u64>,
     attestation_epoch: u64,
@@ -862,6 +881,7 @@ fn verify_attestation(
     if marker.install_id != attestation.install_id {
         return Err(invalid("attestation install id does not match the marker"));
     }
+    verify_history_generation(guard, &marker)?;
     if !target.matches_action(&attestation.action_id) {
         return Err(target_mismatch(
             "target kind does not match the attested action",
@@ -3134,6 +3154,26 @@ mod tests {
             .unwrap(),
             new_public
         );
+
+        let marker = vp_protocol::custos::CustosAdvancedMarker {
+            schema: vp_protocol::custos::ADVANCED_MARKER_SCHEMA.into(),
+            install_id: "install-test".into(),
+            build_hash: "build".into(),
+            charter_hash: "charter".into(),
+            root_key_id: action_install_key_id(&install_public),
+            created_at: "2026-12-05T00:00:00Z".into(),
+            tier: Some("advanced".into()),
+            epoch: Some(1),
+            installed_at_unix: Some(now),
+            key_history_generation: 2,
+            signature: None,
+        };
+        assert!(verify_history_generation(&guard, &marker).is_err());
+        let mut current = marker.clone();
+        current.key_history_generation = 1;
+        assert!(verify_history_generation(&guard, &current).is_ok());
+        current.key_history_generation = 0;
+        assert!(verify_history_generation(&guard, &current).is_ok());
 
         history.signature = Some(BASE64.encode([0u8; 64]));
         fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();

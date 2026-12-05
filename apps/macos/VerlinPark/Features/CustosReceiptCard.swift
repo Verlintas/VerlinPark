@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Daemon-wide, read-only CUSTOS receipt evidence. The card reads the mirror
-/// status and a bounded newest-first receipt window; it never reconciles,
-/// prunes, erases, compacts, imports, or exports. SQLite remains authoritative.
+/// status, a bounded newest-first receipt window, and the newest imported
+/// evidence bundles; it never reconciles, prunes, erases, compacts, imports, or
+/// exports. SQLite remains authoritative.
 struct CustosReceiptsCard: View {
     @Environment(AppModel.self) private var model
 
@@ -10,6 +11,7 @@ struct CustosReceiptsCard: View {
 
     private var isBusy: Bool {
         model.custosReceiptsBusy || model.custosReceiptsListBusy
+            || model.custosImportedBundlesBusy
     }
 
     var body: some View {
@@ -18,16 +20,18 @@ struct CustosReceiptsCard: View {
             CustosSetupNotice(
                 icon: "lock.doc",
                 title: "Read-only receipt evidence",
-                text: "This card only reads custos.receipts.status and "
-                    + "custos.receipts.list. It never reconciles, prunes, erases, "
-                    + "compacts, imports, or exports. SQLite stays authoritative; "
-                    + "the local hash chain is unsigned and not externally anchored.",
+                text: "This card only reads custos.receipts.status, "
+                    + "custos.receipts.list, and custos.receipts.imported.list. It never "
+                    + "reconciles, prunes, erases, compacts, imports, or exports. SQLite "
+                    + "stays authoritative; the local hash chain is unsigned and not "
+                    + "externally anchored.",
                 tint: VPTheme.accent
             )
             mirrorContent
             if model.custosReceiptsStatus != nil {
                 receiptsContent
             }
+            importedContent
             footer
         }
         .padding(14)
@@ -103,7 +107,10 @@ struct CustosReceiptsCard: View {
             .buttonStyle(.borderless)
             .controlSize(.small)
             .disabled(isBusy)
-            .help("Refresh custos.receipts.status and custos.receipts.list; nothing is mutated")
+            .help(
+                "Refresh custos.receipts.status, custos.receipts.list, and "
+                    + "custos.receipts.imported.list; nothing is mutated"
+            )
             .accessibilityLabel("Refresh CUSTOS receipt status")
         }
     }
@@ -282,6 +289,109 @@ struct CustosReceiptsCard: View {
         }
     }
 
+    // MARK: - Imported evidence bundles
+
+    /// Bounded, read-only imported-bundle evidence. The section is independent
+    /// of the mirror status and receipt rows and never offers import, prune, or
+    /// delete controls.
+    private var importedContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("IMPORTED EVIDENCE BUNDLES")
+                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                    .tracking(0.7)
+                    .foregroundStyle(VPTheme.textTertiary)
+                Spacer()
+                if model.custosImportedBundlesBusy {
+                    ProgressView().controlSize(.small)
+                }
+                Text("newest \(CustosImportedReceiptWindow.limit) · isolated evidence")
+                    .font(.system(size: 7.5, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+            }
+
+            CustosSetupNotice(
+                icon: "shippingbox",
+                title: "Archive evidence, not live idempotency",
+                text: "Imported bundles are hash-verified archive evidence kept "
+                    + "separately from the live receipt ledger. They do not authorize "
+                    + "actions, are not consulted for action idempotency, and do not "
+                    + "satisfy the mirror or SQLite checks. Import, prune, and delete "
+                    + "stay explicit CLI operations; this card offers none of them.",
+                tint: VPTheme.accent
+            )
+
+            if let error = model.custosImportedBundlesError {
+                CustosSetupNotice(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Imported bundle list unavailable",
+                    text: error.displayText,
+                    tint: VPTheme.warning
+                )
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Retry imported list") {
+                        Task { await model.reloadCustosImportedBundles() }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                    .help(
+                        "Retry only custos.receipts.imported.list; mirror status and "
+                            + "normal receipt rows stay visible"
+                    )
+                }
+            }
+
+            if model.custosImportedBundles.isEmpty {
+                if model.custosImportedBundlesError == nil {
+                    if model.custosImportedBundlesBusy {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading imported evidence bundles…")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(VPTheme.textSecondary)
+                        }
+                    } else if !model.custosImportedBundlesLoaded {
+                        Text(
+                            "No imported bundle state is loaded. Refresh to ask the daemon; "
+                                + "this card never imports, prunes, or deletes bundles."
+                        )
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(VPTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(
+                            "No imported evidence bundles are recorded. Import is an "
+                                + "explicit CLI operation (`vp custos-receipts-import`); this "
+                                + "card never imports, prunes, or deletes bundles."
+                        )
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(VPTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(model.custosImportedBundles) { bundle in
+                        CustosImportedBundleRow(bundle: bundle)
+                    }
+                }
+                if model.custosImportedBundles.count >= CustosImportedReceiptWindow.limit {
+                    Text(
+                        "The imported-bundle section is full at "
+                            + "\(CustosImportedReceiptWindow.limit) rows. There is no "
+                            + "paging here; use `vp custos-receipts-imported --limit N` "
+                            + "for a different bounded window."
+                    )
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
     private var receiptControls: some View {
         HStack(spacing: 10) {
             Picker(
@@ -343,7 +453,8 @@ struct CustosReceiptsCard: View {
         HStack(spacing: 8) {
             Text(
                 "No retention controls here. Prune, erase, compact, reconcile, "
-                    + "export, and import stay explicit CLI operations."
+                    + "export, import, and imported-bundle delete stay explicit CLI "
+                    + "operations."
             )
             .font(.system(size: 8, design: .monospaced))
             .foregroundStyle(VPTheme.textTertiary)
@@ -475,6 +586,58 @@ private struct CustosReceiptRow: View {
 
     private var statusTint: Color {
         custosReceiptStatusTint(for: receipt)
+    }
+}
+
+// MARK: - Imported evidence row
+
+/// One imported evidence bundle. This row is metadata only: no open, import,
+/// prune, or delete action is offered.
+private struct CustosImportedBundleRow: View {
+    let bundle: CustosImportedReceiptBundleView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("SHA-256")
+                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+                Text(bundle.shortHashLabel)
+                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VPTheme.accent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(bundle.bundleHashLabel)
+                Spacer(minLength: 4)
+                Text("imported \(bundle.importedAtLabel)")
+                    .font(.system(size: 7.5, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+            }
+
+            HStack(spacing: 10) {
+                Text("exported \(bundle.exportedAtUnixLabel)")
+                Text("\(bundle.receiptsLabel) receipts")
+                Text("\(bundle.tombstonesLabel) tombstones")
+            }
+            .font(.system(size: 7.5, design: .monospaced))
+            .foregroundStyle(VPTheme.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(.white.opacity(0.05), lineWidth: 1)
+        }
+        .textSelection(.enabled)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "Imported bundle \(bundle.shortHashLabel), imported \(bundle.importedAtLabel), "
+                + "exported \(bundle.exportedAtLabel), \(bundle.receiptsLabel) receipts, "
+                + "\(bundle.tombstonesLabel) tombstones"
+        )
     }
 }
 

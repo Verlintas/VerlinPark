@@ -274,6 +274,9 @@ pub struct CustosAdvancedMarker {
     pub epoch: Option<u64>,
     #[serde(default)]
     pub installed_at_unix: Option<i64>,
+    /// Signed key-history generation observed when the marker was written.
+    #[serde(default)]
+    pub key_history_generation: u64,
     #[serde(default)]
     pub signature: Option<String>,
 }
@@ -2795,6 +2798,7 @@ mod tests {
             tier: Some("advanced".into()),
             epoch: Some(1),
             installed_at_unix: Some(1_764_460_800),
+            key_history_generation: 0,
             signature: None,
         };
         assert!(marker.is_compatible());
@@ -2983,6 +2987,7 @@ mod tests {
             tier: Some("advanced".into()),
             epoch: Some(1),
             installed_at_unix: Some(1_764_460_800),
+            key_history_generation: 0,
             signature: None,
         }
     }

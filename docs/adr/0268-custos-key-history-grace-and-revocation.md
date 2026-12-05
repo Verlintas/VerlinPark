@@ -64,11 +64,12 @@ the root trust store, and the daemon.
 ### Lifecycle operations
 
 - Fresh/upgrade install writes generation 1 after the keys and install record
-  exist.
+  exist and binds it to the root-only generation anchor.
 - `custos-install rotate-role --grace-secs N` retires the old role key for at
   most seven days, adds the new active key, bumps the generation, re-signs, and
-  audits `KEY-ROTATE-01`. Failure paths restore the previous history bytes as
-  well as the role seed/public key.
+  audits `KEY-ROTATE-01`. Failure paths restore the previous history bytes,
+  generation anchor, and role seed/public key. Normal generation binds are
+  monotonic; only those explicit rollback paths may lower the anchor.
 - `custos-install rotate-install-key --grace-secs N` retires the old install
   key under the same rules, adds the new active key, bumps the epoch, re-signs
   with the new key, and audits `KEY-ROTATE-02`. The old Advanced marker is still
@@ -117,19 +118,22 @@ history as legacy-compatible, but an invalid history as a degraded install.
 
 - Remote revocation, a transparency log, cross-host key consensus, hardware
   backing, key escrow, and online key overlap across hosts are not implemented.
-- The history generation is signed but not bound to a separate monotonic root
-  anchor. A root-level attacker who can restore an older signed history could
-  revive an old grace window or un-revoke a key. The install record and history
-  are both local root state; this is tamper-evident only for non-root edits.
+- The latest generation is recorded in a root-only
+  `state/key-history.generation` file and carried in the signed Advanced marker.
+  Root status rejects a history older than the recorded generation, and the
+  daemon rejects a marker whose generation is newer than the published history.
+  This is local anti-rollback evidence, not a remote monotonic anchor: a
+  root-level attacker who can restore both the history and the generation file
+  can still roll back local state.
 - An old root helper or old daemon ignores the history. Grace applies only when
   both the root tooling and daemon understand it.
 - Install-key rotation removes the marker, so actions fail closed until
   SELFTEST-01 runs and writes a new marker.
 - Install/role rotation writes a signed root-only journal before the first key
   mutation. The next `rotate-*` call verifies the journal and either completes
-  the interrupted history rewrite or discards a not-yet-committed attempt. The
-  journal contains public keys and the old signed history only, never a private
-  seed. A crash before the journal is durable, or during an external vault/audit
+  the interrupted history rewrite (including the generation bind) or discards a
+  not-yet-committed attempt. The journal contains public keys and the old signed
+  history only, never a private seed. A crash before the journal is durable, or during an external vault/audit
   write, can still leave a state that requires an explicit root restore; the
   journal is not a full multi-file filesystem transaction.
 - The current key is accepted without reading the history; quorum verification
@@ -143,4 +147,5 @@ history as legacy-compatible, but an invalid history as a degraded install.
 Operators can rotate a role or install key, keep a bounded overlap for in-flight
 work, and explicitly revoke a retired key without hand-editing root state. The
 daemon and root executor share one signed history and reject invalid lifecycle
-data. Remote revocation and generation anti-rollback remain separate work.
+data, with local generation anti-rollback checks on both sides. Remote
+revocation remains separate work.

@@ -96,8 +96,8 @@ V1 must complete the coding loop:
     Advanced root guardian meet the current CUSTOS design, including the
     remaining L4 restart/restore actions, automatic repair outside the CUSTOS
     baseline, running-image/start-time-confirmed peer recovery, remote
-    revocation/transparency, and history-generation anti-rollback. Local key
-    overlap/grace/revocation is implemented. "CUSTOS Advanced" is not "VP
+    revocation/transparency. Local key overlap/grace/revocation and
+    history-generation anti-rollback are implemented. "CUSTOS Advanced" is not "VP
     Advanced"; the latter is the future private product/fork and is out of V1
     scope.
 
@@ -514,18 +514,20 @@ the monitor can opt into automatic verified repair via
 role key, `custos-install rotate-install-key --yes` replaces the install key
 and requires a new SELFTEST marker, both rotations write a signed key history
 with an optional bounded grace overlap and explicit local revocation plus a
-signed pending-rotation journal for interrupted rotations, receipts can be
+signed pending-rotation journal and generation anti-rollback for interrupted
+rotations, receipts can be
 listed/logically deleted under an explicit retention window, mirrored in a
 hash-chained evidence log that `db-rebuild` replays and backups include,
 exported/imported as hash-verified evidence bundles with bounded imported-bundle
 retention, and erased/compacted from the active log, a read-only Manage Dash
-receipt card exposes the reported status, filtered window, and metadata detail,
+receipt card exposes the reported status, filtered window, metadata detail, and
+imported evidence bundles,
 SELF-04 restarts one fixed CUSTOS peer service, and
 the monitor can opt into automatic stale-peer restart; all are test-covered but
 not VM-drilled
 (ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265/0266/0267/0268/0269).
-The 2026-12-04 full run reports 5,100 Rust passed / 0 failed / 6 ignored and
-724 Swift (592 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
+The 2026-12-04 full run reports 5,102 Rust passed / 0 failed / 6 ignored and
+735 Swift (603 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

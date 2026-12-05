@@ -100,6 +100,8 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
                 ));
             }
             let trust = load_trust_store(&layout, 0).map_err(|error| error.to_string())?;
+            let history_generation = vp_custos_root::key_history::read_generation(&layout, 0)
+                .map_err(|error| error.to_string())?;
             let executor = RootExecutor::new(
                 layout.clone(),
                 trust,
@@ -114,6 +116,7 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
                 install_id: record.install_id.clone(),
                 expected_key_id: Some(record.install_key_id.clone()),
                 key_seed_path: layout.install_key_seed(),
+                key_history_generation: history_generation,
             });
             let now = unix_now();
             if execute {

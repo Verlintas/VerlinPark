@@ -179,6 +179,10 @@ impl RootLayout {
         self.state_dir().join("key-rotation.json")
     }
 
+    pub fn key_history_generation_file(&self) -> PathBuf {
+        self.state_dir().join("key-history.generation")
+    }
+
     pub fn install_lock(&self) -> PathBuf {
         self.state_dir().join("install.lock")
     }

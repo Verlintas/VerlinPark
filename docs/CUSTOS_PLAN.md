@@ -7,7 +7,8 @@ quorum verification, a signed root-owned baseline vault/local generation
 anchor, explicit vault repair (with opt-in fixed-service restart), opt-in
 automatic vault repair, explicit role-key rotation, explicit install-key
 rotation, signed key history with bounded grace overlap and explicit local
-revocation plus a signed pending-rotation journal/recovery, receipt
+revocation plus a signed pending-rotation journal/recovery and
+root/marker-bound history-generation anti-rollback, receipt
 inspection/retention with a hash-chained evidence mirror, `db-rebuild` replay,
 hash-verified bundle export/import, imported-bundle list/prune retention,
 active-log erase/compaction, a read-only Manage Dash receipt card with
@@ -103,14 +104,14 @@ proposal. It is intentionally outside the agent tool surface.
 - Branch: `Verlintas/m3-round`, pushed to `origin/Verlintas/m3-round`
 - No merge to `main`
 - Working tree: committed for this batch (see commits below)
-- Rust workspace tests: 5,100 passed / 0 failed / 6 ignored
-- Swift tests: 592 app + 132 helper passed
+- Rust workspace tests: 5,102 passed / 0 failed / 6 ignored
+- Swift tests: 603 app + 132 helper passed
 - `cargo fmt --check`, full clippy, `swiftformat --lint` passed
 
 Recent commits (newest first):
 
-- `e535d7e` — imported receipt retention and receipt-card filters
-- `93d781e` — CUSTOS key-rotation recovery journal and receipt UI
+- `a323b033` — imported receipt retention and receipt-card filters
+- `b98d9f44` — CUSTOS key-rotation recovery journal and receipt UI
 - `22675ca6` — align CUSTOS receipt mirror security notes with recovery behavior
 - `f0be9fd3` — harden CUSTOS receipt lifecycle recovery and isolation
 - `ccbe0a83` — serialize CUSTOS receipt mirror status reads
@@ -969,8 +970,8 @@ ADR-0235 adds `crates/vp-custos` with `custosd` and `custos`:
 - no mutation method, token, TCP listener, agent tool, or provider key.
 
 Tests: `vp-custos` 74 unit + 4 observe-CLI integration + 1 module-governance;
-`vp-custos-root` 104 lib + 3 bin; full Rust workspace 5,100 passed / 0 failed /
-6 ignored; full Swift suite 724 passed / 0 failed (592 app + 132 helper).
+`vp-custos-root` 106 lib + 3 bin; full Rust workspace 5,102 passed / 0 failed /
+6 ignored; full Swift suite 735 passed / 0 failed (603 app + 132 helper).
 The SwiftUI window is a normal GUI with the `Custos` wordmark as the only ASCII
 art: graphical diamond, nine dimension rows (including vault/process shadows), counts, ring line, local
 diagnostics sheet, and a read-only menu-bar item that only opens/closes the

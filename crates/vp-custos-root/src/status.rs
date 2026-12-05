@@ -99,6 +99,16 @@ pub fn read_status(layout: &RootLayout, expected_uid: u32) -> RootStatus {
                         "key history active install key does not match the install record".into(),
                     );
                 }
+                match crate::key_history::read_generation(layout, expected_uid) {
+                    Ok(generation) if history.generation < generation => {
+                        issues.push(format!(
+                            "key history generation {} is older than the recorded generation {}",
+                            history.generation, generation
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) => issues.push(format!("key history generation: {error}")),
+                }
             }
             Ok(None) => {}
             Err(error) => issues.push(format!("key history: {error}")),

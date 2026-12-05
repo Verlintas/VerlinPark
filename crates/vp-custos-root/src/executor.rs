@@ -220,6 +220,7 @@ pub struct MarkerContext {
     pub install_id: String,
     pub expected_key_id: Option<String>,
     pub key_seed_path: PathBuf,
+    pub key_history_generation: u64,
 }
 
 /// Result of one successful execution.
@@ -348,6 +349,7 @@ impl RootExecutor {
             let mut marker = new_marker(
                 context.install_id.clone(),
                 self.config.expected_epoch,
+                context.key_history_generation,
                 now_unix,
             );
             key.sign_marker(&mut marker)?;

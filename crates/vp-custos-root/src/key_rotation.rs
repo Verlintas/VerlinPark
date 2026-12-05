@@ -100,6 +100,8 @@ pub fn rotate_install_key(
         ));
     }
     let snapshot = snapshot(&options.layout)?;
+    let generation_before =
+        crate::key_history::read_generation(&options.layout, options.expected_uid)?;
     let old_history = match crate::key_history::load(&options.layout, options.expected_uid)? {
         Some(history) => history,
         None => crate::key_history::ensure_initial(
@@ -184,7 +186,7 @@ pub fn rotate_install_key(
         remove_if_exists(&options.layout.advanced_marker())?;
         write_vault_snapshot(options, &updated, new_seed, ownership)?;
         crate::action::publish_public_keys(&options.layout, options.expected_uid)?;
-        crate::key_history::rotate_install_key(
+        let history = crate::key_history::rotate_install_key(
             &options.layout,
             &updated,
             Some(old_history.clone()),
@@ -195,6 +197,13 @@ pub fn rotate_install_key(
             options.grace_secs,
             options.expected_uid,
             options.now_unix,
+            ownership,
+        )
+        .map_err(InstallError::KeyHistory)?;
+        crate::key_history::bind_generation(
+            &options.layout,
+            history.generation,
+            options.expected_uid,
             ownership,
         )
         .map_err(InstallError::KeyHistory)?;
@@ -220,6 +229,12 @@ pub fn rotate_install_key(
 
     if let Err(error) = result {
         restore(&options.layout, &snapshot, options.expected_uid, ownership);
+        let _ = crate::key_history::restore_generation(
+            &options.layout,
+            generation_before,
+            options.expected_uid,
+            ownership,
+        );
         let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
         let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error);

@@ -216,6 +216,150 @@ final class CustosReceiptProtocolTests: XCTestCase {
         XCTAssertEqual(CustosReceiptWindow.clamp(5000), 200)
     }
 
+    // MARK: Imported evidence bundles
+
+    func testImportedBundleListDecodesReportedFieldsAndLabels() throws {
+        let bundles = try decodeImported(Self.importedBundlesJSON)
+
+        XCTAssertEqual(bundles.count, 2)
+        let first = bundles[0]
+        XCTAssertEqual(
+            first.bundleSHA256,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        XCTAssertEqual(first.importedAt, "2026-12-01T10:00:00Z")
+        XCTAssertEqual(first.exportedAtUnix, 1_764_600_000)
+        XCTAssertEqual(first.receipts, 9)
+        XCTAssertEqual(first.tombstones, 0)
+        XCTAssertEqual(first.shortHashLabel, "0123456789…abcdef")
+        XCTAssertEqual(first.importedAtLabel, "2026-12-01 10:00:00")
+        XCTAssertEqual(first.exportedAtUnixLabel, "1764600000")
+        XCTAssertNotEqual(first.exportedAtLabel, "--")
+        XCTAssertEqual(first.receiptsLabel, "9")
+        XCTAssertEqual(first.tombstonesLabel, "0")
+        XCTAssertEqual(
+            first.bundleHashLabel,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+
+        let second = bundles[1]
+        XCTAssertEqual(second.shortHashLabel, "bbbbbbbbbb…bbbbbb")
+        XCTAssertEqual(second.tombstones, 3)
+        XCTAssertEqual(second.receiptsLabel, "0")
+        XCTAssertNotEqual(second.id, first.id)
+    }
+
+    func testImportedBundleToleratesMissingAndLegacyFields() throws {
+        let missing = try decodeImported("{}")
+        XCTAssertTrue(missing.isEmpty)
+
+        let legacy = try decodeImported(
+            """
+            {
+              "bundles": [
+                {"unknown_field": true}
+              ]
+            }
+            """
+        )
+        XCTAssertEqual(legacy.count, 1)
+        let bundle = legacy[0]
+        XCTAssertEqual(bundle.bundleSHA256, "")
+        XCTAssertEqual(bundle.importedAt, "")
+        XCTAssertEqual(bundle.exportedAtUnix, 0)
+        XCTAssertEqual(bundle.receipts, 0)
+        XCTAssertEqual(bundle.tombstones, 0)
+        XCTAssertEqual(bundle.shortHashLabel, "--")
+        XCTAssertEqual(bundle.bundleHashLabel, "--")
+        XCTAssertEqual(bundle.importedAtLabel, "--")
+        XCTAssertEqual(bundle.exportedAtUnixLabel, "--")
+        XCTAssertEqual(bundle.exportedAtLabel, "--")
+        XCTAssertEqual(bundle.receiptsLabel, "0")
+        XCTAssertEqual(bundle.tombstonesLabel, "0")
+    }
+
+    func testImportedBundleNegativeCountsAndShortHashStayDefensive() throws {
+        let bundle = try JSONDecoder().decode(
+            CustosImportedReceiptBundleView.self,
+            from: Data(
+                #"{"bundle_sha256": "abc123", "receipts": -4, "tombstones": -2}"#.utf8
+            )
+        )
+        XCTAssertEqual(bundle.receipts, 0)
+        XCTAssertEqual(bundle.tombstones, 0)
+        XCTAssertEqual(bundle.shortHashLabel, "abc123")
+        XCTAssertEqual(bundle.exportedAtUnixLabel, "--")
+    }
+
+    func testImportedBundlesSortNewestFirstAndKeepTheBoundedWindow() {
+        let bundles = [
+            CustosImportedReceiptBundleView(
+                bundleSHA256: "old",
+                importedAt: "2026-10-15T10:00:00Z"
+            ),
+            CustosImportedReceiptBundleView(
+                bundleSHA256: "newest",
+                importedAt: "2026-12-01T10:00:00Z"
+            ),
+            CustosImportedReceiptBundleView(
+                bundleSHA256: "middle",
+                importedAt: "2026-11-02T10:00:00+00:00"
+            ),
+            CustosImportedReceiptBundleView(
+                bundleSHA256: "unparsable",
+                importedAt: "not-a-timestamp"
+            ),
+        ]
+
+        let sorted = CustosImportedReceiptBundleView.sortedNewestFirst(bundles, limit: 3)
+
+        XCTAssertEqual(sorted.map(\.bundleSHA256), ["newest", "middle", "old"])
+        XCTAssertFalse(sorted.contains { $0.bundleSHA256 == "unparsable" })
+        XCTAssertTrue(
+            CustosImportedReceiptBundleView.sortedNewestFirst(bundles, limit: 0).isEmpty
+        )
+    }
+
+    func testImportedBundleWindowClampsWithinTheDaemonBound() {
+        XCTAssertEqual(CustosImportedReceiptWindow.limit, 20)
+        XCTAssertEqual(CustosImportedReceiptWindow.maximumLimit, 500)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(0), 1)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(1), 1)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(20), 20)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(500), 500)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(501), 500)
+        XCTAssertEqual(CustosImportedReceiptWindow.clamp(5000), 500)
+    }
+
+    func testReceiptCardOnlyReadsTheImportedListAndOffersNoBundleMutation() {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("VerlinPark/Features/CustosReceiptCard.swift")
+        guard let source = try? String(contentsOf: sourceURL, encoding: .utf8) else {
+            XCTFail("Could not read the CUSTOS receipt card at \(sourceURL.path)")
+            return
+        }
+
+        XCTAssertTrue(source.contains("custos.receipts.imported.list"))
+        XCTAssertTrue(source.contains("model.reloadCustosImportedBundles()"))
+        let forbiddenRPCs = [
+            "custos.receipts.imported.prune",
+            "custos.receipts.prune",
+            "custos.receipts.erase",
+            "custos.receipts.compact",
+            "custos.receipts.reconcile",
+            "custos.receipts.export",
+            "custos.receipts.import\"",
+        ]
+        for rpc in forbiddenRPCs {
+            XCTAssertFalse(
+                source.contains(rpc),
+                "The read-only receipt card must not call \(rpc)"
+            )
+        }
+    }
+
     // MARK: Fixtures
 
     private func decodeStatus(_ json: String) throws -> CustosReceiptMirrorStatusView {
@@ -225,6 +369,14 @@ final class CustosReceiptProtocolTests: XCTestCase {
     private func decodeList(_ json: String) throws -> [CustosActionReceiptView] {
         try JSONDecoder().decode(CustosReceiptListResultView.self, from: Data(json.utf8))
             .receipts
+    }
+
+    private func decodeImported(
+        _ json: String
+    ) throws -> [CustosImportedReceiptBundleView] {
+        try JSONDecoder()
+            .decode(CustosImportedReceiptBundleListResultView.self, from: Data(json.utf8))
+            .bundles
     }
 
     static let statusJSON = """
@@ -273,6 +425,27 @@ final class CustosReceiptProtocolTests: XCTestCase {
           "replayed": true,
           "applied_at_unix": 1764550100,
           "failed_at_unix": 1764550200
+        }
+      ]
+    }
+    """
+
+    static let importedBundlesJSON = """
+    {
+      "bundles": [
+        {
+          "bundle_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "imported_at": "2026-12-01T10:00:00Z",
+          "exported_at_unix": 1764600000,
+          "receipts": 9,
+          "tombstones": 0
+        },
+        {
+          "bundle_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "imported_at": "2026-11-02T10:00:00Z",
+          "exported_at_unix": 1764500000,
+          "receipts": 0,
+          "tombstones": 3
         }
       ]
     }

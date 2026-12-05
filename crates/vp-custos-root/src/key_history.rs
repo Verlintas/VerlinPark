@@ -534,6 +534,77 @@ pub fn revoke_install(
     Ok(history)
 }
 
+/// Read the root-only generation anchor. A missing file means generation 0
+/// (an install created before the anchor existed).
+pub fn read_generation(layout: &RootLayout, expected_uid: u32) -> Result<u64, KeyHistoryError> {
+    let path = layout.key_history_generation_file();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => return Err(KeyHistoryError::Io { path, source }),
+    }
+    crate::layout::validate_existing_file(&path, expected_uid, crate::layout::FILE_PRIVATE_MODE)?;
+    let text = fs::read_to_string(&path).map_err(|source| KeyHistoryError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    text.trim()
+        .parse::<u64>()
+        .map_err(|_| KeyHistoryError::Invalid("key history generation file is not a u64".into()))
+}
+
+/// Bind the signed history generation into the root-only generation file. This
+/// file is deliberately outside the baseline vault so a role rotation does not
+/// create vault drift and vault repair cannot roll the generation back. The
+/// write is monotonic: a caller cannot lower the recorded generation.
+pub fn bind_generation(
+    layout: &RootLayout,
+    generation: u64,
+    expected_uid: u32,
+    ownership: &dyn Ownership,
+) -> Result<(), KeyHistoryError> {
+    let current = read_generation(layout, expected_uid)?;
+    if generation < current {
+        return Err(KeyHistoryError::Invalid(format!(
+            "key history generation cannot move backwards (recorded {current}, requested {generation})"
+        )));
+    }
+    write_generation(layout, generation, expected_uid, ownership)
+}
+
+/// Explicitly restore the generation anchor after a failed rotation rolled the
+/// signed history back. Only rollback paths may lower the value.
+pub fn restore_generation(
+    layout: &RootLayout,
+    generation: u64,
+    expected_uid: u32,
+    ownership: &dyn Ownership,
+) -> Result<(), KeyHistoryError> {
+    write_generation(layout, generation, expected_uid, ownership)
+}
+
+fn write_generation(
+    layout: &RootLayout,
+    generation: u64,
+    expected_uid: u32,
+    ownership: &dyn Ownership,
+) -> Result<(), KeyHistoryError> {
+    atomic_write_file(
+        &layout.key_history_generation_file(),
+        &layout.state_dir(),
+        format!("{generation}\n").as_bytes(),
+        WriteSpec {
+            mode: crate::layout::FILE_PRIVATE_MODE,
+            uid: expected_uid,
+            gid: 0,
+            context: "bind key history generation",
+        },
+        ownership,
+    )
+    .map_err(|error| KeyHistoryError::Install(error.to_string()))?;
+    Ok(())
+}
+
 pub fn history_digest(history: &CustosKeyHistory) -> Result<String, KeyHistoryError> {
     let message = key_history_message(history).map_err(KeyHistoryError::Json)?;
     Ok(sha256_hex(&message))

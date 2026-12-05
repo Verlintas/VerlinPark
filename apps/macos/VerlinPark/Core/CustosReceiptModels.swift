@@ -363,6 +363,179 @@ struct CustosReceiptListResultView: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Imported evidence bundles
+
+/// One imported CUSTOS receipt bundle. Imported bundles are isolated archive
+/// evidence: they are hash-verified when imported, but they are not the live
+/// receipt ledger and are never consulted for action idempotency. Every field
+/// tolerates absence so a daemon that predates imported evidence still decodes.
+struct CustosImportedReceiptBundleView: Codable, Sendable, Equatable, Identifiable {
+    let bundleSHA256: String
+    let importedAt: String
+    let exportedAtUnix: Int
+    let receipts: Int
+    let tombstones: Int
+
+    enum CodingKeys: String, CodingKey {
+        case bundleSHA256 = "bundle_sha256"
+        case importedAt = "imported_at"
+        case exportedAtUnix = "exported_at_unix"
+        case receipts
+        case tombstones
+    }
+
+    init(
+        bundleSHA256: String = "",
+        importedAt: String = "",
+        exportedAtUnix: Int = 0,
+        receipts: Int = 0,
+        tombstones: Int = 0
+    ) {
+        self.bundleSHA256 = bundleSHA256
+        self.importedAt = importedAt
+        self.exportedAtUnix = exportedAtUnix
+        self.receipts = receipts
+        self.tombstones = tombstones
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bundleSHA256 = try container.decodeIfPresent(String.self, forKey: .bundleSHA256) ?? ""
+        importedAt = try container.decodeIfPresent(String.self, forKey: .importedAt) ?? ""
+        exportedAtUnix = try container.decodeIfPresent(Int.self, forKey: .exportedAtUnix) ?? 0
+        receipts = try max(0, container.decodeIfPresent(Int.self, forKey: .receipts) ?? 0)
+        tombstones = try max(0, container.decodeIfPresent(Int.self, forKey: .tombstones) ?? 0)
+    }
+
+    /// SQLite keys imported bundles by SHA-256. The composite fallback keeps
+    /// SwiftUI identity stable for a defensive row that omitted the hash.
+    var id: String {
+        "\(bundleSHA256)#\(importedAt)#\(exportedAtUnix)"
+    }
+
+    /// Bounded SHA-256 label. The full value stays available to accessibility
+    /// and help text; the row shows only the shortened form.
+    var shortHashLabel: String {
+        let trimmed = bundleSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "--" }
+        guard trimmed.count > 18 else { return trimmed }
+        return String(trimmed.prefix(10)) + "…" + String(trimmed.suffix(6))
+    }
+
+    var bundleHashLabel: String {
+        let trimmed = bundleSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "--" : trimmed
+    }
+
+    var importedAtLabel: String {
+        CustosTimestamp.display(importedAt)
+    }
+
+    /// Raw Unix seconds are shown next to the formatted exported time so an
+    /// operator can compare bundles without losing the wire value.
+    var exportedAtUnixLabel: String {
+        exportedAtUnix > 0 ? "\(exportedAtUnix)" : "--"
+    }
+
+    var exportedAtLabel: String {
+        Self.timestamp(exportedAtUnix)
+    }
+
+    var receiptsLabel: String {
+        "\(receipts)"
+    }
+
+    var tombstonesLabel: String {
+        "\(tombstones)"
+    }
+
+    /// Sort imported bundles newest first without trusting daemon order. A
+    /// parsed RFC 3339 timestamp wins; unparsable rows sort after parsed ones
+    /// and fall back to the raw string, then hash and counts, for determinism.
+    static func sortedNewestFirst(
+        _ bundles: [CustosImportedReceiptBundleView],
+        limit: Int
+    ) -> [CustosImportedReceiptBundleView] {
+        let bounded = max(0, limit)
+        guard bounded > 0 else { return [] }
+        let sorted = bundles.sorted { lhs, rhs in
+            switch (lhs.importedDate, rhs.importedDate) {
+            case let (left?, right?) where left != right:
+                return left > right
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                break
+            }
+            if lhs.importedAt != rhs.importedAt {
+                return lhs.importedAt > rhs.importedAt
+            }
+            if lhs.bundleSHA256 != rhs.bundleSHA256 {
+                return lhs.bundleSHA256 > rhs.bundleSHA256
+            }
+            if lhs.exportedAtUnix != rhs.exportedAtUnix {
+                return lhs.exportedAtUnix > rhs.exportedAtUnix
+            }
+            if lhs.receipts != rhs.receipts {
+                return lhs.receipts > rhs.receipts
+            }
+            return lhs.tombstones > rhs.tombstones
+        }
+        return Array(sorted.prefix(bounded))
+    }
+
+    private var importedDate: Date? {
+        let raw = importedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: raw) {
+            return date
+        }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: raw)
+    }
+
+    private static func timestamp(_ value: Int) -> String {
+        guard value > 0 else { return "--" }
+        return Date(timeIntervalSince1970: TimeInterval(value))
+            .formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+struct CustosImportedReceiptBundleListResultView: Codable, Sendable, Equatable {
+    let bundles: [CustosImportedReceiptBundleView]
+
+    init(bundles: [CustosImportedReceiptBundleView] = []) {
+        self.bundles = bundles
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bundles = try container.decodeIfPresent(
+            [CustosImportedReceiptBundleView].self,
+            forKey: .bundles
+        ) ?? []
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case bundles
+    }
+}
+
+/// The imported-bundle section always asks for the newest 20 rows. The daemon
+/// clamps the RPC limit to 1…500; the card keeps a smaller read window.
+enum CustosImportedReceiptWindow {
+    static let limit = 20
+    static let maximumLimit = 500
+
+    static func clamp(_ raw: Int) -> Int {
+        min(max(raw, 1), maximumLimit)
+    }
+}
+
 // MARK: - Card filters
 
 /// Status filter for the bounded receipt list. `all` omits the optional RPC
@@ -422,11 +595,13 @@ enum CustosReceiptWindow: Int, CaseIterable, Identifiable, Sendable {
 
 // MARK: - Client protocol
 
-/// Two read-only CUSTOS receipt RPCs. The card never calls verify, prune,
+/// Three read-only CUSTOS receipt RPCs. The card never calls verify, prune,
 /// reconcile, export, import, erase, or compact.
 protocol CustosReceiptsRPC: Sendable {
     func custosReceiptsStatus() async throws -> CustosReceiptMirrorStatusView
     func custosReceiptsList(limit: Int, status: String?) async throws -> [CustosActionReceiptView]
+    func custosReceiptsImportedList(limit: Int) async throws
+        -> [CustosImportedReceiptBundleView]
 }
 
 extension CoreClient: CustosReceiptsRPC {}

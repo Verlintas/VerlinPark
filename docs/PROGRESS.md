@@ -16,17 +16,23 @@
   seeds. A completed or not-yet-committed interrupted rotation is recovered by
   the next `rotate-role`/`rotate-install-key`; `status` reports a pending
   journal as degraded, and normal failure paths clear it.
+- Bound the latest signed history generation into root-only
+  `state/key-history.generation` and the signed Advanced marker. Root status
+  rejects an older history; the daemon rejects a marker generation newer than
+  the published history. This is local anti-rollback, not remote attestation.
 - Added a read-only Manage Dash → Diagnostics CUSTOS receipt card backed by
   `custos.receipts.status` and `custos.receipts.list`: mirror
   validity/head/counters/issues plus a bounded newest window (20/50/100/200),
   status filter, and a metadata-only detail sheet, with explicit offline,
   loading, empty, invalid, list-only-failure, and stale-data states. No
   prune/repair/mutation action is exposed; the card does not independently
-  verify the hash chain.
-- Tests: **5,100 Rust passed / 0 failed / 6 ignored** (79 test binaries,
+  verify the hash chain. It also shows the newest 20 imported evidence bundles
+  (short hash, imported/exported time, receipt/tombstone counts) with an
+  independent error state and no import/prune controls.
+- Tests: **5,102 Rust passed / 0 failed / 6 ignored** (79 test binaries,
   single-threaded; two unrelated `vp-store` timing tests flaked only under
-  parallel load and passed alone); `vp-custos-root` 104 lib + 3 bin; Swift
-  **724 passed (592 app + 132 helper)** including the new receipt model,
+  parallel load and passed alone); `vp-custos-root` 106 lib + 3 bin; Swift
+  **735 passed (603 app + 132 helper)** including the new receipt model,
   decoding, and protocol tests. `cargo fmt --check`, full clippy, SwiftFormat,
   and `xcodebuild test` pass. Test-covered only; no VM drill or root install.
 
@@ -70,12 +76,12 @@
   a secure wipe of SQLite free pages, WAL, filesystem blocks, or prior backups;
   no cross-host fencing; mirror append is not in the SQLite transaction and can
   lag until reconciliation. Test-covered only; no VM drill or root installation.
-- Tests: **5,100 Rust passed / 0 failed / 6 ignored** (79 test binaries,
+- Tests: **5,102 Rust passed / 0 failed / 6 ignored** (79 test binaries,
   single-threaded; two unrelated `vp-store` timing tests flaked only under
   parallel load and passed alone); `vp-store` 459, `vp-core` 2,811 (+2
   ignored), `vp-daemon` 92, `vp-protocol` 337, `vp-cli` 200 unit + 10 backup +
   1 governance, `vp-custos` 74 lib + 4 observe + 1 governance, `vp-custos-root`
-  104 lib + 3 bin; `cargo fmt --check` and full clippy pass. Swift unchanged.
+  106 lib + 3 bin; `cargo fmt --check` and full clippy pass. Swift unchanged.
 
 ---
 

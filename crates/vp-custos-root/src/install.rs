@@ -492,12 +492,19 @@ impl Installer<'_> {
         self.bootstrap_services()?;
         let record = self.write_install_record(roles, install_key)?;
         self.write_vault_and_anchor(&record, install_seed)?;
-        crate::key_history::ensure_initial(
+        let history = crate::key_history::ensure_initial(
             &self.options.layout,
             &record,
             install_seed,
             self.options.expected_uid,
             self.options.now_unix,
+            self.ownership,
+        )
+        .map_err(InstallError::KeyHistory)?;
+        crate::key_history::bind_generation(
+            &self.options.layout,
+            history.generation,
+            self.options.expected_uid,
             self.ownership,
         )
         .map_err(InstallError::KeyHistory)?;
@@ -1995,6 +2002,14 @@ pub fn rotate_role_key(
         ownership,
     )?;
     let history_before = crate::key_history::snapshot(&options.layout)?;
+    let generation_before =
+        crate::key_history::read_generation(&options.layout, options.expected_uid)?;
+    let record_before =
+        fs::read(options.layout.install_record()).map_err(|source| InstallError::Io {
+            context: "read install record before role rotation",
+            path: options.layout.install_record(),
+            source,
+        })?;
     let old_key_id = crate::intent::key_id_for_public_key(&old_public);
     let new_seed = generate_seed().map_err(InstallError::Marker)?;
     let new_signer = Ed25519Signer::from_seed(options.role, new_seed)
@@ -2079,7 +2094,7 @@ pub fn rotate_role_key(
         let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
-    if let Err(error) = crate::key_history::rotate_role(
+    let rotated_history = match crate::key_history::rotate_role(
         &options.layout,
         &record,
         install_seed,
@@ -2090,10 +2105,64 @@ pub fn rotate_role_key(
         options.now_unix,
         ownership,
     ) {
+        Ok(history) => history,
+        Err(error) => {
+            let _ = crate::key_history::restore(
+                &options.layout,
+                history_before.as_deref(),
+                options.expected_uid,
+                ownership,
+            );
+            let _ = crate::key_history::restore_generation(
+                &options.layout,
+                generation_before,
+                options.expected_uid,
+                ownership,
+            );
+            restore_role_keys(
+                options,
+                &installed.private_key_path,
+                role_dir,
+                &old_seed,
+                role_uid,
+                installed.gid,
+                &installed.public_key_path,
+                &old_public,
+                ownership,
+            );
+            let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+            let _ = crate::key_rotation_journal::clear_journal(&options.layout);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = crate::key_history::bind_generation(
+        &options.layout,
+        rotated_history.generation,
+        options.expected_uid,
+        ownership,
+    ) {
         let _ = crate::key_history::restore(
             &options.layout,
             history_before.as_deref(),
             options.expected_uid,
+            ownership,
+        );
+        let _ = crate::key_history::restore_generation(
+            &options.layout,
+            generation_before,
+            options.expected_uid,
+            ownership,
+        );
+        let _ = atomic_write_file(
+            &options.layout.install_record(),
+            options.layout.root(),
+            &record_before,
+            WriteSpec {
+                mode: FILE_MARKER_MODE,
+                uid: options.expected_uid,
+                gid: 0,
+                context: "restore install record after history bind failure",
+            },
             ownership,
         );
         restore_role_keys(
@@ -2138,6 +2207,12 @@ pub fn rotate_role_key(
         let _ = crate::key_history::restore(
             &options.layout,
             history_before.as_deref(),
+            options.expected_uid,
+            ownership,
+        );
+        let _ = crate::key_history::restore_generation(
+            &options.layout,
+            generation_before,
             options.expected_uid,
             ownership,
         );

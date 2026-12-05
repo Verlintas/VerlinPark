@@ -942,6 +942,22 @@ actor CoreClient {
             .receipts
     }
 
+    /// Bounded imported evidence bundles, newest first. This is a read-only
+    /// list; import and prune stay explicit CLI operations. The daemon clamps
+    /// the limit to 1…500.
+    func custosReceiptsImportedList(
+        limit: Int = CustosImportedReceiptWindow.limit
+    ) async throws -> [CustosImportedReceiptBundleView] {
+        try await request(
+            method: "custos.receipts.imported.list",
+            params: [
+                "limit": .number(Double(CustosImportedReceiptWindow.clamp(limit))),
+            ]
+        )
+        .decode(CustosImportedReceiptBundleListResultView.self)
+        .bundles
+    }
+
     func checkpointSession(sessionID: String, label: String?) async throws -> SessionCheckpoint {
         try await request(
             method: "session.checkpoint",

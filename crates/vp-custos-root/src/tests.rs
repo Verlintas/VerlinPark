@@ -186,6 +186,7 @@ fn signed_marker_json(fixture: &Fixture, epoch: u64) -> Vec<u8> {
         tier: Some("advanced".to_string()),
         epoch: Some(epoch),
         installed_at_unix: Some(NOW),
+        key_history_generation: 0,
         signature: None,
     };
     fixture

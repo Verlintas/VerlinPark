@@ -244,6 +244,181 @@ final class CustosReceiptModelTests: XCTestCase {
         XCTAssertFalse(model.custosReceiptsStatus?.mirrorValid ?? true)
     }
 
+    // MARK: Imported evidence bundles
+
+    @MainActor
+    func testLoadFetchesImportedBundlesWithTheBoundedLimitAndSortsNewestFirst() async {
+        let imported = (0 ..< 25).map { index in
+            CustosImportedReceiptBundleView(
+                bundleSHA256: "hash-\(index)",
+                importedAt: String(format: "2026-01-%02dT00:00:00Z", index + 1),
+                exportedAtUnix: 1_764_000_000 + index,
+                receipts: index,
+                tombstones: 0
+            )
+        }
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1", status: "applied")],
+            importedBundles: imported
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+
+        await model.loadCustosReceipts()
+
+        XCTAssertEqual(model.custosImportedBundles.count, 20)
+        XCTAssertEqual(
+            model.custosImportedBundles.first?.bundleSHA256,
+            "hash-24",
+            "the section shows the newest 20 rows"
+        )
+        XCTAssertEqual(model.custosImportedBundles.last?.bundleSHA256, "hash-5")
+        XCTAssertNil(model.custosImportedBundlesError)
+        XCTAssertNotNil(model.custosReceiptsStatus)
+        XCTAssertEqual(model.custosReceipts.count, 1)
+
+        let importedLimits = await fake.importedLimits
+        XCTAssertEqual(importedLimits, [20])
+        let importedCalls = await fake.importedCallCount
+        XCTAssertEqual(importedCalls, 1)
+    }
+
+    @MainActor
+    func testImportedBundlesRefreshWithTheCardRefreshOnly() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1")],
+            importedBundles: [Self.importedBundle(hash: "bundle-1")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+
+        await model.loadCustosReceipts()
+        await model.loadCustosReceipts()
+        let firstCalls = await fake.importedCallCount
+        XCTAssertEqual(firstCalls, 1, "an already-loaded card does not re-request bundles")
+
+        await model.reloadCustosReceipts()
+        let refreshedCalls = await fake.importedCallCount
+        XCTAssertEqual(refreshedCalls, 2)
+        let limits = await fake.importedLimits
+        XCTAssertEqual(limits, [20, 20])
+    }
+
+    @MainActor
+    func testImportedListFailureKeepsMirrorStatusAndReceiptRows() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1", status: "applied")],
+            importedBundles: [Self.importedBundle(hash: "bundle-1")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+        XCTAssertFalse(model.custosImportedBundles.isEmpty)
+
+        await fake.configureImportedError(
+            .rpc(
+                code: -32000,
+                message: "imported bundle list failed",
+                data: .object(["code": .string("CUSTOS_IMPORTED_BUNDLE_LIST_FAILED")])
+            )
+        )
+        await model.reloadCustosReceipts()
+
+        XCTAssertEqual(
+            model.custosReceiptsStatus?.stateLabel,
+            "Valid",
+            "an imported-list failure must not erase the mirror status"
+        )
+        XCTAssertNil(model.custosReceiptsStatusError)
+        XCTAssertEqual(
+            model.custosReceipts.count,
+            1,
+            "an imported-list failure must not erase normal receipt rows"
+        )
+        XCTAssertNil(model.custosReceiptsListError)
+        XCTAssertTrue(model.custosImportedBundles.isEmpty)
+        XCTAssertEqual(
+            model.custosImportedBundlesError?.code,
+            "CUSTOS_IMPORTED_BUNDLE_LIST_FAILED"
+        )
+    }
+
+    @MainActor
+    func testMirrorFailureKeepsImportedBundlesVisible() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1")],
+            importedBundles: [Self.importedBundle(hash: "bundle-1")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+        XCTAssertFalse(model.custosImportedBundles.isEmpty)
+
+        await fake.configureStatusError(
+            .rpc(
+                code: -32000,
+                message: "receipt mirror unavailable",
+                data: .object(["code": .string("CUSTOS_RECEIPT_STATUS_FAILED")])
+            )
+        )
+        await model.reloadCustosReceipts()
+
+        XCTAssertNil(model.custosReceiptsStatus)
+        XCTAssertTrue(model.custosReceipts.isEmpty)
+        XCTAssertEqual(
+            model.custosImportedBundles.count,
+            1,
+            "imported evidence is independent of the mirror status"
+        )
+        XCTAssertNil(model.custosImportedBundlesError)
+        XCTAssertEqual(model.custosReceiptsStatusError?.code, "CUSTOS_RECEIPT_STATUS_FAILED")
+    }
+
+    @MainActor
+    func testImportedListRetryRestoresRowsWithoutReloadingTheMirror() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1")],
+            importedBundles: [Self.importedBundle(hash: "bundle-1")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+
+        await fake.configureImportedError(
+            .rpc(
+                code: -32000,
+                message: "imported bundle list failed",
+                data: .object(["code": .string("CUSTOS_IMPORTED_BUNDLE_LIST_FAILED")])
+            )
+        )
+        await model.reloadCustosImportedBundles()
+        XCTAssertNotNil(model.custosImportedBundlesError)
+        XCTAssertTrue(model.custosImportedBundles.isEmpty)
+
+        await fake.configureImportedError(nil)
+        await model.reloadCustosImportedBundles()
+
+        XCTAssertNil(model.custosImportedBundlesError)
+        XCTAssertEqual(model.custosImportedBundles.map(\.bundleSHA256), ["bundle-1"])
+        XCTAssertNotNil(model.custosReceiptsStatus)
+        let statusCalls = await fake.statusCallCount
+        XCTAssertEqual(statusCalls, 1, "retrying imported bundles does not reload the mirror")
+        let importedCalls = await fake.importedCallCount
+        XCTAssertEqual(importedCalls, 3)
+    }
+
+    private static func importedBundle(
+        hash: String
+    ) -> CustosImportedReceiptBundleView {
+        CustosImportedReceiptBundleView(
+            bundleSHA256: hash,
+            importedAt: "2026-12-01T10:00:00Z",
+            exportedAtUnix: 1_764_600_000,
+            receipts: 4,
+            tombstones: 1
+        )
+    }
+
     private static func status(
         present: Bool,
         valid: Bool
@@ -267,20 +442,26 @@ final class CustosReceiptModelTests: XCTestCase {
 private actor FakeCustosReceiptsRPC: CustosReceiptsRPC {
     private var status: CustosReceiptMirrorStatusView
     private var receipts: [CustosActionReceiptView]
+    private var importedBundles: [CustosImportedReceiptBundleView]
     private var statusError: CoreError?
     private var listError: CoreError?
+    private var importedError: CoreError?
 
     private(set) var statusCallCount = 0
     private(set) var listCallCount = 0
     private(set) var listLimits: [Int] = []
     private(set) var listStatuses: [String?] = []
+    private(set) var importedCallCount = 0
+    private(set) var importedLimits: [Int] = []
 
     init(
         status: CustosReceiptMirrorStatusView,
-        receipts: [CustosActionReceiptView]
+        receipts: [CustosActionReceiptView],
+        importedBundles: [CustosImportedReceiptBundleView] = []
     ) {
         self.status = status
         self.receipts = receipts
+        self.importedBundles = importedBundles
     }
 
     func configureStatusError(_ error: CoreError?) {
@@ -289,6 +470,10 @@ private actor FakeCustosReceiptsRPC: CustosReceiptsRPC {
 
     func configureListError(_ error: CoreError?) {
         listError = error
+    }
+
+    func configureImportedError(_ error: CoreError?) {
+        importedError = error
     }
 
     func custosReceiptsStatus() async throws -> CustosReceiptMirrorStatusView {
@@ -310,5 +495,16 @@ private actor FakeCustosReceiptsRPC: CustosReceiptsRPC {
             throw listError
         }
         return receipts
+    }
+
+    func custosReceiptsImportedList(
+        limit: Int
+    ) async throws -> [CustosImportedReceiptBundleView] {
+        importedCallCount += 1
+        importedLimits.append(limit)
+        if let importedError {
+            throw importedError
+        }
+        return importedBundles
     }
 }

@@ -328,7 +328,9 @@ pub fn recover_install_rotation(
     if let Ok(Some(history)) = crate::key_history::load(layout, expected_uid)
         && history.active_install_key_id() == Some(journal.new_key_id.as_str())
     {
-        // The history rewrite committed; only the journal cleanup was lost.
+        // The history rewrite committed; only the generation bind and journal
+        // cleanup were lost.
+        crate::key_history::bind_generation(layout, history.generation, expected_uid, ownership)?;
         clear_journal(layout)?;
         return Ok(RotationRecovery::Completed {
             old_key_id: journal.old_key_id,
@@ -348,7 +350,7 @@ pub fn recover_install_rotation(
             "pending rotation has no old key history to complete".into(),
         )
     })?;
-    crate::key_history::rotate_install_key(
+    let history = crate::key_history::rotate_install_key(
         layout,
         record,
         Some(old_history),
@@ -361,6 +363,7 @@ pub fn recover_install_rotation(
         now_unix,
         ownership,
     )?;
+    crate::key_history::bind_generation(layout, history.generation, expected_uid, ownership)?;
     clear_journal(layout)?;
     Ok(RotationRecovery::Completed {
         old_key_id: journal.old_key_id,
@@ -434,6 +437,9 @@ pub fn recover_role_rotation(
             ownership,
         )?;
     }
+    let latest = crate::key_history::load(layout, expected_uid)?
+        .ok_or_else(|| KeyRotationJournalError::Invalid("key history is missing".into()))?;
+    crate::key_history::bind_generation(layout, latest.generation, expected_uid, ownership)?;
     clear_journal(layout)?;
     Ok(RotationRecovery::Completed {
         old_key_id: journal.old_key_id,

@@ -404,6 +404,7 @@ mod tests {
             tier: Some("advanced".into()),
             epoch: Some(7),
             installed_at_unix: Some(1_764_460_800),
+            key_history_generation: 0,
             signature: Some("signature-not-authority".into()),
         }
     }
