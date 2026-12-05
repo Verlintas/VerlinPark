@@ -1432,11 +1432,38 @@ mod custos_session_action_rpc_tests {
         let imported = call_method(
             &fixture.state,
             "custos.receipts.import",
-            json!({"bundle": bundle, "confirm": true}),
+            json!({"bundle": bundle.clone(), "confirm": true}),
         )
         .await
         .expect("import");
         assert_eq!(imported["imported"], true);
+        let list = call_method(
+            &fixture.state,
+            "custos.receipts.imported.list",
+            json!({"limit": 10}),
+        )
+        .await
+        .expect("imported list");
+        assert_eq!(list["bundles"].as_array().map(Vec::len), Some(1));
+        let error = call_method(
+            &fixture.state,
+            "custos.receipts.imported.prune",
+            json!({"older_than_days": 1, "keep_latest": 0}),
+        )
+        .await
+        .expect_err("imported prune must require confirmation");
+        assert_eq!(
+            typed_code(&error),
+            "CUSTOS_IMPORTED_BUNDLE_PRUNE_CONFIRM_REQUIRED"
+        );
+        let pruned = call_method(
+            &fixture.state,
+            "custos.receipts.imported.prune",
+            json!({"older_than_days": 1, "keep_latest": 0, "confirm": true}),
+        )
+        .await
+        .expect("imported prune");
+        assert_eq!(pruned["candidates"], 0);
     }
 
     #[tokio::test]

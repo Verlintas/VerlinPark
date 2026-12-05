@@ -81,6 +81,7 @@ pub(crate) fn print(value: &Value) -> bool {
     if value.get("candidates").is_some()
         && value.get("deleted").is_some()
         && value.get("dry_run").is_some()
+        && value.get("mirror_pending").is_some()
     {
         let candidates = value.get("candidates").and_then(Value::as_u64).unwrap_or(0);
         let deleted = value.get("deleted").and_then(Value::as_u64).unwrap_or(0);
@@ -98,6 +99,48 @@ pub(crate) fn print(value: &Value) -> bool {
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
             );
+        }
+        return true;
+    }
+
+    if let Some(bundles) = value.get("bundles").and_then(Value::as_array) {
+        println!("CUSTOS imported receipt bundles: {}", bundles.len());
+        for bundle in bundles {
+            println!(
+                "{}  receipts={} tombstones={} imported={}",
+                bundle
+                    .get("bundle_sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-"),
+                bundle.get("receipts").and_then(Value::as_u64).unwrap_or(0),
+                bundle
+                    .get("tombstones")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                bundle
+                    .get("imported_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+            );
+        }
+        return true;
+    }
+
+    if value.get("candidates").is_some()
+        && value.get("deleted").is_some()
+        && value.get("dry_run").is_some()
+        && value.get("mirror_pending").is_none()
+    {
+        let candidates = value.get("candidates").and_then(Value::as_u64).unwrap_or(0);
+        let deleted = value.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+        if value
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            println!("imported CUSTOS bundle prune candidates: {candidates} (dry run)");
+        } else {
+            println!("imported CUSTOS bundle prune candidates={candidates} deleted={deleted}");
         }
         return true;
     }

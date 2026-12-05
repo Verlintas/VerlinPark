@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use vp_protocol::custos::{
-    CustosActionReceipt, CustosReceiptBundle, CustosReceiptBundleImportResult,
-    CustosReceiptMirrorStatus, CustosReceiptTombstone, RECEIPT_BUNDLE_SCHEMA,
+    CustosActionReceipt, CustosImportedReceiptBundleInfo, CustosReceiptBundle,
+    CustosReceiptBundleImportResult, CustosReceiptMirrorStatus, CustosReceiptTombstone,
+    RECEIPT_BUNDLE_SCHEMA,
 };
 
 use super::Store;
@@ -1309,6 +1310,133 @@ impl Store {
         Ok(restored)
     }
 
+    pub fn list_imported_custos_receipt_bundles(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<CustosImportedReceiptBundleInfo>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT bundle_sha256, imported_at, exported_at_unix, receipts, tombstones
+             FROM custos_imported_receipt_bundles
+             ORDER BY imported_at DESC, bundle_sha256 DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::from(limit.clamp(1, 500))], |row| {
+            Ok(CustosImportedReceiptBundleInfo {
+                bundle_sha256: row.get(0)?,
+                imported_at: row.get(1)?,
+                exported_at_unix: row.get(2)?,
+                receipts: row.get::<_, i64>(3)?.max(0) as u64,
+                tombstones: row.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Prune imported evidence bundles older than the retention window. Files
+    /// are renamed aside before the DB delete and unlinked only after commit;
+    /// a DB failure restores the renamed files.
+    pub fn prune_imported_custos_receipt_bundles(
+        &self,
+        now: OffsetDateTime,
+        older_than_days: u32,
+        keep_latest: u32,
+        dry_run: bool,
+    ) -> Result<(u64, u64)> {
+        if !(1..=3650).contains(&older_than_days) {
+            bail!("older_than_days must be between 1 and 3650");
+        }
+        if keep_latest > 10_000 {
+            bail!("keep_latest must not exceed 10000");
+        }
+        let cutoff = now
+            .checked_sub(time::Duration::days(i64::from(older_than_days)))
+            .ok_or_else(|| anyhow!("imported bundle retention cutoff is out of range"))?;
+        let cutoff = format_time(cutoff)?;
+        let mut conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT bundle_sha256 FROM custos_imported_receipt_bundles
+             WHERE imported_at < ?1
+               AND bundle_sha256 NOT IN (
+                    SELECT bundle_sha256 FROM custos_imported_receipt_bundles
+                    ORDER BY imported_at DESC, bundle_sha256 DESC LIMIT ?2
+               )
+             ORDER BY imported_at, bundle_sha256
+             LIMIT 1000",
+        )?;
+        let rows = stmt.query_map(params![cutoff, i64::from(keep_latest)], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut hashes = Vec::new();
+        for row in rows {
+            hashes.push(row?);
+        }
+        drop(stmt);
+        if dry_run || hashes.is_empty() {
+            return Ok((hashes.len() as u64, 0));
+        }
+        self.ensure_imported_bundles_dir()?;
+        let mut moved = Vec::new();
+        for hash in &hashes {
+            let path = self.imported_bundle_path(hash);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    for (from, to) in moved.iter().rev() {
+                        let _ = fs::rename(to, from);
+                    }
+                    bail!("imported bundle path is unsafe: {}", path.display());
+                }
+                Ok(_) => {
+                    let aside = path.with_extension("json.deleting");
+                    if let Err(source) = fs::rename(&path, &aside) {
+                        for (from, to) in moved.iter().rev() {
+                            let _ = fs::rename(to, from);
+                        }
+                        return Err(source).with_context(|| format!("renaming {}", path.display()));
+                    }
+                    moved.push((path, aside));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    for (from, to) in moved.iter().rev() {
+                        let _ = fs::rename(to, from);
+                    }
+                    return Err(source).with_context(|| format!("reading {}", path.display()));
+                }
+            }
+        }
+        let result: Result<u64> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut deleted = 0u64;
+            for hash in &hashes {
+                deleted += tx.execute(
+                    "DELETE FROM custos_imported_receipt_bundles WHERE bundle_sha256 = ?1",
+                    params![hash],
+                )? as u64;
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })();
+        let deleted = match result {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                drop(conn);
+                for (from, to) in moved.iter().rev() {
+                    let _ = fs::rename(to, from);
+                }
+                return Err(error.context("pruning imported receipt bundles failed"));
+            }
+        };
+        drop(conn);
+        for (_, aside) in moved {
+            if let Err(error) = fs::remove_file(&aside) {
+                tracing::warn!(%error, path = %aside.display(), "failed to remove pruned imported bundle");
+            }
+        }
+        Ok((hashes.len() as u64, deleted))
+    }
+
     /// Replay the mirror into a rebuilt/short database. Existing receipts are
     /// compared, never overwritten. Used by `db-rebuild`.
     pub fn replay_custos_receipt_mirror(&self) -> Result<u64> {
@@ -1852,6 +1980,78 @@ mod erase_tests {
                 .list_custos_action_receipts(10, None)
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod imported_prune_tests {
+    use super::*;
+    use crate::store::custos_project_action::CustosDaemonActionRequest;
+    use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use vp_protocol::custos::{ACTION_STATUS_APPLIED, CUSTOS_ACTION_REC_03};
+
+    fn bundle(source: &TempDir, intent: &str) -> CustosReceiptBundle {
+        let store = Store::open(source.path()).unwrap();
+        store
+            .record_custos_daemon_action(&CustosDaemonActionRequest {
+                action_id: CUSTOS_ACTION_REC_03.to_string(),
+                intent_id: intent.to_string(),
+                intent_hash: "11".repeat(32),
+                target_hash: "22".repeat(32),
+                status: ACTION_STATUS_APPLIED.to_string(),
+                postcondition: "daemon_safe_mode".to_string(),
+                now_unix: OffsetDateTime::now_utc().unix_timestamp(),
+            })
+            .unwrap();
+        store.export_custos_receipt_bundle(10).unwrap()
+    }
+
+    #[test]
+    fn imported_bundle_prune_removes_rows_and_files_only_after_confirmation() {
+        let source_a = TempDir::new().unwrap();
+        let source_b = TempDir::new().unwrap();
+        let first = bundle(&source_a, &"aa".repeat(16));
+        let second = bundle(&source_b, &"bb".repeat(16));
+        let target_temp = TempDir::new().unwrap();
+        let target = Store::open(target_temp.path()).unwrap();
+        target.import_custos_receipt_bundle(&first).unwrap();
+        target.import_custos_receipt_bundle(&second).unwrap();
+        assert_eq!(
+            target
+                .list_imported_custos_receipt_bundles(10)
+                .unwrap()
+                .len(),
+            2
+        );
+        {
+            let conn = target.lock().unwrap();
+            conn.execute(
+                "UPDATE custos_imported_receipt_bundles SET imported_at = '2020-01-01T00:00:00Z'
+                 WHERE bundle_sha256 = ?1",
+                params![first.content_sha256],
+            )
+            .unwrap();
+        }
+        let now = OffsetDateTime::now_utc();
+        let (candidates, deleted) = target
+            .prune_imported_custos_receipt_bundles(now, 1, 0, true)
+            .unwrap();
+        assert_eq!((candidates, deleted), (1, 0));
+        assert!(target.imported_bundle_path(&first.content_sha256).exists());
+        let (candidates, deleted) = target
+            .prune_imported_custos_receipt_bundles(now, 1, 0, false)
+            .unwrap();
+        assert_eq!((candidates, deleted), (1, 1));
+        assert!(!target.imported_bundle_path(&first.content_sha256).exists());
+        assert!(target.imported_bundle_path(&second.content_sha256).exists());
+        assert_eq!(
+            target
+                .list_imported_custos_receipt_bundles(10)
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

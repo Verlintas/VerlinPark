@@ -9,7 +9,8 @@ vault/local generation anchor, explicit vault repair with opt-in fixed-service
 restart, opt-in automatic vault repair, explicit role/install-key rotation with
 signed key history/bounded grace/local revocation with a signed
 pending-rotation journal, receipt inspection/retention with a hash-chained
-mirror/rebuild replay and a read-only Manage Dash card, manual SELF-04
+mirror/rebuild replay/imported-bundle retention and a read-only Manage Dash card
+with filter/window/detail, manual SELF-04
 peer-service restart, and opt-in
 automatic peer-role restart) are implemented; the remaining L4 restart/restore
 actions and automatic repair outside the CUSTOS baseline are not. The embedded canonical draft still says

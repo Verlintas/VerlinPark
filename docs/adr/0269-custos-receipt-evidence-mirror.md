@@ -109,6 +109,9 @@ and duplicate intent ids, and stores the bundle in
 `custos_action_receipts`, so it cannot satisfy local idempotency. Re-importing
 the same hash is idempotent. `db-rebuild` restores the isolated bundle table
 from those files, and backups include the directory.
+`custos.receipts.imported.list/prune` provide bounded inspection and explicit
+dry-run/confirm retention: files are renamed aside before the DB delete,
+unlinked only after commit, and restored if the delete fails.
 
 ### Erase and compaction
 

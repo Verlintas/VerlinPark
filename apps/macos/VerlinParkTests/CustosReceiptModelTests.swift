@@ -131,6 +131,106 @@ final class CustosReceiptModelTests: XCTestCase {
     }
 
     @MainActor
+    func testFilterChangeReloadsOnlyTheListAndPreservesStatus() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1", status: "applied")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+        XCTAssertNotNil(model.custosReceiptsStatus)
+
+        await model.setCustosReceiptsFilter(.applied)
+
+        XCTAssertEqual(model.custosReceiptsFilter, .applied)
+        XCTAssertEqual(model.custosReceipts.count, 1)
+        XCTAssertNotNil(model.custosReceiptsStatus, "a filter change must not erase valid status")
+        XCTAssertNil(model.custosReceiptsStatusError)
+        XCTAssertNil(model.custosReceiptsListError)
+        XCTAssertFalse(model.custosReceiptsListBusy)
+
+        let requestedStatuses = await fake.listStatuses
+        XCTAssertEqual(requestedStatuses, [nil, "applied"])
+        let statusCalls = await fake.statusCallCount
+        XCTAssertEqual(statusCalls, 1, "the filter reloads the list only")
+    }
+
+    @MainActor
+    func testWindowChangeReloadsTheListWithTheSelectedBoundedWindow() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: (0 ..< 250).map { index in
+                CustosActionReceiptView(intentID: "intent-\(index)", status: "requested")
+            }
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+
+        await model.setCustosReceiptsWindow(.twoHundred)
+
+        XCTAssertEqual(model.custosReceiptsWindow, .twoHundred)
+        XCTAssertEqual(model.custosReceipts.count, 200)
+        XCTAssertNotNil(model.custosReceiptsStatus)
+        let limits = await fake.listLimits
+        XCTAssertEqual(limits, [20, 200])
+        let statusCalls = await fake.statusCallCount
+        XCTAssertEqual(statusCalls, 1, "the window change reloads the list only")
+    }
+
+    @MainActor
+    func testListOnlyFailureClearsRowsButKeepsValidStatus() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1", status: "applied")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+        await model.loadCustosReceipts()
+        XCTAssertFalse(model.custosReceipts.isEmpty)
+
+        await fake.configureListError(
+            .rpc(
+                code: -32000,
+                message: "receipt list failed",
+                data: .object(["code": .string("CUSTOS_RECEIPT_LIST_FAILED")])
+            )
+        )
+        await model.reloadCustosReceiptsList()
+
+        XCTAssertNotNil(model.custosReceiptsStatus)
+        XCTAssertNil(model.custosReceiptsStatusError)
+        XCTAssertTrue(model.custosReceipts.isEmpty)
+        XCTAssertEqual(model.custosReceiptsListError?.code, "CUSTOS_RECEIPT_LIST_FAILED")
+        let statusCalls = await fake.statusCallCount
+        XCTAssertEqual(statusCalls, 1)
+    }
+
+    @MainActor
+    func testFullRefreshUsesTheSelectedFilterAndWindow() async {
+        let fake = FakeCustosReceiptsRPC(
+            status: Self.status(present: true, valid: true),
+            receipts: [CustosActionReceiptView(intentID: "intent-1", status: "postcondition_failed")]
+        )
+        let model = AppModel(custosReceiptsRPC: fake)
+
+        await model.setCustosReceiptsFilter(.postconditionFailed)
+        XCTAssertTrue(
+            model.custosReceipts.isEmpty,
+            "the filter is kept even before the first status/list load completes"
+        )
+        await model.loadCustosReceipts()
+        await model.setCustosReceiptsWindow(.fifty)
+        await model.reloadCustosReceipts()
+
+        let requestedStatuses = await fake.listStatuses
+        XCTAssertEqual(
+            requestedStatuses,
+            ["postcondition_failed", "postcondition_failed", "postcondition_failed"]
+        )
+        let limits = await fake.listLimits
+        XCTAssertEqual(limits, [20, 50, 50])
+    }
+
+    @MainActor
     func testMirrorMissingIsReportedWithoutClaimingValidity() async {
         let fake = FakeCustosReceiptsRPC(
             status: Self.status(present: false, valid: false),

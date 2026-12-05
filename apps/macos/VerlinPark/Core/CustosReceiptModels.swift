@@ -281,6 +281,36 @@ struct CustosActionReceiptView: Codable, Sendable, Equatable, Identifiable {
         return trimmed.isEmpty ? "unknown" : trimmed
     }
 
+    var targetKindLabel: String {
+        let trimmed = targetKind?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "--" : trimmed
+    }
+
+    var targetRefLabel: String {
+        let trimmed = targetRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "--" : trimmed
+    }
+
+    var targetHashLabel: String {
+        let trimmed = targetHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "--" : trimmed
+    }
+
+    var replayLabel: String {
+        replayed ? "Replayed" : "No"
+    }
+
+    /// Raw Unix seconds, shown next to the formatted time so operators can
+    /// compare receipts without losing the wire value. Zero means unrecorded.
+    var appliedAtUnixLabel: String {
+        appliedAtUnix > 0 ? "\(appliedAtUnix)" : "--"
+    }
+
+    var failedAtUnixLabel: String {
+        guard let failedAtUnix, failedAtUnix > 0 else { return "--" }
+        return "\(failedAtUnix)"
+    }
+
     var appliedAtLabel: String {
         Self.timestamp(appliedAtUnix)
     }
@@ -330,6 +360,63 @@ struct CustosReceiptListResultView: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case receipts
+    }
+}
+
+// MARK: - Card filters
+
+/// Status filter for the bounded receipt list. `all` omits the optional RPC
+/// field; every other case sends the daemon's exact wire value.
+enum CustosReceiptStatusFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case requested
+    case applied
+    case postconditionFailed = "postcondition_failed"
+
+    var id: String {
+        rawValue
+    }
+
+    var wireValue: String? {
+        self == .all ? nil : rawValue
+    }
+
+    var label: String {
+        switch self {
+        case .all: "All"
+        case .requested: "Requested"
+        case .applied: "Applied"
+        case .postconditionFailed: "Postcondition failed"
+        }
+    }
+}
+
+/// Bounded window offered to the list RPC. There is no offset paging, so the
+/// card always asks for one of these newest-first sizes and never claims to
+/// reach older rows.
+enum CustosReceiptWindow: Int, CaseIterable, Identifiable, Sendable {
+    case twenty = 20
+    case fifty = 50
+    case hundred = 100
+    case twoHundred = 200
+
+    static let minimumLimit = 20
+    static let maximumLimit = 200
+
+    var id: Int {
+        rawValue
+    }
+
+    var limit: Int {
+        rawValue
+    }
+
+    var label: String {
+        "\(rawValue)"
+    }
+
+    static func clamp(_ raw: Int) -> Int {
+        min(max(raw, minimumLimit), maximumLimit)
     }
 }
 

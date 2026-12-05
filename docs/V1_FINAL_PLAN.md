@@ -517,14 +517,15 @@ with an optional bounded grace overlap and explicit local revocation plus a
 signed pending-rotation journal for interrupted rotations, receipts can be
 listed/logically deleted under an explicit retention window, mirrored in a
 hash-chained evidence log that `db-rebuild` replays and backups include,
-exported/imported as hash-verified evidence bundles, and erased/compacted from
-the active log, a read-only Manage Dash receipt card exposes the reported
-status and newest rows, SELF-04 restarts one fixed CUSTOS peer service, and
+exported/imported as hash-verified evidence bundles with bounded imported-bundle
+retention, and erased/compacted from the active log, a read-only Manage Dash
+receipt card exposes the reported status, filtered window, and metadata detail,
+SELF-04 restarts one fixed CUSTOS peer service, and
 the monitor can opt into automatic stale-peer restart; all are test-covered but
 not VM-drilled
 (ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265/0266/0267/0268/0269).
-The 2026-12-04 full run reports 5,099 Rust passed / 0 failed / 6 ignored and
-718 Swift (586 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
+The 2026-12-04 full run reports 5,100 Rust passed / 0 failed / 6 ignored and
+724 Swift (592 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

@@ -108,6 +108,15 @@ final class CustosReceiptProtocolTests: XCTestCase {
         XCTAssertTrue(applied.statusIsApplied)
         XCTAssertFalse(applied.replayed)
         XCTAssertEqual(applied.targetLabel, "runtime_lease · lease-1")
+        XCTAssertEqual(applied.targetKindLabel, "runtime_lease")
+        XCTAssertEqual(applied.targetRefLabel, "lease-1")
+        XCTAssertEqual(
+            applied.targetHashLabel,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        XCTAssertEqual(applied.replayLabel, "No")
+        XCTAssertEqual(applied.appliedAtUnixLabel, "1764550000")
+        XCTAssertEqual(applied.failedAtUnixLabel, "--")
         XCTAssertEqual(applied.sessionLabel, "session-1")
         XCTAssertEqual(applied.intentLabel, "intent-applied-1")
         XCTAssertEqual(applied.postconditionLabel, "expired lease reclaimed")
@@ -118,7 +127,11 @@ final class CustosReceiptProtocolTests: XCTestCase {
         XCTAssertEqual(failed.statusLabel, "Postcondition failed")
         XCTAssertTrue(failed.statusIsFailure)
         XCTAssertTrue(failed.replayed)
+        XCTAssertEqual(failed.replayLabel, "Replayed")
         XCTAssertEqual(failed.targetLabel, "plan_task_claim · task-7")
+        XCTAssertEqual(failed.targetHashLabel, "--")
+        XCTAssertEqual(failed.appliedAtUnixLabel, "1764550100")
+        XCTAssertEqual(failed.failedAtUnixLabel, "1764550200")
         XCTAssertNil(failed.postconditionLabel)
         XCTAssertNotNil(failed.failedAtLabel)
     }
@@ -135,6 +148,12 @@ final class CustosReceiptProtocolTests: XCTestCase {
         XCTAssertEqual(receipt.status, "unknown")
         XCTAssertEqual(receipt.statusLabel, "Unknown")
         XCTAssertEqual(receipt.targetLabel, "--")
+        XCTAssertEqual(receipt.targetKindLabel, "--")
+        XCTAssertEqual(receipt.targetRefLabel, "--")
+        XCTAssertEqual(receipt.targetHashLabel, "--")
+        XCTAssertEqual(receipt.replayLabel, "No")
+        XCTAssertEqual(receipt.appliedAtUnixLabel, "--")
+        XCTAssertEqual(receipt.failedAtUnixLabel, "--")
         XCTAssertEqual(receipt.sessionLabel, "--")
         XCTAssertEqual(receipt.appliedAtLabel, "--")
         XCTAssertNil(receipt.failedAtLabel)
@@ -159,6 +178,42 @@ final class CustosReceiptProtocolTests: XCTestCase {
         XCTAssertFalse(unknown.statusIsApplied)
         XCTAssertFalse(unknown.statusIsRequested)
         XCTAssertFalse(unknown.statusIsFailure)
+    }
+
+    // MARK: Filters and window
+
+    func testReceiptStatusFilterMapsAllToNoWireValue() {
+        XCTAssertNil(CustosReceiptStatusFilter.all.wireValue)
+        XCTAssertEqual(CustosReceiptStatusFilter.requested.wireValue, "requested")
+        XCTAssertEqual(CustosReceiptStatusFilter.applied.wireValue, "applied")
+        XCTAssertEqual(
+            CustosReceiptStatusFilter.postconditionFailed.wireValue,
+            "postcondition_failed"
+        )
+        XCTAssertEqual(CustosReceiptStatusFilter.all.label, "All")
+        XCTAssertEqual(CustosReceiptStatusFilter.requested.label, "Requested")
+        XCTAssertEqual(CustosReceiptStatusFilter.applied.label, "Applied")
+        XCTAssertEqual(
+            CustosReceiptStatusFilter.postconditionFailed.label,
+            "Postcondition failed"
+        )
+        XCTAssertEqual(
+            CustosReceiptStatusFilter.allCases.map(\.rawValue),
+            ["all", "requested", "applied", "postcondition_failed"]
+        )
+    }
+
+    func testReceiptWindowCasesAndClampingStayWithinTheBoundedRPCWindow() {
+        XCTAssertEqual(CustosReceiptWindow.allCases.map(\.limit), [20, 50, 100, 200])
+        XCTAssertEqual(CustosReceiptWindow.minimumLimit, 20)
+        XCTAssertEqual(CustosReceiptWindow.maximumLimit, 200)
+        XCTAssertEqual(CustosReceiptWindow.clamp(0), 20)
+        XCTAssertEqual(CustosReceiptWindow.clamp(1), 20)
+        XCTAssertEqual(CustosReceiptWindow.clamp(20), 20)
+        XCTAssertEqual(CustosReceiptWindow.clamp(50), 50)
+        XCTAssertEqual(CustosReceiptWindow.clamp(200), 200)
+        XCTAssertEqual(CustosReceiptWindow.clamp(201), 200)
+        XCTAssertEqual(CustosReceiptWindow.clamp(5000), 200)
     }
 
     // MARK: Fixtures

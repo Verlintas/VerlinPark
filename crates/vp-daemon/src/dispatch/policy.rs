@@ -3,7 +3,9 @@ use vp_protocol::custos::{
     CustosActionApplyParams, CustosContainmentClearParams, CustosContainmentClearResult,
     CustosContainmentListParams, CustosContainmentListResult, CustosDaemonContainmentClearParams,
     CustosDaemonContainmentClearResult, CustosDaemonContainmentListParams,
-    CustosDaemonContainmentListResult, CustosProjectContainmentClearParams,
+    CustosDaemonContainmentListResult, CustosImportedReceiptBundleListParams,
+    CustosImportedReceiptBundleListResult, CustosImportedReceiptBundlePruneParams,
+    CustosImportedReceiptBundlePruneResult, CustosProjectContainmentClearParams,
     CustosProjectContainmentClearResult, CustosProjectContainmentListParams,
     CustosProjectContainmentListResult, CustosReceiptBundleExportParams,
     CustosReceiptBundleExportResult, CustosReceiptBundleImportParams, CustosReceiptCompactParams,
@@ -208,6 +210,64 @@ pub(super) async fn handle(
             }
             Err(response) => response_with_id(id, response),
         },
+        "custos.receipts.imported.list" => {
+            match parse_params::<CustosImportedReceiptBundleListParams>(request.params) {
+                Ok(params) => {
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.list_imported_custos_receipt_bundles(params.limit)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(bundles)) => RpcResponse::success(
+                            id,
+                            CustosImportedReceiptBundleListResult { bundles },
+                        ),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
+        "custos.receipts.imported.prune" => {
+            match parse_params::<CustosImportedReceiptBundlePruneParams>(request.params) {
+                Ok(params) if !params.confirm => RpcResponse::error(
+                    id,
+                    RpcError::with_data(
+                        codes::INVALID_PARAMS,
+                        "custos.receipts.imported.prune requires explicit confirmation",
+                        json!({"code": "CUSTOS_IMPORTED_BUNDLE_PRUNE_CONFIRM_REQUIRED"}),
+                    ),
+                ),
+                Ok(params) => {
+                    let dry_run = params.dry_run;
+                    let store = state.engine.store().clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.prune_imported_custos_receipt_bundles(
+                            time::OffsetDateTime::now_utc(),
+                            params.older_than_days,
+                            params.keep_latest,
+                            dry_run,
+                        )
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok((candidates, deleted))) => RpcResponse::success(
+                            id,
+                            CustosImportedReceiptBundlePruneResult {
+                                candidates,
+                                deleted,
+                                dry_run,
+                            },
+                        ),
+                        Ok(Err(error)) => internal_error(id, error),
+                        Err(error) => internal_error(id, error.into()),
+                    }
+                }
+                Err(response) => response_with_id(id, response),
+            }
+        }
         "custos.containment.list" => {
             match parse_params::<CustosContainmentListParams>(request.params) {
                 Ok(params) => {

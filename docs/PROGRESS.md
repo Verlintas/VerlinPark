@@ -17,14 +17,16 @@
   the next `rotate-role`/`rotate-install-key`; `status` reports a pending
   journal as degraded, and normal failure paths clear it.
 - Added a read-only Manage Dash → Diagnostics CUSTOS receipt card backed by
-  `custos.receipts.status` and `custos.receipts.list` (limit 20): mirror
-  validity/head/counters/issues plus recent receipts, with explicit offline,
-  loading, empty, invalid, and stale-data states. No prune/repair/mutation
-  action is exposed; the card does not independently verify the hash chain.
-- Tests: **5,099 Rust passed / 0 failed / 6 ignored** (79 test binaries,
+  `custos.receipts.status` and `custos.receipts.list`: mirror
+  validity/head/counters/issues plus a bounded newest window (20/50/100/200),
+  status filter, and a metadata-only detail sheet, with explicit offline,
+  loading, empty, invalid, list-only-failure, and stale-data states. No
+  prune/repair/mutation action is exposed; the card does not independently
+  verify the hash chain.
+- Tests: **5,100 Rust passed / 0 failed / 6 ignored** (79 test binaries,
   single-threaded; two unrelated `vp-store` timing tests flaked only under
   parallel load and passed alone); `vp-custos-root` 104 lib + 3 bin; Swift
-  **718 passed (586 app + 132 helper)** including the new receipt model,
+  **724 passed (592 app + 132 helper)** including the new receipt model,
   decoding, and protocol tests. `cargo fmt --check`, full clippy, SwiftFormat,
   and `xcodebuild test` pass. Test-covered only; no VM drill or root install.
 
@@ -56,17 +58,21 @@
   `custos_imported_receipt_bundles` table plus a content-addressed
   `custos/receipts/imported/<sha256>.json` file and never in the live
   idempotency table. Backups include the imported files and `db-rebuild`
-  restores the isolated table from them. Export fails instead of truncating. Erase commits an
-  `operator_erase` tombstone, deletes the live row, and compacts the mirror to
-  the latest record per intent; compact can also be run explicitly.
+  restores the isolated table from them. Export fails instead of truncating.
+  Imported bundles also have bounded list/prune RPC/CLI
+  (`custos.receipts.imported.list/prune`) with dry-run/confirm; prune renames
+  files aside before the DB delete, unlinks only after commit, and restores
+  files if the delete fails. Erase commits an `operator_erase` tombstone,
+  deletes the live row, and compacts the mirror to the latest record per
+  intent; compact can also be run explicitly.
 - Limits: the chain and bundle are unkeyed/tamper-evident only, not signed or
   externally anchored; erase/compaction removes active-log payloads but is not
   a secure wipe of SQLite free pages, WAL, filesystem blocks, or prior backups;
   no cross-host fencing; mirror append is not in the SQLite transaction and can
   lag until reconciliation. Test-covered only; no VM drill or root installation.
-- Tests: **5,099 Rust passed / 0 failed / 6 ignored** (79 test binaries,
+- Tests: **5,100 Rust passed / 0 failed / 6 ignored** (79 test binaries,
   single-threaded; two unrelated `vp-store` timing tests flaked only under
-  parallel load and passed alone); `vp-store` 458, `vp-core` 2,811 (+2
+  parallel load and passed alone); `vp-store` 459, `vp-core` 2,811 (+2
   ignored), `vp-daemon` 92, `vp-protocol` 337, `vp-cli` 200 unit + 10 backup +
   1 governance, `vp-custos` 74 lib + 4 observe + 1 governance, `vp-custos-root`
   104 lib + 3 bin; `cargo fmt --check` and full clippy pass. Swift unchanged.

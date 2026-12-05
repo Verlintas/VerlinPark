@@ -249,7 +249,11 @@ final class AppModel {
     var custosReceipts: [CustosActionReceiptView] = []
     var custosReceiptsListError: CustosSetupIssue?
     var custosReceiptsBusy = false
+    var custosReceiptsListBusy = false
     var custosReceiptsLoaded = false
+    var custosReceiptsFilter: CustosReceiptStatusFilter = .all
+    var custosReceiptsWindow: CustosReceiptWindow = .twenty
+    private var custosReceiptsListGeneration = 0
     // Resource-pause banner state. The banner itself is derived from events;
     // these only carry the explicit resume request outcome.
     var resourcePauseBusy = false
@@ -1198,11 +1202,13 @@ final class AppModel {
     /// Daemon-wide evidence is cleared on disconnect so a reconnect does not
     /// keep presenting an old mirror row as current.
     private func resetCustosReceiptsState() {
+        custosReceiptsListGeneration &+= 1
         custosReceiptsStatus = nil
         custosReceiptsStatusError = nil
         custosReceipts = []
         custosReceiptsListError = nil
         custosReceiptsBusy = false
+        custosReceiptsListBusy = false
         custosReceiptsLoaded = false
     }
 
@@ -5906,7 +5912,7 @@ final class AppModel {
 
     /// Read-only status plus a bounded newest-first receipt list. A status
     /// failure clears the old status and list rather than presenting prior
-    /// evidence as current; a list-only failure still shows the valid status.
+    /// evidence as current; a list-only failure still keeps the valid status.
     func loadCustosReceipts(force: Bool = false) async {
         if !force, custosReceiptsLoaded {
             return
@@ -5922,19 +5928,67 @@ final class AppModel {
             let status = try await custosReceiptsRPC.custosReceiptsStatus()
             custosReceiptsStatus = status
         } catch {
+            custosReceiptsListGeneration &+= 1
             custosReceiptsStatus = nil
             custosReceipts = []
+            custosReceiptsListBusy = false
             custosReceiptsStatusError = CustosSetupIssue.from(error)
             return
         }
 
+        await loadCustosReceiptsList()
+    }
+
+    /// Refreshes only the receipt rows with the selected filter and window.
+    /// Status is intentionally not re-requested here, so a list-only failure
+    /// cannot erase a valid mirror status.
+    func loadCustosReceiptsList() async {
+        guard custosReceiptsStatus != nil else { return }
+        custosReceiptsListGeneration &+= 1
+        let generation = custosReceiptsListGeneration
+        let limit = CustosReceiptWindow.clamp(custosReceiptsWindow.limit)
+        let filter = custosReceiptsFilter
+        custosReceiptsListBusy = true
+        custosReceiptsListError = nil
+        defer {
+            if generation == custosReceiptsListGeneration {
+                custosReceiptsListBusy = false
+            }
+        }
+
         do {
-            let receipts = try await custosReceiptsRPC.custosReceiptsList(limit: 20, status: nil)
-            custosReceipts = Array(receipts.prefix(20))
+            let receipts = try await custosReceiptsRPC.custosReceiptsList(
+                limit: limit,
+                status: filter.wireValue
+            )
+            guard generation == custosReceiptsListGeneration else { return }
+            custosReceipts = Array(receipts.prefix(limit))
         } catch {
+            guard generation == custosReceiptsListGeneration else { return }
             custosReceipts = []
             custosReceiptsListError = CustosSetupIssue.from(error)
         }
+    }
+
+    /// A filter change clears rows immediately so the previous filter's rows
+    /// are not shown as matches while the new bounded list request is in flight.
+    func setCustosReceiptsFilter(_ filter: CustosReceiptStatusFilter) async {
+        guard custosReceiptsFilter != filter else { return }
+        custosReceiptsFilter = filter
+        custosReceipts = []
+        custosReceiptsListError = nil
+        custosReceiptsListGeneration &+= 1
+        await loadCustosReceiptsList()
+    }
+
+    func setCustosReceiptsWindow(_ window: CustosReceiptWindow) async {
+        guard custosReceiptsWindow != window else { return }
+        custosReceiptsWindow = window
+        await loadCustosReceiptsList()
+    }
+
+    func reloadCustosReceiptsList() async {
+        await loadCustosReceiptsList()
     }
 
     func reloadCustosReceipts() async {

@@ -2506,6 +2506,24 @@ pub(crate) enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// List imported CUSTOS receipt evidence bundles.
+    #[command(name = "custos-receipts-imported")]
+    CustosReceiptsImported {
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Prune imported CUSTOS receipt evidence bundles and their files.
+    #[command(name = "custos-receipts-imported-prune")]
+    CustosReceiptsImportedPrune {
+        #[arg(long)]
+        older_than_days: u32,
+        #[arg(long, default_value_t = 100)]
+        keep_latest: u32,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Erase one CUSTOS receipt and compact its mirror payload.
     #[command(name = "custos-receipts-erase")]
     CustosReceiptsErase {

@@ -624,6 +624,35 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::CustosReceiptsImported { limit } => {
+            rpc(
+                &discovery,
+                "custos.receipts.imported.list",
+                json!({"limit": limit}),
+            )
+            .await?
+        }
+        Command::CustosReceiptsImportedPrune {
+            older_than_days,
+            keep_latest,
+            dry_run,
+            yes,
+        } => {
+            if !yes && !dry_run {
+                bail!("custos-receipts-imported-prune requires --yes (or --dry-run)");
+            }
+            rpc(
+                &discovery,
+                "custos.receipts.imported.prune",
+                json!({
+                    "older_than_days": older_than_days,
+                    "keep_latest": keep_latest,
+                    "dry_run": dry_run,
+                    "confirm": true,
+                }),
+            )
+            .await?
+        }
         Command::CustosReceiptsErase { intent_id, yes } => {
             if !yes {
                 bail!("custos-receipts-erase requires --yes");

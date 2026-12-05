@@ -2284,6 +2284,46 @@ pub struct CustosReceiptBundleImportResult {
     pub imported: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosImportedReceiptBundleInfo {
+    pub bundle_sha256: String,
+    pub imported_at: String,
+    pub exported_at_unix: i64,
+    pub receipts: u64,
+    pub tombstones: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosImportedReceiptBundleListParams {
+    #[serde(default = "default_receipt_limit")]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosImportedReceiptBundleListResult {
+    pub bundles: Vec<CustosImportedReceiptBundleInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustosImportedReceiptBundlePruneParams {
+    pub older_than_days: u32,
+    #[serde(default = "default_receipt_keep_latest")]
+    pub keep_latest: u32,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustosImportedReceiptBundlePruneResult {
+    pub candidates: u64,
+    pub deleted: u64,
+    pub dry_run: bool,
+}
+
 impl CustosReceiptBundle {
     pub fn message(&self) -> Result<Vec<u8>, serde_json::Error> {
         let mut unsigned = self.clone();

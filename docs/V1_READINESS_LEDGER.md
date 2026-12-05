@@ -718,8 +718,8 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,099 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
-(2 ignored); `vp-protocol` 337; `vp-store` 458; `vp-daemon` 92; `vp-cli` 200
+5,100 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,811 lib
+(2 ignored); `vp-protocol` 337; `vp-store` 459; `vp-daemon` 92; `vp-cli` 200
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 104 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
@@ -728,7 +728,7 @@ verification (ADR-0268). The receipt batch added scope columns, retention
 tombstones, a hash-chained mirror, startup reconcile, `db-rebuild` replay,
 backup inclusion, hash-verified bundle export/import, erase/compact, and
 status/verify/reconcile surfaces (ADR-0269). The full app
-suite passed 718 tests (586 app + 132 helper). The SELFTEST-01, L2a and L3a
+suite passed 724 tests (592 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04, key-history, receipt, SELF-04, and peer-restart actions
 are test-covered only, not VM-drilled, and no primary-machine install was
@@ -1189,16 +1189,16 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,099 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,100 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
 | `vp-core` lib | 2,811 passed / 2 ignored |
 | `vp-protocol` | 337 passed |
-| `vp-store` | 458 passed plus module governance |
+| `vp-store` | 459 passed plus module governance |
 | `vp-daemon` | 92 passed plus module governance |
 | `vp-cli` | 200 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 104 lib + 3 bin passed |
-| `xcodebuild test` | 586 app + 132 helper passed, including 14 new receipt model/protocol tests; SwiftFormat passed |
-| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation/signed pending-rotation journal recovery, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/erase-compact and the read-only Manage Dash receipt card, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
+| `xcodebuild test` | 592 app + 132 helper passed, including 14 new receipt model/protocol tests; SwiftFormat passed |
+| CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation/signed pending-rotation journal recovery, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/imported list-prune retention/erase-compact and the read-only Manage Dash receipt card with filter/window/detail, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
 Earlier batches hit a pre-existing timing flake in

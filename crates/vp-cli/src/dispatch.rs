@@ -147,6 +147,8 @@ pub(crate) async fn run_command(
         | Command::CustosReceiptsImport { .. }
         | Command::CustosReceiptsErase { .. }
         | Command::CustosReceiptsCompact { .. }
+        | Command::CustosReceiptsImported { .. }
+        | Command::CustosReceiptsImportedPrune { .. }
         | Command::CustosReceiptsPrune { .. }
         | Command::Governor { .. }
         | Command::CriticalPath { .. }

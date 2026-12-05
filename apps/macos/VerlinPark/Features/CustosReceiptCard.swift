@@ -6,7 +6,11 @@ import SwiftUI
 struct CustosReceiptsCard: View {
     @Environment(AppModel.self) private var model
 
-    private let receiptLimit = 20
+    @State private var selectedReceipt: CustosActionReceiptView?
+
+    private var isBusy: Bool {
+        model.custosReceiptsBusy || model.custosReceiptsListBusy
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -37,6 +41,25 @@ struct CustosReceiptsCard: View {
         .task {
             await model.loadCustosReceipts()
         }
+        .onChange(of: model.connection) { _, connection in
+            if connection != .connected {
+                selectedReceipt = nil
+            }
+        }
+        .onChange(of: model.custosReceiptsStatus) { _, status in
+            if status == nil {
+                selectedReceipt = nil
+            }
+        }
+        .onChange(of: model.custosReceipts) { _, receipts in
+            guard let selected = selectedReceipt else { return }
+            if !receipts.contains(selected) {
+                selectedReceipt = nil
+            }
+        }
+        .sheet(item: $selectedReceipt) { receipt in
+            CustosReceiptDetailSheet(receipt: receipt)
+        }
     }
 
     private var header: some View {
@@ -54,7 +77,7 @@ struct CustosReceiptsCard: View {
                     .foregroundStyle(VPTheme.textTertiary)
             }
             Spacer(minLength: 4)
-            if model.custosReceiptsBusy {
+            if isBusy {
                 ProgressView().controlSize(.small)
             }
             if let status = model.custosReceiptsStatus {
@@ -79,7 +102,7 @@ struct CustosReceiptsCard: View {
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
-            .disabled(model.custosReceiptsBusy)
+            .disabled(isBusy)
             .help("Refresh custos.receipts.status and custos.receipts.list; nothing is mutated")
             .accessibilityLabel("Refresh CUSTOS receipt status")
         }
@@ -92,7 +115,7 @@ struct CustosReceiptsCard: View {
             if !status.issues.isEmpty {
                 issuesSection(status)
             }
-        } else if model.custosReceiptsBusy {
+        } else if isBusy {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading the daemon receipt-mirror status…")
@@ -202,10 +225,12 @@ struct CustosReceiptsCard: View {
                     .tracking(0.7)
                     .foregroundStyle(VPTheme.textTertiary)
                 Spacer()
-                Text("newest first · limit \(receiptLimit)")
+                Text("newest first · \(model.custosReceiptsWindow.limit) max")
                     .font(.system(size: 7.5, design: .monospaced))
                     .foregroundStyle(VPTheme.textTertiary)
             }
+
+            receiptControls
 
             if let error = model.custosReceiptsListError {
                 CustosSetupNotice(
@@ -214,34 +239,104 @@ struct CustosReceiptsCard: View {
                     text: error.displayText,
                     tint: VPTheme.warning
                 )
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Retry list") {
+                        Task { await model.reloadCustosReceiptsList() }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                    .help("Retry only custos.receipts.list; the valid mirror status stays visible")
+                }
             }
 
             if model.custosReceipts.isEmpty {
                 if model.custosReceiptsListError == nil {
-                    Text(
-                        "No action receipts are recorded. Requested, applied, and "
-                            + "postcondition-failed actions appear here after the daemon records them."
-                    )
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(VPTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(emptyReceiptsText)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(VPTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 VStack(spacing: 6) {
-                    ForEach(model.custosReceipts.prefix(receiptLimit)) { receipt in
-                        CustosReceiptRow(receipt: receipt)
+                    ForEach(
+                        Array(model.custosReceipts.prefix(model.custosReceiptsWindow.limit))
+                    ) { receipt in
+                        CustosReceiptRow(receipt: receipt) {
+                            selectedReceipt = receipt
+                        }
                     }
                 }
-                if model.custosReceipts.count >= receiptLimit {
+                if model.custosReceipts.count >= model.custosReceiptsWindow.limit {
                     Text(
-                        "Showing the newest \(receiptLimit) receipts. Use "
-                            + "`vp custos-receipts --limit N` for a different bounded window."
+                        "The requested window is full at \(model.custosReceiptsWindow.limit) rows. "
+                            + "There is no offset paging here; older rows are not fetched by this card. "
+                            + "Use `vp custos-receipts --limit N` for a different bounded window."
                     )
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundStyle(VPTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+
+    private var receiptControls: some View {
+        HStack(spacing: 10) {
+            Picker(
+                "Status",
+                selection: Binding(
+                    get: { model.custosReceiptsFilter },
+                    set: { filter in
+                        Task { await model.setCustosReceiptsFilter(filter) }
+                    }
+                )
+            ) {
+                ForEach(CustosReceiptStatusFilter.allCases) { filter in
+                    Text(filter.label).tag(filter)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(maxWidth: 380)
+            .disabled(isBusy)
+            .help("Filter the newest receipt window by status; this reloads the list only.")
+            .accessibilityLabel("Receipt status filter")
+
+            Picker(
+                "Window",
+                selection: Binding(
+                    get: { model.custosReceiptsWindow },
+                    set: { window in
+                        Task { await model.setCustosReceiptsWindow(window) }
+                    }
+                )
+            ) {
+                ForEach(CustosReceiptWindow.allCases) { window in
+                    Text(window.label).tag(window)
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(isBusy)
+            .help(
+                "Newest receipt window, 20–200 rows. The RPC has no offset paging, so older rows stay in the CLI."
+            )
+            .accessibilityLabel("Receipt window size")
+        }
+    }
+
+    private var emptyReceiptsText: String {
+        let limit = model.custosReceiptsWindow.limit
+        if model.custosReceiptsFilter == .all {
+            return "No action receipts are recorded. Requested, applied, and "
+                + "postcondition-failed actions appear here after the daemon records them."
+        }
+        return "No \(model.custosReceiptsFilter.label.lowercased()) receipts are in the newest "
+            + "\(limit) rows. Choose All or a larger window; this card has no offset paging."
     }
 
     private var footer: some View {
@@ -262,7 +357,7 @@ struct CustosReceiptsCard: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(model.custosReceiptsBusy)
+            .disabled(isBusy)
         }
     }
 
@@ -298,6 +393,7 @@ struct CustosReceiptsCard: View {
 
 private struct CustosReceiptRow: View {
     let receipt: CustosActionReceiptView
+    let onSelect: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -323,6 +419,16 @@ private struct CustosReceiptRow: View {
                 Text(receipt.appliedAtLabel)
                     .font(.system(size: 7.5, design: .monospaced))
                     .foregroundStyle(VPTheme.textTertiary)
+                Button {
+                    onSelect()
+                } label: {
+                    Label("Details", systemImage: "info.circle")
+                        .font(.system(size: 7.5, weight: .medium))
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Show read-only receipt metadata")
+                .accessibilityLabel("Show details for intent \(receipt.intentLabel)")
             }
 
             HStack(spacing: 10) {
@@ -362,18 +468,178 @@ private struct CustosReceiptRow: View {
             "\(receipt.actionLabel), \(receipt.statusLabel), intent \(receipt.intentLabel), "
                 + "target \(receipt.targetLabel), applied \(receipt.appliedAtLabel)"
         )
+        .accessibilityAction(named: "Show receipt details") {
+            onSelect()
+        }
     }
 
     private var statusTint: Color {
-        if receipt.statusIsApplied {
-            return VPTheme.success
-        }
-        if receipt.statusIsRequested {
-            return VPTheme.warning
-        }
-        if receipt.statusIsFailure {
-            return VPTheme.danger
-        }
-        return VPTheme.textTertiary
+        custosReceiptStatusTint(for: receipt)
     }
+}
+
+// MARK: - Receipt detail
+
+/// Read-only metadata sheet for one receipt row. It offers no reconcile,
+/// prune, erase, compact, import, or export action and no secret copying; the
+/// values are the metadata already returned by `custos.receipts.list`.
+private struct CustosReceiptDetailSheet: View {
+    let receipt: CustosActionReceiptView
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var statusTint: Color {
+        custosReceiptStatusTint(for: receipt)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            VPHairline()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    detailSection("Receipt") {
+                        detailRow("Intent ID", receipt.intentLabel)
+                        detailRow("Action ID", receipt.actionLabel)
+                        detailRow("Status", receipt.statusLabel)
+                        detailRow("Replayed", receipt.replayLabel)
+                    }
+                    detailSection("Target") {
+                        detailRow("Target kind", receipt.targetKindLabel)
+                        detailRow("Target ref", receipt.targetRefLabel)
+                        detailRow("Session ID", receipt.sessionLabel)
+                        detailRow("Target hash", receipt.targetHashLabel)
+                    }
+                    detailSection("Timing · unix seconds") {
+                        detailRow("Applied", appliedAtDetail)
+                        detailRow("Failed", failedAtDetail)
+                    }
+                    detailSection("Postcondition") {
+                        detailRow("Recorded postcondition", receipt.postconditionLabel ?? "--")
+                    }
+                    CustosSetupNotice(
+                        icon: "lock.doc",
+                        title: "Metadata only",
+                        text: "This sheet is a read-only projection of custos.receipts.list. "
+                            + "It offers no retention, repair, reconcile, export, import, or "
+                            + "erase action; SQLite remains authoritative.",
+                        tint: VPTheme.accent
+                    )
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            VPHairline()
+            HStack(spacing: 10) {
+                Text("No mutation controls are offered on this receipt.")
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+                Spacer(minLength: 4)
+                Button("Close") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(minWidth: 540, idealWidth: 600, minHeight: 480)
+        .background(VPTheme.canvas)
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(VPTheme.accent)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 4) {
+                SectionLabel(title: "CUSTOS receipt")
+                HStack(spacing: 7) {
+                    Text(receipt.actionLabel)
+                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                        .foregroundStyle(VPTheme.textPrimary)
+                    Text(receipt.statusLabel.uppercased())
+                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(statusTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(statusTint.opacity(0.10), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(statusTint.opacity(0.24), lineWidth: 1)
+                        }
+                    if receipt.replayed {
+                        Text("REPLAYED")
+                            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VPTheme.textTertiary)
+                    }
+                }
+                Text("Read-only metadata · intent \(receipt.intentLabel)")
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 4)
+            Button("Close") { dismiss() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(20)
+    }
+
+    private var appliedAtDetail: String {
+        guard receipt.appliedAtUnix > 0 else { return "--" }
+        return "\(receipt.appliedAtUnixLabel) · \(receipt.appliedAtLabel)"
+    }
+
+    private var failedAtDetail: String {
+        guard receipt.failedAtUnix != nil, receipt.failedAtUnixLabel != "--" else { return "--" }
+        return "\(receipt.failedAtUnixLabel) · \(receipt.failedAtLabel ?? "--")"
+    }
+
+    private func detailSection(
+        _ title: String,
+        @ViewBuilder content: () -> some View
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title.uppercased())
+                .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                .tracking(0.7)
+                .foregroundStyle(VPTheme.textTertiary)
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(.white.opacity(0.05), lineWidth: 1)
+        }
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title.uppercased())
+                .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(VPTheme.textTertiary)
+            Text(value)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(VPTheme.textPrimary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private func custosReceiptStatusTint(for receipt: CustosActionReceiptView) -> Color {
+    if receipt.statusIsApplied {
+        return VPTheme.success
+    }
+    if receipt.statusIsRequested {
+        return VPTheme.warning
+    }
+    if receipt.statusIsFailure {
+        return VPTheme.danger
+    }
+    return VPTheme.textTertiary
 }
