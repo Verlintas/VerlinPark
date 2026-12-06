@@ -156,3 +156,77 @@ fn insight_and_recipes_parse_and_render_read_only_ledgers() {
     assert!(rendered.contains("proposals only"));
     assert!(!rendered.contains("secret"));
 }
+
+#[test]
+fn source_freshness_parses_and_renders_read_only_audit() {
+    let cli = Cli::try_parse_from([
+        "vp",
+        "source-freshness",
+        "prj-1",
+        "--volatile-days",
+        "14",
+        "--stable-days",
+        "365",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::SourceFreshness {
+            project,
+            volatile_days,
+            stable_days,
+        } => {
+            assert_eq!(project, "prj-1");
+            assert_eq!(volatile_days, Some(14));
+            assert_eq!(stable_days, Some(365));
+        }
+        other => panic!("expected source-freshness, got {other:?}"),
+    }
+
+    let result = json!({
+        "project_id": "prj-1",
+        "generated_at": "2026-12-06T00:00:00Z",
+        "advisory_only": true,
+        "volatile_days": 30,
+        "stable_days": 180,
+        "total_sources": 3,
+        "volatile_sources": 1,
+        "stable_sources": 1,
+        "immutable_sources": 1,
+        "stale_sources": 1,
+        "unknown_age_sources": 0,
+        "missing_uri_sources": 0,
+        "truncated": false,
+        "sources": [
+            {
+                "source_id": "web-old",
+                "title": "Old API docs",
+                "kind": "web",
+                "freshness_class": "volatile",
+                "age_days": 90,
+                "threshold_days": 30,
+                "stale": true,
+                "updated_at": "2026-09-01T00:00:00Z"
+            },
+            {
+                "source_id": "file-recent",
+                "title": "Recent notes",
+                "kind": "file",
+                "freshness_class": "stable",
+                "age_days": 10,
+                "threshold_days": 180,
+                "stale": false,
+                "updated_at": "2026-11-26T00:00:00Z"
+            }
+        ],
+        "warnings": ["no network re-fetch, content-hash verification, or claim support check was performed"]
+    });
+    let rendered = crate::render::source_freshness_lines(&result)
+        .unwrap()
+        .join("\n");
+    assert!(rendered.contains("source freshness"));
+    assert!(rendered.contains("STALE"));
+    assert!(rendered.contains("volatile"));
+    assert!(rendered.contains("no network re-fetch"));
+    assert!(!rendered.contains("api_key"));
+    assert!(crate::render::source_freshness_lines(&json!({"sources": []})).is_none());
+}

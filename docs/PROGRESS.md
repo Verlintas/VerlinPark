@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-06 Source freshness audit
+
+- Added read-only `source.freshness` / `vp source-freshness`: per-source class
+  (`volatile`/`stable`/`immutable`), local age from `updated_at` (fallback
+  `created_at`), per-request thresholds, stale flag, missing URI/hash flags,
+  counts, and truncation.
+- Classification order is explicit `freshness:*` label → HTTP(S)/web URI or
+  kind → stable fallback. Unparsable timestamps report `age_days: null`,
+  `stale: null`.
+- The audit fetches nothing, verifies no content hash or claim, appends no
+  event, and changes no source. A missing project is an error, not an empty
+  audit.
+- Tests: **5,118 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **744 (612 app + 132 helper)**.
+
+---
+
 ## 2026-12-06 Adaptation ledgers: deliberation/team health and recipe mining
 
 - Added read-only `session.insight` / `vp insight`: roundtable events/rounds/

@@ -1104,3 +1104,55 @@ fn repro_percent(value: Option<&Value>) -> String {
         .map(|value| format!("{:.1}%", value * 100.0))
         .unwrap_or_else(|| "-".to_string())
 }
+
+/// Read-only source freshness audit.
+pub(crate) fn source_freshness_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("volatile_days").is_none() || value.get("advisory_only").is_none() {
+        return None;
+    }
+    let sources = value.get("sources").and_then(Value::as_array)?;
+    let mut lines = vec![format!(
+        "source freshness · project={} · total={} volatile={} stable={} immutable={} stale={} unknown_age={} missing_uri={} truncated={}",
+        value["project_id"].as_str().unwrap_or("?"),
+        value["total_sources"].as_u64().unwrap_or(0),
+        value["volatile_sources"].as_u64().unwrap_or(0),
+        value["stable_sources"].as_u64().unwrap_or(0),
+        value["immutable_sources"].as_u64().unwrap_or(0),
+        value["stale_sources"].as_u64().unwrap_or(0),
+        value["unknown_age_sources"].as_u64().unwrap_or(0),
+        value["missing_uri_sources"].as_u64().unwrap_or(0),
+        value["truncated"].as_bool().unwrap_or(false),
+    )];
+    for source in sources.iter().take(100) {
+        let stale = match source["stale"].as_bool() {
+            Some(true) => "STALE",
+            Some(false) => "fresh",
+            None => "age?",
+        };
+        lines.push(format!(
+            "  {:<5} {:<9} age={}d/{}d  {:<8} {}  ({})",
+            stale,
+            source["freshness_class"].as_str().unwrap_or("?"),
+            source["age_days"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            source["threshold_days"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            source["kind"].as_str().unwrap_or("?"),
+            source["title"].as_str().unwrap_or(""),
+            source["source_id"].as_str().unwrap_or("?"),
+        ));
+    }
+    if sources.len() > 100 {
+        lines.push(format!("  … {} more source(s)", sources.len() - 100));
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            lines.push(format!("  warning: {warning}"));
+        }
+    }
+    Some(lines)
+}

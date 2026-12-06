@@ -4942,6 +4942,92 @@ pub struct SourceCollection {
     pub labels: Vec<String>,
 }
 
+/// Read-only source freshness audit. Thresholds are per request; no project
+/// policy is persisted and no source is modified.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceFreshnessParams {
+    pub project_id: String,
+    /// Web/volatile source threshold in days (1..=3650). Default 30.
+    #[serde(default)]
+    pub volatile_days: Option<u32>,
+    /// File/document/stable source threshold in days (1..=3650). Default 180.
+    #[serde(default)]
+    pub stable_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceFreshnessRow {
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub status: String,
+    /// `volatile`, `stable`, or `immutable` based on a `freshness:*` label,
+    /// then URI scheme, then source kind. A heuristic, not a truth claim.
+    #[serde(default)]
+    pub freshness_class: String,
+    /// Age from local `updated_at` (fallback `created_at`), not publication date.
+    #[serde(default)]
+    pub age_days: Option<u64>,
+    #[serde(default)]
+    pub threshold_days: Option<u64>,
+    /// `None` when the timestamp could not be parsed.
+    #[serde(default)]
+    pub stale: Option<bool>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub missing_uri: bool,
+    #[serde(default)]
+    pub missing_hash: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceFreshnessResult {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub generated_at: String,
+    /// Always true. Age/category reporting is not a claim-oracle.
+    #[serde(default)]
+    pub advisory_only: bool,
+    #[serde(default)]
+    pub volatile_days: u32,
+    #[serde(default)]
+    pub stable_days: u32,
+    #[serde(default)]
+    pub total_sources: u64,
+    #[serde(default)]
+    pub volatile_sources: u64,
+    #[serde(default)]
+    pub stable_sources: u64,
+    #[serde(default)]
+    pub immutable_sources: u64,
+    #[serde(default)]
+    pub stale_sources: u64,
+    #[serde(default)]
+    pub unknown_age_sources: u64,
+    #[serde(default)]
+    pub missing_uri_sources: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub sources: Vec<SourceFreshnessRow>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SourceCollectionsParams {
     pub project_id: String,

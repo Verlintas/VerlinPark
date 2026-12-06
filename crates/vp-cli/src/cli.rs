@@ -1175,6 +1175,16 @@ pub(crate) enum Command {
     SourceDelete { source_id: String },
     /// List project source collections and aggregate counts.
     SourceCollections { project: String },
+    /// Audit local source age and freshness class. Read-only; no network fetch.
+    SourceFreshness {
+        project: String,
+        /// Web/volatile threshold in days (1..=3650). Default 30.
+        #[arg(long = "volatile-days")]
+        volatile_days: Option<u32>,
+        /// File/document/stable threshold in days (1..=3650). Default 180.
+        #[arg(long = "stable-days")]
+        stable_days: Option<u32>,
+    },
     /// Replace a source's title, collection, and labels.
     SourceUpdate {
         source_id: String,

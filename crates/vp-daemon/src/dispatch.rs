@@ -119,21 +119,21 @@ use vp_protocol::types::{
     SkillImportParams, SkillListParams, SkillUpdateParams, SourceActionParams,
     SourceCollectionsParams, SourceCreateFileParams, SourceCreateNoteParams, SourceCreateUrlParams,
     SourceEmbeddingPolicyParams, SourceEmbeddingReindexParams, SourceEmbeddingStatusParams,
-    SourceGetParams, SourceImportParams, SourceIndexRebuildParams, SourceIndexStatusParams,
-    SourceListParams, SourceRetrievalPolicyParams, SourceSearchParams, SupersedeAgentMemoryParams,
-    SweepAgentMemoriesParams, TaskActionParams, TaskActionResult, TaskDispatchParams,
-    TaskDispatchResult, TaskQueueParams, TaskSchedulerPolicyParams, TeamPlanParams, TeamPlanResult,
-    TeamTemplateDiffParams, TeamTemplateExportParams, TeamTemplateGetParams,
-    TeamTemplateImportParams, TeamTemplateListParams, TeamTemplateReplayParams,
-    TerminalCloseParams, TerminalOpenParams, TerminalReadParams, TerminalResizeParams,
-    TerminalWriteParams, ToolActivityParams, ToolBundleDiffParams, ToolBundleHistoryParams,
-    ToolBundleMatrixParams, ToolBundleParams, ToolOutputAuditParams, ToolOutputListParams,
-    ToolOutputPolicyParams, ToolOutputPolicyResult, ToolOutputPruneParams, ToolOutputStatusParams,
-    UpdateAcpAgentParams, UpdateAgentIdentityParams, UpdateAgentMemoryParams, UpdateCheckParams,
-    UpdateDownloadParams, UpdateMcpServerParams, UpdateModelPresetParams,
-    UpdateSourceMetadataParams, UsageLedgerParams, VerifyAgentMemoryParams, WorkspaceFileParams,
-    WorkspaceGrepParams, WorkspaceListParams, WorkspaceSearchParams, WorkspaceTreeParams,
-    WorkspaceWriteParams, WorktreePolicyParams,
+    SourceFreshnessParams, SourceGetParams, SourceImportParams, SourceIndexRebuildParams,
+    SourceIndexStatusParams, SourceListParams, SourceRetrievalPolicyParams, SourceSearchParams,
+    SupersedeAgentMemoryParams, SweepAgentMemoriesParams, TaskActionParams, TaskActionResult,
+    TaskDispatchParams, TaskDispatchResult, TaskQueueParams, TaskSchedulerPolicyParams,
+    TeamPlanParams, TeamPlanResult, TeamTemplateDiffParams, TeamTemplateExportParams,
+    TeamTemplateGetParams, TeamTemplateImportParams, TeamTemplateListParams,
+    TeamTemplateReplayParams, TerminalCloseParams, TerminalOpenParams, TerminalReadParams,
+    TerminalResizeParams, TerminalWriteParams, ToolActivityParams, ToolBundleDiffParams,
+    ToolBundleHistoryParams, ToolBundleMatrixParams, ToolBundleParams, ToolOutputAuditParams,
+    ToolOutputListParams, ToolOutputPolicyParams, ToolOutputPolicyResult, ToolOutputPruneParams,
+    ToolOutputStatusParams, UpdateAcpAgentParams, UpdateAgentIdentityParams,
+    UpdateAgentMemoryParams, UpdateCheckParams, UpdateDownloadParams, UpdateMcpServerParams,
+    UpdateModelPresetParams, UpdateSourceMetadataParams, UsageLedgerParams,
+    VerifyAgentMemoryParams, WorkspaceFileParams, WorkspaceGrepParams, WorkspaceListParams,
+    WorkspaceSearchParams, WorkspaceTreeParams, WorkspaceWriteParams, WorktreePolicyParams,
 };
 use vp_protocol::types::{
     ComputerLeaseInfo, ComputerLeaseListResult, ComputerLeaseReleaseParams,
@@ -406,6 +406,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.repro"
             | "session.insight"
             | "session.recipes"
+            | "source.freshness"
             | "workspace.tree"
             | "workspace.list"
             | "workspace.search"

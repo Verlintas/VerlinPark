@@ -164,6 +164,20 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::SourceFreshness {
+            project,
+            volatile_days,
+            stable_days,
+        } => {
+            let mut params = json!({"project_id": project});
+            if let Some(days) = volatile_days {
+                params["volatile_days"] = json!(days);
+            }
+            if let Some(days) = stable_days {
+                params["stable_days"] = json!(days);
+            }
+            rpc(&discovery, "source.freshness", params).await?
+        }
         Command::SourceMove {
             source_id,
             collection,

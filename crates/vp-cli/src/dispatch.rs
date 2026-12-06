@@ -209,6 +209,7 @@ pub(crate) async fn run_command(
         | Command::SourceDelete { .. }
         | Command::SourceUpdate { .. }
         | Command::SourceCollections { .. }
+        | Command::SourceFreshness { .. }
         | Command::SourceMove { .. }
         | Command::SourceLabels { .. }
         | Command::SourceSearch { .. }

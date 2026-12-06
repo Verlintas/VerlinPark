@@ -63,6 +63,17 @@ pub(super) async fn handle(
             },
             Err(response) => response_with_id(id, response),
         },
+        "source.freshness" => match parse_params::<SourceFreshnessParams>(request.params) {
+            Ok(params) => match state
+                .engine
+                .source_freshness(&params.project_id, params.volatile_days, params.stable_days)
+                .await
+            {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "source.update" => match parse_params::<UpdateSourceMetadataParams>(request.params) {
             Ok(params) => match state.engine.update_source_metadata(params).await {
                 Ok(source) => RpcResponse::success(id, source),
