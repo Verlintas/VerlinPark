@@ -141,3 +141,112 @@ async fn source_freshness_rpc_is_read_only_and_bounded() {
         "a missing project must not look like an empty audit"
     );
 }
+
+#[tokio::test]
+async fn claim_rpcs_cover_the_explicit_lifecycle() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("claims-rpc"))
+        .unwrap();
+    let source = vp_protocol::types::Source {
+        id: "src-1".into(),
+        project_id: project.id.clone(),
+        kind: "web".into(),
+        collection: None,
+        title: "Docs".into(),
+        uri: Some("https://example.com/docs".into()),
+        mime_type: None,
+        status: "indexed".into(),
+        size_bytes: 10,
+        sha256: "ab".repeat(32),
+        revision: 1,
+        chunk_count: 0,
+        char_count: 0,
+        token_count: 0,
+        error: None,
+        labels: Vec::new(),
+        created_at: "2026-12-06T00:00:00Z".into(),
+        updated_at: "2026-12-06T00:00:00Z".into(),
+        indexed_at: None,
+    };
+    store.insert_source(&source, &[]).unwrap();
+    let engine = Engine::new(store);
+    let state = app_state(data.path(), engine);
+
+    let created = call(
+        &state,
+        "claim.create",
+        json!({
+            "project_id": project.id,
+            "key": "api.ttl",
+            "statement": "The cache TTL defaults to five minutes.",
+            "source_id": "src-1",
+            "quote": "five minutes",
+            "confidence": "high"
+        }),
+    )
+    .await;
+    assert!(created.error.is_none(), "{:?}", created.error);
+    let created = created.result.expect("created claim");
+    assert_eq!(created["status"], "active");
+    assert_eq!(created["source_url"], "https://example.com/docs");
+    let claim_id = created["id"].as_str().unwrap().to_string();
+
+    let listed = call(
+        &state,
+        "claim.list",
+        json!({"project_id": project.id, "status": "active"}),
+    )
+    .await;
+    assert!(listed.error.is_none(), "{:?}", listed.error);
+    let listed = listed.result.expect("claim list");
+    assert_eq!(listed["counts"]["active"], 1);
+    assert_eq!(listed["claims"].as_array().unwrap().len(), 1);
+
+    let verified = call(
+        &state,
+        "claim.verify",
+        json!({"claim_id": claim_id, "note": "rechecked"}),
+    )
+    .await;
+    assert!(verified.error.is_none(), "{:?}", verified.error);
+    assert!(verified.result.unwrap()["last_verified_at"].is_string());
+
+    let second = call(
+        &state,
+        "claim.create",
+        json!({
+            "project_id": project.id,
+            "key": "api.ttl",
+            "statement": "The cache TTL is configurable.",
+            "source_id": "src-1"
+        }),
+    )
+    .await;
+    let second_id = second.result.unwrap()["id"].as_str().unwrap().to_string();
+    let superseded = call(
+        &state,
+        "claim.supersede",
+        json!({"claim_id": claim_id, "replacement_claim_id": second_id}),
+    )
+    .await;
+    assert!(superseded.error.is_none(), "{:?}", superseded.error);
+    assert_eq!(
+        superseded.result.unwrap()["superseded"]["status"],
+        "superseded"
+    );
+
+    let archived = call(&state, "claim.archive", json!({"claim_id": second_id})).await;
+    assert!(archived.error.is_none(), "{:?}", archived.error);
+    assert_eq!(archived.result.unwrap()["status"], "archived");
+
+    let missing = call(
+        &state,
+        "claim.list",
+        json!({"project_id": "missing-project"}),
+    )
+    .await;
+    assert!(missing.error.is_some(), "missing project must fail");
+}

@@ -230,3 +230,115 @@ fn source_freshness_parses_and_renders_read_only_audit() {
     assert!(!rendered.contains("api_key"));
     assert!(crate::render::source_freshness_lines(&json!({"sources": []})).is_none());
 }
+
+#[test]
+fn claim_commands_parse_and_render_without_hidden_authority() {
+    let cli = Cli::try_parse_from([
+        "vp",
+        "claim-create",
+        "prj-1",
+        "--key",
+        "api.ttl",
+        "--statement",
+        "The cache TTL defaults to five minutes.",
+        "--source-id",
+        "src-1",
+        "--quote",
+        "five minutes",
+        "--confidence",
+        "high",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::ClaimCreate {
+            project,
+            key,
+            statement,
+            source_id,
+            confidence,
+            ..
+        } => {
+            assert_eq!(project, "prj-1");
+            assert_eq!(key, "api.ttl");
+            assert!(statement.contains("five minutes"));
+            assert_eq!(source_id.as_deref(), Some("src-1"));
+            assert_eq!(confidence.as_deref(), Some("high"));
+        }
+        other => panic!("expected claim-create, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "vp", "claims", "prj-1", "--status", "stale", "--limit", "10",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Claims {
+            project,
+            status,
+            limit,
+            ..
+        } => {
+            assert_eq!(project, "prj-1");
+            assert_eq!(status.as_deref(), Some("stale"));
+            assert_eq!(limit, Some(10));
+        }
+        other => panic!("expected claims, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from(["vp", "claim-supersede", "claim-1", "claim-2"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::ClaimSupersede {
+            claim_id,
+            replacement_claim_id
+        } if claim_id == "claim-1" && replacement_claim_id == "claim-2"
+    ));
+    let cli = Cli::try_parse_from(["vp", "claim-archive", "claim-1"]).unwrap();
+    assert!(matches!(cli.command, Command::ClaimArchive { claim_id } if claim_id == "claim-1"));
+
+    let listed = json!({
+        "project_id": "prj-1",
+        "generated_at": "2026-12-06T00:00:00Z",
+        "claims": [{
+            "id": "claim-1",
+            "project_id": "prj-1",
+            "key": "api.ttl",
+            "statement": "The cache TTL defaults to five minutes.",
+            "status": "active",
+            "confidence": "high",
+            "stale": true,
+            "valid_until": "2026-01-01T00:00:00Z"
+        }],
+        "counts": {
+            "total": 1,
+            "active": 0,
+            "stale": 1,
+            "superseded": 0,
+            "archived": 0,
+            "unverified": 1,
+            "expiring_soon": 1
+        },
+        "truncated": false,
+        "warnings": ["claims are explicit operator statements"]
+    });
+    let rendered = crate::render::claim_lines(&listed).unwrap().join("\n");
+    assert!(rendered.contains("claims: project=prj-1"));
+    assert!(rendered.contains("stale=1"));
+    assert!(rendered.contains("STALE"));
+    assert!(rendered.contains("api.ttl"));
+
+    let single = json!({
+        "id": "claim-1",
+        "project_id": "prj-1",
+        "key": "api.ttl",
+        "statement": "The cache TTL defaults to five minutes.",
+        "status": "active",
+        "confidence": "high",
+        "stale": false,
+        "source_url": "https://example.com/docs",
+        "valid_until": null,
+        "last_verified_at": null
+    });
+    let rendered = crate::render::claim_lines(&single).unwrap().join("\n");
+    assert!(rendered.contains("claim: id=claim-1"));
+    assert!(rendered.contains("source=https://example.com/docs"));
+    assert!(!rendered.contains("approved"));
+}

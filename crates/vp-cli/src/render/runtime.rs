@@ -1156,3 +1156,102 @@ pub(crate) fn source_freshness_lines(value: &Value) -> Option<Vec<String>> {
     }
     Some(lines)
 }
+
+/// Project claim ledger and lifecycle results.
+pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("superseded").is_some() && value.get("replacement").is_some() {
+        let old = &value["superseded"];
+        let new = &value["replacement"];
+        return Some(vec![
+            format!(
+                "claim superseded: {} ({}) -> {} ({})",
+                old["id"].as_str().unwrap_or("?"),
+                old["status"].as_str().unwrap_or("?"),
+                new["id"].as_str().unwrap_or("?"),
+                new["status"].as_str().unwrap_or("?")
+            ),
+            format!(
+                "  key={} replacement_supersedes={}",
+                new["key"].as_str().unwrap_or("?"),
+                new["supersedes"]
+                    .as_array()
+                    .map(|rows| rows
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","))
+                    .unwrap_or_default()
+            ),
+        ]);
+    }
+    if let Some(claims) = value.get("claims").and_then(Value::as_array)
+        && value.get("counts").is_some()
+        && value.get("project_id").is_some()
+    {
+        let counts = &value["counts"];
+        let mut lines = vec![format!(
+            "claims: project={} total={} active={} stale={} superseded={} archived={} unverified={} expiring_soon={} truncated={}",
+            value["project_id"].as_str().unwrap_or("?"),
+            counts["total"].as_u64().unwrap_or(0),
+            counts["active"].as_u64().unwrap_or(0),
+            counts["stale"].as_u64().unwrap_or(0),
+            counts["superseded"].as_u64().unwrap_or(0),
+            counts["archived"].as_u64().unwrap_or(0),
+            counts["unverified"].as_u64().unwrap_or(0),
+            counts["expiring_soon"].as_u64().unwrap_or(0),
+            value["truncated"].as_bool().unwrap_or(false),
+        )];
+        for claim in claims.iter().take(100) {
+            let stale = if claim["stale"].as_bool().unwrap_or(false) {
+                "STALE"
+            } else {
+                "     "
+            };
+            lines.push(format!(
+                "  {} {:<10} {:<10} key={} valid_until={}  {}",
+                stale,
+                claim["status"].as_str().unwrap_or("?"),
+                claim["confidence"].as_str().unwrap_or("?"),
+                claim["key"].as_str().unwrap_or("?"),
+                claim["valid_until"].as_str().unwrap_or("-"),
+                claim["statement"].as_str().unwrap_or("")
+            ));
+        }
+        if claims.len() > 100 {
+            lines.push(format!("  … {} more claim(s)", claims.len() - 100));
+        }
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+        return Some(lines);
+    }
+    if value.get("key").is_some()
+        && value.get("statement").is_some()
+        && value.get("status").is_some()
+        && value.get("id").is_some()
+    {
+        let claim = value;
+        let mut lines = vec![format!(
+            "claim: id={} key={} status={} stale={} confidence={}",
+            claim["id"].as_str().unwrap_or("?"),
+            claim["key"].as_str().unwrap_or("?"),
+            claim["status"].as_str().unwrap_or("?"),
+            claim["stale"].as_bool().unwrap_or(false),
+            claim["confidence"].as_str().unwrap_or("?")
+        )];
+        lines.push(format!(
+            "  source={} valid_until={} verified={}",
+            claim["source_url"]
+                .as_str()
+                .or_else(|| claim["source_id"].as_str())
+                .unwrap_or("-"),
+            claim["valid_until"].as_str().unwrap_or("-"),
+            claim["last_verified_at"].as_str().unwrap_or("-")
+        ));
+        lines.push(format!("  {}", claim["statement"].as_str().unwrap_or("")));
+        return Some(lines);
+    }
+    None
+}

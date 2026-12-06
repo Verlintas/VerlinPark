@@ -63,6 +63,41 @@ pub(super) async fn handle(
             },
             Err(response) => response_with_id(id, response),
         },
+        "claim.create" => match parse_params::<ClaimCreateParams>(request.params) {
+            Ok(params) => match state.engine.claim_create(params).await {
+                Ok(claim) => RpcResponse::success(id, claim),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
+        "claim.list" => match parse_params::<ClaimListParams>(request.params) {
+            Ok(params) => match state.engine.claim_list(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
+        "claim.verify" => match parse_params::<ClaimVerifyParams>(request.params) {
+            Ok(params) => match state.engine.claim_verify(params).await {
+                Ok(claim) => RpcResponse::success(id, claim),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
+        "claim.supersede" => match parse_params::<ClaimSupersedeParams>(request.params) {
+            Ok(params) => match state.engine.claim_supersede(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
+        "claim.archive" => match parse_params::<ClaimArchiveParams>(request.params) {
+            Ok(params) => match state.engine.claim_archive(params).await {
+                Ok(claim) => RpcResponse::success(id, claim),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "source.freshness" => match parse_params::<SourceFreshnessParams>(request.params) {
             Ok(params) => match state
                 .engine

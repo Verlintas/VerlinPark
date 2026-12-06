@@ -1,5 +1,8 @@
 use serde_json::json;
 
+use vp_protocol::claim::{
+    ClaimArchiveParams, ClaimCreateParams, ClaimListParams, ClaimSupersedeParams, ClaimVerifyParams,
+};
 use vp_protocol::diagnosis::{
     SessionAttributionsParams, SessionDiagnosisParams, SessionDiagnosisRecordParams,
 };
@@ -235,7 +238,7 @@ fn family(method: &str) -> Option<Family> {
             Some(Family::Team)
         }
         "mcp" | "acp" => Some(Family::McpAcp),
-        "memory" | "source" | "skill" => Some(Family::MemorySource),
+        "memory" | "source" | "skill" | "claim" => Some(Family::MemorySource),
         "artifact" | "mailbox" | "media" | "tool_output" => Some(Family::ArtifactMailbox),
         "gui" | "computer" | "console" | "terminal" | "process" => Some(Family::GuiProcess),
         "backup" | "forge" | "git" | "merge_queue" | "update" => Some(Family::BackupForge),

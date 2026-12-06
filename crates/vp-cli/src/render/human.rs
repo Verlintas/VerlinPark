@@ -166,6 +166,12 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
     if operator::print(value) {
         return;
     }
+    if let Some(lines) = claim_lines(value) {
+        for line in lines {
+            println!("{line}");
+        }
+        return;
+    }
     if let Some(lines) = source_freshness_lines(value) {
         for line in lines {
             println!("{line}");

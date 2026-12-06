@@ -270,7 +270,6 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_mcp_tasks_project
                 ON mcp_tasks(project_id, updated_at);
 
-
             CREATE TABLE IF NOT EXISTS project_process_policies (
                 project_id          TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
                 idle_sweep_enabled  INTEGER NOT NULL DEFAULT 1,
@@ -2984,6 +2983,7 @@ impl Store {
             "TEXT NOT NULL DEFAULT '{}'",
         )?;
         super::agent_events::backfill_agent_event_index(&conn)?; // one-time index backfill
+        super::schema_claims::ensure_claim_schema(&conn)?;
         super::schema_custos_action::ensure_custos_action_schema(&conn)?;
         super::schema_custos_containment::ensure_custos_containment_schema(&conn)?; // containment registry
         let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;

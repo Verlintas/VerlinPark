@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-06 Explicit project claim ledger v1
+
+- Added project-scoped `claims` + `claim_events` and
+  `claim.create/list/verify/supersede/archive` with CLI equivalents
+  (`vp claim-create`, `vp claims`, `vp claim-verify`, `vp claim-supersede`,
+  `vp claim-archive`).
+- Claims require a key, statement, and `source_id` or `source_url`; optional
+  quote is stored with a SHA-256 fingerprint, confidence, published/valid-until
+  dates, and creator. `stale` is derived from status/`valid_until`; supersede is
+  atomic and same-project/same-key; every mutation writes a bounded audit row.
+- No automatic extraction, network fetch, span/support verification,
+  contradiction auto-resolution, agent tool, UI, or merge authority.
+- Tests: **5,124 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **744 (612 app + 132 helper)**.
+
+---
+
 ## 2026-12-06 Source freshness audit
 
 - Added read-only `source.freshness` / `vp source-freshness`: per-source class

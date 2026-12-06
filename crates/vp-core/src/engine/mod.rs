@@ -12,6 +12,7 @@ pub(crate) mod approvals;
 pub(crate) mod artifacts;
 pub(crate) mod auto_budget;
 pub(crate) mod checkpoints;
+pub(crate) mod claims;
 pub(crate) mod collaboration;
 pub(crate) mod delivery;
 pub(crate) mod effects;

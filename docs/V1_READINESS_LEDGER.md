@@ -718,8 +718,8 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,118 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,817 lib
-(2 ignored); `vp-protocol` 341; `vp-store` 459; `vp-daemon` 95; `vp-cli` 203
+5,124 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,819 lib
+(2 ignored); `vp-protocol` 341; `vp-store` 461; `vp-daemon` 96; `vp-cli` 204
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 106 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
@@ -1189,12 +1189,12 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,118 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
-| `vp-core` lib | 2,817 passed / 2 ignored |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,124 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `vp-core` lib | 2,819 passed / 2 ignored |
 | `vp-protocol` | 341 passed |
-| `vp-store` | 459 passed plus module governance |
-| `vp-daemon` | 95 passed plus module governance |
-| `vp-cli` | 203 unit + 10 backup integration + 1 module governance |
+| `vp-store` | 461 passed plus module governance |
+| `vp-daemon` | 96 passed plus module governance |
+| `vp-cli` | 204 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 106 lib + 3 bin passed |
 | `xcodebuild test` | 612 app + 132 helper passed, including 31 receipt model/protocol/imported-bundle tests and 9 prompt/schema profile tests; SwiftFormat passed |
@@ -1462,8 +1462,8 @@ run completed both tasks end-to-end:
   role pricing is reported as presence only; a worktree head can be
   unavailable; there is no deterministic replay, full artifact capture,
   cross-session manifest, or signed attestation.
-- Evidence: 5,118 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,817 lib (2 ignored); `vp-cli` 203 unit; `vp-daemon` 95; Swift
+- Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,819 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
   744 (612 app + 132 helper).
 
 ### Read-only adaptation ledgers (2026-12-06)
@@ -1487,8 +1487,8 @@ run completed both tasks end-to-end:
 - Limits: no per-round outcome attribution, no causal ROI, no cross-session
   mining, no recipe promotion/tool pack, no claim/freshness ledger, no UI, and
   no automatic team or tool change.
-- Evidence: 5,118 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,817 lib (2 ignored); `vp-cli` 203 unit; `vp-daemon` 95; Swift
+- Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,819 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
   744 (612 app + 132 helper).
 
 ### Source freshness audit (2026-12-06)
@@ -1504,6 +1504,26 @@ run completed both tasks end-to-end:
 - Limits: local timestamps are not publication dates; categories are
   heuristics; there is no claim ledger, quote-span support check, scheduled
   refresh, policy persistence, UI, or agent tool.
-- Evidence: 5,118 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,817 lib (2 ignored); `vp-cli` 203 unit; `vp-daemon` 95; Swift
+- Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,819 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
   744 (612 app + 132 helper).
+
+### Explicit project claim ledger v1 (2026-12-06)
+
+- Project-scoped `claims` + `claim_events` back
+  `claim.create/list/verify/supersede/archive` and the matching CLI. A claim
+  requires a key, statement, and `source_id` or `source_url`; an optional quote
+  stores only a SHA-256 fingerprint, plus confidence and published/valid-until
+  dates.
+- `stale` is derived from status or a past `valid_until`; stored status is not
+  rewritten by a background job. Supersede is atomic and same-project/same-key;
+  verify extends `valid_until` (future only); archive is terminal. Mutations
+  write bounded audit rows.
+- Limits: no automatic extraction, network fetch, quote-span/support
+  verification, contradiction auto-resolution, FTS/embeddings, retention sweep,
+  bundle export/import, `db-rebuild` reconstruction, agent tool, UI, or merge
+  authority. Claims live in SQLite and normal backups; keys are operator
+  strings.
+- Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,819 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
+  `vp-daemon` 96; Swift 744 (612 app + 132 helper).

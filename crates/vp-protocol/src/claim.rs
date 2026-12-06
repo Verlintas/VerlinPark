@@ -1,0 +1,178 @@
+//! Project-scoped claim ledger (v1).
+//!
+//! A claim is an explicit, source-backed statement. It is not extracted
+//! automatically, is not a truth oracle, and never authorizes work. Creating,
+//! verifying, superseding, and archiving are operator actions; the first slice
+//! exposes no agent tool.
+
+use serde::{Deserialize, Serialize};
+
+pub const CLAIM_STATUS_ACTIVE: &str = "active";
+pub const CLAIM_STATUS_STALE: &str = "stale";
+pub const CLAIM_STATUS_SUPERSEDED: &str = "superseded";
+pub const CLAIM_STATUS_ARCHIVED: &str = "archived";
+
+pub const CLAIM_CONFIDENCE_LOW: &str = "low";
+pub const CLAIM_CONFIDENCE_MEDIUM: &str = "medium";
+pub const CLAIM_CONFIDENCE_HIGH: &str = "high";
+
+pub const CLAIM_MAX_KEY_CHARS: usize = 200;
+pub const CLAIM_MAX_STATEMENT_CHARS: usize = 4_000;
+pub const CLAIM_MAX_QUOTE_CHARS: usize = 4_000;
+pub const CLAIM_MAX_URL_CHARS: usize = 2_048;
+pub const CLAIM_MAX_NOTE_CHARS: usize = 500;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    /// Operator-provided topic key, e.g. `deepseek.cache_ttl` or
+    /// `macos.seatbelt.write_scope`. It is not auto-normalized beyond trimming.
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    /// SHA-256 of the quote, when a quote was supplied. This is a content
+    /// fingerprint, not proof that the quote appears in the source.
+    #[serde(default)]
+    pub quote_sha256: Option<String>,
+    #[serde(default = "default_confidence")]
+    pub confidence: String,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub retrieved_at: String,
+    #[serde(default)]
+    pub last_verified_at: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub supersedes: Vec<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    /// Derived: `valid_until` is in the past or the stored status is `stale`.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+fn default_status() -> String {
+    CLAIM_STATUS_ACTIVE.to_string()
+}
+
+fn default_confidence() -> String {
+    CLAIM_CONFIDENCE_MEDIUM.to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimCreateParams {
+    pub project_id: String,
+    pub key: String,
+    pub statement: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    /// Operator label; defaults to `operator`.
+    #[serde(default)]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimListParams {
+    pub project_id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+    /// 1..=500. Default 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimVerifyParams {
+    pub claim_id: String,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimSupersedeParams {
+    pub claim_id: String,
+    pub replacement_claim_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimArchiveParams {
+    pub claim_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCounts {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub active: u64,
+    #[serde(default)]
+    pub stale: u64,
+    #[serde(default)]
+    pub superseded: u64,
+    #[serde(default)]
+    pub archived: u64,
+    #[serde(default)]
+    pub unverified: u64,
+    /// Active claims whose `valid_until` is within the next 30 days or already
+    /// past.
+    #[serde(default)]
+    pub expiring_soon: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimListResult {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub claims: Vec<Claim>,
+    #[serde(default)]
+    pub counts: ClaimCounts,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimSupersedeResult {
+    #[serde(default)]
+    pub superseded: Claim,
+    #[serde(default)]
+    pub replacement: Claim,
+}

@@ -2797,6 +2797,53 @@ pub(crate) enum Command {
     },
     /// Print a read-only reproduction manifest (inputs only, not a replay).
     Repro { session: String },
+    /// Create one explicit, source-backed project claim.
+    ClaimCreate {
+        project: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        statement: String,
+        #[arg(long = "source-id")]
+        source_id: Option<String>,
+        #[arg(long = "source-url")]
+        source_url: Option<String>,
+        #[arg(long)]
+        quote: Option<String>,
+        #[arg(long = "published-at")]
+        published_at: Option<String>,
+        #[arg(long = "valid-until")]
+        valid_until: Option<String>,
+        #[arg(long, value_parser = ["low", "medium", "high"])]
+        confidence: Option<String>,
+        #[arg(long = "by")]
+        created_by: Option<String>,
+    },
+    /// List project claims with derived stale/unverified counts.
+    Claims {
+        project: String,
+        #[arg(long, value_parser = ["active", "stale", "superseded", "archived", "all"])]
+        status: Option<String>,
+        #[arg(long = "key-prefix")]
+        key_prefix: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Mark one claim as verified now, optionally extending valid_until.
+    ClaimVerify {
+        claim_id: String,
+        #[arg(long = "valid-until")]
+        valid_until: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Supersede one claim with another claim that uses the same key.
+    ClaimSupersede {
+        claim_id: String,
+        replacement_claim_id: String,
+    },
+    /// Archive an active or stale claim.
+    ClaimArchive { claim_id: String },
     /// Read-only deliberation and team health ledger.
     Insight { session: String },
     /// Propose repeated tool sequences as recipe candidates (read-only).

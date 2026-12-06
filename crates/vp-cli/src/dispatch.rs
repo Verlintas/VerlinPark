@@ -29,6 +29,7 @@ mod artifact;
 mod backup;
 mod cache;
 mod checkpoint;
+mod claim;
 mod gate;
 mod git;
 mod mailbox;
@@ -221,6 +222,11 @@ pub(crate) async fn run_command(
         | Command::SourceRetrievalPolicySet { .. }
         | Command::SourceIndex { .. }
         | Command::SourceIndexRebuild { .. } => source::dispatch(command, discovery, json).await,
+        Command::ClaimCreate { .. }
+        | Command::Claims { .. }
+        | Command::ClaimVerify { .. }
+        | Command::ClaimSupersede { .. }
+        | Command::ClaimArchive { .. } => claim::dispatch(command, discovery, json).await,
         Command::OrchestrationPolicy { .. }
         | Command::OrchestrationPolicySet { .. }
         | Command::Orchestration { .. }

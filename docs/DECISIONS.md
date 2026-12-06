@@ -277,6 +277,7 @@
 | [0271](adr/0271-read-only-adaptation-ledgers.md) | `session.insight` and `session.recipes` expose advisory-only deliberation/team health and repeated tool-sequence candidates; they append no events, register no tools, and do not prove causal ROI or authorize team/tool changes | Accepted (2026-12-06) | Runtime/Observability |
 | [0272](adr/0272-deliberation-round-receipts.md) | Each roundtable round emits a hash-only receipt (proposal-set hash, changed flag, plan revision, per-round Manager usage); `session.insight` exposes per-round cost/change proxies, not causal adoption or quality | Accepted (2026-12-06) | Runtime/Observability |
 | [0273](adr/0273-source-freshness-audit.md) | `source.freshness` reports local source age/class/stale and missing URI/hash from `updated_at` and labels; it does not fetch, re-hash, verify claims, or mutate sources | Accepted (2026-12-06) | Sources/Observability |
+| [0274](adr/0274-explicit-project-claim-ledger.md) | A project-scoped explicit claim ledger (`claim.create/list/verify/supersede/archive`) records source-backed statements with dates/confidence/status and an audit table; it does not auto-extract, fetch, span-verify, or authorize work | Accepted (2026-12-06) | Claims/Observability |
 
 ---
 
