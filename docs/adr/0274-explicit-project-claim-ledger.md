@@ -36,6 +36,10 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
 - `claim.archive`: terminal archive for active/stale rows; idempotent.
 - `claim.history`: bounded 1–200 audit events, newest first; payloads are
   metadata only, never the statement, quote, or source content.
+- `claim.list` and lifecycle reads derive `source_freshness_class`,
+  `source_age_days`, and `source_stale` from the linked source's `updated_at`
+  with the default source-freshness thresholds. This is local age metadata,
+  not a fetch or truth check.
 - Every mutation inserts a bounded `claim_events` row (`created`, `verified`,
   `superseded`, `supersedes`, `archived`). Claim rows and events are
   project-scoped SQLite data, included in normal backups.

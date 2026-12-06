@@ -1224,12 +1224,17 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
                 "     "
             };
             lines.push(format!(
-                "  {} {:<10} {:<10} key={} valid_until={}  {}",
+                "  {} {:<10} {:<10} key={} valid_until={} source={}  {}",
                 stale,
                 claim["status"].as_str().unwrap_or("?"),
                 claim["confidence"].as_str().unwrap_or("?"),
                 claim["key"].as_str().unwrap_or("?"),
                 claim["valid_until"].as_str().unwrap_or("-"),
+                match claim["source_stale"].as_bool() {
+                    Some(true) => "stale",
+                    Some(false) => "fresh",
+                    None => "-",
+                },
                 claim["statement"].as_str().unwrap_or("")
             ));
         }
@@ -1241,6 +1246,58 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
                 lines.push(format!("  warning: {warning}"));
             }
         }
+        return Some(lines);
+    }
+    if let Some(conflicts) = value.get("conflicts").and_then(Value::as_array)
+        && value.get("counts").is_some()
+        && value.get("active_claims").is_some()
+    {
+        let counts = &value["counts"];
+        let mut lines = vec![format!(
+            "claim conflicts: project={} active={}/{} keys_with_multiple={} duplicate_groups={} competing_groups={} truncated={}",
+            value["project_id"].as_str().unwrap_or("?"),
+            value["active_claims"].as_u64().unwrap_or(0),
+            value["total_claims"].as_u64().unwrap_or(0),
+            counts["keys_with_multiple_active"].as_u64().unwrap_or(0),
+            counts["duplicate_groups"].as_u64().unwrap_or(0),
+            counts["competing_groups"].as_u64().unwrap_or(0),
+            value["truncated"].as_bool().unwrap_or(false)
+        )];
+        for group in conflicts.iter().take(50) {
+            lines.push(format!(
+                "  [{}] key={} claims={} newest={}",
+                group["kind"].as_str().unwrap_or("?"),
+                group["key"].as_str().unwrap_or("?"),
+                group["claims"]
+                    .as_array()
+                    .map(|rows| rows.len().to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+                group["newest_at"].as_str().unwrap_or("?")
+            ));
+            for claim in group["claims"].as_array().into_iter().flatten().take(5) {
+                lines.push(format!(
+                    "      {} {:<10} {:<7} stale={} source_stale={}  {}",
+                    claim["id"].as_str().unwrap_or("?"),
+                    claim["status"].as_str().unwrap_or("?"),
+                    claim["confidence"].as_str().unwrap_or("?"),
+                    claim["stale"].as_bool().unwrap_or(false),
+                    match claim["source_stale"].as_bool() {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "-",
+                    },
+                    claim["statement"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+        lines.push(
+            "  grouping is by operator key, not semantic contradiction detection".to_string(),
+        );
         return Some(lines);
     }
     if value.get("claim_id").is_some()
@@ -1339,6 +1396,19 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
                 .unwrap_or("-"),
             claim["valid_until"].as_str().unwrap_or("-"),
             claim["last_verified_at"].as_str().unwrap_or("-")
+        ));
+        lines.push(format!(
+            "  source_freshness={} age_days={} stale={}",
+            claim["source_freshness_class"].as_str().unwrap_or("-"),
+            claim["source_age_days"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            match claim["source_stale"].as_bool() {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "-",
+            }
         ));
         lines.push(format!("  {}", claim["statement"].as_str().unwrap_or("")));
         return Some(lines);

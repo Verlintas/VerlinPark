@@ -280,6 +280,7 @@
 | [0274](adr/0274-explicit-project-claim-ledger.md) | A project-scoped explicit claim ledger (`claim.create/list/verify/supersede/archive`) records source-backed statements with dates/confidence/status and an audit table; it does not auto-extract, fetch, span-verify, or authorize work | Accepted (2026-12-06) | Claims/Observability |
 | [0275](adr/0275-deterministic-adaptation-proposals.md) | `session.insight` adds fixed-rule advisory proposals (repeated rounds, missing plan decision, spend share, Verifier rejections, conflicts, blocked tasks, no merge evidence); every proposal is non-automatic and operator-approval-required | Accepted (2026-12-07) | Runtime/Observability |
 | [0276](adr/0276-deterministic-claim-quote-check.md) | `claim.check` pages local source chunks and reports exact per-chunk quote presence with bounded scan/truncation; it does not fetch, re-hash, judge support, or modify the claim | Accepted (2026-12-07) | Claims/Observability |
+| [0277](adr/0277-claim-conflict-audit.md) | `claim.conflicts` groups open claims by operator key into duplicate/competing groups with bounded evidence; it does not decide truth, resolve, verify, supersede, or mutate claims | Accepted (2026-12-07) | Claims/Observability |
 
 ---
 

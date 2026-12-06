@@ -234,6 +234,12 @@ async fn claim_rpcs_cover_the_explicit_lifecycle() {
     )
     .await;
     let second_id = second.result.unwrap()["id"].as_str().unwrap().to_string();
+    let conflicts = call(&state, "claim.conflicts", json!({"project_id": project.id})).await;
+    assert!(conflicts.error.is_none(), "{:?}", conflicts.error);
+    let conflicts = conflicts.result.expect("claim conflicts");
+    assert_eq!(conflicts["counts"]["competing_groups"], 1);
+    assert_eq!(conflicts["counts"]["keys_with_multiple_active"], 1);
+
     let superseded = call(
         &state,
         "claim.supersede",

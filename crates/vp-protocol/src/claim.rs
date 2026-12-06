@@ -70,6 +70,14 @@ pub struct Claim {
     /// Derived: `valid_until` is in the past or the stored status is `stale`.
     #[serde(default)]
     pub stale: bool,
+    /// Derived from the linked source's `updated_at` with the default
+    /// volatile/stable thresholds. `None` when there is no local source.
+    #[serde(default)]
+    pub source_freshness_class: Option<String>,
+    #[serde(default)]
+    pub source_age_days: Option<u64>,
+    #[serde(default)]
+    pub source_stale: Option<bool>,
 }
 
 fn default_status() -> String {
@@ -169,6 +177,86 @@ pub struct ClaimCheckResult {
     /// `source_missing`, `source_has_no_chunks`, or `truncated`.
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimConflictsParams {
+    pub project_id: String,
+    /// Group cap, 1..=200. Default 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimConflictRow {
+    #[serde(default)]
+    pub id: String,
+    /// Short display statement; never the full quote or source content.
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_verified_at: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_stale: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimConflictGroup {
+    #[serde(default)]
+    pub key: String,
+    /// `duplicate` when every active statement hash matches; `competing`
+    /// when at least two differ. Grouping is by operator key, not semantics.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub claims: Vec<ClaimConflictRow>,
+    #[serde(default)]
+    pub newest_at: String,
+    #[serde(default)]
+    pub oldest_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimConflictCounts {
+    #[serde(default)]
+    pub keys_with_multiple_active: u64,
+    #[serde(default)]
+    pub duplicate_groups: u64,
+    #[serde(default)]
+    pub competing_groups: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimConflictsResult {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub generated_at: String,
+    /// Always true. Grouping is not semantic contradiction detection.
+    #[serde(default)]
+    pub advisory_only: bool,
+    #[serde(default)]
+    pub total_claims: u64,
+    #[serde(default)]
+    pub active_claims: u64,
+    #[serde(default)]
+    pub counts: ClaimConflictCounts,
+    #[serde(default)]
+    pub conflicts: Vec<ClaimConflictGroup>,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

@@ -3674,6 +3674,23 @@ actor CoreClient {
         .decode(ProjectClaimHistoryResult.self)
     }
 
+    /// Bounded, read-only same-key grouping. The daemon clamps the group limit
+    /// to 1...200; grouping is by operator key, not semantic contradiction
+    /// detection, and this call never resolves a claim.
+    func claimConflicts(
+        projectID: String,
+        limit: Int = ClaimConflictsRequestLimit.cardGroupLimit
+    ) async throws -> ProjectClaimConflictsResult {
+        try await request(
+            method: "claim.conflicts",
+            params: [
+                "project_id": .string(projectID),
+                "limit": .number(Double(ClaimConflictsRequestLimit.clamp(limit))),
+            ]
+        )
+        .decode(ProjectClaimConflictsResult.self)
+    }
+
     func sources(
         projectID: String,
         query: String? = nil,

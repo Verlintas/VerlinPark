@@ -8,9 +8,10 @@ use vp_protocol::claim::{
     CLAIM_CONFIDENCE_HIGH, CLAIM_CONFIDENCE_LOW, CLAIM_CONFIDENCE_MEDIUM, CLAIM_MAX_KEY_CHARS,
     CLAIM_MAX_NOTE_CHARS, CLAIM_MAX_QUOTE_CHARS, CLAIM_MAX_STATEMENT_CHARS, CLAIM_MAX_URL_CHARS,
     CLAIM_STATUS_ACTIVE, CLAIM_STATUS_ARCHIVED, CLAIM_STATUS_STALE, CLAIM_STATUS_SUPERSEDED, Claim,
-    ClaimArchiveParams, ClaimCheckParams, ClaimCheckResult, ClaimCounts, ClaimCreateParams,
-    ClaimHistoryParams, ClaimHistoryResult, ClaimListParams, ClaimListResult, ClaimSupersedeParams,
-    ClaimSupersedeResult, ClaimVerifyParams,
+    ClaimArchiveParams, ClaimCheckParams, ClaimCheckResult, ClaimConflictCounts,
+    ClaimConflictGroup, ClaimConflictRow, ClaimConflictsParams, ClaimConflictsResult, ClaimCounts,
+    ClaimCreateParams, ClaimHistoryParams, ClaimHistoryResult, ClaimListParams, ClaimListResult,
+    ClaimSupersedeParams, ClaimSupersedeResult, ClaimVerifyParams,
 };
 
 const LIST_DEFAULT_LIMIT: u32 = 100;
@@ -79,6 +80,9 @@ impl Engine {
         let quote_sha256 = quote
             .as_deref()
             .map(|value| crate::sha256_hex(value.as_bytes()));
+        let source_derived = source
+            .as_ref()
+            .map(crate::engine::sources::freshness::default_source_freshness);
         let now = vp_protocol::now_rfc3339();
         let claim = Claim {
             id: format!("claim-{}", Uuid::new_v4()),
@@ -101,6 +105,9 @@ impl Engine {
             created_at: now.clone(),
             updated_at: now,
             stale: false,
+            source_freshness_class: source_derived.as_ref().map(|(class, _, _)| class.clone()),
+            source_age_days: source_derived.as_ref().and_then(|(_, age, _)| *age),
+            source_stale: source_derived.as_ref().and_then(|(_, _, stale)| *stale),
         };
         let store = self.store.clone();
         let event = json!({
@@ -114,6 +121,11 @@ impl Engine {
             tokio::task::spawn_blocking(move || store.insert_claim(&claim, &event)).await??;
         let mut stored = stored;
         apply_stale(&mut stored, OffsetDateTime::now_utc());
+        if let Some((class, age, stale)) = source_derived {
+            stored.source_freshness_class = Some(class);
+            stored.source_age_days = age;
+            stored.source_stale = stale;
+        }
         Ok(stored)
     }
 
@@ -162,6 +174,7 @@ impl Engine {
         for row in &mut rows {
             apply_stale(row, now);
         }
+        self.enrich_claim_sources(&mut rows).await?;
         let counts = claim_counts(&rows, now);
         let generated_at = vp_protocol::now_rfc3339();
         rows.retain(|row| {
@@ -237,6 +250,8 @@ impl Engine {
         .await??;
         let mut stored = stored.ok_or_else(|| anyhow!("claim not found: {claim_id}"))?;
         apply_stale(&mut stored, OffsetDateTime::now_utc());
+        self.enrich_claim_sources(std::slice::from_mut(&mut stored))
+            .await?;
         Ok(stored)
     }
 
@@ -261,9 +276,136 @@ impl Engine {
         let now = OffsetDateTime::now_utc();
         apply_stale(&mut superseded, now);
         apply_stale(&mut replacement, now);
+        self.enrich_claim_sources(std::slice::from_mut(&mut superseded))
+            .await?;
+        self.enrich_claim_sources(std::slice::from_mut(&mut replacement))
+            .await?;
         Ok(ClaimSupersedeResult {
             superseded,
             replacement,
+        })
+    }
+
+    /// Read-only same-key grouping. It reports duplicate or competing active
+    /// claims but never decides which one is true and never mutates them.
+    pub async fn claim_conflicts(
+        &self,
+        params: ClaimConflictsParams,
+    ) -> Result<ClaimConflictsResult> {
+        let project_id = params.project_id.trim().to_string();
+        if project_id.is_empty() {
+            anyhow::bail!("project_id is required");
+        }
+        let store = self.store.clone();
+        let project_for_check = project_id.clone();
+        if tokio::task::spawn_blocking(move || store.get_project(&project_for_check))
+            .await??
+            .is_none()
+        {
+            anyhow::bail!("project not found: {project_id}");
+        }
+        let limit = params.limit.unwrap_or(100).clamp(1, 200) as usize;
+        let store = self.store.clone();
+        let project_for_rows = project_id.clone();
+        let rows =
+            tokio::task::spawn_blocking(move || store.claim_rows(&project_for_rows)).await??;
+        let total_claims = rows.len() as u64;
+        let now = OffsetDateTime::now_utc();
+        let mut open = Vec::new();
+        for mut row in rows {
+            if matches!(
+                row.status.as_str(),
+                CLAIM_STATUS_SUPERSEDED | CLAIM_STATUS_ARCHIVED
+            ) {
+                continue;
+            }
+            apply_stale(&mut row, now);
+            open.push(row);
+        }
+        let active_claims = open.len() as u64;
+        self.enrich_claim_sources(&mut open).await?;
+        let mut groups: std::collections::BTreeMap<String, Vec<Claim>> =
+            std::collections::BTreeMap::new();
+        for row in open {
+            groups.entry(row.key.clone()).or_default().push(row);
+        }
+        let mut counts = ClaimConflictCounts::default();
+        let mut conflicts = Vec::new();
+        for (key, mut rows) in groups.into_iter().filter(|(_, rows)| rows.len() >= 2) {
+            counts.keys_with_multiple_active = counts.keys_with_multiple_active.saturating_add(1);
+            rows.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let statements = rows
+                .iter()
+                .map(|row| crate::sha256_hex(row.statement.as_bytes()))
+                .collect::<std::collections::BTreeSet<_>>();
+            let kind = if statements.len() > 1 {
+                counts.competing_groups = counts.competing_groups.saturating_add(1);
+                "competing"
+            } else {
+                counts.duplicate_groups = counts.duplicate_groups.saturating_add(1);
+                "duplicate"
+            };
+            let newest_at = rows
+                .iter()
+                .map(|row| row.updated_at.clone())
+                .max()
+                .unwrap_or_default();
+            let oldest_at = rows
+                .iter()
+                .map(|row| row.updated_at.clone())
+                .min()
+                .unwrap_or_default();
+            conflicts.push(ClaimConflictGroup {
+                key,
+                kind: kind.to_string(),
+                claims: rows
+                    .into_iter()
+                    .take(20)
+                    .map(|row| ClaimConflictRow {
+                        id: row.id,
+                        statement: truncate_chars(&row.statement, 240),
+                        status: row.status,
+                        stale: row.stale,
+                        confidence: row.confidence,
+                        updated_at: row.updated_at,
+                        last_verified_at: row.last_verified_at,
+                        source_url: row.source_url,
+                        source_stale: row.source_stale,
+                    })
+                    .collect(),
+                newest_at,
+                oldest_at,
+            });
+        }
+        conflicts.sort_by(|left, right| {
+            right
+                .kind
+                .cmp(&left.kind)
+                .then_with(|| right.newest_at.cmp(&left.newest_at))
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        let truncated = conflicts.len() > limit;
+        conflicts.truncate(limit);
+        Ok(ClaimConflictsResult {
+            project_id,
+            generated_at: vp_protocol::now_rfc3339(),
+            advisory_only: true,
+            total_claims,
+            active_claims,
+            counts,
+            conflicts,
+            truncated,
+            warnings: vec![
+                "grouping uses the operator-provided key; it is not semantic contradiction detection"
+                    .to_string(),
+                "different statements under one key may be complementary; no claim was resolved or changed"
+                    .to_string(),
+            ],
         })
     }
 
@@ -458,6 +600,51 @@ fn parse_time(value: &str) -> Result<OffsetDateTime> {
     OffsetDateTime::parse(value, &Rfc3339).map_err(|error| anyhow!("invalid timestamp: {error}"))
 }
 
+impl Engine {
+    /// Attach default-threshold source freshness to claim rows. Missing or
+    /// unparsable sources leave the derived fields as `None`.
+    async fn enrich_claim_sources(&self, claims: &mut [Claim]) -> Result<()> {
+        let source_ids = claims
+            .iter()
+            .filter_map(|claim| claim.source_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut derived = std::collections::BTreeMap::new();
+        for source_id in source_ids {
+            let store = self.store.clone();
+            let id = source_id.clone();
+            let source = tokio::task::spawn_blocking(move || store.get_source(&id)).await??;
+            if let Some(source) = source {
+                derived.insert(
+                    source_id,
+                    crate::engine::sources::freshness::default_source_freshness(&source),
+                );
+            }
+        }
+        for claim in claims {
+            let Some(source_id) = claim.source_id.as_deref() else {
+                continue;
+            };
+            let Some((class, age, stale)) = derived.get(source_id) else {
+                continue;
+            };
+            claim.source_freshness_class = Some(class.clone());
+            claim.source_age_days = *age;
+            claim.source_stale = *stale;
+        }
+        Ok(())
+    }
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let truncated = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 fn apply_stale(claim: &mut Claim, now: OffsetDateTime) {
     let expired = claim
         .valid_until
@@ -576,6 +763,8 @@ mod tests {
             created.source_url.as_deref(),
             Some("https://example.com/docs")
         );
+        assert_eq!(created.source_freshness_class.as_deref(), Some("volatile"));
+        assert_eq!(created.source_stale, Some(false));
         assert_eq!(created.quote_sha256.as_deref().map(str::len), Some(64));
 
         let listed = engine
@@ -599,6 +788,38 @@ mod tests {
             })
             .await
             .unwrap();
+        let conflicts = engine
+            .claim_conflicts(ClaimConflictsParams {
+                project_id: project.id.clone(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(conflicts.counts.competing_groups, 1);
+        assert_eq!(conflicts.counts.keys_with_multiple_active, 1);
+        assert_eq!(conflicts.conflicts[0].kind, "competing");
+        assert_eq!(conflicts.conflicts[0].claims.len(), 2);
+
+        for _ in 0..2 {
+            engine
+                .claim_create(ClaimCreateParams {
+                    key: "same.key".into(),
+                    statement: "Identical statement.".into(),
+                    ..create_params(&project.id, &source_id, "same.key")
+                })
+                .await
+                .unwrap();
+        }
+        let conflicts = engine
+            .claim_conflicts(ClaimConflictsParams {
+                project_id: project.id.clone(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(conflicts.counts.duplicate_groups, 1);
+        assert_eq!(conflicts.counts.keys_with_multiple_active, 2);
+
         let verified = engine
             .claim_verify(ClaimVerifyParams {
                 claim_id: replacement.id.clone(),
@@ -666,14 +887,36 @@ mod tests {
 
     #[tokio::test]
     async fn derived_stale_counts_do_not_change_stored_status() {
-        let (_data, store, project, source_id) = fixture();
+        let (_data, store, project, _source_id) = fixture();
         let engine = Engine::new(store.clone());
+        let old_source = vp_protocol::types::Source {
+            id: "src-old".into(),
+            project_id: project.id.clone(),
+            kind: "web".into(),
+            collection: None,
+            title: "Old docs".into(),
+            uri: Some("https://example.com/old".into()),
+            mime_type: None,
+            status: "indexed".into(),
+            size_bytes: 10,
+            sha256: "cd".repeat(32),
+            revision: 1,
+            chunk_count: 0,
+            char_count: 0,
+            token_count: 0,
+            error: None,
+            labels: Vec::new(),
+            created_at: "2025-01-01T00:00:00Z".into(),
+            updated_at: "2025-01-01T00:00:00Z".into(),
+            indexed_at: None,
+        };
+        store.insert_source(&old_source, &[]).unwrap();
         let claim = Claim {
             id: "claim-stale".into(),
             project_id: project.id.clone(),
             key: "api.old".into(),
             statement: "An older statement.".into(),
-            source_id: Some(source_id),
+            source_id: Some("src-old".into()),
             source_url: Some("https://example.com/docs".into()),
             quote: None,
             quote_sha256: None,
@@ -689,6 +932,9 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
             stale: false,
+            source_freshness_class: None,
+            source_age_days: None,
+            source_stale: None,
         };
         store.insert_claim(&claim, &json!({})).unwrap();
         let listed = engine
@@ -703,6 +949,11 @@ mod tests {
         assert_eq!(listed.counts.stale, 1);
         assert_eq!(listed.claims.len(), 1);
         assert!(listed.claims[0].stale);
+        assert_eq!(
+            listed.claims[0].source_freshness_class.as_deref(),
+            Some("volatile")
+        );
+        assert_eq!(listed.claims[0].source_stale, Some(true));
         assert_eq!(
             store.get_claim("claim-stale").unwrap().unwrap().status,
             "active"

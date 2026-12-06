@@ -324,6 +324,365 @@ struct ProjectClaimListResult: Codable, Sendable {
     }
 }
 
+// MARK: - Same-key conflict audit
+
+/// Read-only grouping result from `claim.conflicts`. Groups are formed by the
+/// operator-provided claim key; a group is `duplicate` when every active
+/// statement hash matches and `competing` when at least two differ. This is not
+/// semantic contradiction detection and no grouping resolves a claim.
+enum ClaimConflictKind: String, Sendable {
+    case duplicate
+    case competing
+    case unknown
+
+    static func kind(raw: String) -> ClaimConflictKind {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ClaimConflictKind(rawValue: normalized) ?? .unknown
+    }
+
+    var label: String {
+        switch self {
+        case .duplicate: "Duplicate"
+        case .competing: "Competing"
+        case .unknown: "Unknown group"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .duplicate:
+            "Every active claim in this group has the same statement text."
+        case .competing:
+            "At least two active statements under this key differ."
+        case .unknown:
+            "The daemon returned a group kind this client does not recognize."
+        }
+    }
+}
+
+struct ClaimConflictCounts: Codable, Hashable, Sendable {
+    let keysWithMultipleActive: Int
+    let duplicateGroups: Int
+    let competingGroups: Int
+
+    enum CodingKeys: String, CodingKey {
+        case keysWithMultipleActive = "keys_with_multiple_active"
+        case duplicateGroups = "duplicate_groups"
+        case competingGroups = "competing_groups"
+    }
+
+    init(
+        keysWithMultipleActive: Int = 0,
+        duplicateGroups: Int = 0,
+        competingGroups: Int = 0
+    ) {
+        self.keysWithMultipleActive = max(0, keysWithMultipleActive)
+        self.duplicateGroups = max(0, duplicateGroups)
+        self.competingGroups = max(0, competingGroups)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        keysWithMultipleActive = Self.nonNegative(container, .keysWithMultipleActive)
+        duplicateGroups = Self.nonNegative(container, .duplicateGroups)
+        competingGroups = Self.nonNegative(container, .competingGroups)
+    }
+
+    private static func nonNegative(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys
+    ) -> Int {
+        guard let raw = try? container.decodeIfPresent(Int64.self, forKey: key) else { return 0 }
+        return max(0, Int(clamping: raw))
+    }
+
+    static let empty = ClaimConflictCounts()
+}
+
+/// One bounded claim row inside a conflict group. The daemon truncates the
+/// statement before sending it; unknown status/confidence strings are kept and
+/// rendered verbatim rather than coerced.
+struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
+    let id: String
+    let statement: String
+    let status: String
+    let stale: Bool
+    let confidence: String
+    let updatedAt: String
+    let lastVerifiedAt: String?
+    let sourceURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, statement, status, stale, confidence
+        case updatedAt = "updated_at"
+        case lastVerifiedAt = "last_verified_at"
+        case sourceURL = "source_url"
+    }
+
+    init(
+        id: String = "",
+        statement: String = "",
+        status: String = "unknown",
+        stale: Bool = false,
+        confidence: String = "unknown",
+        updatedAt: String = "",
+        lastVerifiedAt: String? = nil,
+        sourceURL: String? = nil
+    ) {
+        self.id = id
+        self.statement = statement
+        self.status = status
+        self.stale = stale
+        self.confidence = confidence
+        self.updatedAt = updatedAt
+        self.lastVerifiedAt = lastVerifiedAt
+        self.sourceURL = sourceURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        statement = try container.decodeIfPresent(String.self, forKey: .statement) ?? ""
+        let rawStatus = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        status = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "unknown"
+            : rawStatus
+        stale = try container.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        let rawConfidence =
+            try container.decodeIfPresent(String.self, forKey: .confidence) ?? ""
+        confidence = rawConfidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "unknown"
+            : rawConfidence
+        updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        lastVerifiedAt = try container.decodeIfPresent(String.self, forKey: .lastVerifiedAt)
+        sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
+    }
+
+    var statusKind: ProjectClaimStatusKind {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "active": .active
+        case "stale": .stale
+        case "superseded": .superseded
+        case "archived": .archived
+        default: .unknown
+        }
+    }
+
+    /// The daemon derives `stale` from the stored status or a past
+    /// `valid_until`; the status fallback keeps partial rows honest.
+    var isStale: Bool {
+        stale || statusKind == .stale
+    }
+
+    var statusLabel: String {
+        switch statusKind {
+        case .active: "Active"
+        case .stale: "Stale"
+        case .superseded: "Superseded"
+        case .archived: "Archived"
+        case .unknown: claimHumanized(status, fallback: "Unknown status")
+        }
+    }
+
+    var confidenceLabel: String {
+        switch confidence.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "low": "Low"
+        case "medium": "Medium"
+        case "high": "High"
+        case "unknown", "": "Unknown"
+        default: claimHumanized(confidence, fallback: "Unknown confidence")
+        }
+    }
+
+    func shortStatement(maxCharacters: Int = 140) -> String {
+        let collapsed = statement
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard collapsed.count > maxCharacters else { return collapsed }
+        let clipped = String(collapsed.prefix(maxCharacters))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return clipped + "…"
+    }
+}
+
+/// One same-key group. The daemon caps `claims` at 20 rows and the card shows a
+/// shorter display window; the group order is the daemon's deterministic
+/// competing-first / newest-first order.
+struct ProjectClaimConflictGroup: Codable, Hashable, Identifiable, Sendable {
+    let key: String
+    let kind: String
+    let claims: [ProjectClaimConflictRow]
+    let newestAt: String
+    let oldestAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case key, kind, claims
+        case newestAt = "newest_at"
+        case oldestAt = "oldest_at"
+    }
+
+    init(
+        key: String = "",
+        kind: String = "unknown",
+        claims: [ProjectClaimConflictRow] = [],
+        newestAt: String = "",
+        oldestAt: String = ""
+    ) {
+        self.key = key
+        self.kind = kind
+        self.claims = claims
+        self.newestAt = newestAt
+        self.oldestAt = oldestAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decodeIfPresent(String.self, forKey: .key) ?? ""
+        let rawKind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        kind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "unknown"
+            : rawKind
+        claims = try container.decodeIfPresent(
+            [ProjectClaimConflictRow].self,
+            forKey: .claims
+        ) ?? []
+        newestAt = try container.decodeIfPresent(String.self, forKey: .newestAt) ?? ""
+        oldestAt = try container.decodeIfPresent(String.self, forKey: .oldestAt) ?? ""
+    }
+
+    var id: String {
+        key.isEmpty ? "\(kind)#\(newestAt)" : key
+    }
+
+    var kindKind: ClaimConflictKind {
+        ClaimConflictKind.kind(raw: kind)
+    }
+
+    var kindLabel: String {
+        let kind = kindKind
+        guard kind == .unknown else { return kind.label }
+        return claimHumanized(self.kind, fallback: "Unknown group")
+    }
+
+    var newestLabel: String {
+        let trimmed = newestAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Unknown time" : trimmed
+    }
+
+    var claimCountLabel: String {
+        claims.count == 1 ? "1 claim" : "\(claims.count) claims"
+    }
+
+    func displayClaims(
+        limit: Int = ClaimConflictsRequestLimit.displayClaimLimit
+    ) -> [ProjectClaimConflictRow] {
+        Array(claims.prefix(max(0, limit)))
+    }
+}
+
+struct ProjectClaimConflictsResult: Codable, Hashable, Sendable {
+    let projectID: String
+    let generatedAt: String
+    let advisoryOnly: Bool
+    let totalClaims: Int
+    let activeClaims: Int
+    let counts: ClaimConflictCounts
+    let conflicts: [ProjectClaimConflictGroup]
+    let truncated: Bool
+    let warnings: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case projectID = "project_id"
+        case generatedAt = "generated_at"
+        case advisoryOnly = "advisory_only"
+        case totalClaims = "total_claims"
+        case activeClaims = "active_claims"
+        case counts, conflicts, truncated, warnings
+    }
+
+    init(
+        projectID: String = "",
+        generatedAt: String = "",
+        advisoryOnly: Bool = true,
+        totalClaims: Int = 0,
+        activeClaims: Int = 0,
+        counts: ClaimConflictCounts = .empty,
+        conflicts: [ProjectClaimConflictGroup] = [],
+        truncated: Bool = false,
+        warnings: [String] = []
+    ) {
+        self.projectID = projectID
+        self.generatedAt = generatedAt
+        self.advisoryOnly = advisoryOnly
+        self.totalClaims = max(0, totalClaims)
+        self.activeClaims = max(0, activeClaims)
+        self.counts = counts
+        self.conflicts = conflicts
+        self.truncated = truncated
+        self.warnings = warnings
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try container.decodeIfPresent(String.self, forKey: .projectID) ?? ""
+        generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        // Missing is treated as advisory: this client never treats grouping as
+        // authority, so a partial older payload must not imply otherwise.
+        advisoryOnly = try container.decodeIfPresent(Bool.self, forKey: .advisoryOnly) ?? true
+        totalClaims = Self.nonNegative(container, .totalClaims)
+        activeClaims = Self.nonNegative(container, .activeClaims)
+        counts =
+            try container.decodeIfPresent(ClaimConflictCounts.self, forKey: .counts)
+                ?? .empty
+        conflicts = try container.decodeIfPresent(
+            [ProjectClaimConflictGroup].self,
+            forKey: .conflicts
+        ) ?? []
+        truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+
+    private static func nonNegative(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys
+    ) -> Int {
+        guard let raw = try? container.decodeIfPresent(Int64.self, forKey: key) else { return 0 }
+        return max(0, Int(clamping: raw))
+    }
+
+    func displayGroups(
+        limit: Int = ClaimConflictsRequestLimit.cardGroupLimit
+    ) -> [ProjectClaimConflictGroup] {
+        Array(conflicts.prefix(max(0, limit)))
+    }
+}
+
+/// The daemon clamps `claim.conflicts` to 1...200 groups (default 100). The
+/// card asks for 20 groups and renders at most 5 claims per group; neither read
+/// resolves, verifies, supersedes, or archives a claim.
+enum ClaimConflictsRequestLimit {
+    static let minimum = 1
+    static let maximum = 200
+    static let daemonDefault = 100
+    static let cardGroupLimit = 20
+    static let displayClaimLimit = 5
+
+    static func clamp(_ raw: Int) -> Int {
+        min(max(raw, minimum), maximum)
+    }
+}
+
+/// Read-only same-key grouping. The app never calls claim.create, claim.verify,
+/// claim.supersede, or claim.archive, and grouping never resolves a group.
+protocol ClaimConflictRPC: Sendable {
+    func claimConflicts(
+        projectID: String,
+        limit: Int
+    ) async throws -> ProjectClaimConflictsResult
+}
+
+extension CoreClient: ClaimConflictRPC {}
+
 /// Typed failure for the read-only card. A missing `claim.list` method is a
 /// compatibility state, not an empty ledger: the card says the daemon is too
 /// old instead of rendering "0 claims".

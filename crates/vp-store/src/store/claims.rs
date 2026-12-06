@@ -30,6 +30,9 @@ fn map_claim(row: &rusqlite::Row<'_>) -> rusqlite::Result<Claim> {
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
         stale: false,
+        source_freshness_class: None,
+        source_age_days: None,
+        source_stale: None,
     })
 }
 
@@ -306,6 +309,9 @@ mod tests {
             created_at: "2026-12-06T00:00:00Z".into(),
             updated_at: "2026-12-06T00:00:00Z".into(),
             stale: false,
+            source_freshness_class: None,
+            source_age_days: None,
+            source_stale: None,
         }
     }
 

@@ -588,6 +588,7 @@ struct DashboardView: View {
             await model.loadCheckpointStats()
         case .storage:
             await model.loadClaimLedger(force: true)
+            await model.loadClaimConflicts(force: true)
             await model.loadMemories()
             await model.loadMemoryPolicy()
             await model.loadArtifactPolicy()

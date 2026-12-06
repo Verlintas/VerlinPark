@@ -83,6 +83,13 @@ pub(super) async fn dispatch(
         Command::ClaimCheck { claim_id } => {
             rpc(&discovery, "claim.check", json!({"claim_id": claim_id})).await?
         }
+        Command::ClaimConflicts { project, limit } => {
+            let mut params = json!({"project_id": project});
+            if let Some(limit) = limit {
+                params["limit"] = json!(limit);
+            }
+            rpc(&discovery, "claim.conflicts", params).await?
+        }
         Command::ClaimHistory { claim_id, limit } => {
             let mut params = json!({"claim_id": claim_id});
             if let Some(limit) = limit {

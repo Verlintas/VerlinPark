@@ -65,6 +65,7 @@ final class AppModel {
         didSet {
             if oldValue != selectedProjectID {
                 resetClaimDetailState()
+                resetClaimConflictsState()
             }
         }
     }
@@ -414,6 +415,18 @@ final class AppModel {
     var claimLedgerProjectID: String?
     var claimLedgerFilter: ClaimLedgerStatusFilter = .all
     var claimLedgerWindow: ClaimLedgerWindow = .twenty
+    // Read-only same-key conflict grouping. This is an independent read: a
+    // claim.conflicts failure never clears the ledger rows or counts, and the
+    // card exposes no resolve/supersede/archive control for a group.
+    var claimConflicts: ProjectClaimConflictsResult?
+    var claimConflictsBusy = false
+    var claimConflictsError: ClaimLedgerErrorSurface?
+    var claimConflictsLoaded = false
+    var claimConflictsProjectID: String?
+    var claimConflictsTruncated: Bool {
+        claimConflicts?.truncated ?? false
+    }
+
     // Read-only claim detail. Opening a row loads history; the quote check is
     // an explicit button. Neither read may clear the claim list or mutate a
     // claim. Create/verify/supersede/archive stay CLI-only.
@@ -894,6 +907,7 @@ final class AppModel {
     private let custosReceiptsRPC: any CustosReceiptsRPC
     private let claimLedgerRPC: any ClaimLedgerRPC
     private let claimDetailRPC: any ClaimDetailRPC
+    private let claimConflictRPC: any ClaimConflictRPC
     private let cachePlanRPC: any CachePlanRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
@@ -910,6 +924,7 @@ final class AppModel {
     private var claimDetailGeneration = 0
     private var claimDetailCheckGeneration = 0
     private var claimDetailHistoryGeneration = 0
+    private var claimConflictsGeneration = 0
     private var custosSetupGeneration = 0
     private var sessionCachePlanGeneration = 0
     private var searchGeneration = 0
@@ -953,6 +968,7 @@ final class AppModel {
         custosReceiptsRPC: (any CustosReceiptsRPC)? = nil,
         claimLedgerRPC: (any ClaimLedgerRPC)? = nil,
         claimDetailRPC: (any ClaimDetailRPC)? = nil,
+        claimConflictRPC: (any ClaimConflictRPC)? = nil,
         cachePlanRPC: (any CachePlanRPC)? = nil
     ) {
         let core = CoreClient()
@@ -967,6 +983,7 @@ final class AppModel {
         self.custosReceiptsRPC = custosReceiptsRPC ?? core
         self.claimLedgerRPC = claimLedgerRPC ?? core
         self.claimDetailRPC = claimDetailRPC ?? core
+        self.claimConflictRPC = claimConflictRPC ?? core
         self.cachePlanRPC = cachePlanRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
@@ -4339,6 +4356,63 @@ final class AppModel {
         await loadClaimLedger(force: true)
     }
 
+    // MARK: - Same-key claim conflicts (read-only)
+
+    /// Bounded read of same-key groups for the selected project. This is a
+    /// separate request/state/generation from `claim.list`: a failure reports a
+    /// conflict-local error and never clears the ledger rows, counts, filter,
+    /// or window. Grouping never resolves, verifies, supersedes, or archives a
+    /// claim.
+    func loadClaimConflicts(force: Bool = false) async {
+        guard let projectID = selectedProjectID else {
+            resetClaimConflictsState()
+            return
+        }
+        if !force {
+            if claimConflictsBusy {
+                return
+            }
+            if claimConflictsLoaded, claimConflictsProjectID == projectID {
+                return
+            }
+        }
+        let selection = selectionGeneration
+        claimConflictsGeneration &+= 1
+        let generation = claimConflictsGeneration
+        claimConflictsBusy = true
+        claimConflictsError = nil
+        claimConflictsProjectID = projectID
+        defer {
+            if generation == claimConflictsGeneration, selection == selectionGeneration {
+                claimConflictsBusy = false
+            }
+        }
+        do {
+            let result = try await claimConflictRPC.claimConflicts(
+                projectID: projectID,
+                limit: ClaimConflictsRequestLimit.cardGroupLimit
+            )
+            guard generation == claimConflictsGeneration,
+                  selection == selectionGeneration,
+                  projectID == selectedProjectID
+            else {
+                return
+            }
+            claimConflicts = result
+            claimConflictsLoaded = true
+        } catch {
+            guard generation == claimConflictsGeneration,
+                  selection == selectionGeneration,
+                  projectID == selectedProjectID
+            else {
+                return
+            }
+            claimConflicts = nil
+            claimConflictsError = ClaimLedgerErrorSurface.from(error)
+            claimConflictsLoaded = true
+        }
+    }
+
     // MARK: - Claim detail (read-only)
 
     /// Opens the read-only detail sheet for a claim in the selected project.
@@ -4503,7 +4577,19 @@ final class AppModel {
         claimLedgerError = nil
         claimLedgerLoaded = false
         claimLedgerProjectID = nil
+        resetClaimConflictsState()
         resetClaimDetailState()
+    }
+
+    /// Cleared on project switch and disconnect. A conflict read is independent
+    /// evidence and never touches the claim list.
+    private func resetClaimConflictsState() {
+        claimConflictsGeneration &+= 1
+        claimConflicts = nil
+        claimConflictsBusy = false
+        claimConflictsError = nil
+        claimConflictsLoaded = false
+        claimConflictsProjectID = nil
     }
 
     /// Detail reads share the project switch/disconnect boundary but never

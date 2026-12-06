@@ -448,10 +448,510 @@ final class ClaimLedgerTests: XCTestCase {
         }
     }
 
+    // MARK: - Same-key conflict audit
+
+    func testDecodesFullClaimConflicts() throws {
+        let result = try decodeConflicts(
+            """
+            {
+              "project_id": "prj-1",
+              "generated_at": "2026-12-07T10:00:00Z",
+              "advisory_only": true,
+              "total_claims": 5,
+              "active_claims": 4,
+              "counts": {
+                "keys_with_multiple_active": 2,
+                "duplicate_groups": 1,
+                "competing_groups": 1
+              },
+              "conflicts": [
+                {
+                  "key": "cache.ttl",
+                  "kind": "duplicate",
+                  "claims": [
+                    {
+                      "id": "clm-1",
+                      "statement": "  TTL is five minutes.  ",
+                      "status": "active",
+                      "stale": false,
+                      "confidence": "high",
+                      "updated_at": "2026-12-05T00:00:00Z",
+                      "last_verified_at": "2026-12-05T00:00:00Z",
+                      "source_url": "https://docs.example.com/ttl"
+                    },
+                    {
+                      "id": "clm-2",
+                      "statement": "TTL is five minutes.",
+                      "status": "provisional",
+                      "stale": true,
+                      "confidence": "certain",
+                      "updated_at": "2026-12-04T00:00:00Z"
+                    }
+                  ],
+                  "newest_at": "2026-12-05T00:00:00Z",
+                  "oldest_at": "2026-12-04T00:00:00Z"
+                },
+                {
+                  "key": "cache.scope",
+                  "kind": "competing",
+                  "claims": [{
+                    "id": "clm-3",
+                    "statement": "Scope is per project.",
+                    "status": "active",
+                    "stale": false,
+                    "confidence": "low",
+                    "updated_at": "2026-12-03T00:00:00Z"
+                  }],
+                  "newest_at": "2026-12-03T00:00:00Z",
+                  "oldest_at": "2026-12-03T00:00:00Z"
+                }
+              ],
+              "truncated": true,
+              "warnings": ["grouping is by operator key", "no claim was resolved"]
+            }
+            """
+        )
+
+        XCTAssertEqual(result.projectID, "prj-1")
+        XCTAssertEqual(result.generatedAt, "2026-12-07T10:00:00Z")
+        XCTAssertTrue(result.advisoryOnly)
+        XCTAssertEqual(result.totalClaims, 5)
+        XCTAssertEqual(result.activeClaims, 4)
+        XCTAssertEqual(result.counts.keysWithMultipleActive, 2)
+        XCTAssertEqual(result.counts.duplicateGroups, 1)
+        XCTAssertEqual(result.counts.competingGroups, 1)
+        XCTAssertTrue(result.truncated)
+        XCTAssertEqual(result.warnings, ["grouping is by operator key", "no claim was resolved"])
+        XCTAssertEqual(result.conflicts.count, 2)
+
+        let duplicate = try XCTUnwrap(result.conflicts.first)
+        XCTAssertEqual(duplicate.key, "cache.ttl")
+        XCTAssertEqual(duplicate.kindKind, .duplicate)
+        XCTAssertEqual(duplicate.kindLabel, "Duplicate")
+        XCTAssertEqual(duplicate.claimCountLabel, "2 claims")
+        XCTAssertEqual(duplicate.newestLabel, "2026-12-05T00:00:00Z")
+        XCTAssertEqual(duplicate.displayClaims().count, 2)
+
+        let active = try XCTUnwrap(duplicate.claims.first)
+        XCTAssertEqual(active.id, "clm-1")
+        XCTAssertEqual(active.statusKind, .active)
+        XCTAssertEqual(active.statusLabel, "Active")
+        XCTAssertEqual(active.confidenceLabel, "High")
+        XCTAssertFalse(active.isStale)
+        XCTAssertEqual(active.sourceURL, "https://docs.example.com/ttl")
+        XCTAssertEqual(active.lastVerifiedAt, "2026-12-05T00:00:00Z")
+        XCTAssertEqual(active.shortStatement(), "TTL is five minutes.")
+
+        let provisional = try XCTUnwrap(duplicate.claims.last)
+        XCTAssertEqual(provisional.statusKind, .unknown)
+        XCTAssertEqual(provisional.statusLabel, "Provisional")
+        XCTAssertEqual(provisional.confidenceLabel, "Certain")
+        XCTAssertTrue(provisional.isStale, "the stored stale flag still highlights the row")
+        XCTAssertNil(provisional.sourceURL)
+
+        let competing = try XCTUnwrap(result.conflicts.last)
+        XCTAssertEqual(competing.kindKind, .competing)
+        XCTAssertEqual(competing.kindLabel, "Competing")
+        XCTAssertEqual(competing.claimCountLabel, "1 claim")
+    }
+
+    func testLegacyClaimConflictsDefaultsMissingFields() throws {
+        let result = try decodeConflicts(#"{"project_id": "prj-legacy"}"#)
+
+        XCTAssertEqual(result.projectID, "prj-legacy")
+        XCTAssertEqual(result.generatedAt, "")
+        XCTAssertTrue(result.advisoryOnly, "a missing advisory flag is treated as advisory")
+        XCTAssertEqual(result.totalClaims, 0)
+        XCTAssertEqual(result.activeClaims, 0)
+        XCTAssertEqual(result.counts, .empty)
+        XCTAssertTrue(result.conflicts.isEmpty)
+        XCTAssertFalse(result.truncated)
+        XCTAssertTrue(result.warnings.isEmpty)
+        XCTAssertTrue(result.displayGroups().isEmpty)
+    }
+
+    func testNegativeConflictCountsClampAndNullClaimsDecodeEmpty() throws {
+        let result = try decodeConflicts(
+            """
+            {
+              "project_id": "prj-negative",
+              "total_claims": -5,
+              "active_claims": -2,
+              "counts": {
+                "keys_with_multiple_active": -3,
+                "duplicate_groups": -4,
+                "competing_groups": -5
+              },
+              "conflicts": [{
+                "key": "",
+                "kind": "",
+                "claims": null,
+                "newest_at": null
+              }]
+            }
+            """
+        )
+
+        XCTAssertEqual(result.totalClaims, 0)
+        XCTAssertEqual(result.activeClaims, 0)
+        XCTAssertEqual(result.counts, .empty)
+        XCTAssertEqual(result.counts.keysWithMultipleActive, 0)
+        XCTAssertEqual(result.counts.duplicateGroups, 0)
+        XCTAssertEqual(result.counts.competingGroups, 0)
+        XCTAssertEqual(
+            ClaimConflictCounts(keysWithMultipleActive: -1, duplicateGroups: -2).duplicateGroups,
+            0
+        )
+
+        let group = try XCTUnwrap(result.conflicts.first)
+        XCTAssertEqual(group.key, "")
+        XCTAssertEqual(group.kind, "unknown")
+        XCTAssertEqual(group.kindKind, .unknown)
+        XCTAssertTrue(group.claims.isEmpty)
+        XCTAssertEqual(group.claimCountLabel, "0 claims")
+        XCTAssertEqual(group.newestLabel, "Unknown time")
+    }
+
+    func testConflictKindLabelsAndUnknownPreservation() throws {
+        XCTAssertEqual(ClaimConflictKind.duplicate.label, "Duplicate")
+        XCTAssertEqual(ClaimConflictKind.competing.label, "Competing")
+        XCTAssertEqual(ClaimConflictKind.unknown.label, "Unknown group")
+        XCTAssertEqual(ClaimConflictKind.kind(raw: " DUPLICATE "), .duplicate)
+        XCTAssertEqual(ClaimConflictKind.kind(raw: "competing"), .competing)
+        XCTAssertEqual(ClaimConflictKind.kind(raw: "adjacent"), .unknown)
+        XCTAssertTrue(ClaimConflictKind.competing.detail.contains("differ"))
+
+        let unknown = try decodeConflicts(
+            """
+            {"conflicts": [{"key": "odd.key", "kind": "adjacent"}]}
+            """
+        ).conflicts.first
+        let group = try XCTUnwrap(unknown)
+        XCTAssertEqual(group.kindKind, .unknown)
+        XCTAssertEqual(group.kindLabel, "Adjacent")
+        XCTAssertEqual(group.kindKind.detail, ClaimConflictKind.unknown.detail)
+    }
+
+    func testConflictDisplayCapsAndRequestLimits() {
+        let rows = (1 ... 8).map { id in
+            ProjectClaimConflictRow(id: "clm-\(id)", statement: "Statement \(id)")
+        }
+        let group = ProjectClaimConflictGroup(key: "many.key", kind: "competing", claims: rows)
+        XCTAssertEqual(group.displayClaims().count, 5)
+        XCTAssertEqual(group.displayClaims().first?.id, "clm-1")
+        XCTAssertEqual(group.displayClaims(limit: 0).count, 0)
+        XCTAssertEqual(group.claimCountLabel, "8 claims")
+
+        let groups = (1 ... 25).map { index in
+            ProjectClaimConflictGroup(key: "key-\(index)", kind: "duplicate")
+        }
+        let result = ProjectClaimConflictsResult(conflicts: groups)
+        XCTAssertEqual(result.displayGroups().count, 20)
+        XCTAssertEqual(result.displayGroups().last?.key, "key-20")
+        XCTAssertEqual(result.displayGroups(limit: 0).count, 0)
+
+        XCTAssertEqual(ClaimConflictsRequestLimit.clamp(0), 1)
+        XCTAssertEqual(ClaimConflictsRequestLimit.clamp(1), 1)
+        XCTAssertEqual(ClaimConflictsRequestLimit.clamp(20), 20)
+        XCTAssertEqual(ClaimConflictsRequestLimit.clamp(200), 200)
+        XCTAssertEqual(ClaimConflictsRequestLimit.clamp(201), 200)
+        XCTAssertEqual(ClaimConflictsRequestLimit.cardGroupLimit, 20)
+        XCTAssertEqual(ClaimConflictsRequestLimit.displayClaimLimit, 5)
+        XCTAssertEqual(ClaimConflictsRequestLimit.daemonDefault, 100)
+    }
+
+    // MARK: - AppModel same-key conflicts
+
+    @MainActor
+    func testLoadClaimConflictsUsesCardLimitAndCachesWithoutForce() async {
+        let result = makeConflicts(
+            counts: ClaimConflictCounts(
+                keysWithMultipleActive: 1,
+                duplicateGroups: 1,
+                competingGroups: 0
+            ),
+            conflicts: [
+                ProjectClaimConflictGroup(
+                    key: "cache.ttl",
+                    kind: "duplicate",
+                    claims: [ProjectClaimConflictRow(id: "clm-1", statement: "TTL.")],
+                    newestAt: "2026-12-05T00:00:00Z"
+                ),
+            ],
+            truncated: true
+        )
+        let fake = FakeClaimConflictRPC(results: ["project-1": result])
+        let model = AppModel(claimConflictRPC: fake)
+        model.selectedProjectID = "project-1"
+
+        await model.loadClaimConflicts()
+
+        XCTAssertEqual(model.claimConflicts?.counts.duplicateGroups, 1)
+        XCTAssertEqual(model.claimConflicts?.conflicts.first?.key, "cache.ttl")
+        XCTAssertTrue(model.claimConflictsLoaded)
+        XCTAssertFalse(model.claimConflictsBusy)
+        XCTAssertNil(model.claimConflictsError)
+        XCTAssertEqual(model.claimConflictsProjectID, "project-1")
+        XCTAssertTrue(model.claimConflictsTruncated)
+
+        var calls = await fake.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.last?.limit, ClaimConflictsRequestLimit.cardGroupLimit)
+
+        await model.loadClaimConflicts()
+        calls = await fake.calls
+        XCTAssertEqual(calls.count, 1, "a loaded project reuses the conflict state")
+
+        await model.loadClaimConflicts(force: true)
+        calls = await fake.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.last?.limit, 20)
+    }
+
+    @MainActor
+    func testConflictFailureKeepsTheClaimList() async {
+        let ledgerResult = ProjectClaimListResult(
+            projectID: "project-1",
+            claims: [ProjectClaim(id: "clm-1", key: "cache.ttl", statement: "TTL is five minutes.")],
+            counts: ClaimLedgerCounts(total: 1, active: 1, unverified: 1)
+        )
+        let ledgerFake = FakeClaimLedgerRPC(results: ["project-1": ledgerResult])
+        let conflictFake = FakeClaimConflictRPC(results: ["project-1": makeConflicts()])
+        let model = AppModel(claimLedgerRPC: ledgerFake, claimConflictRPC: conflictFake)
+        model.selectedProjectID = "project-1"
+        await model.loadClaimLedger()
+        await model.loadClaimConflicts()
+        XCTAssertNotNil(model.claimConflicts)
+
+        await conflictFake.configure(
+            error: .rpc(
+                code: -32000,
+                message: "same-key grouping unavailable",
+                data: .object(["code": .string("CLAIM_CONFLICTS_FAILED")])
+            )
+        )
+        await model.loadClaimConflicts(force: true)
+
+        XCTAssertEqual(model.claimLedgerEntries.map(\.id), ["clm-1"])
+        XCTAssertEqual(model.claimLedgerCounts.total, 1)
+        XCTAssertNil(model.claimLedgerError)
+        XCTAssertTrue(model.claimLedgerLoaded)
+
+        XCTAssertNil(model.claimConflicts)
+        XCTAssertTrue(model.claimConflictsLoaded)
+        XCTAssertFalse(model.claimConflictsBusy)
+        XCTAssertEqual(model.claimConflictsError?.code, "CLAIM_CONFLICTS_FAILED")
+        XCTAssertEqual(model.claimConflictsError?.message, "same-key grouping unavailable")
+        XCTAssertFalse(model.claimConflictsError?.methodUnavailable == true)
+    }
+
+    @MainActor
+    func testLedgerFailureKeepsTheConflictResult() async {
+        let ledgerFake = FakeClaimLedgerRPC(results: ["project-1": ProjectClaimListResult()])
+        let conflictFake = FakeClaimConflictRPC(
+            results: ["project-1": makeConflicts(conflicts: [
+                ProjectClaimConflictGroup(key: "cache.ttl", kind: "competing"),
+            ])]
+        )
+        let model = AppModel(claimLedgerRPC: ledgerFake, claimConflictRPC: conflictFake)
+        model.selectedProjectID = "project-1"
+        await model.loadClaimLedger()
+        await model.loadClaimConflicts()
+
+        await ledgerFake.configure(
+            error: .rpc(
+                code: -32000,
+                message: "claim ledger unavailable",
+                data: .object(["code": .string("CLAIM_LIST_FAILED")])
+            )
+        )
+        await model.loadClaimLedger(force: true)
+
+        XCTAssertEqual(model.claimLedgerError?.code, "CLAIM_LIST_FAILED")
+        XCTAssertEqual(model.claimConflicts?.conflicts.first?.key, "cache.ttl")
+        XCTAssertNil(model.claimConflictsError)
+        XCTAssertTrue(model.claimConflictsLoaded)
+    }
+
+    @MainActor
+    func testProjectSwitchFencesInFlightClaimConflicts() async {
+        let fake = FakeClaimConflictRPC(
+            results: ["project-1": makeConflicts()],
+            delay: .milliseconds(40)
+        )
+        let model = AppModel(claimConflictRPC: fake)
+        model.selectedProjectID = "project-1"
+
+        let load = Task { await model.loadClaimConflicts(force: true) }
+        var started = false
+        for _ in 0 ..< 100 {
+            let calls = await fake.calls.count
+            if calls > 0 {
+                started = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(started, "the conflict request should be in flight before the project changes")
+
+        model.selectProject("project-2")
+        await load.value
+
+        XCTAssertNil(model.claimConflicts, "a response for the old project must be dropped")
+        XCTAssertNil(model.claimConflictsError)
+        XCTAssertNil(model.claimConflictsProjectID)
+        XCTAssertFalse(model.claimConflictsLoaded)
+        XCTAssertFalse(model.claimConflictsBusy)
+        XCTAssertFalse(model.claimConflictsTruncated)
+    }
+
+    // MARK: - Same-key conflict read-only guard
+
+    func testClaimConflictSurfacesHaveNoMutationRPCs() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let paths = [
+            "VerlinPark/Features/ProjectClaimLedgerCard.swift",
+            "VerlinPark/Core/ClaimLedgerModels.swift",
+            "VerlinPark/Core/CoreClient.swift",
+        ]
+        let sources = try paths.map { path in
+            let source = try String(
+                contentsOf: root.appendingPathComponent(path),
+                encoding: .utf8
+            )
+            let code = source
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            return (path, code)
+        }
+
+        let card = try XCTUnwrap(
+            sources.first { $0.0.hasSuffix("ProjectClaimLedgerCard.swift") }
+        )
+        XCTAssertTrue(card.1.contains("SAME-KEY GROUPS"))
+        XCTAssertTrue(card.1.contains("loadClaimConflicts"))
+        XCTAssertTrue(card.1.contains("claim.conflicts"))
+
+        let models = try XCTUnwrap(
+            sources.first { $0.0.hasSuffix("ClaimLedgerModels.swift") }
+        )
+        XCTAssertTrue(models.1.contains("protocol ClaimConflictRPC"))
+        XCTAssertTrue(models.1.contains("ClaimConflictsRequestLimit"))
+
+        let client = try XCTUnwrap(sources.first { $0.0.hasSuffix("CoreClient.swift") })
+        XCTAssertTrue(client.1.contains("\"claim.conflicts\""))
+        XCTAssertTrue(client.1.contains("ClaimConflictsRequestLimit.clamp"))
+
+        let forbiddenRPCs = [
+            "\"claim.create\"",
+            "\"claim.verify\"",
+            "\"claim.supersede\"",
+            "\"claim.archive\"",
+            "\"claim.resolve\"",
+        ]
+        let forbiddenControlTokens = [
+            "ClaimCreate",
+            "claimCreate",
+            "verifyClaim",
+            "supersedeClaim",
+            "archiveClaim",
+            "resolveClaim",
+            "claimResolution",
+            "ClaimConflictResolution",
+            "resolveConflict",
+        ]
+        for (path, source) in sources {
+            for rpc in forbiddenRPCs {
+                XCTAssertFalse(
+                    source.contains(rpc),
+                    "\(path) is read-only and must not call \(rpc)"
+                )
+            }
+            for token in forbiddenControlTokens {
+                XCTAssertFalse(
+                    source.contains(token),
+                    "\(path) is read-only and must not expose \(token)"
+                )
+            }
+        }
+    }
+
     // MARK: - Fixtures
 
     private func decode(_ json: String) throws -> ProjectClaimListResult {
         try decoder.decode(ProjectClaimListResult.self, from: Data(json.utf8))
+    }
+
+    private func decodeConflicts(_ json: String) throws -> ProjectClaimConflictsResult {
+        try decoder.decode(ProjectClaimConflictsResult.self, from: Data(json.utf8))
+    }
+}
+
+private func makeConflicts(
+    counts: ClaimConflictCounts = .empty,
+    conflicts: [ProjectClaimConflictGroup] = [],
+    truncated: Bool = false
+) -> ProjectClaimConflictsResult {
+    ProjectClaimConflictsResult(
+        projectID: "project-1",
+        generatedAt: "2026-12-07T10:00:00Z",
+        advisoryOnly: true,
+        totalClaims: 3,
+        activeClaims: 2,
+        counts: counts,
+        conflicts: conflicts,
+        truncated: truncated,
+        warnings: ["grouping uses the operator-provided key"]
+    )
+}
+
+private actor FakeClaimConflictRPC: ClaimConflictRPC {
+    struct Call: Equatable, Sendable {
+        let projectID: String
+        let limit: Int
+    }
+
+    private var results: [String: ProjectClaimConflictsResult]
+    private var error: CoreError?
+    private let delay: Duration?
+    private(set) var calls: [Call] = []
+
+    init(
+        results: [String: ProjectClaimConflictsResult] = [:],
+        error: CoreError? = nil,
+        delay: Duration? = nil
+    ) {
+        self.results = results
+        self.error = error
+        self.delay = delay
+    }
+
+    func configure(error: CoreError?) {
+        self.error = error
+    }
+
+    func claimConflicts(
+        projectID: String,
+        limit: Int
+    ) async throws -> ProjectClaimConflictsResult {
+        calls.append(Call(projectID: projectID, limit: limit))
+        if let delay {
+            try await Task.sleep(for: delay)
+        }
+        if let error {
+            throw error
+        }
+        guard let result = results[projectID] else {
+            throw CoreError.rpc(
+                code: -32602,
+                message: "missing fake claim conflicts for \(projectID)",
+                data: nil
+            )
+        }
+        return result
     }
 }
 

@@ -129,6 +129,23 @@ impl Engine {
     }
 }
 
+/// Default-threshold source freshness used by the claim ledger. It is the
+/// same classification/age rule as the audit, without per-request overrides.
+pub(crate) fn default_source_freshness(
+    source: &vp_protocol::types::Source,
+) -> (String, Option<u64>, Option<bool>) {
+    let (class, threshold) = classify_source(source, DEFAULT_VOLATILE_DAYS, DEFAULT_STABLE_DAYS);
+    let now = OffsetDateTime::now_utc();
+    let age_days =
+        parse_age_days(&source.updated_at, now).or_else(|| parse_age_days(&source.created_at, now));
+    let stale = match (class, age_days) {
+        ("immutable", _) => Some(false),
+        (_, Some(age)) => Some(age > threshold),
+        _ => None,
+    };
+    (class.to_string(), age_days, stale)
+}
+
 fn classify_source(
     source: &vp_protocol::types::Source,
     volatile_days: u32,

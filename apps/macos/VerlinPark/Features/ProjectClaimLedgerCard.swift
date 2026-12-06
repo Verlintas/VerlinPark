@@ -23,21 +23,24 @@ struct ProjectClaimLedgerCard: View {
                     title: "Select a project",
                     detail: "The claim ledger is project-scoped and never mixes projects."
                 )
-            } else if model.claimLedgerBusy, !model.claimLedgerLoaded {
-                loadingState
-            } else if let error = model.claimLedgerError {
-                errorContent(error)
-            } else if model.claimLedgerLoaded {
-                countsContent
-                controls
-                rowsContent
-                warningsContent
             } else {
-                emptyState(
-                    icon: "doc.text.magnifyingglass",
-                    title: "No ledger state loaded",
-                    detail: "Refresh to read the bounded claim.list projection; nothing is mutated."
-                )
+                if model.claimLedgerBusy, !model.claimLedgerLoaded {
+                    loadingState
+                } else if let error = model.claimLedgerError {
+                    errorContent(error)
+                } else if model.claimLedgerLoaded {
+                    countsContent
+                    controls
+                    rowsContent
+                    warningsContent
+                } else {
+                    emptyState(
+                        icon: "doc.text.magnifyingglass",
+                        title: "No ledger state loaded",
+                        detail: "Refresh to read the bounded claim.list projection; nothing is mutated."
+                    )
+                }
+                conflictsSection
             }
         }
         .padding(16)
@@ -45,11 +48,17 @@ struct ProjectClaimLedgerCard: View {
         .vpHoverLift(scale: 1.002, lift: 1)
         .vpAppear(index: 0)
         .onChange(of: model.selectedProjectID) { _, _ in
-            Task { await model.loadClaimLedger(force: true) }
+            Task {
+                await model.loadClaimLedger(force: true)
+                await model.loadClaimConflicts(force: true)
+            }
         }
         .onChange(of: model.connection) { _, connection in
             if connection == .connected {
-                Task { await model.loadClaimLedger(force: true) }
+                Task {
+                    await model.loadClaimLedger(force: true)
+                    await model.loadClaimConflicts(force: true)
+                }
             }
         }
         .sheet(item: $model.claimDetailSelection) { selection in
@@ -84,15 +93,25 @@ struct ProjectClaimLedgerCard: View {
                     .help("Daemon generation timestamp for the visible claim.list result")
             }
             Button {
-                Task { await model.loadClaimLedger(force: true) }
+                Task {
+                    await model.loadClaimLedger(force: true)
+                    await model.loadClaimConflicts(force: true)
+                }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
                     .font(VPTheme.mono(8))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(model.selectedProjectID == nil || model.claimLedgerBusy)
-            .help("Refresh claim.list; no claim is created, verified, superseded, or archived")
+            .disabled(
+                model.selectedProjectID == nil
+                    || model.claimLedgerBusy
+                    || model.claimConflictsBusy
+            )
+            .help(
+                "Refresh claim.list and same-key grouping; no claim is created, verified, "
+                    + "superseded, archived, or resolved"
+            )
         }
     }
 
@@ -352,6 +371,167 @@ struct ProjectClaimLedgerCard: View {
         }
     }
 
+    /// Read-only same-key grouping. Grouping is by the operator key and never
+    /// resolves a group; there is no resolve, verify, supersede, or archive
+    /// control here.
+    private var conflictsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("SAME-KEY GROUPS")
+                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                    .tracking(0.7)
+                    .foregroundStyle(VPTheme.textTertiary)
+                Spacer()
+                Text(
+                    "group cap \(ClaimConflictsRequestLimit.cardGroupLimit) · "
+                        + "\(ClaimConflictsRequestLimit.displayClaimLimit) claims each"
+                )
+                .font(.system(size: 7.5, design: .monospaced))
+                .foregroundStyle(VPTheme.textTertiary)
+            }
+
+            Text(
+                "Grouping uses the operator-provided key, not semantic contradiction "
+                    + "detection. Duplicate means every active statement hash matches; "
+                    + "competing means at least two differ. A group is advisory evidence: "
+                    + "it does not resolve, verify, supersede, archive, approve, or merge "
+                    + "anything."
+            )
+            .font(.system(size: 8, design: .monospaced))
+            .foregroundStyle(VPTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if model.claimConflictsBusy, !model.claimConflictsLoaded {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Reading same-key groups…")
+                        .font(VPTheme.mono(8.5))
+                        .foregroundStyle(VPTheme.textTertiary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            } else if let error = model.claimConflictsError {
+                conflictErrorContent(error)
+            } else if model.claimConflictsLoaded {
+                conflictResultContent
+            } else {
+                Text(
+                    "No same-key grouping loaded. Refresh runs claim.conflicts; no claim "
+                        + "is resolved, verified, superseded, or archived."
+                )
+                .font(VPTheme.mono(8.5))
+                .foregroundStyle(VPTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(9)
+        .background(VPTheme.accent.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(VPTheme.accent.opacity(0.12), lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private var conflictResultContent: some View {
+        let result = model.claimConflicts
+        let groups = result?.displayGroups() ?? []
+
+        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+            GridRow {
+                metric("Duplicate groups", result?.counts.duplicateGroups ?? 0)
+                metric("Competing groups", result?.counts.competingGroups ?? 0)
+                metric("Keys with 2+", result?.counts.keysWithMultipleActive ?? 0)
+                metric(
+                    "Active / total",
+                    result?.activeClaims ?? 0,
+                    detail: "\(result?.totalClaims ?? 0) total claims"
+                )
+            }
+        }
+
+        if groups.isEmpty {
+            Text(
+                "No same-key groups: no key has two or more active claims. This is not "
+                    + "a semantic contradiction scan, and an empty result resolves nothing."
+            )
+            .font(VPTheme.mono(8.5))
+            .foregroundStyle(VPTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            VStack(spacing: 6) {
+                ForEach(groups) { group in
+                    ClaimConflictGroupRow(group: group)
+                }
+            }
+            if model.claimConflictsTruncated {
+                Text(
+                    "The daemon truncated groups at \(ClaimConflictsRequestLimit.cardGroupLimit). "
+                        + "Use `vp claim-conflicts <project> --limit N` for a wider bounded "
+                        + "window; this card has no offset paging."
+                )
+                .font(VPTheme.mono(8))
+                .foregroundStyle(VPTheme.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        if let warnings = result?.warnings, !warnings.isEmpty {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(warnings.prefix(6).enumerated()), id: \.offset) { _, warning in
+                        Text(warning)
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(VPTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if warnings.count > 6 {
+                        Text("… \(warnings.count - 6) more warning(s)")
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(VPTheme.textTertiary)
+                    }
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("Grouping warnings (\(warnings.count))")
+                    .font(VPTheme.mono(8))
+                    .foregroundStyle(VPTheme.textTertiary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conflictErrorContent(_ error: ClaimLedgerErrorSurface) -> some View {
+        if error.methodUnavailable {
+            notice(
+                icon: "questionmark.circle",
+                title: "Same-key grouping unavailable on this daemon",
+                text: "This daemon does not expose claim.conflicts. Update the daemon to "
+                    + "inspect same-key groups; the claim list is unaffected and no group "
+                    + "conclusion is drawn.",
+                tint: VPTheme.warning
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                notice(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Same-key grouping read failed",
+                    text: error.displayText,
+                    tint: VPTheme.warning
+                )
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Retry grouping") {
+                        Task { await model.loadClaimConflicts(force: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Retry only claim.conflicts; nothing is resolved or mutated")
+                }
+            }
+        }
+    }
+
     private func metric(_ title: String, _ value: Int, detail: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title.uppercased())
@@ -518,6 +698,112 @@ private struct ClaimLedgerRow: View {
             VPTheme.textTertiary
         case .unknown:
             VPTheme.warning
+        }
+    }
+}
+
+/// One same-key group. This is a read-only projection: no resolve, verify,
+/// supersede, or archive action exists on the row.
+private struct ClaimConflictGroupRow: View {
+    let group: ProjectClaimConflictGroup
+
+    private var displayedClaims: [ProjectClaimConflictRow] {
+        group.displayClaims()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(group.kindLabel.uppercased())
+                    .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                    .tracking(0.4)
+                    .foregroundStyle(kindTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(kindTint.opacity(0.10), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(kindTint.opacity(0.24), lineWidth: 1)
+                    }
+                    .help(group.kindKind.detail)
+                Text(group.key.isEmpty ? "(no key)" : group.key)
+                    .font(VPTheme.mono(9.5, weight: .semibold))
+                    .foregroundStyle(VPTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                Text(group.claimCountLabel)
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(VPTheme.textSecondary)
+                Label(group.newestLabel, systemImage: "clock")
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help("Newest updated_at in this group")
+            }
+
+            ForEach(Array(displayedClaims.enumerated()), id: \.offset) { _, claim in
+                HStack(alignment: .top, spacing: 6) {
+                    Text(claim.id.isEmpty ? "(no id)" : claim.id)
+                        .font(.system(size: 7.5, design: .monospaced))
+                        .foregroundStyle(VPTheme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(width: 92, alignment: .leading)
+                    Text(claim.statusLabel.uppercased())
+                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                        .tracking(0.3)
+                        .foregroundStyle(claim.isStale ? VPTheme.warning : VPTheme.textSecondary)
+                        .frame(width: 72, alignment: .leading)
+                    if claim.isStale {
+                        Text("STALE")
+                            .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VPTheme.warning)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(VPTheme.warning.opacity(0.10), in: Capsule())
+                            .help(
+                                "Stored stale flag or stale status; vp claim-verify is "
+                                    + "explicit and CLI-only"
+                            )
+                    }
+                    Text(claim.confidenceLabel.uppercased())
+                        .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VPTheme.textTertiary)
+                        .frame(width: 54, alignment: .leading)
+                    Text(claim.shortStatement())
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(VPTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if group.claims.count > displayedClaims.count {
+                Text(
+                    "… \(group.claims.count - displayedClaims.count) more claim(s) in this "
+                        + "group · daemon caps 20 per group"
+                )
+                .font(.system(size: 7.5, design: .monospaced))
+                .foregroundStyle(VPTheme.textTertiary)
+            }
+        }
+        .padding(8)
+        .background(.white.opacity(0.02), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(.white.opacity(0.05), lineWidth: 1)
+        }
+    }
+
+    private var kindTint: Color {
+        switch group.kindKind {
+        case .duplicate: VPTheme.accent
+        case .competing: VPTheme.warning
+        case .unknown: VPTheme.textTertiary
         }
     }
 }

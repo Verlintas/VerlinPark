@@ -527,7 +527,7 @@ the monitor can opt into automatic stale-peer restart; all are test-covered but
 not VM-drilled
 (ADR-0248/0249/0250/0251/0252/0253/0254/0255/0256/0257/0258/0259/0260/0261/0262/0263/0264/0265/0266/0267/0268/0269).
 The 2026-12-06 full run reports 5,125 Rust passed / 0 failed / 6 ignored and
-778 Swift (646 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
+788 Swift (656 app + 132 helper). Native computer/Code Mode remain open S1 items, the live run is not a
 10-Worker/soak proof, and Keychain/TCC first-run still needs a real-machine
 pass. In-run plan revision remains open.
 

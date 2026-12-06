@@ -293,6 +293,14 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     ));
     let cli = Cli::try_parse_from(["vp", "claim-check", "claim-1"]).unwrap();
     assert!(matches!(cli.command, Command::ClaimCheck { claim_id } if claim_id == "claim-1"));
+    let cli = Cli::try_parse_from(["vp", "claim-conflicts", "prj-1", "--limit", "5"]).unwrap();
+    match cli.command {
+        Command::ClaimConflicts { project, limit } => {
+            assert_eq!(project, "prj-1");
+            assert_eq!(limit, Some(5));
+        }
+        other => panic!("expected claim-conflicts, got {other:?}"),
+    }
     let cli = Cli::try_parse_from(["vp", "claim-history", "claim-1", "--limit", "10"]).unwrap();
     match cli.command {
         Command::ClaimHistory { claim_id, limit } => {
@@ -315,7 +323,8 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
             "status": "active",
             "confidence": "high",
             "stale": true,
-            "valid_until": "2026-01-01T00:00:00Z"
+            "valid_until": "2026-01-01T00:00:00Z",
+            "source_stale": true
         }],
         "counts": {
             "total": 1,
@@ -334,6 +343,7 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     assert!(rendered.contains("stale=1"));
     assert!(rendered.contains("STALE"));
     assert!(rendered.contains("api.ttl"));
+    assert!(rendered.contains("source=stale"));
 
     let single = json!({
         "id": "claim-1",
@@ -345,11 +355,16 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
         "stale": false,
         "source_url": "https://example.com/docs",
         "valid_until": null,
-        "last_verified_at": null
+        "last_verified_at": null,
+        "source_freshness_class": "volatile",
+        "source_age_days": 90,
+        "source_stale": true
     });
     let rendered = crate::render::claim_lines(&single).unwrap().join("\n");
     assert!(rendered.contains("claim: id=claim-1"));
     assert!(rendered.contains("source=https://example.com/docs"));
+    assert!(rendered.contains("source_freshness=volatile"));
+    assert!(rendered.contains("stale=true"));
     assert!(!rendered.contains("approved"));
 
     let check = json!({
@@ -385,4 +400,34 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     assert!(rendered.contains("claim history: claim-1"));
     assert!(rendered.contains("archived"));
     assert!(rendered.contains("note=rechecked"));
+
+    let conflicts = json!({
+        "project_id": "prj-1",
+        "generated_at": "2026-12-07T00:00:00Z",
+        "advisory_only": true,
+        "total_claims": 3,
+        "active_claims": 2,
+        "counts": {
+            "keys_with_multiple_active": 1,
+            "duplicate_groups": 0,
+            "competing_groups": 1
+        },
+        "conflicts": [{
+            "key": "api.ttl",
+            "kind": "competing",
+            "newest_at": "2026-12-07T00:00:00Z",
+            "oldest_at": "2026-12-06T00:00:00Z",
+            "claims": [
+                {"id": "claim-1", "statement": "five minutes", "status": "active", "stale": false, "confidence": "high", "updated_at": "2026-12-06T00:00:00Z"},
+                {"id": "claim-2", "statement": "configurable", "status": "active", "stale": false, "confidence": "medium", "updated_at": "2026-12-07T00:00:00Z"}
+            ]
+        }],
+        "truncated": false,
+        "warnings": ["grouping uses the operator key"]
+    });
+    let rendered = crate::render::claim_lines(&conflicts).unwrap().join("\n");
+    assert!(rendered.contains("claim conflicts: project=prj-1"));
+    assert!(rendered.contains("competing_groups=1"));
+    assert!(rendered.contains("[competing] key=api.ttl"));
+    assert!(rendered.contains("not semantic contradiction detection"));
 }

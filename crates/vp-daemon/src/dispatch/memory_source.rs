@@ -77,6 +77,13 @@ pub(super) async fn handle(
             },
             Err(response) => response_with_id(id, response),
         },
+        "claim.conflicts" => match parse_params::<ClaimConflictsParams>(request.params) {
+            Ok(params) => match state.engine.claim_conflicts(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "claim.history" => match parse_params::<ClaimHistoryParams>(request.params) {
             Ok(params) => match state.engine.claim_history(params).await {
                 Ok(result) => RpcResponse::success(id, result),
