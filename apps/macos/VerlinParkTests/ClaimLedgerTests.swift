@@ -386,29 +386,45 @@ final class ClaimLedgerTests: XCTestCase {
 
     // MARK: - Read-only surface guard
 
-    func testCardHasNoClaimMutationRPCs() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
+    func testClaimSurfacesHaveNoMutationRPCs() throws {
+        let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("VerlinPark/Features/ProjectClaimLedgerCard.swift")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
-
-        XCTAssertTrue(source.contains("loadClaimLedger"))
-        XCTAssertTrue(source.contains("Read-only evidence, not authority"))
-        let forbiddenRPCs = [
-            "claim.create",
-            "claim.verify",
-            "claim.supersede",
-            "claim.archive",
-            "claim.check",
-            "claim.history",
-        ]
-        for rpc in forbiddenRPCs {
-            XCTAssertFalse(
-                source.contains(rpc),
-                "The read-only claim card must not call \(rpc)"
+        let sources = try [
+            "VerlinPark/Features/ProjectClaimLedgerCard.swift",
+            "VerlinPark/Features/ProjectClaimDetailSheet.swift",
+            "VerlinPark/Core/ClaimLedgerModels.swift",
+            "VerlinPark/Core/CoreClient.swift",
+        ].map { path in
+            let source = try String(
+                contentsOf: root.appendingPathComponent(path),
+                encoding: .utf8
             )
+            // Comment lines name the forbidden CLI paths while documenting the
+            // read-only boundary; executable/UI string references are what the
+            // guard must catch.
+            let code = source
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            return (path, code)
         }
+
+        let card = try XCTUnwrap(sources.first { $0.0.hasSuffix("ProjectClaimLedgerCard.swift") })
+        XCTAssertTrue(card.1.contains("openClaimDetail"))
+        XCTAssertTrue(card.1.contains("Read-only evidence, not authority"))
+
+        let sheet = try XCTUnwrap(sources.first { $0.0.hasSuffix("ProjectClaimDetailSheet.swift") })
+        XCTAssertTrue(sheet.1.contains("runClaimDetailCheck"))
+        XCTAssertTrue(sheet.1.contains("loadClaimDetailHistory"))
+        XCTAssertTrue(sheet.1.contains("claim.check"))
+
+        let forbiddenRPCs = [
+            "\"claim.create\"",
+            "\"claim.verify\"",
+            "\"claim.supersede\"",
+            "\"claim.archive\"",
+        ]
         let forbiddenControlTokens = [
             "ClaimCreate",
             "claimCreate",
@@ -416,11 +432,19 @@ final class ClaimLedgerTests: XCTestCase {
             "supersedeClaim",
             "archiveClaim",
         ]
-        for token in forbiddenControlTokens {
-            XCTAssertFalse(
-                source.contains(token),
-                "The read-only claim card must not expose \(token)"
-            )
+        for (path, source) in sources {
+            for rpc in forbiddenRPCs {
+                XCTAssertFalse(
+                    source.contains(rpc),
+                    "\(path) is read-only and must not call \(rpc)"
+                )
+            }
+            for token in forbiddenControlTokens {
+                XCTAssertFalse(
+                    source.contains(token),
+                    "\(path) is read-only and must not expose \(token)"
+                )
+            }
         }
     }
 

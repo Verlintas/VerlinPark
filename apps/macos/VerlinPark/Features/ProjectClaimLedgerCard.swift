@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Manage Dash project claim ledger. This is a strictly read-only projection:
-/// it calls only `claim.list` through AppModel. Create, verify, supersede,
-/// archive, quote checks, and history remain explicit CLI operations.
+/// it calls only `claim.list` through AppModel. Selecting a row opens a
+/// read-only detail sheet with `claim.check` and `claim.history`. Create,
+/// verify, supersede, and archive remain explicit CLI operations.
 struct ProjectClaimLedgerCard: View {
     @Environment(AppModel.self) private var model
 
@@ -11,6 +12,8 @@ struct ProjectClaimLedgerCard: View {
     }
 
     var body: some View {
+        @Bindable var model = model
+
         VStack(alignment: .leading, spacing: 12) {
             header
             readOnlyNotice
@@ -48,6 +51,10 @@ struct ProjectClaimLedgerCard: View {
             if connection == .connected {
                 Task { await model.loadClaimLedger(force: true) }
             }
+        }
+        .sheet(item: $model.claimDetailSelection) { selection in
+            ProjectClaimDetailSheet(claim: selection.claim)
+                .environment(model)
         }
     }
 
@@ -101,10 +108,10 @@ struct ProjectClaimLedgerCard: View {
                     .foregroundStyle(VPTheme.accent)
                 Text(
                     "Claims are explicit operator statements, not extracted facts or proof of "
-                        + "truth. This card is not approval, merge, or budget authority. Create, "
-                        + "verify, supersede, archive, quote checks, and history are CLI-only "
-                        + "(`vp claim-create`, `vp claim-verify`, `vp claim-supersede`, "
-                        + "`vp claim-archive`)."
+                        + "truth. This card is not approval, merge, or budget authority. Select a "
+                        + "row for read-only quote presence and audit history; create, verify, "
+                        + "supersede, and archive stay CLI-only (`vp claim-create`, "
+                        + "`vp claim-verify`, `vp claim-supersede`, `vp claim-archive`)."
                 )
                 .font(.system(size: 8.5, design: .monospaced))
                 .foregroundStyle(VPTheme.textSecondary)
@@ -280,7 +287,16 @@ struct ProjectClaimLedgerCard: View {
                         ),
                         id: \.offset
                     ) { _, claim in
-                        ClaimLedgerRow(claim: claim)
+                        Button {
+                            model.openClaimDetail(claim)
+                        } label: {
+                            ClaimLedgerRow(claim: claim)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open read-only claim detail: quote check and audit history")
+                        .accessibilityHint(
+                            "Opens a read-only detail sheet with quote presence and history"
+                        )
                     }
                 }
                 if model.claimLedgerTruncated {
@@ -427,6 +443,9 @@ private struct ClaimLedgerRow: View {
                     )
                     .lineLimit(1)
                     .help("valid_until from the claim record")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(VPTheme.textTertiary)
             }
 
             Text(claim.shortStatement())

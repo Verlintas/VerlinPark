@@ -3648,6 +3648,32 @@ actor CoreClient {
             .decode(ProjectClaimListResult.self)
     }
 
+    /// Read-only exact-substring quote presence over local source chunks. This
+    /// never fetches a URL, verifies semantic support, or changes the claim.
+    func claimCheck(claimID: String) async throws -> ProjectClaimCheckResult {
+        try await request(
+            method: "claim.check",
+            params: ["claim_id": .string(claimID)]
+        )
+        .decode(ProjectClaimCheckResult.self)
+    }
+
+    /// Bounded metadata-only claim audit history. The daemon clamps the limit
+    /// to 1...200; the detail sheet asks for at most 50 newest events.
+    func claimHistory(
+        claimID: String,
+        limit: Int = ClaimHistoryRequestLimit.detailLimit
+    ) async throws -> ProjectClaimHistoryResult {
+        try await request(
+            method: "claim.history",
+            params: [
+                "claim_id": .string(claimID),
+                "limit": .number(Double(ClaimHistoryRequestLimit.clamp(limit))),
+            ]
+        )
+        .decode(ProjectClaimHistoryResult.self)
+    }
+
     func sources(
         projectID: String,
         query: String? = nil,

@@ -61,7 +61,14 @@ final class AppModel {
     var allSessions: [Session] = []
     var allSessionsComplete = false
     var events: [Event] = []
-    var selectedProjectID: String?
+    var selectedProjectID: String? {
+        didSet {
+            if oldValue != selectedProjectID {
+                resetClaimDetailState()
+            }
+        }
+    }
+
     var selectedSessionID: String?
     var isBusy = false
     var lastError: String?
@@ -407,6 +414,20 @@ final class AppModel {
     var claimLedgerProjectID: String?
     var claimLedgerFilter: ClaimLedgerStatusFilter = .all
     var claimLedgerWindow: ClaimLedgerWindow = .twenty
+    // Read-only claim detail. Opening a row loads history; the quote check is
+    // an explicit button. Neither read may clear the claim list or mutate a
+    // claim. Create/verify/supersede/archive stay CLI-only.
+    var selectedClaimID: String?
+    var claimDetailSelection: ProjectClaimDetailSelection?
+    var claimDetailCheck: ProjectClaimCheckResult?
+    var claimDetailHistory: ProjectClaimHistoryResult?
+    var claimDetailCheckBusy = false
+    var claimDetailHistoryBusy = false
+    var claimDetailCheckError: ClaimLedgerErrorSurface?
+    var claimDetailHistoryError: ClaimLedgerErrorSurface?
+    var claimDetailCheckLoaded = false
+    var claimDetailHistoryLoaded = false
+    var claimDetailProjectID: String?
     var gitCommits: [GitCommit] = []
     var gitBranch: String?
     var gitBaseCommit: String?
@@ -872,6 +893,7 @@ final class AppModel {
     private let custosSetupRPC: any CustosSetupRPC
     private let custosReceiptsRPC: any CustosReceiptsRPC
     private let claimLedgerRPC: any ClaimLedgerRPC
+    private let claimDetailRPC: any ClaimDetailRPC
     private let cachePlanRPC: any CachePlanRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
@@ -885,6 +907,9 @@ final class AppModel {
     private var selectionGeneration = 0
     private var projectRunPolicyGeneration = 0
     private var claimLedgerGeneration = 0
+    private var claimDetailGeneration = 0
+    private var claimDetailCheckGeneration = 0
+    private var claimDetailHistoryGeneration = 0
     private var custosSetupGeneration = 0
     private var sessionCachePlanGeneration = 0
     private var searchGeneration = 0
@@ -927,6 +952,7 @@ final class AppModel {
         custosSetupRPC: (any CustosSetupRPC)? = nil,
         custosReceiptsRPC: (any CustosReceiptsRPC)? = nil,
         claimLedgerRPC: (any ClaimLedgerRPC)? = nil,
+        claimDetailRPC: (any ClaimDetailRPC)? = nil,
         cachePlanRPC: (any CachePlanRPC)? = nil
     ) {
         let core = CoreClient()
@@ -940,6 +966,7 @@ final class AppModel {
         self.custosSetupRPC = custosSetupRPC ?? core
         self.custosReceiptsRPC = custosReceiptsRPC ?? core
         self.claimLedgerRPC = claimLedgerRPC ?? core
+        self.claimDetailRPC = claimDetailRPC ?? core
         self.cachePlanRPC = cachePlanRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
@@ -4227,11 +4254,12 @@ final class AppModel {
 
     // MARK: - Project claim ledger
 
-    /// Bounded read of the selected project's explicit claim evidence. This is
-    /// the only claim RPC the app calls; create, verify, supersede, archive,
-    /// quote checks, and history stay explicit CLI operations. The guard pairs
-    /// the selection generation with a per-load generation so a response for
-    /// an old project or filter can never land in the current card.
+    /// Bounded read of the selected project's explicit claim evidence. The app
+    /// also exposes read-only `claim.check` and `claim.history` in the detail
+    /// sheet; create, verify, supersede, and archive stay explicit CLI
+    /// operations. The guard pairs the selection generation with a per-load
+    /// generation so a response for an old project or filter can never land in
+    /// the current card.
     func loadClaimLedger(force: Bool = false) async {
         guard let projectID = selectedProjectID else {
             resetClaimLedgerState()
@@ -4311,6 +4339,157 @@ final class AppModel {
         await loadClaimLedger(force: true)
     }
 
+    // MARK: - Claim detail (read-only)
+
+    /// Opens the read-only detail sheet for a claim in the selected project.
+    /// This resets detail state and starts no request; the sheet performs one
+    /// explicit history read on open, and the quote check is an explicit
+    /// button. A different project's claim is ignored rather than displayed
+    /// under the wrong project.
+    func openClaimDetail(_ claim: ProjectClaim) {
+        guard let projectID = selectedProjectID,
+              claim.projectID.isEmpty || claim.projectID == projectID else { return }
+        claimDetailGeneration &+= 1
+        claimDetailCheckGeneration &+= 1
+        claimDetailHistoryGeneration &+= 1
+        selectedClaimID = claim.id
+        claimDetailProjectID = projectID
+        claimDetailSelection = ProjectClaimDetailSelection(claim: claim)
+        claimDetailCheck = nil
+        claimDetailHistory = nil
+        claimDetailCheckBusy = false
+        claimDetailHistoryBusy = false
+        claimDetailCheckError = nil
+        claimDetailHistoryError = nil
+        claimDetailCheckLoaded = false
+        claimDetailHistoryLoaded = false
+    }
+
+    /// Closes the sheet and invalidates any in-flight detail read. The claim
+    /// list is deliberately untouched.
+    func closeClaimDetail() {
+        resetClaimDetailState()
+    }
+
+    /// Explicit `claim.check` read. A failure reports a detail-local error and
+    /// never clears the claim list or another claim's result.
+    func runClaimDetailCheck() async {
+        guard let context = claimDetailContext() else { return }
+        let selection = selectionGeneration
+        let detailGeneration = claimDetailGeneration
+        claimDetailCheckGeneration &+= 1
+        let generation = claimDetailCheckGeneration
+        claimDetailCheckBusy = true
+        claimDetailCheckError = nil
+        defer {
+            if generation == claimDetailCheckGeneration,
+               detailGeneration == claimDetailGeneration,
+               selection == selectionGeneration
+            {
+                claimDetailCheckBusy = false
+            }
+        }
+        do {
+            let result = try await claimDetailRPC.claimCheck(claimID: context.claimID)
+            guard generation == claimDetailCheckGeneration,
+                  detailGeneration == claimDetailGeneration,
+                  selection == selectionGeneration,
+                  context.projectID == selectedProjectID,
+                  context.claimID == selectedClaimID
+            else {
+                return
+            }
+            claimDetailCheck = result
+            claimDetailCheckLoaded = true
+        } catch {
+            guard generation == claimDetailCheckGeneration,
+                  detailGeneration == claimDetailGeneration,
+                  selection == selectionGeneration,
+                  context.projectID == selectedProjectID,
+                  context.claimID == selectedClaimID
+            else {
+                return
+            }
+            claimDetailCheck = nil
+            claimDetailCheckError = ClaimLedgerErrorSurface.from(error)
+            claimDetailCheckLoaded = true
+        }
+    }
+
+    /// Explicit `claim.history` read, bounded to the sheet's 50-row window.
+    /// The sheet calls this once when it opens and on an explicit refresh.
+    func loadClaimDetailHistory(force: Bool = false) async {
+        guard let context = claimDetailContext() else { return }
+        if !force {
+            if claimDetailHistoryBusy {
+                return
+            }
+            if claimDetailHistoryLoaded {
+                return
+            }
+        }
+        let selection = selectionGeneration
+        let detailGeneration = claimDetailGeneration
+        claimDetailHistoryGeneration &+= 1
+        let generation = claimDetailHistoryGeneration
+        claimDetailHistoryBusy = true
+        claimDetailHistoryError = nil
+        defer {
+            if generation == claimDetailHistoryGeneration,
+               detailGeneration == claimDetailGeneration,
+               selection == selectionGeneration
+            {
+                claimDetailHistoryBusy = false
+            }
+        }
+        do {
+            let result = try await claimDetailRPC.claimHistory(
+                claimID: context.claimID,
+                limit: ClaimHistoryRequestLimit.detailLimit
+            )
+            guard generation == claimDetailHistoryGeneration,
+                  detailGeneration == claimDetailGeneration,
+                  selection == selectionGeneration,
+                  context.projectID == selectedProjectID,
+                  context.claimID == selectedClaimID
+            else {
+                return
+            }
+            claimDetailHistory = ProjectClaimHistoryResult(
+                claimID: result.claimID,
+                projectID: result.projectID,
+                events: result.newestFirst(limit: ClaimHistoryRequestLimit.detailLimit),
+                truncated: result.truncated
+            )
+            claimDetailHistoryLoaded = true
+        } catch {
+            guard generation == claimDetailHistoryGeneration,
+                  detailGeneration == claimDetailGeneration,
+                  selection == selectionGeneration,
+                  context.projectID == selectedProjectID,
+                  context.claimID == selectedClaimID
+            else {
+                return
+            }
+            claimDetailHistory = nil
+            claimDetailHistoryError = ClaimLedgerErrorSurface.from(error)
+            claimDetailHistoryLoaded = true
+        }
+    }
+
+    /// The selected claim must still belong to the selected project and match
+    /// the sheet selection before a detail read may start or land.
+    private func claimDetailContext() -> (projectID: String, claimID: String)? {
+        guard let projectID = selectedProjectID,
+              let claimID = selectedClaimID,
+              claimDetailProjectID == projectID,
+              claimDetailSelection?.claim.id == claimID
+        else {
+            return nil
+        }
+        return (projectID, claimID)
+    }
+
     /// Cleared on project switch and disconnect. Filter/window preferences are
     /// not evidence and stay put; every project-scoped row is dropped.
     private func resetClaimLedgerState() {
@@ -4324,6 +4503,26 @@ final class AppModel {
         claimLedgerError = nil
         claimLedgerLoaded = false
         claimLedgerProjectID = nil
+        resetClaimDetailState()
+    }
+
+    /// Detail reads share the project switch/disconnect boundary but never
+    /// write the ledger rows or counts.
+    private func resetClaimDetailState() {
+        claimDetailGeneration &+= 1
+        claimDetailCheckGeneration &+= 1
+        claimDetailHistoryGeneration &+= 1
+        selectedClaimID = nil
+        claimDetailProjectID = nil
+        claimDetailSelection = nil
+        claimDetailCheck = nil
+        claimDetailHistory = nil
+        claimDetailCheckBusy = false
+        claimDetailHistoryBusy = false
+        claimDetailCheckError = nil
+        claimDetailHistoryError = nil
+        claimDetailCheckLoaded = false
+        claimDetailHistoryLoaded = false
     }
 
     func loadMemories() async {

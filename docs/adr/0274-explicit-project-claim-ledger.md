@@ -21,7 +21,9 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
 
 - `claim.create`: requires project, key, statement, and `source_id` or
   `source_url`; optional quote (SHA-256 fingerprint stored), confidence
-  (`low|medium|high`), `published_at`, `valid_until`, `created_by`.
+  (`low|medium|high`), `published_at`, `valid_until`, `created_by`. When both
+  `source_id` and `source_url` are supplied, the URL must match the selected
+  source's URI.
 - `claim.list`: bounded 1–500 rows, optional stored-status filter, key prefix,
   derived `stale`, counts for active/stale/superseded/archived/unverified/
   expiring-soon, and truncation.

@@ -20,7 +20,7 @@
 - No network fetch, content re-hash, semantic support judgment, or claim
   mutation. A truncated scan returns `found: null`, not `false`.
 - Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
-  **757 (625 app + 132 helper)**.
+  **778 (646 app + 132 helper)**.
 
 ---
 
@@ -35,7 +35,7 @@
   endpoint and no policy/team/tool mutation.
 - `vp insight` prints the proposals explicitly as operator-review items.
 - Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
-  **757 (625 app + 132 helper)**.
+  **778 (646 app + 132 helper)**.
 
 ---
 
@@ -51,11 +51,12 @@
   dates, and creator. `stale` is derived from status/`valid_until`; supersede is
   atomic and same-project/same-key; every mutation writes a bounded audit row.
 - Read-only follow-ups: `claim.check` exact per-chunk quote presence,
-  `claim.history` bounded audit events, and a read-only Manage Dash claim card
-  (counts/filter/window/rows) with no mutation controls.
+  `claim.history` bounded audit events, a read-only Manage Dash claim card
+  (counts/filter/window/rows), and a read-only detail sheet that can run
+  `claim.check` and show bounded history. No mutation controls.
 - No automatic extraction, network fetch, semantic support verification,
   contradiction auto-resolution, agent tool, or merge authority.
-- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **757 (625 app +
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **778 (646 app +
   132 helper)**.
 
 ---
@@ -73,7 +74,7 @@
   event, and changes no source. A missing project is an error, not an empty
   audit.
 - Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
-  **757 (625 app + 132 helper)**.
+  **778 (646 app + 132 helper)**.
 
 ---
 
@@ -100,7 +101,7 @@
 - Both routes are allowed in safe mode. Nothing is registered, scheduled, or
   auto-applied.
 - Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
-  **757 (625 app + 132 helper)**.
+  **778 (646 app + 132 helper)**.
 
 ## 2026-12-06 Session reproduction manifest and prompt/schema profile
 
@@ -117,8 +118,8 @@
   stable-prefix characters, derived volatile section share, top section keys,
   tool-bundle counts/target, cache TTL, and breakpoints. It calls no provider
   and never warms, compacts, or mutates.
-- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **757 passed
-  (625 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **778 passed
+  (646 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
   SwiftFormat pass.
 
 ## 2026-12-04 CUSTOS key-rotation journal and receipt UI

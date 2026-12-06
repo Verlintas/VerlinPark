@@ -728,7 +728,7 @@ verification (ADR-0268). The receipt batch added scope columns, retention
 tombstones, a hash-chained mirror, startup reconcile, `db-rebuild` replay,
 backup inclusion, hash-verified bundle export/import, erase/compact, and
 status/verify/reconcile surfaces (ADR-0269). The full app
-suite passed 757 tests (625 app + 132 helper). The SELFTEST-01, L2a and L3a
+suite passed 778 tests (646 app + 132 helper). The SELFTEST-01, L2a and L3a
 drills above were executed in a disposable macOS 15 arm64 VM; the
 L2b–L3d/REC-03/REC-04, key-history, receipt, SELF-04, and peer-restart actions
 are test-covered only, not VM-drilled, and no primary-machine install was
@@ -1197,7 +1197,7 @@ scale/soak evidence.
 | `vp-cli` | 204 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 106 lib + 3 bin passed |
-| `xcodebuild test` | 625 app + 132 helper passed, including 31 receipt model/protocol/imported-bundle tests and 9 prompt/schema profile tests; SwiftFormat passed |
+| `xcodebuild test` | 646 app + 132 helper passed, including 31 receipt model/protocol/imported-bundle tests and 9 prompt/schema profile tests; SwiftFormat passed |
 | CUSTOS L2b–L3d/REC-03/REC-04/marker/quorum/vault/rotation/key-history/receipts/faults/SELF-04 | `RPR-02`–`RPR-07`, `CTN-03`–`CTN-07`, project+daemon `REC-03`, `REC-04`, verified Advanced marker, independent daemon 2-of-3 quorum, baseline vault/anchor, explicit vault repair + fixed-service restart, opt-in automatic repair, explicit role/install-key rotation with signed key history/bounded grace/local revocation/signed pending-rotation journal recovery/history-generation anti-rollback, receipt inspection/retention plus the hash-chained evidence mirror/tombstones/startup reconcile/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import with content-addressed imported files/imported list-prune retention/erase-compact and the read-only Manage Dash receipt card with filter/window/detail, a transport/receipt fault-injection matrix, manual SELF-04 peer-service restart, and opt-in automatic peer-role restart implemented and test-covered; no VM drill, no primary-machine install |
 | `cargo fmt --check` / full clippy | passed |
 
@@ -1464,7 +1464,7 @@ run completed both tasks end-to-end:
   cross-session manifest, or signed attestation.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
-  757 (625 app + 132 helper).
+  778 (646 app + 132 helper).
 
 ### Read-only adaptation ledgers (2026-12-06)
 
@@ -1489,7 +1489,7 @@ run completed both tasks end-to-end:
   no automatic team or tool change.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
-  757 (625 app + 132 helper).
+  778 (646 app + 132 helper).
 
 ### Source freshness audit (2026-12-06)
 
@@ -1506,7 +1506,7 @@ run completed both tasks end-to-end:
   refresh, policy persistence, UI, or agent tool.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-cli` 204 unit; `vp-daemon` 96; Swift
-  757 (625 app + 132 helper).
+  778 (646 app + 132 helper).
 
 ### Explicit project claim ledger v1 (2026-12-06)
 
@@ -1520,8 +1520,8 @@ run completed both tasks end-to-end:
   verify extends `valid_until` (future only); archive is terminal. Mutations
   write bounded audit rows.
 - Read-only follow-ups: `claim.check` exact per-chunk quote presence,
-  `claim.history` bounded audit events, and a read-only Manage Dash card with
-  no mutation controls.
+  `claim.history` bounded audit events, a read-only Manage Dash card, and a
+  detail sheet with `claim.check`/bounded history. No mutation controls.
 - Limits: no automatic extraction, network fetch, semantic support
   verification, contradiction auto-resolution, FTS/embeddings, retention sweep,
   bundle export/import, `db-rebuild` reconstruction, agent tool, or merge
@@ -1529,7 +1529,7 @@ run completed both tasks end-to-end:
   strings.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
-  `vp-daemon` 96; Swift 757 (625 app + 132 helper).
+  `vp-daemon` 96; Swift 778 (646 app + 132 helper).
 
 ### Deterministic adaptation proposals (2026-12-07)
 
@@ -1542,7 +1542,7 @@ run completed both tasks end-to-end:
   or tool registration exists. Thresholds are heuristics.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
-  `vp-daemon` 96; Swift 757 (625 app + 132 helper).
+  `vp-daemon` 96; Swift 778 (646 app + 132 helper).
 
 ### Deterministic claim quote check (2026-12-07)
 
@@ -1555,4 +1555,4 @@ run completed both tasks end-to-end:
   not truth or approval.
 - Evidence: 5,125 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,820 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
-  `vp-daemon` 96; Swift 757 (625 app + 132 helper).
+  `vp-daemon` 96; Swift 778 (646 app + 132 helper).

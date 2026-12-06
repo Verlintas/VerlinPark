@@ -66,6 +66,12 @@ impl Engine {
             }
             None => None,
         };
+        if let (Some(source), Some(url)) = (source.as_ref(), source_url.as_deref())
+            && let Some(uri) = source.uri.as_deref()
+            && uri != url
+        {
+            anyhow::bail!("source_url does not match the selected source's URI");
+        }
         let source_url = source_url.or_else(|| source.as_ref().and_then(|row| row.uri.clone()));
         if source_id.is_none() && source_url.is_none() {
             anyhow::bail!("a claim requires source_id or source_url evidence");
