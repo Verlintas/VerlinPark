@@ -19,8 +19,8 @@
   `source_has_no_chunks`, `truncated`).
 - No network fetch, content re-hash, semantic support judgment, or claim
   mutation. A truncated scan returns `found: null`, not `false`.
-- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **744 (612 app + 132 helper)**.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
+  **757 (625 app + 132 helper)**.
 
 ---
 
@@ -34,25 +34,29 @@
   `auto_applicable: false`, and requires operator approval. There is no apply
   endpoint and no policy/team/tool mutation.
 - `vp insight` prints the proposals explicitly as operator-review items.
-- Tests: **5,124 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **744 (612 app + 132 helper)**.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
+  **757 (625 app + 132 helper)**.
 
 ---
 
 ## 2026-12-06 Explicit project claim ledger v1
 
 - Added project-scoped `claims` + `claim_events` and
-  `claim.create/list/verify/supersede/archive` with CLI equivalents
-  (`vp claim-create`, `vp claims`, `vp claim-verify`, `vp claim-supersede`,
+  `claim.create/list/check/history/verify/supersede/archive` with CLI
+  equivalents (`vp claim-create`, `vp claims`, `vp claim-check`,
+  `vp claim-history`, `vp claim-verify`, `vp claim-supersede`,
   `vp claim-archive`).
 - Claims require a key, statement, and `source_id` or `source_url`; optional
   quote is stored with a SHA-256 fingerprint, confidence, published/valid-until
   dates, and creator. `stale` is derived from status/`valid_until`; supersede is
   atomic and same-project/same-key; every mutation writes a bounded audit row.
-- No automatic extraction, network fetch, span/support verification,
-  contradiction auto-resolution, agent tool, UI, or merge authority.
-- Tests: **5,124 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **744 (612 app + 132 helper)**.
+- Read-only follow-ups: `claim.check` exact per-chunk quote presence,
+  `claim.history` bounded audit events, and a read-only Manage Dash claim card
+  (counts/filter/window/rows) with no mutation controls.
+- No automatic extraction, network fetch, semantic support verification,
+  contradiction auto-resolution, agent tool, or merge authority.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **757 (625 app +
+  132 helper)**.
 
 ---
 
@@ -68,8 +72,8 @@
 - The audit fetches nothing, verifies no content hash or claim, appends no
   event, and changes no source. A missing project is an error, not an empty
   audit.
-- Tests: **5,118 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **744 (612 app + 132 helper)**.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
+  **757 (625 app + 132 helper)**.
 
 ---
 
@@ -95,8 +99,8 @@
   temporal plan-after flag. These are descriptive proxies, not causal ROI.
 - Both routes are allowed in safe mode. Nothing is registered, scheduled, or
   auto-applied.
-- Tests: **5,114 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **744 (612 app + 132 helper)**.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift
+  **757 (625 app + 132 helper)**.
 
 ## 2026-12-06 Session reproduction manifest and prompt/schema profile
 
@@ -113,8 +117,8 @@
   stable-prefix characters, derived volatile section share, top section keys,
   tool-bundle counts/target, cache TTL, and breakpoints. It calls no provider
   and never warms, compacts, or mutates.
-- Tests: **5,106 Rust passed / 0 failed / 6 ignored**; Swift **744 passed
-  (612 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift **757 passed
+  (625 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
   SwiftFormat pass.
 
 ## 2026-12-04 CUSTOS key-rotation journal and receipt UI

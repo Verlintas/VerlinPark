@@ -245,6 +245,39 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Bounded claim audit history, newest first. Payloads are metadata only.
+    pub fn list_claim_events(
+        &self,
+        claim_id: &str,
+        limit: u32,
+    ) -> Result<(Vec<vp_protocol::claim::ClaimEvent>, bool)> {
+        let limit = limit.clamp(1, 200) as usize;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, claim_id, project_id, kind, payload, created_at
+             FROM claim_events WHERE claim_id = ?1
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![claim_id, (limit + 1) as i64], |row| {
+            let payload: String = row.get(4)?;
+            let id: i64 = row.get(0)?;
+            Ok(vp_protocol::claim::ClaimEvent {
+                id: id.max(0) as u64,
+                claim_id: row.get(1)?,
+                project_id: row.get(2)?,
+                kind: row.get(3)?,
+                payload: serde_json::from_str(&payload).unwrap_or_default(),
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut events = rows.collect::<Result<Vec<_>, _>>()?;
+        let truncated = events.len() > limit;
+        events.truncate(limit);
+        Ok((events, truncated))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +391,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(archived_again.status, "archived");
+        let (history, truncated) = store.list_claim_events("claim-1", 10).unwrap();
+        assert!(!truncated);
+        assert!(history.len() >= 3);
+        assert_eq!(history[0].kind, "archived");
+        assert!(history.iter().any(|event| event.kind == "verified"));
         let conn = store.lock().unwrap();
         let events: i64 = conn
             .query_row(

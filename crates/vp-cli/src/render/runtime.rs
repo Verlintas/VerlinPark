@@ -1244,6 +1244,44 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
         return Some(lines);
     }
     if value.get("claim_id").is_some()
+        && value.get("events").is_some()
+        && value.get("truncated").is_some()
+    {
+        let events = value["events"].as_array()?;
+        let mut lines = vec![format!(
+            "claim history: {} · project={} · {} event(s) · truncated={}",
+            value["claim_id"].as_str().unwrap_or("?"),
+            value["project_id"].as_str().unwrap_or("?"),
+            events.len(),
+            value["truncated"].as_bool().unwrap_or(false)
+        )];
+        for event in events.iter().take(50) {
+            lines.push(format!(
+                "  #{} {:<12} {}  {}",
+                event["id"].as_u64().unwrap_or(0),
+                event["kind"].as_str().unwrap_or("?"),
+                event["created_at"].as_str().unwrap_or("?"),
+                event["payload"]
+                    .as_object()
+                    .map(|payload| {
+                        payload
+                            .iter()
+                            .take(4)
+                            .map(|(key, value)| {
+                                format!("{key}={}", value.as_str().unwrap_or(&value.to_string()))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            ));
+        }
+        if events.len() > 50 {
+            lines.push(format!("  … {} more event(s)", events.len() - 50));
+        }
+        return Some(lines);
+    }
+    if value.get("claim_id").is_some()
         && value.get("checked").is_some()
         && value.get("reason").is_some()
     {

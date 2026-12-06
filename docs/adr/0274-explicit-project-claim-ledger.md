@@ -32,13 +32,17 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
   old row, and an active replacement; sets `superseded`/`superseded_by` and
   appends `supersedes` to the replacement.
 - `claim.archive`: terminal archive for active/stale rows; idempotent.
+- `claim.history`: bounded 1–200 audit events, newest first; payloads are
+  metadata only, never the statement, quote, or source content.
 - Every mutation inserts a bounded `claim_events` row (`created`, `verified`,
   `superseded`, `supersedes`, `archived`). Claim rows and events are
   project-scoped SQLite data, included in normal backups.
 - `stale` is derived from `status = stale` or an active claim whose
   `valid_until` is past. It is never written by a background job.
-- The CLI mirrors the RPCs (`vp claim-create`, `vp claims`, `vp claim-verify`,
-  `vp claim-supersede`, `vp claim-archive`). No Swift UI or agent tool is added.
+- The CLI mirrors the RPCs (`vp claim-create`, `vp claims`, `vp claim-check`,
+  `vp claim-history`, `vp claim-verify`, `vp claim-supersede`,
+  `vp claim-archive`). A read-only Swift list card shows counts and rows; it
+  has no mutation or history controls. No agent tool is added.
 
 ## Explicit non-goals and limits
 
@@ -49,8 +53,9 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
 - A claim is not a fact or an authorization. Status/confidence are operator
   metadata; the ledger does not block merges, change budgets, or route models.
 - No cross-project claims, FTS, embeddings, scheduled verification, retention
-  sweep, import/export bundle, `db-rebuild` replay, or UI yet. Claims live in
-  SQLite and normal backups; `db-rebuild` does not reconstruct them.
+  sweep, import/export bundle, or `db-rebuild` replay. Claims and their audit
+  events live in SQLite and normal backups; `db-rebuild` does not reconstruct
+  them.
 - Keys are operator-provided strings; the ledger does not normalize entities or
   enforce one active claim per key.
 
@@ -59,5 +64,5 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
 Covered by store tests (project isolation, supersede transaction, verify/archive
 idempotency, event rows), engine tests (create/list/verify/supersede/archive,
 quote hash, derived stale without rewriting stored status, validation failures),
-a daemon route test, and CLI parse/render tests. No provider, network, or
-filesystem effect is involved.
+a daemon route test, CLI parse/render tests, and the read-only Swift card
+tests. No provider, network, or filesystem effect is involved.

@@ -249,6 +249,22 @@ async fn claim_rpcs_cover_the_explicit_lifecycle() {
     let archived = call(&state, "claim.archive", json!({"claim_id": second_id})).await;
     assert!(archived.error.is_none(), "{:?}", archived.error);
     assert_eq!(archived.result.unwrap()["status"], "archived");
+    let history = call(
+        &state,
+        "claim.history",
+        json!({"claim_id": second_id, "limit": 20}),
+    )
+    .await;
+    assert!(history.error.is_none(), "{:?}", history.error);
+    let history = history.result.expect("claim history");
+    assert_eq!(history["truncated"], false);
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "archived")
+    );
 
     let missing = call(
         &state,

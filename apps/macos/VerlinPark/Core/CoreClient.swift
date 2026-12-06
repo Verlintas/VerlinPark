@@ -3626,6 +3626,28 @@ actor CoreClient {
             .decode(SkillDeleteResult.self)
     }
 
+    /// Bounded, read-only project claim evidence. The daemon clamps the limit
+    /// to 1...500; the card never creates, verifies, supersedes, or archives.
+    func claims(
+        projectID: String,
+        status: String? = nil,
+        keyPrefix: String? = nil,
+        limit: Int = 20
+    ) async throws -> ProjectClaimListResult {
+        var params: [String: JSONValue] = [
+            "project_id": .string(projectID),
+            "limit": .number(Double(ClaimLedgerRequestLimit.clamp(limit))),
+        ]
+        if let status, !status.isEmpty {
+            params["status"] = .string(status)
+        }
+        if let keyPrefix, !keyPrefix.isEmpty {
+            params["key_prefix"] = .string(keyPrefix)
+        }
+        return try await request(method: "claim.list", params: params)
+            .decode(ProjectClaimListResult.self)
+    }
+
     func sources(
         projectID: String,
         query: String? = nil,

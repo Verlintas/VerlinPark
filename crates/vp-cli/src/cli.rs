@@ -2839,6 +2839,13 @@ pub(crate) enum Command {
     },
     /// Check whether a claim's quote appears in local source chunks (read-only).
     ClaimCheck { claim_id: String },
+    /// Show bounded claim audit history (read-only).
+    ClaimHistory {
+        claim_id: String,
+        /// 1..=200. Default 50.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Supersede one claim with another claim that uses the same key.
     ClaimSupersede {
         claim_id: String,

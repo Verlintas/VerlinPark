@@ -293,6 +293,14 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     ));
     let cli = Cli::try_parse_from(["vp", "claim-check", "claim-1"]).unwrap();
     assert!(matches!(cli.command, Command::ClaimCheck { claim_id } if claim_id == "claim-1"));
+    let cli = Cli::try_parse_from(["vp", "claim-history", "claim-1", "--limit", "10"]).unwrap();
+    match cli.command {
+        Command::ClaimHistory { claim_id, limit } => {
+            assert_eq!(claim_id, "claim-1");
+            assert_eq!(limit, Some(10));
+        }
+        other => panic!("expected claim-history, got {other:?}"),
+    }
     let cli = Cli::try_parse_from(["vp", "claim-archive", "claim-1"]).unwrap();
     assert!(matches!(cli.command, Command::ClaimArchive { claim_id } if claim_id == "claim-1"));
 
@@ -363,4 +371,18 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     assert!(rendered.contains("found"));
     assert!(rendered.contains("reason=exact_match"));
     assert!(rendered.contains("presence is not semantic support"));
+
+    let history = json!({
+        "claim_id": "claim-1",
+        "project_id": "prj-1",
+        "events": [
+            {"id": 3, "claim_id": "claim-1", "project_id": "prj-1", "kind": "archived", "payload": {}, "created_at": "2026-12-07T00:00:00Z"},
+            {"id": 2, "claim_id": "claim-1", "project_id": "prj-1", "kind": "verified", "payload": {"note": "rechecked"}, "created_at": "2026-12-06T00:00:00Z"}
+        ],
+        "truncated": false
+    });
+    let rendered = crate::render::claim_lines(&history).unwrap().join("\n");
+    assert!(rendered.contains("claim history: claim-1"));
+    assert!(rendered.contains("archived"));
+    assert!(rendered.contains("note=rechecked"));
 }

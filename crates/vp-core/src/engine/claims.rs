@@ -9,8 +9,8 @@ use vp_protocol::claim::{
     CLAIM_MAX_NOTE_CHARS, CLAIM_MAX_QUOTE_CHARS, CLAIM_MAX_STATEMENT_CHARS, CLAIM_MAX_URL_CHARS,
     CLAIM_STATUS_ACTIVE, CLAIM_STATUS_ARCHIVED, CLAIM_STATUS_STALE, CLAIM_STATUS_SUPERSEDED, Claim,
     ClaimArchiveParams, ClaimCheckParams, ClaimCheckResult, ClaimCounts, ClaimCreateParams,
-    ClaimListParams, ClaimListResult, ClaimSupersedeParams, ClaimSupersedeResult,
-    ClaimVerifyParams,
+    ClaimHistoryParams, ClaimHistoryResult, ClaimListParams, ClaimListResult, ClaimSupersedeParams,
+    ClaimSupersedeResult, ClaimVerifyParams,
 };
 
 const LIST_DEFAULT_LIMIT: u32 = 100;
@@ -258,6 +258,31 @@ impl Engine {
         Ok(ClaimSupersedeResult {
             superseded,
             replacement,
+        })
+    }
+
+    /// Read-only claim audit history. It exposes bounded event metadata and
+    /// never the statement, quote, or source content.
+    pub async fn claim_history(&self, params: ClaimHistoryParams) -> Result<ClaimHistoryResult> {
+        let claim_id = params.claim_id.trim().to_string();
+        if claim_id.is_empty() {
+            anyhow::bail!("claim_id is required");
+        }
+        let store = self.store.clone();
+        let id = claim_id.clone();
+        let claim = tokio::task::spawn_blocking(move || store.get_claim(&id))
+            .await??
+            .ok_or_else(|| anyhow!("claim not found: {claim_id}"))?;
+        let limit = params.limit.unwrap_or(50).clamp(1, 200);
+        let store = self.store.clone();
+        let id = claim_id.clone();
+        let (events, truncated) =
+            tokio::task::spawn_blocking(move || store.list_claim_events(&id, limit)).await??;
+        Ok(ClaimHistoryResult {
+            claim_id,
+            project_id: claim.project_id,
+            events,
+            truncated,
         })
     }
 

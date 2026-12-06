@@ -37,7 +37,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         case .usage: L10n.t("Project spend, budget, and per-session usage")
         case .git: L10n.t("Fork lineage, project forest, and merge-back")
         case .checkpoints: L10n.t("Snapshots, retention, and approximate storage")
-        case .storage: L10n.t("Artifacts, mailbox, memory, and worktree retention")
+        case .storage: L10n.t("Artifacts, mailbox, memory, claims, and worktree retention")
         case .policies: L10n.t("Shell, integration, CUSTOS, and safety policy")
         case .diagnostics: L10n.t("Doctor report and runtime checks")
         }
@@ -470,6 +470,7 @@ struct DashboardView: View {
         case .storage:
             if let project = model.selectedProject {
                 MemoryCard(project: project)
+                ProjectClaimLedgerCard()
                 MemoryHealthCard(project: project)
                 MemoryPolicyCard(project: project)
                 ToolOutputPolicyCard(project: project)
@@ -586,6 +587,7 @@ struct DashboardView: View {
             await model.loadCheckpointPolicy()
             await model.loadCheckpointStats()
         case .storage:
+            await model.loadClaimLedger(force: true)
             await model.loadMemories()
             await model.loadMemoryPolicy()
             await model.loadArtifactPolicy()

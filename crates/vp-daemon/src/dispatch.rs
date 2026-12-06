@@ -1,8 +1,8 @@
 use serde_json::json;
 
 use vp_protocol::claim::{
-    ClaimArchiveParams, ClaimCheckParams, ClaimCreateParams, ClaimListParams, ClaimSupersedeParams,
-    ClaimVerifyParams,
+    ClaimArchiveParams, ClaimCheckParams, ClaimCreateParams, ClaimHistoryParams, ClaimListParams,
+    ClaimSupersedeParams, ClaimVerifyParams,
 };
 use vp_protocol::diagnosis::{
     SessionAttributionsParams, SessionDiagnosisParams, SessionDiagnosisRecordParams,
@@ -411,6 +411,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.insight"
             | "session.recipes"
             | "claim.check"
+            | "claim.history"
             | "source.freshness"
             | "workspace.tree"
             | "workspace.list"

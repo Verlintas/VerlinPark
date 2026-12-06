@@ -6,6 +6,7 @@
 //! exposes no agent tool.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const CLAIM_STATUS_ACTIVE: &str = "active";
 pub const CLAIM_STATUS_STALE: &str = "stale";
@@ -170,6 +171,44 @@ pub struct ClaimCheckResult {
     pub reason: String,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimHistoryParams {
+    pub claim_id: String,
+    /// 1..=200. Default 50.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimEvent {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub claim_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    /// `created`, `verified`, `superseded`, `supersedes`, or `archived`.
+    #[serde(default)]
+    pub kind: String,
+    /// Bounded metadata only; never the statement, quote, or source content.
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimHistoryResult {
+    #[serde(default)]
+    pub claim_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub events: Vec<ClaimEvent>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

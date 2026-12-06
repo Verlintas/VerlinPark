@@ -394,6 +394,19 @@ final class AppModel {
     var memoryQuery = ""
     var memoryBusy = false
     var memoryStatus: String?
+    // Project claim ledger. Strictly read-only: the app has no create/verify/
+    // supersede/archive path for claims; those stay explicit CLI operations.
+    var claimLedgerEntries: [ProjectClaim] = []
+    var claimLedgerCounts = ClaimLedgerCounts.empty
+    var claimLedgerGeneratedAt: String?
+    var claimLedgerWarnings: [String] = []
+    var claimLedgerTruncated = false
+    var claimLedgerBusy = false
+    var claimLedgerError: ClaimLedgerErrorSurface?
+    var claimLedgerLoaded = false
+    var claimLedgerProjectID: String?
+    var claimLedgerFilter: ClaimLedgerStatusFilter = .all
+    var claimLedgerWindow: ClaimLedgerWindow = .twenty
     var gitCommits: [GitCommit] = []
     var gitBranch: String?
     var gitBaseCommit: String?
@@ -858,6 +871,7 @@ final class AppModel {
     private let collabAgentRPC: any CollabAgentRPC
     private let custosSetupRPC: any CustosSetupRPC
     private let custosReceiptsRPC: any CustosReceiptsRPC
+    private let claimLedgerRPC: any ClaimLedgerRPC
     private let cachePlanRPC: any CachePlanRPC
     private var collabAgentInspectRequestGeneration = 0
     private let daemon = DaemonController()
@@ -870,6 +884,7 @@ final class AppModel {
     private var started = false
     private var selectionGeneration = 0
     private var projectRunPolicyGeneration = 0
+    private var claimLedgerGeneration = 0
     private var custosSetupGeneration = 0
     private var sessionCachePlanGeneration = 0
     private var searchGeneration = 0
@@ -911,6 +926,7 @@ final class AppModel {
         collabAgentRPC: (any CollabAgentRPC)? = nil,
         custosSetupRPC: (any CustosSetupRPC)? = nil,
         custosReceiptsRPC: (any CustosReceiptsRPC)? = nil,
+        claimLedgerRPC: (any ClaimLedgerRPC)? = nil,
         cachePlanRPC: (any CachePlanRPC)? = nil
     ) {
         let core = CoreClient()
@@ -923,6 +939,7 @@ final class AppModel {
         self.collabAgentRPC = collabAgentRPC ?? core
         self.custosSetupRPC = custosSetupRPC ?? core
         self.custosReceiptsRPC = custosReceiptsRPC ?? core
+        self.claimLedgerRPC = claimLedgerRPC ?? core
         self.cachePlanRPC = cachePlanRPC ?? core
         self.secretStore = secretStore
         self.secretAccount = secretAccount
@@ -1415,6 +1432,7 @@ final class AppModel {
                     self.connection = .failed(error.localizedDescription)
                     self.lastError = error.localizedDescription
                     self.resetCustosReceiptsState()
+                    self.resetClaimLedgerState()
                     self.resetSessionCachePlanState()
                     self.scheduleReconnect()
                 }
@@ -1605,6 +1623,7 @@ final class AppModel {
             resetProjectAutoBudgetState()
             resetProjectRunPolicyState()
             resetCustosSetupState()
+            resetClaimLedgerState()
             projectUsage = nil
             projectUsageStatus = nil
             teamPlan = nil
@@ -1692,6 +1711,7 @@ final class AppModel {
         resetProjectAutoBudgetState()
         resetProjectRunPolicyState()
         resetCustosSetupState()
+        resetClaimLedgerState()
         projectUsage = nil
         projectUsageStatus = nil
         memories = []
@@ -4203,6 +4223,107 @@ final class AppModel {
         } catch {
             processesError = error.localizedDescription
         }
+    }
+
+    // MARK: - Project claim ledger
+
+    /// Bounded read of the selected project's explicit claim evidence. This is
+    /// the only claim RPC the app calls; create, verify, supersede, archive,
+    /// quote checks, and history stay explicit CLI operations. The guard pairs
+    /// the selection generation with a per-load generation so a response for
+    /// an old project or filter can never land in the current card.
+    func loadClaimLedger(force: Bool = false) async {
+        guard let projectID = selectedProjectID else {
+            resetClaimLedgerState()
+            return
+        }
+        if !force {
+            if claimLedgerBusy {
+                return
+            }
+            if claimLedgerLoaded, claimLedgerProjectID == projectID {
+                return
+            }
+        }
+        let selection = selectionGeneration
+        claimLedgerGeneration &+= 1
+        let generation = claimLedgerGeneration
+        let filter = claimLedgerFilter
+        let window = claimLedgerWindow
+        claimLedgerBusy = true
+        claimLedgerError = nil
+        claimLedgerProjectID = projectID
+        defer {
+            if generation == claimLedgerGeneration, selection == selectionGeneration {
+                claimLedgerBusy = false
+            }
+        }
+        do {
+            let result = try await claimLedgerRPC.claims(
+                projectID: projectID,
+                status: filter.wireValue,
+                keyPrefix: nil,
+                limit: window.limit
+            )
+            guard generation == claimLedgerGeneration,
+                  selection == selectionGeneration,
+                  projectID == selectedProjectID
+            else {
+                return
+            }
+            claimLedgerEntries = Array(result.claims.prefix(window.limit))
+            claimLedgerCounts = result.counts
+            claimLedgerGeneratedAt = result.generatedAt.isEmpty ? nil : result.generatedAt
+            claimLedgerWarnings = result.warnings
+            claimLedgerTruncated = result.truncated
+            claimLedgerLoaded = true
+        } catch {
+            guard generation == claimLedgerGeneration,
+                  selection == selectionGeneration,
+                  projectID == selectedProjectID
+            else {
+                return
+            }
+            claimLedgerEntries = []
+            claimLedgerCounts = .empty
+            claimLedgerGeneratedAt = nil
+            claimLedgerWarnings = []
+            claimLedgerTruncated = false
+            claimLedgerError = ClaimLedgerErrorSurface.from(error)
+            claimLedgerLoaded = true
+        }
+    }
+
+    func setClaimLedgerFilter(_ filter: ClaimLedgerStatusFilter) async {
+        guard filter != claimLedgerFilter else { return }
+        claimLedgerFilter = filter
+        claimLedgerEntries = []
+        claimLedgerError = nil
+        claimLedgerWarnings = []
+        claimLedgerTruncated = false
+        claimLedgerGeneration &+= 1
+        await loadClaimLedger(force: true)
+    }
+
+    func setClaimLedgerWindow(_ window: ClaimLedgerWindow) async {
+        guard window != claimLedgerWindow else { return }
+        claimLedgerWindow = window
+        await loadClaimLedger(force: true)
+    }
+
+    /// Cleared on project switch and disconnect. Filter/window preferences are
+    /// not evidence and stay put; every project-scoped row is dropped.
+    private func resetClaimLedgerState() {
+        claimLedgerGeneration &+= 1
+        claimLedgerEntries = []
+        claimLedgerCounts = .empty
+        claimLedgerGeneratedAt = nil
+        claimLedgerWarnings = []
+        claimLedgerTruncated = false
+        claimLedgerBusy = false
+        claimLedgerError = nil
+        claimLedgerLoaded = false
+        claimLedgerProjectID = nil
     }
 
     func loadMemories() async {
@@ -12337,6 +12458,7 @@ final class AppModel {
             // claims to be connected, live updates stopped silently.
             if connection == .connected {
                 connection = .failed("Live updates stopped.")
+                resetClaimLedgerState()
                 scheduleReconnect()
             }
         }

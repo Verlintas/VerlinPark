@@ -226,6 +226,7 @@ pub(crate) async fn run_command(
         | Command::Claims { .. }
         | Command::ClaimVerify { .. }
         | Command::ClaimCheck { .. }
+        | Command::ClaimHistory { .. }
         | Command::ClaimSupersede { .. }
         | Command::ClaimArchive { .. } => claim::dispatch(command, discovery, json).await,
         Command::OrchestrationPolicy { .. }
