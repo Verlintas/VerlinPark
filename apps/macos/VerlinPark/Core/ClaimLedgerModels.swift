@@ -60,6 +60,19 @@ enum ProjectClaimStatusKind: String, Sendable {
     case unknown
 }
 
+/// Source freshness vocabulary from the read-only `source.freshness` audit.
+/// The claim label keeps unknown strings verbatim rather than coercing them.
+enum ClaimSourceFreshnessClass: String, Sendable {
+    case volatile
+    case stable
+    case immutable
+
+    static func kind(raw: String) -> ClaimSourceFreshnessClass? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ClaimSourceFreshnessClass(rawValue: normalized)
+    }
+}
+
 /// One explicit, source-backed operator statement. `quoteSHA256` is a content
 /// fingerprint, not proof that the quote appears in the source; support
 /// verification and truth are out of scope for this card.
@@ -84,6 +97,11 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
     let createdAt: String
     let updatedAt: String
     let stale: Bool
+    /// Derived from the linked local source's age, not from the claim's own
+    /// `stale` flag. Missing on older daemons and when no local source exists.
+    let sourceFreshnessClass: String?
+    let sourceAgeDays: Int?
+    let sourceStale: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -104,6 +122,9 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case stale
+        case sourceFreshnessClass = "source_freshness_class"
+        case sourceAgeDays = "source_age_days"
+        case sourceStale = "source_stale"
     }
 
     init(
@@ -126,7 +147,10 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
         createdBy: String = "",
         createdAt: String = "",
         updatedAt: String = "",
-        stale: Bool = false
+        stale: Bool = false,
+        sourceFreshnessClass: String? = nil,
+        sourceAgeDays: Int? = nil,
+        sourceStale: Bool? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -148,6 +172,9 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.stale = stale
+        self.sourceFreshnessClass = Self.normalizedFreshnessClass(sourceFreshnessClass)
+        self.sourceAgeDays = sourceAgeDays.map { max(0, $0) }
+        self.sourceStale = sourceStale
     }
 
     init(from decoder: Decoder) throws {
@@ -179,6 +206,15 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         stale = try container.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        sourceFreshnessClass = Self.normalizedFreshnessClass(
+            try? container.decodeIfPresent(String.self, forKey: .sourceFreshnessClass)
+        )
+        if let rawAge = try? container.decodeIfPresent(Int64.self, forKey: .sourceAgeDays) {
+            sourceAgeDays = max(0, Int(clamping: rawAge))
+        } else {
+            sourceAgeDays = nil
+        }
+        sourceStale = try? container.decodeIfPresent(Bool.self, forKey: .sourceStale)
     }
 
     var statusKind: ProjectClaimStatusKind {
@@ -199,6 +235,63 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
 
     var freshnessLabel: String {
         isStale ? "Stale" : "Current"
+    }
+
+    /// Whether the daemon returned any linked-source freshness evidence. A
+    /// legacy payload has none; the card then omits the extra line rather than
+    /// rendering an invented "fresh" state.
+    var hasSourceFreshness: Bool {
+        sourceFreshnessClass != nil || sourceAgeDays != nil || sourceStale != nil
+    }
+
+    var sourceFreshnessKind: ClaimSourceFreshnessClass? {
+        guard let sourceFreshnessClass else { return nil }
+        return ClaimSourceFreshnessClass.kind(raw: sourceFreshnessClass)
+    }
+
+    /// Known classes render lowercase; an unknown class string is kept and
+    /// lowercased for display rather than coerced to a known class.
+    var sourceFreshnessClassLabel: String? {
+        guard let sourceFreshnessClass else { return nil }
+        let trimmed = sourceFreshnessClass.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.lowercased()
+    }
+
+    /// Negative ages are clamped at decode time; this also defends against a
+    /// test-constructed negative value.
+    var sourceAgeLabel: String? {
+        guard let sourceAgeDays else { return nil }
+        return "\(max(0, sourceAgeDays))d"
+    }
+
+    var sourceStaleLabel: String? {
+        guard let sourceStale else { return nil }
+        return sourceStale ? "STALE" : "fresh"
+    }
+
+    /// Explicit source-level stale flag. This is separate from `isStale`,
+    /// which is derived from the claim's own status/`valid_until`.
+    var isSourceStale: Bool {
+        sourceStale == true
+    }
+
+    /// Compact class/age/stale label, for example `source volatile · 90d ·
+    /// STALE`. When every freshness field is absent, the label is `source —`.
+    /// Age is not a truth or support check.
+    var sourceFreshnessLabel: String {
+        var parts: [String] = []
+        if let sourceFreshnessClassLabel {
+            parts.append(sourceFreshnessClassLabel)
+        }
+        if let sourceAgeLabel {
+            parts.append(sourceAgeLabel)
+        }
+        if let sourceStaleLabel {
+            parts.append(sourceStaleLabel)
+        }
+        guard !parts.isEmpty else { return "source —" }
+        return "source " + parts.joined(separator: " · ")
     }
 
     var statusLabel: String {
@@ -268,6 +361,12 @@ struct ProjectClaim: Codable, Hashable, Identifiable, Sendable {
     private func trimmed(_ value: String?) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func normalizedFreshnessClass(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
@@ -411,12 +510,16 @@ struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
     let updatedAt: String
     let lastVerifiedAt: String?
     let sourceURL: String?
+    /// Source-level stale flag from the linked source's derived freshness; a
+    /// legacy daemon omits it. This is separate from the claim's `stale` flag.
+    let sourceStale: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, statement, status, stale, confidence
         case updatedAt = "updated_at"
         case lastVerifiedAt = "last_verified_at"
         case sourceURL = "source_url"
+        case sourceStale = "source_stale"
     }
 
     init(
@@ -427,7 +530,8 @@ struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
         confidence: String = "unknown",
         updatedAt: String = "",
         lastVerifiedAt: String? = nil,
-        sourceURL: String? = nil
+        sourceURL: String? = nil,
+        sourceStale: Bool? = nil
     ) {
         self.id = id
         self.statement = statement
@@ -437,6 +541,7 @@ struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
         self.updatedAt = updatedAt
         self.lastVerifiedAt = lastVerifiedAt
         self.sourceURL = sourceURL
+        self.sourceStale = sourceStale
     }
 
     init(from decoder: Decoder) throws {
@@ -456,6 +561,7 @@ struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
         updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         lastVerifiedAt = try container.decodeIfPresent(String.self, forKey: .lastVerifiedAt)
         sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
+        sourceStale = try? container.decodeIfPresent(Bool.self, forKey: .sourceStale)
     }
 
     var statusKind: ProjectClaimStatusKind {
@@ -472,6 +578,11 @@ struct ProjectClaimConflictRow: Codable, Hashable, Sendable {
     /// `valid_until`; the status fallback keeps partial rows honest.
     var isStale: Bool {
         stale || statusKind == .stale
+    }
+
+    /// Source-level stale flag only; a nil value is unknown, not fresh.
+    var isSourceStale: Bool {
+        sourceStale == true
     }
 
     var statusLabel: String {

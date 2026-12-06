@@ -176,6 +176,112 @@ final class ClaimLedgerTests: XCTestCase {
         XCTAssertEqual(claim.freshnessLabel, "Stale")
     }
 
+    // MARK: - Claim source freshness
+
+    func testDecodesClaimSourceFreshnessFields() throws {
+        let result = try decode(
+            """
+            {
+              "claims": [{
+                "id": "clm-1",
+                "key": "cache.ttl",
+                "statement": "TTL is five minutes.",
+                "source_freshness_class": "volatile",
+                "source_age_days": 90,
+                "source_stale": true
+              }]
+            }
+            """
+        )
+
+        let claim = try XCTUnwrap(result.claims.first)
+        XCTAssertEqual(claim.sourceFreshnessClass, "volatile")
+        XCTAssertEqual(claim.sourceAgeDays, 90)
+        XCTAssertEqual(claim.sourceStale, true)
+        XCTAssertEqual(claim.sourceFreshnessKind, .volatile)
+        XCTAssertTrue(claim.hasSourceFreshness)
+        XCTAssertTrue(claim.isSourceStale)
+        XCTAssertEqual(claim.sourceFreshnessLabel, "source volatile · 90d · STALE")
+    }
+
+    func testLegacyClaimSourceFreshnessDefaultsToAbsent() throws {
+        let result = try decode(
+            """
+            {
+              "claims": [{
+                "id": "clm-1",
+                "key": "legacy.key",
+                "statement": "Legacy row."
+              }]
+            }
+            """
+        )
+
+        let claim = try XCTUnwrap(result.claims.first)
+        XCTAssertNil(claim.sourceFreshnessClass)
+        XCTAssertNil(claim.sourceAgeDays)
+        XCTAssertNil(claim.sourceStale)
+        XCTAssertNil(claim.sourceFreshnessKind)
+        XCTAssertFalse(claim.hasSourceFreshness)
+        XCTAssertFalse(claim.isSourceStale)
+        XCTAssertNil(claim.sourceAgeLabel)
+        XCTAssertNil(claim.sourceStaleLabel)
+        XCTAssertEqual(claim.sourceFreshnessLabel, "source —")
+    }
+
+    func testNegativeSourceAgeClampsAndUnknownClassIsTolerated() throws {
+        let result = try decode(
+            """
+            {
+              "claims": [{
+                "id": "clm-1",
+                "key": "provisional.key",
+                "statement": "A provisional statement.",
+                "source_freshness_class": "ephemeral",
+                "source_age_days": -5,
+                "source_stale": false
+              }]
+            }
+            """
+        )
+
+        let claim = try XCTUnwrap(result.claims.first)
+        XCTAssertEqual(claim.sourceFreshnessClass, "ephemeral")
+        XCTAssertEqual(claim.sourceAgeDays, 0)
+        XCTAssertEqual(claim.sourceStale, false)
+        XCTAssertNil(claim.sourceFreshnessKind)
+        XCTAssertEqual(claim.sourceFreshnessClassLabel, "ephemeral")
+        XCTAssertEqual(claim.sourceFreshnessLabel, "source ephemeral · 0d · fresh")
+        XCTAssertFalse(claim.isSourceStale)
+    }
+
+    func testSourceFreshnessLabelsCoverPartialAndAbsentFields() {
+        let stable = ProjectClaim(
+            sourceFreshnessClass: "stable",
+            sourceAgeDays: 10,
+            sourceStale: false
+        )
+        XCTAssertEqual(stable.sourceFreshnessKind, .stable)
+        XCTAssertEqual(stable.sourceFreshnessLabel, "source stable · 10d · fresh")
+
+        let classOnly = ProjectClaim(sourceFreshnessClass: "immutable")
+        XCTAssertEqual(classOnly.sourceFreshnessLabel, "source immutable")
+
+        let ageOnly = ProjectClaim(sourceAgeDays: 3)
+        XCTAssertEqual(ageOnly.sourceFreshnessLabel, "source 3d")
+
+        let staleOnly = ProjectClaim(sourceStale: true)
+        XCTAssertEqual(staleOnly.sourceFreshnessLabel, "source STALE")
+
+        let negative = ProjectClaim(sourceAgeDays: -2)
+        XCTAssertEqual(negative.sourceAgeDays, 0, "the initializer clamps negative ages")
+        XCTAssertEqual(negative.sourceFreshnessLabel, "source 0d")
+
+        let absent = ProjectClaim()
+        XCTAssertFalse(absent.hasSourceFreshness)
+        XCTAssertEqual(absent.sourceFreshnessLabel, "source —")
+    }
+
     func testStatusFilterWireValues() {
         XCTAssertNil(ClaimLedgerStatusFilter.all.wireValue)
         XCTAssertEqual(ClaimLedgerStatusFilter.active.wireValue, "active")
@@ -413,11 +519,13 @@ final class ClaimLedgerTests: XCTestCase {
         let card = try XCTUnwrap(sources.first { $0.0.hasSuffix("ProjectClaimLedgerCard.swift") })
         XCTAssertTrue(card.1.contains("openClaimDetail"))
         XCTAssertTrue(card.1.contains("Read-only evidence, not authority"))
+        XCTAssertTrue(card.1.contains("sourceFreshnessLabel"))
 
         let sheet = try XCTUnwrap(sources.first { $0.0.hasSuffix("ProjectClaimDetailSheet.swift") })
         XCTAssertTrue(sheet.1.contains("runClaimDetailCheck"))
         XCTAssertTrue(sheet.1.contains("loadClaimDetailHistory"))
         XCTAssertTrue(sheet.1.contains("claim.check"))
+        XCTAssertTrue(sheet.1.contains("Age only; not a truth check"))
 
         let forbiddenRPCs = [
             "\"claim.create\"",
@@ -477,7 +585,8 @@ final class ClaimLedgerTests: XCTestCase {
                       "confidence": "high",
                       "updated_at": "2026-12-05T00:00:00Z",
                       "last_verified_at": "2026-12-05T00:00:00Z",
-                      "source_url": "https://docs.example.com/ttl"
+                      "source_url": "https://docs.example.com/ttl",
+                      "source_stale": true
                     },
                     {
                       "id": "clm-2",
@@ -540,6 +649,8 @@ final class ClaimLedgerTests: XCTestCase {
         XCTAssertFalse(active.isStale)
         XCTAssertEqual(active.sourceURL, "https://docs.example.com/ttl")
         XCTAssertEqual(active.lastVerifiedAt, "2026-12-05T00:00:00Z")
+        XCTAssertEqual(active.sourceStale, true)
+        XCTAssertTrue(active.isSourceStale)
         XCTAssertEqual(active.shortStatement(), "TTL is five minutes.")
 
         let provisional = try XCTUnwrap(duplicate.claims.last)
@@ -548,11 +659,48 @@ final class ClaimLedgerTests: XCTestCase {
         XCTAssertEqual(provisional.confidenceLabel, "Certain")
         XCTAssertTrue(provisional.isStale, "the stored stale flag still highlights the row")
         XCTAssertNil(provisional.sourceURL)
+        XCTAssertNil(provisional.sourceStale)
+        XCTAssertFalse(provisional.isSourceStale)
 
         let competing = try XCTUnwrap(result.conflicts.last)
         XCTAssertEqual(competing.kindKind, .competing)
         XCTAssertEqual(competing.kindLabel, "Competing")
         XCTAssertEqual(competing.claimCountLabel, "1 claim")
+    }
+
+    func testClaimConflictRowSourceStaleIsOptional() throws {
+        let result = try decodeConflicts(
+            """
+            {
+              "conflicts": [{
+                "key": "cache.ttl",
+                "kind": "competing",
+                "claims": [
+                  {
+                    "id": "clm-1",
+                    "statement": "TTL is five minutes.",
+                    "status": "active",
+                    "source_stale": true
+                  },
+                  {
+                    "id": "clm-2",
+                    "statement": "TTL is ten minutes.",
+                    "status": "active"
+                  }
+                ]
+              }]
+            }
+            """
+        )
+
+        let group = try XCTUnwrap(result.conflicts.first)
+        let staleSource = try XCTUnwrap(group.claims.first)
+        XCTAssertEqual(staleSource.sourceStale, true)
+        XCTAssertTrue(staleSource.isSourceStale)
+
+        let legacy = try XCTUnwrap(group.claims.last)
+        XCTAssertNil(legacy.sourceStale)
+        XCTAssertFalse(legacy.isSourceStale)
     }
 
     func testLegacyClaimConflictsDefaultsMissingFields() throws {

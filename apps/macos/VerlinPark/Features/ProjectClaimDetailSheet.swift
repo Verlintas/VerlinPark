@@ -147,6 +147,15 @@ struct ProjectClaimDetailSheet: View {
         detailSection("Evidence") {
             detailRow("Source URL", claim.sourceURL ?? "—")
             detailRow("Source ID", claim.sourceID ?? "—")
+            detailRow("Source freshness", claim.sourceFreshnessLabel)
+            Text(
+                "Age only; not a truth check. Derived from the linked local source's "
+                    + "updated_at with the volatile/stable thresholds; this does not "
+                    + "re-fetch the source, re-hash its content, or verify claim support."
+            )
+            .font(.system(size: 8, design: .monospaced))
+            .foregroundStyle(claim.isSourceStale ? VPTheme.warning : VPTheme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
             detailRow("Quote", claim.quote ?? "—")
             detailRow("Quote SHA-256", claim.quoteSHA256 ?? "—")
         }

@@ -17,7 +17,7 @@
 - Always `auto_register=false`, `requires_operator_approval=true`; nothing is
   written, registered, executed, or fetched.
 - Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **788 (656 app + 132 helper)**.
+  **793 (661 app + 132 helper)**.
 
 ---
 
@@ -30,7 +30,7 @@
 - It never decides truth, resolves, verifies, supersedes, archives, or mutates
   a claim. Grouping is by key, not semantic contradiction detection.
 - `vp claim-conflicts` prints group counts, rows, and the non-authority warning.
-- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **788 (656 app +
+- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **793 (661 app +
   132 helper)**.
 
 ---
@@ -47,7 +47,7 @@
 - No network fetch, content re-hash, semantic support judgment, or claim
   mutation. A truncated scan returns `found: null`, not `false`.
 - Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift
-  **788 (656 app + 132 helper)**.
+  **793 (661 app + 132 helper)**.
 
 ---
 
@@ -62,7 +62,7 @@
   endpoint and no policy/team/tool mutation.
 - `vp insight` prints the proposals explicitly as operator-review items.
 - Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift
-  **788 (656 app + 132 helper)**.
+  **793 (661 app + 132 helper)**.
 
 ---
 
@@ -84,7 +84,7 @@
   `claim.check` and show bounded history. No mutation controls.
 - No automatic extraction, network fetch, semantic support verification,
   contradiction auto-resolution, agent tool, or merge authority.
-- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **788 (656 app +
+- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **793 (661 app +
   132 helper)**.
 
 ---
@@ -102,7 +102,7 @@
   event, and changes no source. A missing project is an error, not an empty
   audit.
 - Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift
-  **788 (656 app + 132 helper)**.
+  **793 (661 app + 132 helper)**.
 
 ---
 
@@ -129,7 +129,7 @@
 - Both routes are allowed in safe mode. Nothing is registered, scheduled, or
   auto-applied.
 - Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift
-  **788 (656 app + 132 helper)**.
+  **793 (661 app + 132 helper)**.
 
 ## 2026-12-06 Session reproduction manifest and prompt/schema profile
 
@@ -146,8 +146,8 @@
   stable-prefix characters, derived volatile section share, top section keys,
   tool-bundle counts/target, cache TTL, and breakpoints. It calls no provider
   and never warms, compacts, or mutates.
-- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **788 passed
-  (656 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
+- Tests: **5,128 Rust passed / 0 failed / 6 ignored**; Swift **793 passed
+  (661 app + 132 helper)**; `cargo fmt --check`, workspace clippy, and
   SwiftFormat pass.
 
 ## 2026-12-04 CUSTOS key-rotation journal and receipt UI

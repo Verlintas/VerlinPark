@@ -659,6 +659,41 @@ private struct ClaimLedgerRow: View {
                         .help("Stored stale flag or stale status; re-verify explicitly in the CLI")
                 }
             }
+
+            if claim.hasSourceFreshness {
+                HStack(spacing: 6) {
+                    Label(claim.sourceFreshnessLabel, systemImage: "clock.arrow.circlepath")
+                        .font(
+                            .system(
+                                size: 7.5,
+                                weight: claim.isSourceStale ? .semibold : .regular,
+                                design: .monospaced
+                            )
+                        )
+                        .foregroundStyle(sourceFreshnessTint)
+                        .padding(.horizontal, claim.isSourceStale ? 6 : 0)
+                        .padding(.vertical, claim.isSourceStale ? 2 : 0)
+                        .background(
+                            claim.isSourceStale ? VPTheme.warning.opacity(0.10) : .clear,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if claim.isSourceStale {
+                                Capsule().strokeBorder(
+                                    VPTheme.warning.opacity(0.24),
+                                    lineWidth: 1
+                                )
+                            }
+                        }
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(
+                            "Derived source freshness from the local source's updated_at. "
+                                + "Age only; not a truth check."
+                        )
+                    Spacer(minLength: 0)
+                }
+            }
         }
         .padding(9)
         .background(
@@ -698,6 +733,14 @@ private struct ClaimLedgerRow: View {
             VPTheme.textTertiary
         case .unknown:
             VPTheme.warning
+        }
+    }
+
+    private var sourceFreshnessTint: Color {
+        switch claim.sourceStale {
+        case true: VPTheme.warning
+        case false: VPTheme.textSecondary
+        case nil: VPTheme.textTertiary
         }
     }
 }
@@ -766,6 +809,24 @@ private struct ClaimConflictGroupRow: View {
                             .help(
                                 "Stored stale flag or stale status; vp claim-verify is "
                                     + "explicit and CLI-only"
+                            )
+                    }
+                    if claim.isSourceStale {
+                        Text("SRC STALE")
+                            .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VPTheme.warning)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(VPTheme.warning.opacity(0.10), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    VPTheme.warning.opacity(0.24),
+                                    lineWidth: 1
+                                )
+                            }
+                            .help(
+                                "The linked source's derived freshness is stale. "
+                                    + "Age only; not a truth check."
                             )
                     }
                     Text(claim.confidenceLabel.uppercased())
