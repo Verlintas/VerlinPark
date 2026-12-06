@@ -8,12 +8,15 @@ use vp_protocol::claim::{
     CLAIM_CONFIDENCE_HIGH, CLAIM_CONFIDENCE_LOW, CLAIM_CONFIDENCE_MEDIUM, CLAIM_MAX_KEY_CHARS,
     CLAIM_MAX_NOTE_CHARS, CLAIM_MAX_QUOTE_CHARS, CLAIM_MAX_STATEMENT_CHARS, CLAIM_MAX_URL_CHARS,
     CLAIM_STATUS_ACTIVE, CLAIM_STATUS_ARCHIVED, CLAIM_STATUS_STALE, CLAIM_STATUS_SUPERSEDED, Claim,
-    ClaimArchiveParams, ClaimCounts, ClaimCreateParams, ClaimListParams, ClaimListResult,
-    ClaimSupersedeParams, ClaimSupersedeResult, ClaimVerifyParams,
+    ClaimArchiveParams, ClaimCheckParams, ClaimCheckResult, ClaimCounts, ClaimCreateParams,
+    ClaimListParams, ClaimListResult, ClaimSupersedeParams, ClaimSupersedeResult,
+    ClaimVerifyParams,
 };
 
 const LIST_DEFAULT_LIMIT: u32 = 100;
 const EXPIRING_SOON_DAYS: i64 = 30;
+const CHECK_MAX_CHUNKS: usize = 2_000;
+const CHECK_MAX_CHARS: u64 = 4_000_000;
 
 impl Engine {
     /// Create one explicit, source-backed claim. No extraction, no provider
@@ -256,6 +259,102 @@ impl Engine {
             superseded,
             replacement,
         })
+    }
+
+    /// Deterministic exact-substring check against local source chunks. It
+    /// never fetches a URL, verifies semantic support, or modifies the claim.
+    pub async fn claim_check(&self, params: ClaimCheckParams) -> Result<ClaimCheckResult> {
+        let claim_id = params.claim_id.trim().to_string();
+        if claim_id.is_empty() {
+            anyhow::bail!("claim_id is required");
+        }
+        let store = self.store.clone();
+        let id = claim_id.clone();
+        let claim = tokio::task::spawn_blocking(move || store.get_claim(&id))
+            .await??
+            .ok_or_else(|| anyhow!("claim not found: {claim_id}"))?;
+        let mut result = ClaimCheckResult {
+            claim_id,
+            source_id: claim.source_id.clone(),
+            warnings: vec![
+                "exact per-chunk substring check; a quote spanning chunk boundaries may not match"
+                    .to_string(),
+                "presence is not semantic support, factual truth, or approval".to_string(),
+            ],
+            ..ClaimCheckResult::default()
+        };
+        let Some(quote) = claim
+            .quote
+            .as_deref()
+            .map(str::trim)
+            .filter(|quote| !quote.is_empty())
+        else {
+            result.reason = "no_quote".to_string();
+            return Ok(result);
+        };
+        result.quote_chars = quote.chars().count() as u64;
+        let Some(source_id) = claim.source_id.clone() else {
+            result.reason = "no_source_id".to_string();
+            return Ok(result);
+        };
+        let store = self.store.clone();
+        let id = source_id.clone();
+        let (source, total_chunks, chunks) = tokio::task::spawn_blocking(move || {
+            let source = store.get_source(&id)?;
+            let total_chunks = store.source_chunk_count(&id)?;
+            let mut chunks = Vec::new();
+            let mut offset = 0u32;
+            while chunks.len() < CHECK_MAX_CHUNKS {
+                let page = store.source_chunks(&id, offset, 200)?;
+                let page_len = page.len();
+                chunks.extend(page);
+                if page_len < 200 {
+                    break;
+                }
+                offset = offset.saturating_add(page_len as u32);
+            }
+            Ok::<_, anyhow::Error>((source, total_chunks, chunks))
+        })
+        .await??;
+        let Some(_source) = source else {
+            result.reason = "source_missing".to_string();
+            return Ok(result);
+        };
+        result.total_chunks = total_chunks as u64;
+        result.checked = true;
+        if total_chunks == 0 {
+            result.found = Some(false);
+            result.reason = "source_has_no_chunks".to_string();
+            return Ok(result);
+        }
+        let mut found_chunk = None;
+        let mut scanned_chars = 0u64;
+        for chunk in &chunks {
+            result.chunks_scanned = result.chunks_scanned.saturating_add(1);
+            scanned_chars = scanned_chars.saturating_add(chunk.content.chars().count() as u64);
+            if chunk.content.contains(quote) {
+                found_chunk = Some(chunk.chunk_no);
+                break;
+            }
+            if scanned_chars >= CHECK_MAX_CHARS {
+                break;
+            }
+        }
+        result.scanned_chars = scanned_chars;
+        if let Some(chunk_no) = found_chunk {
+            result.found = Some(true);
+            result.first_chunk_no = Some(chunk_no);
+            result.reason = "exact_match".to_string();
+            return Ok(result);
+        }
+        result.truncated = result.chunks_scanned < result.total_chunks;
+        result.found = if result.truncated { None } else { Some(false) };
+        result.reason = if result.truncated {
+            "truncated".to_string()
+        } else {
+            "exact_match_not_found".to_string()
+        };
+        Ok(result)
     }
 
     pub async fn claim_archive(&self, params: ClaimArchiveParams) -> Result<Claim> {
@@ -577,5 +676,136 @@ mod tests {
             store.get_claim("claim-stale").unwrap().unwrap().status,
             "active"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn fixture_with_chunks() -> (TempDir, vp_store::Store, vp_protocol::types::Project) {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = vp_store::Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("claims-check"))
+            .unwrap();
+        let source = vp_protocol::types::Source {
+            id: "src-chunks".into(),
+            project_id: project.id.clone(),
+            kind: "web".into(),
+            collection: None,
+            title: "Docs".into(),
+            uri: Some("https://example.com/docs".into()),
+            mime_type: None,
+            status: "indexed".into(),
+            size_bytes: 40,
+            sha256: "ab".repeat(32),
+            revision: 1,
+            chunk_count: 1,
+            char_count: 40,
+            token_count: 10,
+            error: None,
+            labels: Vec::new(),
+            created_at: "2026-12-06T00:00:00Z".into(),
+            updated_at: "2026-12-06T00:00:00Z".into(),
+            indexed_at: None,
+        };
+        let chunk = vp_protocol::types::SourceChunk {
+            id: "chunk-1".into(),
+            source_id: "src-chunks".into(),
+            chunk_no: 0,
+            heading: Some("TTL".into()),
+            content: "The cache TTL defaults to five minutes.".into(),
+            start_offset: 0,
+            end_offset: 40,
+            token_count: 10,
+        };
+        store.insert_source(&source, &[chunk]).unwrap();
+        (data, store, project)
+    }
+
+    fn params(project_id: &str, source_id: &str, quote: Option<&str>) -> ClaimCreateParams {
+        ClaimCreateParams {
+            project_id: project_id.into(),
+            key: "api.ttl".into(),
+            statement: "The cache TTL defaults to five minutes.".into(),
+            source_id: Some(source_id.into()),
+            source_url: None,
+            quote: quote.map(str::to_string),
+            published_at: None,
+            valid_until: None,
+            confidence: Some("high".into()),
+            created_by: Some("operator".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_check_is_exact_and_read_only() {
+        let (_data, store, project) = fixture_with_chunks();
+        let engine = Engine::new(store.clone());
+        let claim = engine
+            .claim_create(params(&project.id, "src-chunks", Some("five minutes")))
+            .await
+            .unwrap();
+        let found = engine
+            .claim_check(ClaimCheckParams {
+                claim_id: claim.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(found.checked);
+        assert_eq!(found.found, Some(true));
+        assert_eq!(found.first_chunk_no, Some(0));
+        assert_eq!(found.reason, "exact_match");
+        assert_eq!(found.chunks_scanned, 1);
+
+        let missing = engine
+            .claim_create(params(&project.id, "src-chunks", Some("not in the source")))
+            .await
+            .unwrap();
+        let missing = engine
+            .claim_check(ClaimCheckParams {
+                claim_id: missing.id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(missing.found, Some(false));
+        assert_eq!(missing.reason, "exact_match_not_found");
+
+        let no_quote = engine
+            .claim_create(params(&project.id, "src-chunks", None))
+            .await
+            .unwrap();
+        let no_quote = engine
+            .claim_check(ClaimCheckParams {
+                claim_id: no_quote.id,
+            })
+            .await
+            .unwrap();
+        assert!(!no_quote.checked);
+        assert_eq!(no_quote.reason, "no_quote");
+
+        let no_source = engine
+            .claim_create(ClaimCreateParams {
+                source_id: None,
+                source_url: Some("https://example.com/docs".into()),
+                quote: Some("five minutes".into()),
+                ..params(&project.id, "src-chunks", None)
+            })
+            .await
+            .unwrap();
+        let no_source = engine
+            .claim_check(ClaimCheckParams {
+                claim_id: no_source.id,
+            })
+            .await
+            .unwrap();
+        assert!(!no_source.checked);
+        assert_eq!(no_source.reason, "no_source_id");
+
+        let before = store.claim_rows(&project.id).unwrap().len();
+        assert_eq!(before, 4);
     }
 }

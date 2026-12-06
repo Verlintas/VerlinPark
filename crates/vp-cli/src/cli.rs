@@ -2837,6 +2837,8 @@ pub(crate) enum Command {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Check whether a claim's quote appears in local source chunks (read-only).
+    ClaimCheck { claim_id: String },
     /// Supersede one claim with another claim that uses the same key.
     ClaimSupersede {
         claim_id: String,

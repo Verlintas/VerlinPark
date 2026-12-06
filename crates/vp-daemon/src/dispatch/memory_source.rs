@@ -77,6 +77,13 @@ pub(super) async fn handle(
             },
             Err(response) => response_with_id(id, response),
         },
+        "claim.check" => match parse_params::<ClaimCheckParams>(request.params) {
+            Ok(params) => match state.engine.claim_check(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "claim.verify" => match parse_params::<ClaimVerifyParams>(request.params) {
             Ok(params) => match state.engine.claim_verify(params).await {
                 Ok(claim) => RpcResponse::success(id, claim),

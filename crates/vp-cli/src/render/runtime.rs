@@ -1243,6 +1243,42 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
         }
         return Some(lines);
     }
+    if value.get("claim_id").is_some()
+        && value.get("checked").is_some()
+        && value.get("reason").is_some()
+    {
+        let found = match value["found"].as_bool() {
+            Some(true) => "found",
+            Some(false) => "not found",
+            None => "undetermined",
+        };
+        let mut lines = vec![format!(
+            "claim check: {} · {} · checked={} · quote_chars={} scanned_chars={} chunks={}/{} truncated={}",
+            value["claim_id"].as_str().unwrap_or("?"),
+            found,
+            value["checked"].as_bool().unwrap_or(false),
+            value["quote_chars"].as_u64().unwrap_or(0),
+            value["scanned_chars"].as_u64().unwrap_or(0),
+            value["chunks_scanned"].as_u64().unwrap_or(0),
+            value["total_chunks"].as_u64().unwrap_or(0),
+            value["truncated"].as_bool().unwrap_or(false)
+        )];
+        lines.push(format!(
+            "  reason={} source={} first_chunk={}",
+            value["reason"].as_str().unwrap_or("?"),
+            value["source_id"].as_str().unwrap_or("-"),
+            value["first_chunk_no"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+        return Some(lines);
+    }
     if value.get("key").is_some()
         && value.get("statement").is_some()
         && value.get("status").is_some()

@@ -291,6 +291,8 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
             replacement_claim_id
         } if claim_id == "claim-1" && replacement_claim_id == "claim-2"
     ));
+    let cli = Cli::try_parse_from(["vp", "claim-check", "claim-1"]).unwrap();
+    assert!(matches!(cli.command, Command::ClaimCheck { claim_id } if claim_id == "claim-1"));
     let cli = Cli::try_parse_from(["vp", "claim-archive", "claim-1"]).unwrap();
     assert!(matches!(cli.command, Command::ClaimArchive { claim_id } if claim_id == "claim-1"));
 
@@ -341,4 +343,24 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     assert!(rendered.contains("claim: id=claim-1"));
     assert!(rendered.contains("source=https://example.com/docs"));
     assert!(!rendered.contains("approved"));
+
+    let check = json!({
+        "claim_id": "claim-1",
+        "source_id": "src-1",
+        "checked": true,
+        "found": true,
+        "quote_chars": 12,
+        "scanned_chars": 40,
+        "chunks_scanned": 1,
+        "total_chunks": 1,
+        "first_chunk_no": 0,
+        "truncated": false,
+        "reason": "exact_match",
+        "warnings": ["presence is not semantic support"]
+    });
+    let rendered = crate::render::claim_lines(&check).unwrap().join("\n");
+    assert!(rendered.contains("claim check: claim-1"));
+    assert!(rendered.contains("found"));
+    assert!(rendered.contains("reason=exact_match"));
+    assert!(rendered.contains("presence is not semantic support"));
 }

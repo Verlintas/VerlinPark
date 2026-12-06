@@ -206,6 +206,13 @@ async fn claim_rpcs_cover_the_explicit_lifecycle() {
     assert_eq!(listed["counts"]["active"], 1);
     assert_eq!(listed["claims"].as_array().unwrap().len(), 1);
 
+    let checked = call(&state, "claim.check", json!({"claim_id": claim_id})).await;
+    assert!(checked.error.is_none(), "{:?}", checked.error);
+    let checked = checked.result.expect("claim check");
+    assert_eq!(checked["checked"], true);
+    assert_eq!(checked["reason"], "source_has_no_chunks");
+    assert_eq!(checked["found"], false);
+
     let verified = call(
         &state,
         "claim.verify",

@@ -133,6 +133,45 @@ pub struct ClaimArchiveParams {
     pub claim_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimCheckParams {
+    pub claim_id: String,
+}
+
+/// Deterministic per-chunk quote-presence check. It does not fetch the source,
+/// verify semantic support, or change the claim.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimCheckResult {
+    #[serde(default)]
+    pub claim_id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    /// False when the claim has no quote or no local source id.
+    #[serde(default)]
+    pub checked: bool,
+    /// `None` when the check was truncated before a conclusion.
+    #[serde(default)]
+    pub found: Option<bool>,
+    #[serde(default)]
+    pub quote_chars: u64,
+    #[serde(default)]
+    pub scanned_chars: u64,
+    #[serde(default)]
+    pub chunks_scanned: u64,
+    #[serde(default)]
+    pub total_chunks: u64,
+    #[serde(default)]
+    pub first_chunk_no: Option<u32>,
+    #[serde(default)]
+    pub truncated: bool,
+    /// `exact_match`, `exact_match_not_found`, `no_quote`, `no_source_id`,
+    /// `source_missing`, `source_has_no_chunks`, or `truncated`.
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimCounts {
     #[serde(default)]

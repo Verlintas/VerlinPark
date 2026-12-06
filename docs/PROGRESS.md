@@ -8,6 +8,22 @@
 
 ---
 
+## 2026-12-07 Deterministic claim quote check
+
+- Added read-only `claim.check` / `vp claim-check`: exact per-chunk substring
+  presence for a claim quote in its local source, bounded to 2,000 chunks /
+  4,000,000 scanned characters.
+- Returns checked/found (`true|false|none`), quote/scanned chars, chunk counts,
+  first chunk number, truncation, and a stable reason (`exact_match`,
+  `exact_match_not_found`, `no_quote`, `no_source_id`, `source_missing`,
+  `source_has_no_chunks`, `truncated`).
+- No network fetch, content re-hash, semantic support judgment, or claim
+  mutation. A truncated scan returns `found: null`, not `false`.
+- Tests: **5,125 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **744 (612 app + 132 helper)**.
+
+---
+
 ## 2026-12-07 Deterministic adaptation proposals
 
 - `session.insight` now returns up to eight fixed-rule proposals derived from

@@ -80,6 +80,9 @@ pub(super) async fn dispatch(
             }
             rpc(&discovery, "claim.verify", params).await?
         }
+        Command::ClaimCheck { claim_id } => {
+            rpc(&discovery, "claim.check", json!({"claim_id": claim_id})).await?
+        }
         Command::ClaimSupersede {
             claim_id,
             replacement_claim_id,
