@@ -431,3 +431,53 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     assert!(rendered.contains("[competing] key=api.ttl"));
     assert!(rendered.contains("not semantic contradiction detection"));
 }
+
+#[test]
+fn recipe_preview_parses_and_renders_read_only_gates() {
+    let cli = Cli::try_parse_from([
+        "vp",
+        "recipe-preview",
+        "--tool",
+        "read_file",
+        "--tool",
+        "edit_file",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::RecipePreview { tools } => {
+            assert_eq!(tools, vec!["read_file", "edit_file"]);
+        }
+        other => panic!("expected recipe-preview, got {other:?}"),
+    }
+
+    let result = json!({
+        "schema": "verlinpark.recipe_promotion/v1",
+        "status": "candidate",
+        "auto_register": false,
+        "requires_operator_approval": true,
+        "tools": [
+            {"name": "read_file", "known": true, "control": false, "description": "read a file"},
+            {"name": "edit_file", "known": true, "control": false, "description": "edit a file"}
+        ],
+        "missing_tools": [],
+        "control_tools": [],
+        "blocked_reasons": [],
+        "checklist": [
+            "write a sandboxed implementation",
+            "declare schema and effect class",
+            "add tests",
+            "run shadow mode",
+            "operator approval",
+            "pin and quarantine"
+        ],
+        "warnings": ["preview only: nothing is registered"]
+    });
+    let rendered = crate::render::recipe_preview_lines(&result)
+        .unwrap()
+        .join("\n");
+    assert!(rendered.contains("recipe promotion: status=candidate"));
+    assert!(rendered.contains("read_file"));
+    assert!(rendered.contains("gate 1:"));
+    assert!(rendered.contains("nothing was registered"));
+    assert!(!rendered.contains("auto_register=true"));
+}

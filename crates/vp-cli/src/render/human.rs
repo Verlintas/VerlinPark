@@ -145,6 +145,12 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
         }
         return;
     }
+    if let Some(lines) = recipe_preview_lines(value) {
+        for line in lines {
+            println!("{line}");
+        }
+        return;
+    }
     if let Some(lines) = recipe_lines(value) {
         for line in lines {
             println!("{line}");

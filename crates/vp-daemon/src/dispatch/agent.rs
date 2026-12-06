@@ -111,6 +111,13 @@ pub(super) async fn handle(
             Ok(result) => RpcResponse::success(id, result),
             Err(error) => internal_error(id, error),
         },
+        "agent.recipe_preview" => match parse_params::<RecipePromotionParams>(request.params) {
+            Ok(params) => match state.agent.recipe_promotion_preview(&params.tools).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "agent.list" => match parse_params::<AgentListParams>(request.params) {
             Ok(params) => match state.engine.list_agents(&params.session_id).await {
                 Ok(agents) => RpcResponse::success(id, AgentListResult { agents }),

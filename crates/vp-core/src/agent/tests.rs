@@ -24679,6 +24679,49 @@ async fn session_repro_manifest_is_read_only_and_bounded() {
 }
 
 #[tokio::test]
+async fn recipe_promotion_preview_is_bounded_and_never_registers() {
+    let dir = TempDir::new().unwrap();
+    let (_engine, service, _project) = test_service(&dir);
+    let candidate = service
+        .recipe_promotion_preview(&["read_file".into(), "edit_file".into()])
+        .await
+        .unwrap();
+    assert_eq!(candidate.status, "candidate");
+    assert_eq!(candidate.tools.len(), 2);
+    assert!(candidate.tools.iter().all(|tool| tool.known));
+    assert!(!candidate.auto_register);
+    assert!(candidate.requires_operator_approval);
+    assert_eq!(candidate.checklist.len(), 6);
+    assert!(candidate.blocked_reasons.is_empty());
+
+    let control = service
+        .recipe_promotion_preview(&["read_file".into(), "delegate".into()])
+        .await
+        .unwrap();
+    assert_eq!(control.status, "blocked");
+    assert!(control.control_tools.iter().any(|tool| tool == "delegate"));
+
+    let unknown = service
+        .recipe_promotion_preview(&["read_file".into(), "not_a_tool".into()])
+        .await
+        .unwrap();
+    assert_eq!(unknown.status, "blocked");
+    assert!(
+        unknown
+            .missing_tools
+            .iter()
+            .any(|tool| tool == "not_a_tool")
+    );
+
+    assert!(
+        service
+            .recipe_promotion_preview(&["read_file".into()])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn verifier_dispatch_denies_a_manual_write_outside_role_policy() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(QueueProvider {

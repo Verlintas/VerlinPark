@@ -8,6 +8,7 @@ mod operations;
 mod plan;
 mod plan_run;
 mod preemption;
+mod recipe;
 mod repro;
 mod stall;
 mod start;

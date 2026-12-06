@@ -4076,6 +4076,12 @@ pub(crate) enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Preview the gates for promoting a mined recipe candidate.
+    RecipePreview {
+        /// Tool name from a recipe candidate. Repeat 2-8 times.
+        #[arg(long = "tool", required = true)]
+        tools: Vec<String>,
+    },
     /// Inspect the frozen tool bundle for a session. Read-only: it does not
     /// call a provider or start a run.
     #[command(name = "tool-bundle")]

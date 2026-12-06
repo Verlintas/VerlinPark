@@ -416,6 +416,7 @@ pub(crate) async fn run_command(
         | Command::CachePlan { .. }
         | Command::CacheWarm { .. }
         | Command::ToolBundles { .. }
+        | Command::RecipePreview { .. }
         | Command::ToolBundle { .. }
         | Command::CachePolicy { .. }
         | Command::CachePolicySet { .. } => cache::dispatch(command, discovery, json).await,

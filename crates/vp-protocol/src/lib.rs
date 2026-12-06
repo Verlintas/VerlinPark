@@ -14,6 +14,7 @@ pub mod insight;
 pub mod lsp;
 pub mod otel;
 pub mod progress;
+pub mod recipe;
 pub mod remote;
 pub mod replay;
 pub mod rpc;

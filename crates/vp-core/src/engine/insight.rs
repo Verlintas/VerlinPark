@@ -572,6 +572,10 @@ struct RecipeAccumulator {
     step_keys: Vec<BTreeSet<String>>,
 }
 
+pub(crate) fn is_control_tool(name: &str) -> bool {
+    CONTROL_TOOLS.contains(&name)
+}
+
 /// Pure candidate extraction over chronological `tool.started` events.
 pub(crate) fn recipe_candidates(
     events: &[vp_protocol::types::Event],
@@ -583,7 +587,7 @@ pub(crate) fn recipe_candidates(
         let Some(name) = event.payload.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if name.trim().is_empty() || CONTROL_TOOLS.contains(&name) {
+        if name.trim().is_empty() || is_control_tool(name) {
             continue;
         }
         let role = event

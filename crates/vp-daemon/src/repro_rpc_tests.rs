@@ -102,6 +102,36 @@ async fn session_insight_and_recipes_rpcs_are_read_only() {
 }
 
 #[tokio::test]
+async fn recipe_preview_rpc_is_read_only_and_blocked_when_unconfigured() {
+    let (data, state) = {
+        let data = TempDir::new().unwrap();
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let state = app_state(data.path(), engine);
+        (data, state)
+    };
+    let response = call(
+        &state,
+        "agent.recipe_preview",
+        json!({"tools": ["read_file", "edit_file"]}),
+    )
+    .await;
+    let _ = data;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.expect("recipe preview");
+    assert_eq!(result["schema"], "verlinpark.recipe_promotion/v1");
+    assert_eq!(result["status"], "blocked");
+    assert_eq!(result["auto_register"], false);
+    assert_eq!(result["requires_operator_approval"], true);
+    assert!(
+        result["blocked_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap_or("").contains("not configured"))
+    );
+}
+
+#[tokio::test]
 async fn source_freshness_rpc_is_read_only_and_bounded() {
     let data = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();

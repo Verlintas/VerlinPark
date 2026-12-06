@@ -12,6 +12,7 @@ use vp_protocol::lsp::LspStatusParams;
 use vp_protocol::otel::{
     OtelExportParams, OtelPolicyParams, OtelStatusParams, OtelTestParams, SetOtelPolicyParams,
 };
+use vp_protocol::recipe::RecipePromotionParams;
 use vp_protocol::remote::{
     HostListParams, HostListResult, HostProbeParams, HostProjectParams, HostSetParams,
     RemoteBootstrapParams, RemoteBootstrapStatusParams, RemoteIntegrationCleanupParams,
@@ -413,6 +414,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "claim.check"
             | "claim.conflicts"
             | "claim.history"
+            | "agent.recipe_preview"
             | "source.freshness"
             | "workspace.tree"
             | "workspace.list"

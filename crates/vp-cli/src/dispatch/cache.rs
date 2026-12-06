@@ -153,6 +153,9 @@ pub(super) async fn dispatch(
                 .await?
             }
         }
+        Command::RecipePreview { tools } => {
+            rpc(&discovery, "agent.recipe_preview", json!({"tools": tools})).await?
+        }
         Command::ToolBundle {
             session,
             role,

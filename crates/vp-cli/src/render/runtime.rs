@@ -1415,3 +1415,70 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
     }
     None
 }
+
+/// Read-only recipe promotion preview.
+pub(crate) fn recipe_preview_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("schema").and_then(Value::as_str) != Some("verlinpark.recipe_promotion/v1") {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "recipe promotion: status={} auto_register={} requires_operator_approval={}",
+        value["status"].as_str().unwrap_or("?"),
+        value["auto_register"].as_bool().unwrap_or(false),
+        value["requires_operator_approval"]
+            .as_bool()
+            .unwrap_or(true)
+    )];
+    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            lines.push(format!(
+                "  {:<24} known={} control={}  {}",
+                tool["name"].as_str().unwrap_or("?"),
+                tool["known"].as_bool().unwrap_or(false),
+                tool["control"].as_bool().unwrap_or(false),
+                tool["description"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    if let Some(missing) = value.get("missing_tools").and_then(Value::as_array)
+        && !missing.is_empty()
+    {
+        lines.push(format!(
+            "  missing: {}",
+            missing
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(control) = value.get("control_tools").and_then(Value::as_array)
+        && !control.is_empty()
+    {
+        lines.push(format!(
+            "  control: {}",
+            control
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(reasons) = value.get("blocked_reasons").and_then(Value::as_array) {
+        for reason in reasons.iter().filter_map(Value::as_str) {
+            lines.push(format!("  blocked: {reason}"));
+        }
+    }
+    if let Some(checklist) = value.get("checklist").and_then(Value::as_array) {
+        for (index, item) in checklist.iter().filter_map(Value::as_str).enumerate() {
+            lines.push(format!("  gate {}: {item}", index + 1));
+        }
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            lines.push(format!("  warning: {warning}"));
+        }
+    }
+    lines.push("  preview only; nothing was registered or executed".to_string());
+    Some(lines)
+}
