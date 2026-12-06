@@ -246,6 +246,16 @@ claim truth, resolve contradictions automatically, expose an agent tool, or
 authorize merge/budget/model changes. Tests: 5,124 Rust passed / 0 failed / 6
 ignored; Swift 744 (612 app + 132 helper).
 
+**Deterministic adaptation proposals (2026-12-07).** `session.insight` returns
+up to eight fixed-rule advisory proposals (repeated roundtable proposals, a
+missing plan decision after the last round, high Manager/Scout spend share,
+Verifier rejections, merge conflicts, blocked tasks, missing merged-outcome
+evidence) with bounded evidence and risk. Every proposal sets
+`auto_applicable: false` and `requires_operator_approval: true`; there is no
+apply endpoint, policy write, team mutation, or tool registration. Thresholds
+are heuristics, not calibrated optima. Tests: 5,124 Rust passed / 0 failed / 6
+ignored; Swift 744 (612 app + 132 helper).
+
 ## Commands
 
 ```bash

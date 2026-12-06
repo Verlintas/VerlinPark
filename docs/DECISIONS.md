@@ -278,6 +278,7 @@
 | [0272](adr/0272-deliberation-round-receipts.md) | Each roundtable round emits a hash-only receipt (proposal-set hash, changed flag, plan revision, per-round Manager usage); `session.insight` exposes per-round cost/change proxies, not causal adoption or quality | Accepted (2026-12-06) | Runtime/Observability |
 | [0273](adr/0273-source-freshness-audit.md) | `source.freshness` reports local source age/class/stale and missing URI/hash from `updated_at` and labels; it does not fetch, re-hash, verify claims, or mutate sources | Accepted (2026-12-06) | Sources/Observability |
 | [0274](adr/0274-explicit-project-claim-ledger.md) | A project-scoped explicit claim ledger (`claim.create/list/verify/supersede/archive`) records source-backed statements with dates/confidence/status and an audit table; it does not auto-extract, fetch, span-verify, or authorize work | Accepted (2026-12-06) | Claims/Observability |
+| [0275](adr/0275-deterministic-adaptation-proposals.md) | `session.insight` adds fixed-rule advisory proposals (repeated rounds, missing plan decision, spend share, Verifier rejections, conflicts, blocked tasks, no merge evidence); every proposal is non-automatic and operator-approval-required | Accepted (2026-12-07) | Runtime/Observability |
 
 ---
 

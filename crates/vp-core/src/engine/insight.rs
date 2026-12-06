@@ -2,9 +2,9 @@ use super::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use vp_protocol::insight::{
-    DeliberationInsight, RecipeCandidate, RecipeStep, RoleUsageInsight, RoundReceiptInsight,
-    SESSION_INSIGHT_SCHEMA, SESSION_RECIPE_SCHEMA, SessionInsightResult, SessionRecipesResult,
-    TeamInsight,
+    AdaptationProposal, DeliberationInsight, RecipeCandidate, RecipeStep, RoleUsageInsight,
+    RoundReceiptInsight, SESSION_INSIGHT_SCHEMA, SESSION_RECIPE_SCHEMA, SessionInsightResult,
+    SessionRecipesResult, TeamInsight,
 };
 
 const EVENT_SCAN_LIMIT: u32 = 5_000;
@@ -339,6 +339,45 @@ impl Engine {
             );
         }
 
+        let deliberation = DeliberationInsight {
+            roundtable_events: roundtable_total,
+            roundtable_rounds: rounds.len() as u64,
+            roundtable_managers: managers.len() as u64,
+            progress_rounds: progress.rounds.len() as u64,
+            progress_rounds_with_blockers: progress
+                .rounds
+                .iter()
+                .filter(|round| !round.blockers.is_empty())
+                .count() as u64,
+            progress_rounds_with_in_loop: progress
+                .rounds
+                .iter()
+                .filter(|round| !round.in_loop.is_empty())
+                .count() as u64,
+            progress_assessment: progress.assessment.status.as_str().to_string(),
+            scout_completed: scout_total,
+            plan_revisions: u64::from(plan_revision),
+            plan_revised_after_deliberation,
+            deliberation_tokens,
+            deliberation_cost_usd: deliberation_cost,
+            deliberation_token_share: if all_tokens > 0 {
+                deliberation_tokens as f64 / all_tokens as f64
+            } else {
+                0.0
+            },
+            usage_by_role,
+            round_receipts,
+            receipt_rounds,
+            rounds_with_new_proposals: changed_receipts,
+            repeated_proposal_rounds,
+            receipt_tokens,
+            receipt_cost_usd: receipt_cost,
+            repeated_round_tokens,
+            tokens_per_changed_round,
+            plan_submitted_after_last_round,
+            observations,
+        };
+        let proposals = adaptation_proposals(&deliberation, &team);
         Ok(SessionInsightResult {
             schema: SESSION_INSIGHT_SCHEMA.to_string(),
             generated_at: vp_protocol::now_rfc3339(),
@@ -347,45 +386,9 @@ impl Engine {
             advisory_only: true,
             event_count,
             tool_calls,
-            deliberation: DeliberationInsight {
-                roundtable_events: roundtable_total,
-                roundtable_rounds: rounds.len() as u64,
-                roundtable_managers: managers.len() as u64,
-                progress_rounds: progress.rounds.len() as u64,
-                progress_rounds_with_blockers: progress
-                    .rounds
-                    .iter()
-                    .filter(|round| !round.blockers.is_empty())
-                    .count() as u64,
-                progress_rounds_with_in_loop: progress
-                    .rounds
-                    .iter()
-                    .filter(|round| !round.in_loop.is_empty())
-                    .count() as u64,
-                progress_assessment: progress.assessment.status.as_str().to_string(),
-                scout_completed: scout_total,
-                plan_revisions: u64::from(plan_revision),
-                plan_revised_after_deliberation,
-                deliberation_tokens,
-                deliberation_cost_usd: deliberation_cost,
-                deliberation_token_share: if all_tokens > 0 {
-                    deliberation_tokens as f64 / all_tokens as f64
-                } else {
-                    0.0
-                },
-                usage_by_role,
-                round_receipts,
-                receipt_rounds,
-                rounds_with_new_proposals: changed_receipts,
-                repeated_proposal_rounds,
-                receipt_tokens,
-                receipt_cost_usd: receipt_cost,
-                repeated_round_tokens,
-                tokens_per_changed_round,
-                plan_submitted_after_last_round,
-                observations,
-            },
+            deliberation,
             team,
+            proposals,
             warnings,
         })
     }
@@ -675,6 +678,154 @@ pub(crate) fn recipe_candidates(
     });
     candidates.truncate(limit);
     candidates
+}
+
+fn adaptation_proposals(
+    deliberation: &DeliberationInsight,
+    team: &TeamInsight,
+) -> Vec<AdaptationProposal> {
+    let mut proposals = Vec::new();
+    if deliberation.repeated_proposal_rounds > 0 {
+        proposals.push(proposal(
+            "deliberation.repeated_round",
+            "deliberation",
+            "Stop roundtables when proposals repeat",
+            format!(
+                "{} round(s) repeated the previous proposal set while consuming {} tokens.",
+                deliberation.repeated_proposal_rounds, deliberation.repeated_round_tokens
+            ),
+            vec![
+                format!("receipt_rounds={}", deliberation.receipt_rounds),
+                format!(
+                    "repeated_proposal_rounds={}",
+                    deliberation.repeated_proposal_rounds
+                ),
+                format!(
+                    "repeated_round_tokens={}",
+                    deliberation.repeated_round_tokens
+                ),
+            ],
+            "low",
+        ));
+    }
+    if deliberation.receipt_rounds > 0
+        && !deliberation.plan_submitted_after_last_round
+        && deliberation.plan_revisions > 0
+    {
+        proposals.push(proposal(
+            "deliberation.plan_decision",
+            "deliberation",
+            "Record a plan decision after the final round",
+            "A plan exists, but no plan event is newer than the last recorded roundtable round."
+                .to_string(),
+            vec![
+                format!("receipt_rounds={}", deliberation.receipt_rounds),
+                format!("plan_revisions={}", deliberation.plan_revisions),
+                "plan_submitted_after_last_round=false".to_string(),
+            ],
+            "low",
+        ));
+    }
+    if deliberation.receipt_tokens > 0 && deliberation.deliberation_token_share > 0.25 {
+        proposals.push(proposal(
+            "deliberation.spend_share",
+            "deliberation",
+            "Review deliberation spend",
+            format!(
+                "Manager/Scout usage is {:.1}% of session tokens; use Scout or fewer rounds if the plan is already stable.",
+                deliberation.deliberation_token_share * 100.0
+            ),
+            vec![
+                format!("deliberation_tokens={}", deliberation.deliberation_tokens),
+                format!(
+                    "receipt_tokens={}",
+                    deliberation.receipt_tokens
+                ),
+                format!(
+                    "deliberation_token_share={:.4}",
+                    deliberation.deliberation_token_share
+                ),
+            ],
+            "medium",
+        ));
+    }
+    if team.verifier_rejections > 0 {
+        proposals.push(proposal(
+            "verification.rejections",
+            "verification",
+            "Tighten acceptance criteria before the next Verifier run",
+            format!(
+                "{} Verifier rejection(s) were recorded in the bounded window.",
+                team.verifier_rejections
+            ),
+            vec![
+                format!("verifier_rejections={}", team.verifier_rejections),
+                format!("merged_tasks={}", team.merged_tasks),
+            ],
+            "medium",
+        ));
+    }
+    if team.merge_conflicts > 0 {
+        proposals.push(proposal(
+            "workflow.merge_conflicts",
+            "workflow",
+            "Partition write scopes or serialize conflicting tasks",
+            format!(
+                "{} merge conflict(s) were recorded; parallel writers may share mutable paths.",
+                team.merge_conflicts
+            ),
+            vec![format!("merge_conflicts={}", team.merge_conflicts)],
+            "medium",
+        ));
+    }
+    if team.blocked_tasks > 0 {
+        proposals.push(proposal(
+            "workflow.blocked_tasks",
+            "workflow",
+            "Resolve blocked tasks before adding capacity",
+            format!(
+                "{} task(s) are blocked; more Workers do not remove the blocker.",
+                team.blocked_tasks
+            ),
+            vec![format!("blocked_tasks={}", team.blocked_tasks)],
+            "medium",
+        ));
+    }
+    if team.merged_tasks == 0 {
+        proposals.push(proposal(
+            "team.no_merge_evidence",
+            "team",
+            "Do not optimize team composition without merged outcomes",
+            "No merged task is recorded, so team changes would lack outcome evidence.".to_string(),
+            vec![
+                format!("merged_tasks={}", team.merged_tasks),
+                format!("failed_tasks={}", team.failed_tasks),
+            ],
+            "low",
+        ));
+    }
+    proposals.truncate(8);
+    proposals
+}
+
+fn proposal(
+    id: &str,
+    kind: &str,
+    title: &str,
+    rationale: String,
+    evidence: Vec<String>,
+    risk: &str,
+) -> AdaptationProposal {
+    AdaptationProposal {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        rationale,
+        evidence,
+        risk: risk.to_string(),
+        auto_applicable: false,
+        requires_operator_approval: true,
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1152,30 @@ mod tests {
                 .iter()
                 .any(|flag| flag.contains("no merged tasks"))
         );
+        assert!(
+            insight
+                .proposals
+                .iter()
+                .any(|proposal| proposal.id == "deliberation.repeated_round")
+        );
+        assert!(
+            insight
+                .proposals
+                .iter()
+                .any(|proposal| proposal.id == "verification.rejections")
+        );
+        assert!(
+            insight
+                .proposals
+                .iter()
+                .any(|proposal| proposal.id == "team.no_merge_evidence")
+        );
+        assert!(insight.proposals.len() <= 8);
+        assert!(insight.proposals.iter().all(|proposal| {
+            !proposal.auto_applicable
+                && proposal.requires_operator_approval
+                && !proposal.evidence.is_empty()
+        }));
 
         assert_eq!(recipes.schema, SESSION_RECIPE_SCHEMA);
         assert!(recipes.advisory_only);

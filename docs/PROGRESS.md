@@ -8,6 +8,21 @@
 
 ---
 
+## 2026-12-07 Deterministic adaptation proposals
+
+- `session.insight` now returns up to eight fixed-rule proposals derived from
+  the same ledger: repeated roundtable proposals, a missing plan event after
+  the last round, high Manager/Scout spend share, Verifier rejections, merge
+  conflicts, blocked tasks, and missing merged-outcome evidence.
+- Every proposal carries bounded evidence and risk, sets
+  `auto_applicable: false`, and requires operator approval. There is no apply
+  endpoint and no policy/team/tool mutation.
+- `vp insight` prints the proposals explicitly as operator-review items.
+- Tests: **5,124 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **744 (612 app + 132 helper)**.
+
+---
+
 ## 2026-12-06 Explicit project claim ledger v1
 
 - Added project-scoped `claims` + `claim_events` and

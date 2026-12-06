@@ -172,6 +172,33 @@ pub struct TeamInsight {
     pub health_flags: Vec<String>,
 }
 
+/// One deterministic, advisory adaptation proposal derived from the ledger.
+/// No proposal is executed; every row requires operator review.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdaptationProposal {
+    /// Stable rule code, e.g. `deliberation.repeated_round`.
+    #[serde(default)]
+    pub id: String,
+    /// `deliberation`, `verification`, `workflow`, or `team`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// `low`, `medium`, or `high`.
+    #[serde(default)]
+    pub risk: String,
+    /// Always false in v1. Kept explicit so a client cannot assume automation.
+    #[serde(default)]
+    pub auto_applicable: bool,
+    /// Always true. Policy/team/tool changes need an operator decision.
+    #[serde(default)]
+    pub requires_operator_approval: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionInsightResult {
     #[serde(default)]
@@ -193,6 +220,8 @@ pub struct SessionInsightResult {
     pub deliberation: DeliberationInsight,
     #[serde(default)]
     pub team: TeamInsight,
+    #[serde(default)]
+    pub proposals: Vec<AdaptationProposal>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -259,6 +288,7 @@ mod tests {
         }))
         .unwrap();
         assert!(insight.advisory_only);
+        assert!(insight.proposals.is_empty());
         assert_eq!(insight.deliberation.roundtable_events, 0);
         assert_eq!(insight.team.merged_tasks, 0);
 

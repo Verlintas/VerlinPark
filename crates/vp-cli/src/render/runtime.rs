@@ -998,6 +998,22 @@ pub(crate) fn insight_lines(value: &Value) -> Option<Vec<String>> {
             }
         }
     }
+    if let Some(proposals) = value.get("proposals").and_then(Value::as_array)
+        && !proposals.is_empty()
+    {
+        lines.push(format!(
+            "  proposals: {} (operator approval required; none auto-applied)",
+            proposals.len()
+        ));
+        for proposal in proposals.iter().take(8) {
+            lines.push(format!(
+                "    [{}] {} — {}",
+                proposal["risk"].as_str().unwrap_or("?"),
+                proposal["title"].as_str().unwrap_or("?"),
+                proposal["rationale"].as_str().unwrap_or("")
+            ));
+        }
+    }
     if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
         for warning in warnings.iter().take(8) {
             if let Some(warning) = warning.as_str() {

@@ -77,6 +77,7 @@ async fn session_insight_and_recipes_rpcs_are_read_only() {
     assert_eq!(insight["schema"], "verlinpark.session_insight/v1");
     assert_eq!(insight["advisory_only"], true);
     assert_eq!(insight["session_id"], session.id);
+    assert!(insight["proposals"].is_array());
 
     let response = call(
         &state,

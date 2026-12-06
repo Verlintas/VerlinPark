@@ -1527,3 +1527,16 @@ run completed both tasks end-to-end:
 - Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,819 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
   `vp-daemon` 96; Swift 744 (612 app + 132 helper).
+
+### Deterministic adaptation proposals (2026-12-07)
+
+- `session.insight` adds up to eight fixed-rule proposals: repeated roundtable
+  proposals, missing plan event after the last round, high Manager/Scout spend
+  share, Verifier rejections, merge conflicts, blocked tasks, and missing
+  merged-outcome evidence.
+- Every proposal carries bounded evidence and risk, is non-automatic, and
+  requires operator approval. No apply endpoint, policy write, team mutation,
+  or tool registration exists. Thresholds are heuristics.
+- Evidence: 5,124 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,819 lib (2 ignored); `vp-store` 461; `vp-cli` 204 unit;
+  `vp-daemon` 96; Swift 744 (612 app + 132 helper).
