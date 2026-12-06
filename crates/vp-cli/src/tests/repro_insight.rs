@@ -1,0 +1,158 @@
+//! Session repro/insight/recipe CLI parse and render tests.
+
+use super::*;
+
+#[test]
+fn repro_parses_and_renders_an_inputs_only_manifest() {
+    let cli = Cli::try_parse_from(["vp", "repro", "ses-1"]).unwrap();
+    match cli.command {
+        Command::Repro { session } => assert_eq!(session, "ses-1"),
+        other => panic!("expected repro, got {other:?}"),
+    }
+    let manifest = json!({
+        "schema": "verlinpark.session_repro/v1",
+        "generated_at": "2026-12-06T00:00:00Z",
+        "inputs_only": true,
+        "session_id": "ses-1",
+        "project_id": "prj-1",
+        "session_status": "idle",
+        "branch": "main",
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "worktree_head": "89abcdef0123456789abcdef0123456789abcdef",
+        "prompt_layout": 3,
+        "provider": "queue",
+        "compatibility": {
+            "status": "drift",
+            "plan_revision": 2,
+            "migration_required": false
+        },
+        "prompt_prefix": {
+            "prompt_prefix_hash": "prefix1234567890",
+            "cache_epoch": "epoch1234567890",
+            "tool_bundle": "leader",
+            "tool_count": 49,
+            "mcp_tool_count": 2,
+            "preamble_tokens_estimate": 7000,
+            "core_hash": "core1234567890",
+            "project_hash": "project1234567890",
+            "tools_hash": "tools1234567890",
+            "volatile_hash": "volatile1234567890"
+        },
+        "role_models": [
+            {"role": "leader", "model": "test-model", "prices_configured": true}
+        ],
+        "budgets": {
+            "token_budget": 1000,
+            "cost_budget_usd": 1.5,
+            "time_budget_secs": 60,
+            "unlimited": false
+        },
+        "counts": {"events": 7, "usage_entries": 3, "artifacts": 1},
+        "warnings": ["inputs only; this manifest is not a deterministic replay"]
+    });
+    let rendered = crate::render::repro_lines(&manifest).unwrap().join("\n");
+    assert!(rendered.contains("session=ses-1"));
+    assert!(rendered.contains("compatibility=drift"));
+    assert!(rendered.contains("bundle=leader"));
+    assert!(rendered.contains("role leader"));
+    assert!(rendered.contains("inputs only; not a deterministic replay"));
+    assert!(!rendered.contains("api_key"));
+    assert!(!rendered.contains("goal"));
+    assert!(crate::render::repro_lines(&json!({"schema": "other"})).is_none());
+}
+
+#[test]
+fn insight_and_recipes_parse_and_render_read_only_ledgers() {
+    let cli = Cli::try_parse_from(["vp", "insight", "ses-1"]).unwrap();
+    match cli.command {
+        Command::Insight { session } => assert_eq!(session, "ses-1"),
+        other => panic!("expected insight, got {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "vp",
+        "recipes",
+        "ses-1",
+        "--limit",
+        "10",
+        "--min-support",
+        "3",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Recipes {
+            session,
+            limit,
+            min_support,
+        } => {
+            assert_eq!(session, "ses-1");
+            assert_eq!(limit, Some(10));
+            assert_eq!(min_support, Some(3));
+        }
+        other => panic!("expected recipes, got {other:?}"),
+    }
+
+    let insight = json!({
+        "schema": "verlinpark.session_insight/v1",
+        "session_id": "ses-1",
+        "project_id": "prj-1",
+        "advisory_only": true,
+        "event_count": 42,
+        "tool_calls": 9,
+        "deliberation": {
+            "roundtable_events": 2,
+            "roundtable_rounds": 2,
+            "roundtable_managers": 2,
+            "scout_completed": 1,
+            "progress_rounds": 1,
+            "progress_assessment": "blocked",
+            "deliberation_tokens": 450,
+            "deliberation_cost_usd": 0.3,
+            "deliberation_token_share": 0.23,
+            "observations": ["manager roundtable: 2 events"]
+        },
+        "team": {
+            "merged_tasks": 1,
+            "failed_tasks": 0,
+            "blocked_tasks": 0,
+            "retries": 0,
+            "verifier_approvals": 1,
+            "verifier_rejections": 0,
+            "merge_conflicts": 0,
+            "cost_per_merged_task_usd": 1.25,
+            "health_flags": ["no negative health signals"]
+        },
+        "warnings": []
+    });
+    let rendered = crate::render::insight_lines(&insight).unwrap().join("\n");
+    assert!(rendered.contains("session=ses-1"));
+    assert!(rendered.contains("roundtables=2"));
+    assert!(rendered.contains("cost/merged=$1.2500"));
+    assert!(rendered.contains("advisory only"));
+
+    let recipes = json!({
+        "schema": "verlinpark.session_recipes/v1",
+        "session_id": "ses-1",
+        "advisory_only": true,
+        "scanned_tool_calls": 6,
+        "truncated": false,
+        "min_support": 2,
+        "candidates": [{
+            "tools": ["read_file", "edit_file", "run_project_task"],
+            "steps": [
+                {"tool": "read_file", "argument_keys": ["path"]},
+                {"tool": "edit_file", "argument_keys": ["content", "path"]},
+                {"tool": "run_project_task", "argument_keys": ["command"]}
+            ],
+            "support": 2,
+            "score": 4.0,
+            "roles": ["worker"],
+            "first_seq": 10
+        }],
+        "warnings": ["proposals only; nothing was registered"]
+    });
+    let rendered = crate::render::recipe_lines(&recipes).unwrap().join("\n");
+    assert!(rendered.contains("candidates=1"));
+    assert!(rendered.contains("read_file(path)"));
+    assert!(rendered.contains("proposals only"));
+    assert!(!rendered.contains("secret"));
+}

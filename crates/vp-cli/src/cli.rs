@@ -2787,6 +2787,18 @@ pub(crate) enum Command {
     },
     /// Print a read-only reproduction manifest (inputs only, not a replay).
     Repro { session: String },
+    /// Read-only deliberation and team health ledger.
+    Insight { session: String },
+    /// Propose repeated tool sequences as recipe candidates (read-only).
+    Recipes {
+        session: String,
+        /// Candidate cap (1..=50).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Minimum occurrences of one sequence (2..=10).
+        #[arg(long = "min-support")]
+        min_support: Option<u32>,
+    },
     /// Read-only failure attribution and bounded provenance diagnosis.
     Diagnose {
         session: String,

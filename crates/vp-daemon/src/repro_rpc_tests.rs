@@ -56,3 +56,46 @@ async fn session_repro_rpc_and_export_carry_the_input_manifest() {
     .await;
     assert!(response.error.is_some(), "missing session must fail");
 }
+
+#[tokio::test]
+async fn session_insight_and_recipes_rpcs_are_read_only() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("insight-rpc"))
+        .unwrap();
+    let session = store
+        .create_session(&project.id, "insight transport")
+        .unwrap();
+    let engine = Engine::new(store);
+    let state = app_state(data.path(), engine);
+
+    let response = call(&state, "session.insight", json!({"session_id": session.id})).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let insight = response.result.expect("insight result");
+    assert_eq!(insight["schema"], "verlinpark.session_insight/v1");
+    assert_eq!(insight["advisory_only"], true);
+    assert_eq!(insight["session_id"], session.id);
+
+    let response = call(
+        &state,
+        "session.recipes",
+        json!({"session_id": session.id, "limit": 5, "min_support": 3}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let recipes = response.result.expect("recipes result");
+    assert_eq!(recipes["schema"], "verlinpark.session_recipes/v1");
+    assert_eq!(recipes["advisory_only"], true);
+    assert_eq!(recipes["min_support"], 3);
+    assert!(recipes["candidates"].as_array().unwrap().is_empty());
+
+    let response = call(
+        &state,
+        "session.insight",
+        json!({"session_id": "missing-session"}),
+    )
+    .await;
+    assert!(response.error.is_some(), "missing session must fail");
+}

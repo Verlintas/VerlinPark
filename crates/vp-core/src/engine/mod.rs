@@ -17,6 +17,7 @@ pub(crate) mod delivery;
 pub(crate) mod effects;
 pub(crate) mod envelopes;
 pub(crate) mod gui;
+pub(crate) mod insight;
 pub(crate) mod intake;
 pub(crate) mod integrations;
 pub(crate) mod leases;

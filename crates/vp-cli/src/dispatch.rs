@@ -318,6 +318,8 @@ pub(crate) async fn run_command(
         | Command::ResumePlan { .. }
         | Command::Compatibility { .. }
         | Command::Repro { .. }
+        | Command::Insight { .. }
+        | Command::Recipes { .. }
         | Command::Diagnose { .. }
         | Command::Context { .. }
         | Command::Compact { .. }

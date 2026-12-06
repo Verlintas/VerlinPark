@@ -570,6 +570,28 @@ pub(super) async fn dispatch(
         Command::Repro { session } => {
             rpc(&discovery, "session.repro", json!({"session_id": session})).await?
         }
+        Command::Insight { session } => {
+            rpc(
+                &discovery,
+                "session.insight",
+                json!({"session_id": session}),
+            )
+            .await?
+        }
+        Command::Recipes {
+            session,
+            limit,
+            min_support,
+        } => {
+            let mut params = json!({"session_id": session});
+            if let Some(limit) = limit {
+                params["limit"] = json!(limit);
+            }
+            if let Some(min_support) = min_support {
+                params["min_support"] = json!(min_support);
+            }
+            rpc(&discovery, "session.recipes", params).await?
+        }
         Command::Diagnose {
             session,
             task,

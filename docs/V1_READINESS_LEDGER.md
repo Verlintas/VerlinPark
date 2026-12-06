@@ -718,8 +718,8 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,106 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,812 lib
-(2 ignored); `vp-protocol` 338; `vp-store` 459; `vp-daemon` 93; `vp-cli` 201
+5,113 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,815 lib
+(2 ignored); `vp-protocol` 340; `vp-store` 459; `vp-daemon` 94; `vp-cli` 202
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 106 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
@@ -1189,12 +1189,12 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,106 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
-| `vp-core` lib | 2,812 passed / 2 ignored |
-| `vp-protocol` | 338 passed |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,113 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `vp-core` lib | 2,815 passed / 2 ignored |
+| `vp-protocol` | 340 passed |
 | `vp-store` | 459 passed plus module governance |
-| `vp-daemon` | 93 passed plus module governance |
-| `vp-cli` | 201 unit + 10 backup integration + 1 module governance |
+| `vp-daemon` | 94 passed plus module governance |
+| `vp-cli` | 202 unit + 10 backup integration + 1 module governance |
 | `vp-custos` | 74 lib + 4 observe-CLI + 1 module governance |
 | `vp-custos-root` | 106 lib + 3 bin passed |
 | `xcodebuild test` | 612 app + 132 helper passed, including 31 receipt model/protocol/imported-bundle tests and 9 prompt/schema profile tests; SwiftFormat passed |
@@ -1462,6 +1462,25 @@ run completed both tasks end-to-end:
   role pricing is reported as presence only; a worktree head can be
   unavailable; there is no deterministic replay, full artifact capture,
   cross-session manifest, or signed attestation.
-- Evidence: 5,106 Rust passed / 0 failed / 6 ignored; `vp-protocol` 338;
-  `vp-core` 2,812 lib (2 ignored); `vp-cli` 201 unit; `vp-daemon` 93; Swift
+- Evidence: 5,113 Rust passed / 0 failed / 6 ignored; `vp-protocol` 340;
+  `vp-core` 2,815 lib (2 ignored); `vp-cli` 202 unit; `vp-daemon` 94; Swift
+  744 (612 app + 132 helper).
+
+### Read-only adaptation ledgers (2026-12-06)
+
+- `session.insight` / `vp insight` composes roundtable, Scout, progress,
+  plan-revision, usage, task, Verifier, and merge evidence into an advisory
+  deliberation/team health ledger. Deliberation tokens are Manager+Scout
+  input+output; the plan-after-deliberation flag is temporal only.
+- `session.recipes` / `vp recipes` mines repeated `tool.started` sequences
+  (2–5 steps, support 2–10, 5,000-event scan) into ranked candidates. It
+  excludes control/delegation/gate tools, collapses consecutive duplicates, and
+  copies only tool names and argument key names. Nothing is registered.
+- Both routes are read-only, append no event, are allowed in safe mode, and set
+  `advisory_only: true`. Event windows are bounded and truncation is reported.
+- Limits: no per-round outcome attribution, no causal ROI, no cross-session
+  mining, no recipe promotion/tool pack, no claim/freshness ledger, no UI, and
+  no automatic team or tool change.
+- Evidence: 5,113 Rust passed / 0 failed / 6 ignored; `vp-protocol` 340;
+  `vp-core` 2,815 lib (2 ignored); `vp-cli` 202 unit; `vp-daemon` 94; Swift
   744 (612 app + 132 helper).

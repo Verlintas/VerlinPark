@@ -868,6 +868,24 @@ pub(super) async fn handle(
                 Err(response) => response_with_id(id, response),
             }
         }
+        "session.insight" => match parse_params::<SessionInsightParams>(request.params) {
+            Ok(params) => match state.engine.session_insight(&params.session_id).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
+        "session.recipes" => match parse_params::<SessionRecipesParams>(request.params) {
+            Ok(params) => match state
+                .engine
+                .session_recipes(&params.session_id, params.limit, params.min_support)
+                .await
+            {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "session.repro" => match parse_params::<SessionReproParams>(request.params) {
             Ok(params) => match state.agent.session_repro(&params.session_id).await {
                 Ok(manifest) => RpcResponse::success(id, manifest),

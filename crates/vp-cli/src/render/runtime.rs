@@ -882,3 +882,178 @@ fn repro_number(value: Option<&Value>) -> String {
         })
         .unwrap_or_else(|| "-".to_string())
 }
+
+/// Read-only deliberation and team health ledger.
+pub(crate) fn insight_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("schema").and_then(Value::as_str) != Some("verlinpark.session_insight/v1") {
+        return None;
+    }
+    let session_id = value.get("session_id").and_then(Value::as_str)?;
+    let deliberation = value.get("deliberation").filter(|value| value.is_object());
+    let team = value.get("team").filter(|value| value.is_object());
+    let mut lines = vec![format!(
+        "insight: session={session_id} project={} events={} tools={} advisory={}",
+        value
+            .get("project_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        repro_number(value.get("event_count")),
+        repro_number(value.get("tool_calls")),
+        value
+            .get("advisory_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    )];
+    if let Some(deliberation) = deliberation {
+        lines.push(format!(
+            "  deliberation: roundtables={} rounds={} managers={} scouts={} progress={} assessment={}",
+            repro_number(deliberation.get("roundtable_events")),
+            repro_number(deliberation.get("roundtable_rounds")),
+            repro_number(deliberation.get("roundtable_managers")),
+            repro_number(deliberation.get("scout_completed")),
+            repro_number(deliberation.get("progress_rounds")),
+            deliberation
+                .get("progress_assessment")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+        ));
+        lines.push(format!(
+            "    manager/scout tokens={} cost={} share={}",
+            repro_number(deliberation.get("deliberation_tokens")),
+            repro_usd(deliberation.get("deliberation_cost_usd")),
+            repro_percent(deliberation.get("deliberation_token_share"))
+        ));
+        if let Some(observations) = deliberation.get("observations").and_then(Value::as_array) {
+            for observation in observations.iter().take(8) {
+                if let Some(observation) = observation.as_str() {
+                    lines.push(format!("    · {observation}"));
+                }
+            }
+        }
+    }
+    if let Some(team) = team {
+        lines.push(format!(
+            "  team: merged={} failed={} blocked={} retries={} verifier=+{}/-{} conflicts={} cost/merged={}",
+            repro_number(team.get("merged_tasks")),
+            repro_number(team.get("failed_tasks")),
+            repro_number(team.get("blocked_tasks")),
+            repro_number(team.get("retries")),
+            repro_number(team.get("verifier_approvals")),
+            repro_number(team.get("verifier_rejections")),
+            repro_number(team.get("merge_conflicts")),
+            repro_usd(team.get("cost_per_merged_task_usd"))
+        ));
+        if let Some(flags) = team.get("health_flags").and_then(Value::as_array) {
+            for flag in flags.iter().take(8) {
+                if let Some(flag) = flag.as_str() {
+                    lines.push(format!("    ! {flag}"));
+                }
+            }
+        }
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().take(8) {
+            if let Some(warning) = warning.as_str() {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+    }
+    lines.push("  advisory only; this ledger does not approve or change work".to_string());
+    Some(lines)
+}
+
+/// Read-only recipe candidates.
+pub(crate) fn recipe_lines(value: &Value) -> Option<Vec<String>> {
+    if value.get("schema").and_then(Value::as_str) != Some("verlinpark.session_recipes/v1") {
+        return None;
+    }
+    let session_id = value.get("session_id").and_then(Value::as_str)?;
+    let mut lines = vec![format!(
+        "recipes: session={session_id} scanned={} truncated={} min_support={} candidates={}",
+        repro_number(value.get("scanned_tool_calls")),
+        value
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        repro_number(value.get("min_support")),
+        value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(|rows| rows.len().to_string())
+            .unwrap_or_else(|| "0".to_string())
+    )];
+    if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+        for (index, candidate) in candidates.iter().take(20).enumerate() {
+            let steps = candidate
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| {
+                            let tool = step.get("tool").and_then(Value::as_str).unwrap_or("?");
+                            let keys = step
+                                .get("argument_keys")
+                                .and_then(Value::as_array)
+                                .map(|keys| {
+                                    keys.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .unwrap_or_default();
+                            if keys.is_empty() {
+                                tool.to_string()
+                            } else {
+                                format!("{tool}({keys})")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "  [{}] support={} score={} seq={} roles={}",
+                index + 1,
+                repro_number(candidate.get("support")),
+                repro_number(candidate.get("score")),
+                repro_number(candidate.get("first_seq")),
+                candidate
+                    .get("roles")
+                    .and_then(Value::as_array)
+                    .map(|roles| {
+                        roles
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default()
+            ));
+            lines.push(format!("      {steps}"));
+        }
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings.iter().take(8) {
+            if let Some(warning) = warning.as_str() {
+                lines.push(format!("  warning: {warning}"));
+            }
+        }
+    }
+    lines.push("  proposals only; nothing was registered".to_string());
+    Some(lines)
+}
+
+fn repro_usd(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_f64)
+        .map(|value| format!("${value:.4}"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn repro_percent(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_f64)
+        .map(|value| format!("{:.1}%", value * 100.0))
+        .unwrap_or_else(|| "-".to_string())
+}

@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-06 Adaptation ledgers: deliberation/team health and recipe mining
+
+- Added read-only `session.insight` / `vp insight`: roundtable events/rounds/
+  managers, Scout runs, progress rounds/blockers/assessment, plan revisions and
+  a temporal "plan changed after deliberation" flag, Manager+Scout usage/cost
+  share, merged/failed/blocked tasks, retries, Verifier approvals/rejections,
+  merge conflicts, and cost per merged task. It is advisory-only and appends no
+  event.
+- Added read-only `session.recipes` / `vp recipes`: repeated `tool.started`
+  sequences (2–5 steps, support 2–10, bounded scan) become ranked candidates.
+  Control/delegation/gate tools are excluded, consecutive duplicates collapse,
+  and only tool names plus argument **key names** are copied; inputs, paths,
+  content, and secrets never enter the result.
+- Both routes are allowed in safe mode. Nothing is registered, scheduled, or
+  auto-applied.
+- Tests: **5,113 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **744 (612 app + 132 helper)**.
+
 ## 2026-12-06 Session reproduction manifest and prompt/schema profile
 
 - Added read-only `session.repro` / `vp repro`: a bounded inputs manifest with

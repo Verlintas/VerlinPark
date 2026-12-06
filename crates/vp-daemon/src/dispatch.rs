@@ -3,6 +3,7 @@ use serde_json::json;
 use vp_protocol::diagnosis::{
     SessionAttributionsParams, SessionDiagnosisParams, SessionDiagnosisRecordParams,
 };
+use vp_protocol::insight::{SessionInsightParams, SessionRecipesParams};
 use vp_protocol::lsp::LspStatusParams;
 use vp_protocol::otel::{
     OtelExportParams, OtelPolicyParams, OtelStatusParams, OtelTestParams, SetOtelPolicyParams,
@@ -403,6 +404,8 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.lineage"
             | "session.compare"
             | "session.repro"
+            | "session.insight"
+            | "session.recipes"
             | "workspace.tree"
             | "workspace.list"
             | "workspace.search"

@@ -9,6 +9,7 @@ pub mod custos;
 pub mod custos_notice;
 pub mod diagnosis;
 pub mod discovery;
+pub mod insight;
 pub mod lsp;
 pub mod otel;
 pub mod progress;
