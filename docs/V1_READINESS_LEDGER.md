@@ -718,8 +718,8 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,113 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,815 lib
-(2 ignored); `vp-protocol` 340; `vp-store` 459; `vp-daemon` 94; `vp-cli` 202
+5,114 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,815 lib
+(2 ignored); `vp-protocol` 341; `vp-store` 459; `vp-daemon` 94; `vp-cli` 202
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 106 lib + 3 bin; workspace
 clippy and fmt pass. The key-history batch added signed history, bounded
@@ -1189,9 +1189,9 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,113 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,114 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
 | `vp-core` lib | 2,815 passed / 2 ignored |
-| `vp-protocol` | 340 passed |
+| `vp-protocol` | 341 passed |
 | `vp-store` | 459 passed plus module governance |
 | `vp-daemon` | 94 passed plus module governance |
 | `vp-cli` | 202 unit + 10 backup integration + 1 module governance |
@@ -1462,7 +1462,7 @@ run completed both tasks end-to-end:
   role pricing is reported as presence only; a worktree head can be
   unavailable; there is no deterministic replay, full artifact capture,
   cross-session manifest, or signed attestation.
-- Evidence: 5,113 Rust passed / 0 failed / 6 ignored; `vp-protocol` 340;
+- Evidence: 5,114 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,815 lib (2 ignored); `vp-cli` 202 unit; `vp-daemon` 94; Swift
   744 (612 app + 132 helper).
 
@@ -1472,6 +1472,12 @@ run completed both tasks end-to-end:
   plan-revision, usage, task, Verifier, and merge evidence into an advisory
   deliberation/team health ledger. Deliberation tokens are Manager+Scout
   input+output; the plan-after-deliberation flag is temporal only.
+- Each roundtable round emits a hash-only `manager.roundtable.round` receipt
+  with proposal-set hash, changed-from-previous, plan revision, position chars,
+  and the Manager usage delta for that round. `session.insight` exposes
+  per-round change/repeat counts, receipt tokens/cost, repeated-round tokens,
+  tokens per changed round, and a temporal plan-after flag. These are
+  descriptive proxies; a changed proposal is not necessarily better.
 - `session.recipes` / `vp recipes` mines repeated `tool.started` sequences
   (2–5 steps, support 2–10, 5,000-event scan) into ranked candidates. It
   excludes control/delegation/gate tools, collapses consecutive duplicates, and
@@ -1481,6 +1487,6 @@ run completed both tasks end-to-end:
 - Limits: no per-round outcome attribution, no causal ROI, no cross-session
   mining, no recipe promotion/tool pack, no claim/freshness ledger, no UI, and
   no automatic team or tool change.
-- Evidence: 5,113 Rust passed / 0 failed / 6 ignored; `vp-protocol` 340;
+- Evidence: 5,114 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
   `vp-core` 2,815 lib (2 ignored); `vp-cli` 202 unit; `vp-daemon` 94; Swift
   744 (612 app + 132 helper).

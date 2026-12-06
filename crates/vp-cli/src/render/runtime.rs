@@ -923,6 +923,53 @@ pub(crate) fn insight_lines(value: &Value) -> Option<Vec<String>> {
             repro_usd(deliberation.get("deliberation_cost_usd")),
             repro_percent(deliberation.get("deliberation_token_share"))
         ));
+        if let Some(receipts) = deliberation.get("round_receipts").and_then(Value::as_array)
+            && !receipts.is_empty()
+        {
+            lines.push(format!(
+                    "  round receipts: {} rounds · new={} repeated={} · tokens={} cost={} repeated_tokens={} tokens/changed={} · plan_after_last={}",
+                    repro_number(deliberation.get("receipt_rounds")),
+                    repro_number(deliberation.get("rounds_with_new_proposals")),
+                    repro_number(deliberation.get("repeated_proposal_rounds")),
+                    repro_number(deliberation.get("receipt_tokens")),
+                    repro_usd(deliberation.get("receipt_cost_usd")),
+                    repro_number(deliberation.get("repeated_round_tokens")),
+                    repro_number(deliberation.get("tokens_per_changed_round")),
+                    deliberation
+                        .get("plan_submitted_after_last_round")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                ));
+            for receipt in receipts.iter().take(10) {
+                let tokens = receipt
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(
+                        receipt
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                lines.push(format!(
+                        "    r{} managers={} chars={} changed={} tokens={} cost={} plan_after={} hash={}",
+                        repro_number(receipt.get("round")),
+                        repro_number(receipt.get("managers")),
+                        repro_number(receipt.get("position_chars")),
+                        receipt
+                            .get("changed_from_previous")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        tokens,
+                        repro_usd(receipt.get("cost_usd")),
+                        receipt
+                            .get("plan_submitted_after")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        short_repro_hash(receipt.get("proposal_set_hash"))
+                    ));
+            }
+        }
         if let Some(observations) = deliberation.get("observations").and_then(Value::as_array) {
             for observation in observations.iter().take(8) {
                 if let Some(observation) = observation.as_str() {

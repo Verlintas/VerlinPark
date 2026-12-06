@@ -275,6 +275,7 @@
 | [0269](adr/0269-custos-receipt-evidence-mirror.md) | CUSTOS adds a hash-chained receipt evidence mirror, retention tombstones, startup reconciliation, `db-rebuild` replay, backup inclusion, and status/verify/reconcile surfaces; SQLite remains authoritative | Accepted (2026-12-04) | CUSTOS/Operations |
 | [0270](adr/0270-session-repro-manifest.md) | `session.repro` and an optional bundle field expose a bounded read-only inputs manifest (runtime/policy/prompt/tool hashes, plan compatibility, model/pricing presence, budgets, counts); it is not replay or approval authority and never includes prompts, goals, paths, or raw prices | Accepted (2026-12-06) | Runtime/Protocol |
 | [0271](adr/0271-read-only-adaptation-ledgers.md) | `session.insight` and `session.recipes` expose advisory-only deliberation/team health and repeated tool-sequence candidates; they append no events, register no tools, and do not prove causal ROI or authorize team/tool changes | Accepted (2026-12-06) | Runtime/Observability |
+| [0272](adr/0272-deliberation-round-receipts.md) | Each roundtable round emits a hash-only receipt (proposal-set hash, changed flag, plan revision, per-round Manager usage); `session.insight` exposes per-round cost/change proxies, not causal adoption or quality | Accepted (2026-12-06) | Runtime/Observability |
 
 ---
 

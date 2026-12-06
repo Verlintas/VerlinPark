@@ -45,6 +45,46 @@ pub struct RoleUsageInsight {
     pub cost_usd: f64,
 }
 
+/// One bounded roundtable round receipt. Hashes cover proposal text; raw
+/// positions stay in the `manager.roundtable` events, not this ledger.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RoundReceiptInsight {
+    #[serde(default)]
+    pub round: u64,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub managers: u64,
+    #[serde(default)]
+    pub position_chars: u64,
+    #[serde(default)]
+    pub proposal_set_hash: String,
+    /// True for round 1 and for any later round whose proposal set differs
+    /// from the previous round.
+    #[serde(default)]
+    pub changed_from_previous: bool,
+    #[serde(default)]
+    pub plan_revision: u64,
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    /// Derived by `session.insight`: a plan event exists after this receipt.
+    /// Temporal ordering only, not proof this round's proposal was adopted.
+    #[serde(default)]
+    pub plan_submitted_after: bool,
+}
+
 /// Deliberation/research activity. Counts show that rounds happened; they do
 /// not prove those rounds improved the outcome.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -84,6 +124,27 @@ pub struct DeliberationInsight {
     pub deliberation_token_share: f64,
     #[serde(default)]
     pub usage_by_role: Vec<RoleUsageInsight>,
+    #[serde(default)]
+    pub round_receipts: Vec<RoundReceiptInsight>,
+    #[serde(default)]
+    pub receipt_rounds: u64,
+    #[serde(default)]
+    pub rounds_with_new_proposals: u64,
+    #[serde(default)]
+    pub repeated_proposal_rounds: u64,
+    #[serde(default)]
+    pub receipt_tokens: u64,
+    #[serde(default)]
+    pub receipt_cost_usd: f64,
+    /// Tokens spent on rounds whose proposal set repeated the previous round.
+    /// A potential-waste proxy, not proof the round was useless.
+    #[serde(default)]
+    pub repeated_round_tokens: u64,
+    /// Receipt tokens divided by changed-proposal rounds.
+    #[serde(default)]
+    pub tokens_per_changed_round: Option<f64>,
+    #[serde(default)]
+    pub plan_submitted_after_last_round: bool,
     #[serde(default)]
     pub observations: Vec<String>,
 }
@@ -208,6 +269,30 @@ mod tests {
         assert!(recipes.advisory_only);
         assert!(recipes.candidates.is_empty());
         assert_eq!(recipes.min_support, 0);
+    }
+
+    #[test]
+    fn round_receipt_round_trips() {
+        let receipt = RoundReceiptInsight {
+            round: 2,
+            seq: 17,
+            managers: 2,
+            position_chars: 120,
+            proposal_set_hash: "a".repeat(64),
+            changed_from_previous: true,
+            plan_revision: 1,
+            calls: 2,
+            input_tokens: 30,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cost_usd: 0.05,
+            started_at: Some("2026-12-06T00:00:00Z".into()),
+            finished_at: Some("2026-12-06T00:00:01Z".into()),
+            plan_submitted_after: true,
+        };
+        let value = serde_json::to_value(&receipt).unwrap();
+        let decoded: RoundReceiptInsight = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, receipt);
     }
 
     #[test]

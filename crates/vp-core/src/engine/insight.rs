@@ -2,8 +2,9 @@ use super::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use vp_protocol::insight::{
-    DeliberationInsight, RecipeCandidate, RecipeStep, RoleUsageInsight, SESSION_INSIGHT_SCHEMA,
-    SESSION_RECIPE_SCHEMA, SessionInsightResult, SessionRecipesResult, TeamInsight,
+    DeliberationInsight, RecipeCandidate, RecipeStep, RoleUsageInsight, RoundReceiptInsight,
+    SESSION_INSIGHT_SCHEMA, SESSION_RECIPE_SCHEMA, SessionInsightResult, SessionRecipesResult,
+    TeamInsight,
 };
 
 const EVENT_SCAN_LIMIT: u32 = 5_000;
@@ -65,6 +66,9 @@ impl Engine {
         let (progress_event_total, progress_events) = self
             .recent_by_kind(session_id, "progress.round", EVENT_SCAN_LIMIT)
             .await?;
+        let (receipt_total, receipt_events) = self
+            .recent_by_kind(session_id, "manager.roundtable.round", 1_000)
+            .await?;
         let progress = self.session_progress(session_id, None, Some(500)).await?;
         let usage = self.usage_ledger(session_id).await?;
         let plan_revision = self.current_plan_revision(session_id).await?;
@@ -95,6 +99,11 @@ impl Engine {
         }
         if progress_event_total > u64::from(EVENT_SCAN_LIMIT) {
             warnings.push("progress scan hit its bounded window; round counts are partial".into());
+        }
+        if receipt_total > 1_000 {
+            warnings.push(
+                "round-receipt scan hit its bounded window; per-round data is partial".into(),
+            );
         }
 
         let mut rounds = BTreeSet::new();
@@ -128,6 +137,109 @@ impl Engine {
             (Some(deliberation), Some(plan)) => plan > deliberation,
             _ => false,
         };
+
+        let mut round_receipts = receipt_events
+            .iter()
+            .map(|event| {
+                let usage = event.payload.get("usage");
+                RoundReceiptInsight {
+                    round: event
+                        .payload
+                        .get("round")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    seq: event.seq,
+                    managers: event
+                        .payload
+                        .get("managers")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    position_chars: event
+                        .payload
+                        .get("position_chars")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    proposal_set_hash: event
+                        .payload
+                        .get("proposal_set_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    changed_from_previous: event
+                        .payload
+                        .get("changed_from_previous")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    plan_revision: event
+                        .payload
+                        .get("plan_revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    calls: usage
+                        .and_then(|usage| usage.get("calls"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    input_tokens: usage
+                        .and_then(|usage| usage.get("input_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    output_tokens: usage
+                        .and_then(|usage| usage.get("output_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_read_tokens: usage
+                        .and_then(|usage| usage.get("cache_read_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cost_usd: usage
+                        .and_then(|usage| usage.get("cost_usd"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    started_at: event
+                        .payload
+                        .get("started_at")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    finished_at: event
+                        .payload
+                        .get("finished_at")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    plan_submitted_after: latest_plan_event
+                        .is_some_and(|plan_seq| plan_seq > event.seq),
+                }
+            })
+            .collect::<Vec<_>>();
+        round_receipts.sort_by_key(|receipt| (receipt.round, receipt.seq));
+        let changed_receipts = round_receipts
+            .iter()
+            .filter(|receipt| receipt.changed_from_previous)
+            .count() as u64;
+        let receipt_tokens = round_receipts
+            .iter()
+            .map(|receipt| receipt.input_tokens.saturating_add(receipt.output_tokens))
+            .sum::<u64>();
+        let receipt_cost = round_receipts
+            .iter()
+            .map(|receipt| receipt.cost_usd)
+            .sum::<f64>();
+        let repeated_round_tokens = round_receipts
+            .iter()
+            .filter(|receipt| !receipt.changed_from_previous)
+            .map(|receipt| receipt.input_tokens.saturating_add(receipt.output_tokens))
+            .sum::<u64>();
+        let changed_tokens = round_receipts
+            .iter()
+            .filter(|receipt| receipt.changed_from_previous)
+            .map(|receipt| receipt.input_tokens.saturating_add(receipt.output_tokens))
+            .sum::<u64>();
+        let tokens_per_changed_round =
+            (changed_receipts > 0).then(|| changed_tokens as f64 / changed_receipts as f64);
+        let plan_submitted_after_last_round = round_receipts
+            .last()
+            .is_some_and(|receipt| receipt.plan_submitted_after);
+        let receipt_rounds = round_receipts.len() as u64;
+        let repeated_proposal_rounds = receipt_rounds - changed_receipts;
 
         let mut usage_by_role = Vec::new();
         let mut deliberation_tokens = 0u64;
@@ -179,6 +291,29 @@ impl Engine {
             );
         } else if earliest_deliberation.is_some() {
             observations.push("no plan event newer than deliberation was observed".into());
+        }
+        if !round_receipts.is_empty() {
+            observations.push(format!(
+                "round receipts: {} round(s), {} changed proposal set, {} repeated",
+                round_receipts.len(),
+                changed_receipts,
+                round_receipts.len() as u64 - changed_receipts
+            ));
+            observations.push(format!(
+                "roundtable round usage: {receipt_tokens} tokens, ${receipt_cost:.4}; repeated rounds used {repeated_round_tokens} tokens"
+            ));
+            if let Some(per_round) = tokens_per_changed_round {
+                observations.push(format!(
+                    "tokens per changed-proposal round: {per_round:.0} (descriptive, not causal)"
+                ));
+            }
+            observations.push(if plan_submitted_after_last_round {
+                "a plan event exists after the last recorded round (temporal only)".into()
+            } else {
+                "no plan event exists after the last recorded round".into()
+            });
+        } else if roundtable_total > 0 {
+            observations.push("legacy roundtable events have no round receipts".into());
         }
         if deliberation_tokens > 0 {
             let share = if all_tokens > 0 {
@@ -239,6 +374,15 @@ impl Engine {
                     0.0
                 },
                 usage_by_role,
+                round_receipts,
+                receipt_rounds,
+                rounds_with_new_proposals: changed_receipts,
+                repeated_proposal_rounds,
+                receipt_tokens,
+                receipt_cost_usd: receipt_cost,
+                repeated_round_tokens,
+                tokens_per_changed_round,
+                plan_submitted_after_last_round,
                 observations,
             },
             team,
@@ -658,6 +802,54 @@ mod tests {
             .await
             .unwrap();
         engine
+            .append_event(
+                &session.id,
+                "manager.roundtable.round",
+                json!({
+                    "round": 1,
+                    "managers": 2,
+                    "position_chars": 100,
+                    "proposal_set_hash": "a".repeat(64),
+                    "changed_from_previous": true,
+                    "plan_revision": 0,
+                    "started_at": "2026-12-06T00:00:00Z",
+                    "finished_at": "2026-12-06T00:00:01Z",
+                    "usage": {
+                        "calls": 2,
+                        "input_tokens": 30,
+                        "output_tokens": 20,
+                        "cache_read_tokens": 10,
+                        "cost_usd": 0.05
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        engine
+            .append_event(
+                &session.id,
+                "manager.roundtable.round",
+                json!({
+                    "round": 2,
+                    "managers": 2,
+                    "position_chars": 90,
+                    "proposal_set_hash": "a".repeat(64),
+                    "changed_from_previous": false,
+                    "plan_revision": 0,
+                    "started_at": "2026-12-06T00:00:02Z",
+                    "finished_at": "2026-12-06T00:00:03Z",
+                    "usage": {
+                        "calls": 2,
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "cache_read_tokens": 4,
+                        "cost_usd": 0.02
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        engine
             .append_event(&session.id, "team_plan.submitted", json!({"revision": 1}))
             .await
             .unwrap();
@@ -777,6 +969,26 @@ mod tests {
         assert_eq!(insight.deliberation.progress_rounds, 1);
         assert_eq!(insight.deliberation.progress_rounds_with_blockers, 1);
         assert!(insight.deliberation.plan_revised_after_deliberation);
+        assert_eq!(insight.deliberation.receipt_rounds, 2);
+        assert_eq!(insight.deliberation.rounds_with_new_proposals, 1);
+        assert_eq!(insight.deliberation.repeated_proposal_rounds, 1);
+        assert_eq!(insight.deliberation.receipt_tokens, 65);
+        assert!((insight.deliberation.receipt_cost_usd - 0.07).abs() < 1e-9);
+        assert_eq!(insight.deliberation.repeated_round_tokens, 15);
+        assert_eq!(insight.deliberation.tokens_per_changed_round, Some(50.0));
+        assert!(insight.deliberation.plan_submitted_after_last_round);
+        assert_eq!(insight.deliberation.round_receipts.len(), 2);
+        assert_eq!(
+            insight.deliberation.round_receipts[1].proposal_set_hash,
+            "a".repeat(64)
+        );
+        assert!(
+            insight
+                .deliberation
+                .round_receipts
+                .iter()
+                .all(|receipt| receipt.plan_submitted_after)
+        );
         assert_eq!(insight.deliberation.deliberation_tokens, 450);
         assert!((insight.deliberation.deliberation_cost_usd - 0.3).abs() < 1e-9);
         assert_eq!(insight.team.verifier_approvals, 1);

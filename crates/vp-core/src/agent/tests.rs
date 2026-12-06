@@ -6293,6 +6293,23 @@ async fn managers_deliberate_with_peer_positions() {
             .iter()
             .any(|event| event.payload["position"].as_str() == Some("Sources r2 decision"))
     );
+    let receipts = events
+        .iter()
+        .filter(|event| event.kind == "manager.roundtable.round")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|event| {
+        event.payload["proposal_set_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64)
+    }));
+    let round_two = receipts
+        .iter()
+        .find(|event| event.payload["round"] == 2)
+        .expect("round 2 receipt");
+    assert_eq!(round_two.payload["managers"], 2);
+    assert_eq!(round_two.payload["changed_from_previous"], true);
+    assert_eq!(round_two.payload["usage"]["calls"], 2);
     assert!(events.iter().any(|event| {
         event.kind == "agent.message" && event.payload["text"] == "deliberation complete"
     }));

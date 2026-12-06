@@ -70,6 +70,7 @@ pub(in crate::agent) async fn deliberate_team_plan(
     let overview = plan_prompt(plan);
     let mut positions: Vec<(String, String)> = Vec::new();
     let mut report = Vec::new();
+    let mut previous_proposal_hash: Option<String> = None;
 
     for round in 1..=rounds {
         if control.is_cancelled() {
@@ -80,6 +81,12 @@ pub(in crate::agent) async fn deliberate_team_plan(
                 budget,
             )));
         }
+        let manager_ids = managers
+            .iter()
+            .map(|manager| manager.id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let usage_before = manager_usage_totals(engine, &session.id, &manager_ids).await;
+        let round_started_at = vp_protocol::now_rfc3339();
         let peer_context = positions
             .iter()
             .map(|(name, position)| format!("{name}: {position}"))
@@ -200,6 +207,39 @@ pub(in crate::agent) async fn deliberate_team_plan(
             }
         }
         positions = round_positions;
+        let usage_after = manager_usage_totals(engine, &session.id, &manager_ids).await;
+        let usage = round_usage_delta(&usage_after, &usage_before);
+        let (proposal_set_hash, position_hashes, position_chars) = proposal_set_hashes(&positions);
+        let changed_from_previous = previous_proposal_hash
+            .as_deref()
+            .is_none_or(|previous| previous != proposal_set_hash);
+        previous_proposal_hash = Some(proposal_set_hash.clone());
+        let plan_revision = engine.current_plan_revision(&session.id).await.unwrap_or(0);
+        emit(
+            engine,
+            &session.id,
+            leader_spec,
+            "manager.roundtable.round",
+            serde_json::json!({
+                "round": round,
+                "managers": positions.len(),
+                "position_chars": position_chars,
+                "proposal_set_hash": proposal_set_hash,
+                "position_hashes": position_hashes,
+                "changed_from_previous": changed_from_previous,
+                "plan_revision": plan_revision,
+                "started_at": round_started_at,
+                "finished_at": vp_protocol::now_rfc3339(),
+                "usage": {
+                    "calls": usage.calls,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cost_usd": usage.cost_usd,
+                },
+            }),
+        )
+        .await?;
         report.push(format!(
             "Round {round}\n{}",
             positions
@@ -211,4 +251,75 @@ pub(in crate::agent) async fn deliberate_team_plan(
     }
 
     Ok(RoundtableResult::Done(report.join("\n\n")))
+}
+
+#[derive(Debug, Default)]
+struct RoundUsage {
+    calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cost_usd: f64,
+}
+
+async fn manager_usage_totals(
+    engine: &Engine,
+    session_id: &str,
+    manager_ids: &std::collections::BTreeSet<String>,
+) -> RoundUsage {
+    let Ok(ledger) = engine.usage_ledger(session_id).await else {
+        return RoundUsage::default();
+    };
+    let mut totals = RoundUsage::default();
+    for entry in &ledger.entries {
+        if !manager_ids.contains(&entry.agent_id) {
+            continue;
+        }
+        totals.calls = totals.calls.saturating_add(1);
+        totals.input_tokens = totals.input_tokens.saturating_add(entry.input_tokens);
+        totals.output_tokens = totals.output_tokens.saturating_add(entry.output_tokens);
+        totals.cache_read_tokens = totals
+            .cache_read_tokens
+            .saturating_add(entry.cache_read_tokens);
+        totals.cost_usd += entry.cost_usd;
+    }
+    totals
+}
+
+fn round_usage_delta(after: &RoundUsage, before: &RoundUsage) -> RoundUsage {
+    RoundUsage {
+        calls: after.calls.saturating_sub(before.calls),
+        input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
+        output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
+        cache_read_tokens: after
+            .cache_read_tokens
+            .saturating_sub(before.cache_read_tokens),
+        cost_usd: (after.cost_usd - before.cost_usd).max(0.0),
+    }
+}
+
+fn proposal_set_hashes(positions: &[(String, String)]) -> (String, Vec<serde_json::Value>, u64) {
+    let mut rows = positions
+        .iter()
+        .map(|(title, position)| {
+            (
+                title.clone(),
+                crate::sha256_hex(position.as_bytes()),
+                position.chars().count() as u64,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut material = String::new();
+    let mut hashes = Vec::with_capacity(rows.len());
+    let mut chars = 0u64;
+    for (title, hash, count) in &rows {
+        material.push_str(title);
+        material.push('\0');
+        material.push_str(hash);
+        material.push('\n');
+        hashes.push(serde_json::json!({"title": title, "hash": hash}));
+        chars = chars.saturating_add(*count);
+    }
+    (crate::sha256_hex(material.as_bytes()), hashes, chars)
 }

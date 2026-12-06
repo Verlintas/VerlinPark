@@ -21,9 +21,16 @@
   Control/delegation/gate tools are excluded, consecutive duplicates collapse,
   and only tool names plus argument **key names** are copied; inputs, paths,
   content, and secrets never enter the result.
+- Roundtables now emit a hash-only `manager.roundtable.round` receipt per
+  round: proposal-set hash, per-Manager position hashes/chars, changed flag,
+  plan revision, and per-round Manager usage delta. Raw positions stay in the
+  existing per-Manager events.
+- `session.insight` exposes per-round receipts plus changed/repeated rounds,
+  receipt tokens/cost, repeated-round tokens, tokens per changed round, and a
+  temporal plan-after flag. These are descriptive proxies, not causal ROI.
 - Both routes are allowed in safe mode. Nothing is registered, scheduled, or
   auto-applied.
-- Tests: **5,113 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+- Tests: **5,114 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
   **744 (612 app + 132 helper)**.
 
 ## 2026-12-06 Session reproduction manifest and prompt/schema profile
