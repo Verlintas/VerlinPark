@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// Atomic text write for explicit export commands. The temporary file lives in
+/// the destination directory so the final rename stays on one filesystem.
+fn atomic_write_text(path: &std::path::Path, contents: &str) -> Result<()> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("review.md");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), stamp));
+    let write = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .with_context(|| format!("creating {}", temporary.display()))?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("renaming {} to {}", temporary.display(), path.display()))?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write
+}
+
 /// Build a typed local CLI failure (no daemon RPC was made). The stable code
 /// matches the daemon taxonomy so scripts see the same reason.
 fn typed_local_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -591,6 +629,49 @@ pub(super) async fn dispatch(
                 params["min_support"] = json!(min_support);
             }
             rpc(&discovery, "session.recipes", params).await?
+        }
+        Command::Review {
+            session,
+            patch,
+            max_patch_bytes,
+            diagnosis_limit,
+            markdown,
+            output,
+        } => {
+            let mut params = json!({"session_id": session, "include_patch": patch});
+            if let Some(max_patch_bytes) = max_patch_bytes {
+                params["max_patch_bytes"] = json!(max_patch_bytes);
+            }
+            if let Some(diagnosis_limit) = diagnosis_limit {
+                params["diagnosis_limit"] = json!(diagnosis_limit);
+            }
+            let result = rpc(&discovery, "session.review", params).await?;
+            let rendered = result
+                .get("markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(path) = output {
+                atomic_write_text(&path, &rendered)?;
+                json!({
+                    "session_id": result
+                        .get("review")
+                        .and_then(|review| review.get("session_id"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "output": path.display().to_string(),
+                    "bytes": rendered.len(),
+                    "written": true,
+                })
+            } else if markdown && !_json {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+                return Ok(None);
+            } else {
+                result
+            }
         }
         Command::Diagnose {
             session,
@@ -1315,5 +1396,59 @@ mod tests {
             typed.typed_code.as_deref(),
             Some(vp_core::rescue_codes::RESCUE_CONFIRM_REQUIRED)
         );
+    }
+
+    #[test]
+    fn review_command_parses_and_markdown_write_is_atomic() {
+        use clap::Parser;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "vp",
+            "review",
+            "ses-1",
+            "--patch",
+            "--max-patch-bytes",
+            "4096",
+            "--diagnosis-limit",
+            "900",
+            "--markdown",
+            "--output",
+            "review.md",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Review {
+                session,
+                patch,
+                max_patch_bytes,
+                diagnosis_limit,
+                markdown,
+                output,
+            } => {
+                assert_eq!(session, "ses-1");
+                assert!(patch);
+                assert_eq!(max_patch_bytes, Some(4096));
+                assert_eq!(diagnosis_limit, Some(900));
+                assert!(markdown);
+                assert_eq!(output.as_deref(), Some(std::path::Path::new("review.md")));
+            }
+            other => panic!("expected review command, got {other:?}"),
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("review.md");
+        atomic_write_text(&path, "# Session review\n\nbody\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# Session review\n\nbody\n"
+        );
+        atomic_write_text(&path, "replaced\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced\n");
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "atomic write must not leave a temp file");
     }
 }

@@ -26,6 +26,7 @@ use vp_store::Store;
 
 use crate::fixture::{BenchWorkspace, prepare_fixture};
 use crate::metrics::{Pricing, TokenUsage};
+use crate::profile::{HarnessProfileId, RunInstrumentation};
 use crate::provider::{
     BenchBehavior, FakeProvider, FakeUsageModel, MeteringProvider, RealProviderSettings,
 };
@@ -58,6 +59,8 @@ pub struct BenchRunOptions {
     pub acceptance_timeout_secs: u64,
     /// Optional override for each scenario's wall-clock timeout.
     pub timeout_override_secs: Option<u64>,
+    /// Measurement-only harness profile. It never changes the runtime.
+    pub profile: HarnessProfileId,
 }
 
 impl BenchRunOptions {
@@ -68,7 +71,15 @@ impl BenchRunOptions {
             provider: ProviderSelection::Fake,
             acceptance_timeout_secs: 60,
             timeout_override_secs: None,
+            profile: HarnessProfileId::Baseline,
         }
+    }
+
+    /// Select the instrumented measurement profile. This only adds read-only
+    /// report measurements; it does not alter the scenario or runtime config.
+    pub fn with_profile(mut self, profile: HarnessProfileId) -> Self {
+        self.profile = profile;
+        self
     }
 }
 
@@ -344,6 +355,14 @@ async fn run_one(
     let coordination = CoordinationUsage::from_entries(&ledger.entries);
     let pricing_provenance = scenario.config.pricing_provenance;
     let comparison = comparison_key(scenario, &provider_metadata, &pricing, &pricing_provenance);
+    // Measurement happens after solving/acceptance are already decided, and it
+    // reads only persisted events. The instrumented profile cannot change the
+    // runtime, the acceptance result, or the solved classification.
+    let instrumentation = if options.profile == HarnessProfileId::Instrumented {
+        RunInstrumentation::measure(&events)
+    } else {
+        RunInstrumentation::default()
+    };
     let mut record = RunRecord {
         run_id: format!(
             "{}-r{}-{}",
@@ -368,6 +387,8 @@ async fn run_one(
         harness_fault,
         trial_evidence,
         coordination,
+        harness_profile: options.profile,
+        instrumentation,
         comparison,
         pricing,
         pricing_provenance,

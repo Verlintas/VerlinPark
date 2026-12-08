@@ -2865,6 +2865,25 @@ pub(crate) enum Command {
     ClaimArchive { claim_id: String },
     /// Read-only deliberation and team health ledger.
     Insight { session: String },
+    /// Read-only review packet: evidence, not approval, merge, or shipping authority.
+    Review {
+        session: String,
+        /// Include a bounded diff patch excerpt (may contain secrets).
+        #[arg(long)]
+        patch: bool,
+        /// Patch excerpt cap in bytes (default 16384, max 65536).
+        #[arg(long = "max-patch-bytes")]
+        max_patch_bytes: Option<u32>,
+        /// Diagnosis event window (500..=20000, default 5000).
+        #[arg(long = "diagnosis-limit")]
+        diagnosis_limit: Option<u32>,
+        /// Print the packet Markdown instead of the human summary.
+        #[arg(long)]
+        markdown: bool,
+        /// Atomically write the packet Markdown to this path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Propose repeated tool sequences as recipe candidates (read-only).
     Recipes {
         session: String,

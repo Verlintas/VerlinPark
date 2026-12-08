@@ -419,6 +419,7 @@ pub fn assess_tool_call_with_gui(
         | "task_detail"
         | "tool_search"
         | "report_progress"
+        | "timer"
         | "publish_artifact_file"
         | "wait_for"
         | "fetch_url"

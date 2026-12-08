@@ -1,7 +1,13 @@
 # Review Packet and Harness Benchmark Plan
 
-Status: planned, not implemented. This note records the bounded design produced
-from the 2026-12-05 harness survey. It is not a commitment to ship either
+Status: v1 implemented locally (2026-12-09). `session.review` is a read-only
+evidence packet with a CLI; `HarnessProfile` is measurement-only in `vp-bench`.
+Neither implies approval, merge, or shipping authority. A review UI and
+behavior-changing benchmark variants remain deferred. Evidence: 5,160 Rust
+passed / 0 failed / 6 ignored; Swift 793 (661 app + 132 helper).
+
+Original design: this note records the bounded design produced from the
+2026-12-05 harness survey. It is not a commitment to ship either
 module in V1; no review or benchmark profile may imply approval, merge, or
 shipping authority.
 

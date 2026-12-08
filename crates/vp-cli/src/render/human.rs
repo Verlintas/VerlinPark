@@ -13,6 +13,7 @@ mod programs;
 mod projects;
 mod rescue;
 mod resources;
+mod review;
 mod sessions;
 mod sources;
 mod status;
@@ -143,6 +144,9 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
         for line in lines {
             println!("{line}");
         }
+        return;
+    }
+    if review::print(value) {
         return;
     }
     if let Some(lines) = recipe_preview_lines(value) {

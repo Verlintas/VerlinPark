@@ -1,6 +1,6 @@
 # Agent tool access matrix
 
-- Snapshot: 2026-11-21
+- Snapshot: 2026-12-09
 - Source of truth: `crates/vp-core/src/agent/schemas.rs` (advertised schema) and
   `crates/vp-core/src/agent.rs` (`AgentRole::allows_tool` / `role_tool_surface`).
 - This lists **advertised built-in tools**. Actual execution still passes the
@@ -16,7 +16,7 @@
   `mcp`/`remote_*`/`archive_*`/`media_*`/`browser`/`computer`/`web_search`
   schemas are hidden when their configured capability is absent. Once an Auto
   Leader has a stored TeamPlan, it receives the read-only
-  `leader_orchestrator` bundle (43 tools, no shell/write/apply_patch/computer/
+  `leader_orchestrator` bundle (44 tools, no shell/write/apply_patch/computer/
   browser/remote_write); without a plan it keeps the standard writable Leader
   surface so simple first tasks are not blocked. Fixed/unlimited sessions keep
   the standard permissive matrix above. `auto_tool_bundle=false` opts out.
@@ -103,6 +103,7 @@
 | `task_control` | all | all | — | — | — | — |
 | `task_detail` | all | all | all | all | all | — |
 | `team_status` | all | all | all | all | all | all |
+| `timer` | all | — | — | — | — | — |
 | `todo_write` | all | — | — | — | — | — |
 | `tool_help` | all | all | all | all | all | — |
 | `tool_search` | all | all | all | all | all | — |

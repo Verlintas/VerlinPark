@@ -28,6 +28,7 @@ use uuid::Uuid;
 use vp_protocol::types::{Event, UsageEntry};
 
 use crate::metrics::{format_optional, format_percent, format_usd, round_usd, sha256_hex};
+use crate::profile::{HarnessProfile, HarnessProfileId};
 use crate::report::{ProviderMetadata, RunRecord, SCHEMA_VERSION as BENCH_SCHEMA_VERSION};
 use crate::scenario::Scenario;
 
@@ -41,7 +42,9 @@ observation-only measurements for the recorded fixture, provider mode, model, pr
 host, and commit. Fake-provider trials measure harness/runtime mechanics, not model quality. \
 pass@k and pass^k are descriptive estimators over the recorded deterministic trials, not a \
 provider guarantee, significance test, merge gate, or universal ranking. Lucky-Pass signals are \
-deterministic ordering heuristics, not a semantic proof that a run was correct.";
+deterministic ordering heuristics, not a semantic proof that a run was correct. The recorded \
+harness profile is measurement-only; no profile is recommended for adoption, and a profile \
+difference is not a model or runtime comparison.";
 
 /// Stable Lucky-Pass signal codes. They are persisted in reports and are part
 /// of the additive wire shape.
@@ -445,18 +448,18 @@ fn extend_evidence_hash(previous: &str, event: &Event, name: &str, is_error: boo
     sha256_hex(format!("{previous}|{call_id}|{name}|{is_error}|{code}|{bytes}").as_bytes())
 }
 
-fn is_implementation_tool(name: &str) -> bool {
+pub(crate) fn is_implementation_tool(name: &str) -> bool {
     matches!(
         name,
         "write_file" | "edit_file" | "apply_patch" | "file_manage"
     )
 }
 
-fn is_test_tool(name: &str) -> bool {
+pub(crate) fn is_test_tool(name: &str) -> bool {
     matches!(name, "run_project_task" | "shell")
 }
 
-fn structured_exit_code(event: &Event) -> Option<i64> {
+pub(crate) fn structured_exit_code(event: &Event) -> Option<i64> {
     event
         .payload
         .get("structured")
@@ -488,7 +491,7 @@ fn command_indicates_test(command: &str) -> bool {
 /// A tool call is test evidence only when its structured command looks like a
 /// test runner. `run_project_task` carries the resolved command; `shell` may
 /// omit it, in which case no test evidence is inferred.
-fn test_evidence(event: &Event, name: &str) -> bool {
+pub(crate) fn test_evidence(event: &Event, name: &str) -> bool {
     let structured = event.payload.get("structured");
     let command = structured
         .and_then(|structured| structured.get("command"))
@@ -684,6 +687,9 @@ pub struct ScenarioReliability {
     pub title: String,
     #[serde(default)]
     pub fixture_kind: String,
+    /// Harness measurement profile shared by every trial in this row.
+    #[serde(default)]
+    pub harness_profile: HarnessProfileId,
     #[serde(default)]
     pub trials: usize,
     #[serde(default)]
@@ -723,6 +729,16 @@ impl ScenarioReliability {
         }
         let mut ordered = runs.to_vec();
         ordered.sort_by_key(|run| run.repetition);
+        let harness_profile = ordered[0].harness_profile;
+        if ordered
+            .iter()
+            .any(|run| run.harness_profile != harness_profile)
+        {
+            bail!(
+                "scenario {} mixes harness profiles across trials",
+                scenario.id
+            );
+        }
         let trials = ordered.len();
         let solved = ordered.iter().filter(|run| run.solved).count();
         let outcomes = ordered.iter().map(|run| run.solved).collect::<Vec<_>>();
@@ -775,6 +791,7 @@ impl ScenarioReliability {
             scenario_id: scenario.id.clone(),
             title: scenario.title.clone(),
             fixture_kind: scenario.fixture.as_str().to_string(),
+            harness_profile,
             trials,
             solved,
             unsolved: trials.saturating_sub(solved),
@@ -810,6 +827,10 @@ pub struct ReliabilitySelection {
     pub trials: usize,
     #[serde(default)]
     pub k: u32,
+    /// Harness measurement profile shared by the whole report. Older reports
+    /// decode as `baseline`.
+    #[serde(default)]
+    pub profile: HarnessProfileId,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -862,6 +883,10 @@ pub struct ReliabilityReport {
     pub caveat: String,
     pub provider: ProviderMetadata,
     pub pricing: crate::metrics::Pricing,
+    /// Canonical descriptor for `selection.profile`. Older reports decode as
+    /// the baseline descriptor.
+    #[serde(default)]
+    pub harness_profile: HarnessProfile,
     pub selection: ReliabilitySelection,
     pub summary: ReliabilitySummary,
     pub scenarios: Vec<ScenarioReliability>,
@@ -911,6 +936,7 @@ impl ReliabilityReport {
         let mut trials_per_scenario = None;
         let mut provider: Option<ProviderMetadata> = None;
         let mut pricing = None;
+        let harness_profile = runs[0].harness_profile;
         for scenario in selected {
             let scenario_runs = by_scenario
                 .get(scenario.id.as_str())
@@ -934,6 +960,9 @@ impl ReliabilityReport {
                 trials_per_scenario = Some(scenario_runs.len());
             }
             for run in scenario_runs {
+                if run.harness_profile != harness_profile {
+                    bail!("all reliability trials must use the same harness profile");
+                }
                 if let Some(provider) = &provider {
                     if run.provider.mode != provider.mode
                         || run.provider.id != provider.id
@@ -970,6 +999,7 @@ impl ReliabilityReport {
             caveat: RELIABILITY_CAVEAT.to_string(),
             provider,
             pricing,
+            harness_profile: HarnessProfile::for_id(harness_profile),
             selection: ReliabilitySelection {
                 scenario_ids: selected
                     .iter()
@@ -977,6 +1007,7 @@ impl ReliabilityReport {
                     .collect(),
                 trials,
                 k,
+                profile: harness_profile,
             },
             summary,
             scenarios,
@@ -1017,6 +1048,20 @@ impl ReliabilityReport {
         }
         if self.summary.k != self.selection.k {
             bail!("reliability summary k does not match the selection");
+        }
+        if self.harness_profile.id != self.selection.profile {
+            bail!("reliability harness profile id does not match the selection");
+        }
+        if !self.harness_profile.observation_only {
+            bail!("reliability harness profile must be observation-only");
+        }
+        if !self.harness_profile.is_canonical() {
+            bail!("reliability harness profile descriptor is not the canonical profile");
+        }
+        for row in &self.scenarios {
+            if row.harness_profile != self.selection.profile {
+                bail!("reliability scenario row harness profile does not match the report");
+            }
         }
         Ok(())
     }
@@ -1158,6 +1203,15 @@ fn render_markdown(report: &ReliabilityReport) -> String {
         report.selection.trials,
         report.selection.k
     ));
+    markdown.push_str(&format!(
+        "- Harness profile: `{}` · {} · fingerprint `{}`\n",
+        report.harness_profile.id.as_str(),
+        report.harness_profile.adoption_note,
+        report.harness_profile.fingerprint
+    ));
+    markdown.push_str(
+        "- Profile caveat: a profile difference is not a model or runtime comparison.\n\n",
+    );
     markdown.push_str(&format!("> {}\n\n", report.caveat));
     markdown.push_str("| Scenario | Trials | Solved | pass@k | pass^k | Variance | Flake | Coordination | Cost/solved | Lucky runs |\n");
     markdown.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
@@ -1910,9 +1964,79 @@ mod tests {
         let json = report.to_json_bytes().unwrap();
         let decoded: ReliabilityReport = serde_json::from_slice(&json).unwrap();
         assert_eq!(decoded.selection, report.selection);
+        assert_eq!(
+            decoded.selection.profile,
+            crate::profile::HarnessProfileId::Baseline
+        );
+        assert_eq!(
+            decoded.harness_profile,
+            crate::profile::HarnessProfile::baseline()
+        );
         assert!(report.to_markdown().contains("universal ranking"));
+        assert!(
+            report
+                .to_markdown()
+                .contains(crate::profile::PROFILE_ADOPTION_LABEL)
+        );
         assert!(report.to_csv().contains("pass_at_k"));
         assert!(report.validate().is_ok());
+    }
+
+    #[test]
+    fn old_reliability_json_decodes_as_baseline() {
+        let scenario = crate::scenario::Scenario::find("baseline-single-session").unwrap();
+        let runs = vec![verdict("run-1", 1, true)];
+        let report = ReliabilityReport::build(
+            &runs,
+            std::slice::from_ref(&scenario),
+            1,
+            "test",
+            "2026-11-12T00:00:00Z",
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&report).unwrap();
+        value.as_object_mut().unwrap().remove("harness_profile");
+        value["selection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("profile");
+        for scenario in value["scenarios"].as_array_mut().unwrap() {
+            scenario.as_object_mut().unwrap().remove("harness_profile");
+        }
+        let decoded: ReliabilityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            decoded.selection.profile,
+            crate::profile::HarnessProfileId::Baseline
+        );
+        assert_eq!(
+            decoded.harness_profile,
+            crate::profile::HarnessProfile::baseline()
+        );
+        assert_eq!(
+            decoded.scenarios[0].harness_profile,
+            crate::profile::HarnessProfileId::Baseline
+        );
+        assert!(decoded.validate().is_ok());
+    }
+
+    #[test]
+    fn reliability_rejects_mixed_harness_profiles() {
+        let scenario = crate::scenario::Scenario::find("baseline-single-session").unwrap();
+        let baseline = verdict("run-1", 1, true);
+        let mut instrumented = verdict("run-2", 2, true);
+        instrumented.harness_profile = crate::profile::HarnessProfileId::Instrumented;
+        let error = ReliabilityReport::build(
+            &[baseline, instrumented],
+            std::slice::from_ref(&scenario),
+            2,
+            "test",
+            "2026-11-12T00:00:00Z",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("same harness profile"),
+            "{error}"
+        );
     }
 
     #[test]

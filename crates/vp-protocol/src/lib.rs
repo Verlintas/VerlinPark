@@ -17,6 +17,7 @@ pub mod progress;
 pub mod recipe;
 pub mod remote;
 pub mod replay;
+pub mod review;
 pub mod rpc;
 pub mod runtime;
 pub mod scaling;

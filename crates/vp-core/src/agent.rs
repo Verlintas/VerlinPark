@@ -1618,6 +1618,7 @@ pub(crate) fn role_tool_surface(role: AgentRole, profile: AgentProfile) -> Vec<S
         AgentRole::Verifier => names.push("submit_verdict".to_string()),
         AgentRole::Leader => {
             names.push("todo_write".to_string());
+            names.push("timer".to_string());
             names.push("report_progress".to_string());
             names.push("submit_team_plan".to_string());
             names.push("plan_fanout".to_string());

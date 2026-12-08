@@ -329,6 +329,7 @@ pub(crate) async fn run_command(
         | Command::Compatibility { .. }
         | Command::Repro { .. }
         | Command::Insight { .. }
+        | Command::Review { .. }
         | Command::Recipes { .. }
         | Command::Diagnose { .. }
         | Command::Context { .. }

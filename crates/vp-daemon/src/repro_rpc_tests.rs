@@ -102,6 +102,73 @@ async fn session_insight_and_recipes_rpcs_are_read_only() {
 }
 
 #[tokio::test]
+async fn session_review_rpc_is_read_only_and_bounded_without_a_worktree() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("review-rpc"))
+        .unwrap();
+    let session = store
+        .create_session(&project.id, "review transport")
+        .unwrap();
+    let engine = Engine::new(store);
+    let before = engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    let state = app_state(data.path(), engine);
+
+    let response = call(
+        &state,
+        "session.review",
+        json!({
+            "session_id": session.id,
+            "include_patch": true,
+            "max_patch_bytes": 1024,
+            "diagnosis_limit": 500,
+        }),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.expect("review result");
+    assert_eq!(result["review"]["authority"], "read_only_evidence");
+    assert_eq!(
+        result["review"]["not_authority_for"],
+        json!(["approval", "verifier_verdict", "merge", "shipping"])
+    );
+    assert_eq!(result["review"]["session_id"], session.id);
+    assert_eq!(result["review"]["diff"]["status"], "partial");
+    assert_eq!(result["review"]["snapshot"]["worktree_present"], false);
+    assert!(
+        result["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Session review")
+    );
+
+    let after = state
+        .engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(before, after, "session.review must not append events");
+    assert!(crate::dispatch::daemon_safe_mode_rpc_allowed(
+        "session.review"
+    ));
+
+    let response = call(
+        &state,
+        "session.review",
+        json!({"session_id": "missing-session"}),
+    )
+    .await;
+    assert!(response.error.is_some(), "missing session must fail");
+}
+
+#[tokio::test]
 async fn recipe_preview_rpc_is_read_only_and_blocked_when_unconfigured() {
     let (data, state) = {
         let data = TempDir::new().unwrap();

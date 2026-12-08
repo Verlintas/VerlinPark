@@ -30,6 +30,7 @@ pub(crate) mod programs;
 pub(crate) mod projects;
 pub(crate) mod rescue;
 pub(crate) mod resources;
+pub(crate) mod review;
 pub(crate) mod runs;
 pub(crate) mod sessions;
 pub(crate) mod sources;

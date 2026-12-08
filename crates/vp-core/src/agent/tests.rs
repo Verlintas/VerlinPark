@@ -4340,6 +4340,129 @@ async fn injects_a_finalize_nudge_before_the_turn_limit() {
 }
 
 #[tokio::test]
+async fn timer_tool_creates_a_deferred_reminder() {
+    let dir = TempDir::new().unwrap();
+    let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+        responses: Mutex::new(VecDeque::from(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "timer_1".into(),
+                    name: "timer".into(),
+                    arguments: serde_json::json!({
+                        "seconds": 60,
+                        "note": "check the deploy",
+                        "label": "deploy"
+                    })
+                    .to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("timer set".into()),
+                StreamEvent::Done,
+            ],
+        ])),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session(project.id, "timer tool".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    service.start(&session.id, "timer tool").await.unwrap();
+    let _ = wait_until_idle(&engine, &session).await;
+    let continuations = engine
+        .session_continuations(&session.id, None, Some(200))
+        .await
+        .unwrap()
+        .continuations;
+    let timer = continuations
+        .iter()
+        .find(|continuation| continuation.body.starts_with("[timer:deploy]"))
+        .expect("deferred timer");
+    assert!(timer.body.contains("check the deploy"));
+    assert!(matches!(
+        timer.status.as_str(),
+        "pending" | "ready" | "delivering"
+    ));
+    let events = engine.list_events(session.id, 0, 200).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == "tool.finished"
+            && event.payload["name"] == "timer"
+            && event.payload["is_error"].as_bool() == Some(false)
+    }));
+}
+
+#[tokio::test]
+async fn timer_tool_rejects_a_duplicate_active_label() {
+    let dir = TempDir::new().unwrap();
+    let timer_call = |id: &str| {
+        vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: id.into(),
+                name: "timer".into(),
+                arguments: serde_json::json!({
+                    "seconds": 60,
+                    "note": "check the deploy",
+                    "label": "deploy"
+                })
+                .to_string(),
+            }),
+            StreamEvent::Done,
+        ]
+    };
+    let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+        responses: Mutex::new(VecDeque::from(vec![
+            timer_call("timer_1"),
+            timer_call("timer_2"),
+            vec![StreamEvent::TextDelta("done".into()), StreamEvent::Done],
+        ])),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session(project.id, "timer labels".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    service.start(&session.id, "timer labels").await.unwrap();
+    let _ = wait_until_idle(&engine, &session).await;
+    let continuations = engine
+        .session_continuations(&session.id, None, Some(200))
+        .await
+        .unwrap()
+        .continuations;
+    assert_eq!(
+        continuations
+            .iter()
+            .filter(|continuation| continuation.body.starts_with("[timer:deploy]"))
+            .count(),
+        1
+    );
+    let events = engine.list_events(session.id, 0, 200).await.unwrap();
+    let timer_outcomes = events
+        .iter()
+        .filter(|event| event.kind == "tool.finished" && event.payload["name"] == "timer")
+        .collect::<Vec<_>>();
+    assert_eq!(timer_outcomes.len(), 2);
+    assert!(
+        timer_outcomes
+            .iter()
+            .any(|event| event.payload["is_error"].as_bool() == Some(false))
+    );
+    let denied = timer_outcomes
+        .iter()
+        .find(|event| event.payload["is_error"].as_bool() == Some(true))
+        .expect("duplicate label error");
+    assert_eq!(denied.payload["error_code"], "INVALID_ARGUMENT");
+}
+
+#[tokio::test]
 async fn injects_a_bounded_focus_nudge_on_a_long_run() {
     let dir = TempDir::new().unwrap();
     let mut responses = VecDeque::new();
@@ -23970,7 +24093,7 @@ async fn frozen_tool_bundle_matches_the_role_matrix_and_stays_stable() {
         crate::tool_bundle::ToolBundleKind::Leader
     );
     assert!(leader_bundle.builtin_count() <= crate::tool_bundle::LEADER_TOOL_LIMIT);
-    assert_eq!(leader_bundle.builtin_count(), 51);
+    assert_eq!(leader_bundle.builtin_count(), 52);
     assert!(leader_bundle.contains("submit_team_plan"));
     assert!(leader_bundle.contains("delegate"));
     assert!(leader_bundle.contains("browser"));
@@ -24613,7 +24736,7 @@ async fn tool_bundle_now_reports_minimal_worker_and_catalog_without_a_run() {
         .iter()
         .find(|row| row.bundle == "leader")
         .unwrap();
-    assert_eq!(leader.target_limit, Some(51));
+    assert_eq!(leader.target_limit, Some(52));
     let orchestrator = result
         .catalog
         .iter()
@@ -24636,7 +24759,7 @@ async fn tool_bundle_now_reports_minimal_worker_and_catalog_without_a_run() {
         .find(|role| role.role == "leader")
         .unwrap();
     assert_eq!(default_leader.bundle, "leader");
-    assert_eq!(default_leader.builtin_count, 49);
+    assert_eq!(default_leader.builtin_count, 50);
 }
 
 #[tokio::test]
@@ -24658,7 +24781,7 @@ async fn cache_plan_reports_the_frozen_bundle_for_each_role() {
     assert_eq!(plan.roles.len(), 1);
     let leader = &plan.roles[0];
     assert_eq!(leader.tool_bundle, "leader");
-    assert_eq!(leader.tool_bundle_tool_count, 49);
+    assert_eq!(leader.tool_bundle_tool_count, 50);
     assert_eq!(leader.tool_bundle_within_target, Some(true));
     assert!(!leader.tool_bundle_fallback);
     assert_eq!(leader.tool_bundle_hash.len(), 64);
@@ -25196,7 +25319,7 @@ async fn tool_bundle_matrix_covers_standard_combinations_without_session_state()
     };
     let leader = find("leader", "generic", None);
     assert_eq!(leader.bundle, "leader");
-    assert_eq!(leader.builtin_count, 49);
+    assert_eq!(leader.builtin_count, 50);
     assert_eq!(leader.within_target, Some(true));
     assert!(!leader.fallback);
     let manager = find("manager", "coding", None);
@@ -25302,7 +25425,7 @@ async fn tool_bundle_history_is_bounded_newest_first_and_role_filtered() {
         assert_eq!(entry.bundle, "leader");
         assert_eq!(entry.bundle_hash.len(), 64);
         assert_eq!(entry.tools_hash.len(), 64);
-        assert_eq!(entry.tool_count, 49);
+        assert_eq!(entry.tool_count, 50);
         assert!(!entry.fallback);
         assert!(!entry.created_at.is_empty());
     }
@@ -25334,11 +25457,11 @@ async fn tool_bundle_diff_is_deterministic_and_bounded() {
         .unwrap();
     assert_eq!(diff.from_bundle, "leader");
     assert_eq!(diff.to_bundle, "minimal");
-    assert_eq!(diff.from_count, 49);
+    assert_eq!(diff.from_count, 50);
     assert_eq!(diff.to_count, 6);
     assert!(diff.changed);
     assert!(diff.added.is_empty());
-    assert_eq!(diff.removed.len(), 43);
+    assert_eq!(diff.removed.len(), 44);
     assert_eq!(diff.shared.len(), 6);
     let mut sorted = diff.removed.clone();
     sorted.sort();
@@ -25480,7 +25603,7 @@ for line in sys.stdin:
                 .all(|name| !name.starts_with("mcp_")),
             "MCP tools are appended once after built-ins"
         );
-        assert_eq!(first_mcp, 49);
+        assert_eq!(first_mcp, 50);
         assert_eq!(&names[first_mcp..], ["mcp_mock_alpha", "mcp_mock_zeta"]);
         assert_eq!(
             recorded[0]
@@ -25507,8 +25630,8 @@ for line in sys.stdin:
         .expect("prompt prefix");
     assert_eq!(prefix.payload["tool_bundle"], "leader");
     assert_eq!(prefix.payload["tool_bundle_mcp_count"], 2);
-    assert_eq!(prefix.payload["tool_bundle_tool_count"], 49);
-    assert_eq!(prefix.payload["tool_count"], 51);
+    assert_eq!(prefix.payload["tool_bundle_tool_count"], 50);
+    assert_eq!(prefix.payload["tool_count"], 52);
     let manifest = events
         .iter()
         .find(|event| event.kind == "context.tool_bundle")
@@ -28645,6 +28768,12 @@ fn role_tool_surface_encodes_the_delegation_and_write_boundaries() {
     }
     assert!(manager.contains("delegate_many"));
     assert!(!worker.contains("delegate_many"));
+    assert!(leader.contains("timer"));
+    assert!(!manager.contains("timer"));
+    assert!(!worker.contains("timer"));
+    assert!(!labour.contains("timer"));
+    assert!(!verifier.contains("timer"));
+    assert!(!scout.contains("timer"));
     assert!(!labour.contains("delegate_many"));
     assert!(!verifier.contains("delegate_many"));
     assert!(!scout.contains("delegate_many"));

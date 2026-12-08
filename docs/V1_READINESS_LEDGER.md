@@ -1546,6 +1546,38 @@ run completed both tasks end-to-end:
   `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).
 
+### Read-only review packet and harness profile (2026-12-09)
+
+- `session.review` / `vp review` composes a bounded read-only evidence packet
+  (snapshot, summary, diff, tests, Verifier quotes, merge, effects, diagnosis,
+  attention, contract, compatibility, budget, usage, cache, citations,
+  warnings). Sections degrade independently; `authority=read_only_evidence`
+  and `not_authority_for` exclude approval, Verifier verdict, merge, and
+  shipping. No event append, provider call, worktree creation, or state change.
+- Caps: 200 files, 64 KiB patch (16 KiB default, opt-in), 50 tests, 20 verdicts
+  from a 2,000-event window, 50 merge/effect rows, 16 diagnosis findings,
+  50 approvals/gates, 12 warnings, 256 KiB Markdown. Imported/missing worktrees
+  are `partial`; stale test/Verifier evidence is labeled.
+- `vp-bench --profile baseline|instrumented` adds measurement only: first
+  prompt-prefix tool surface, post-edit/commit ordering, retry/tool-error
+  taxonomy. Reports validate one shared profile, old JSON decodes as baseline,
+  `compare` warns on mismatch, and no profile is recommended for adoption.
+- Evidence: **5,160 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 345;
+  `vp-core` 2,831 lib (2 ignored); `vp-store` 461; `vp-cli` 208 unit (+10
+  integration +1 governance); `vp-daemon` 98; `vp-bench` 166 lib + 12 harness +
+  4 scale/fault (1 ignored); Swift 793 (661 app + 132 helper).
+
+### Leader timer tool (2026-12-09)
+
+- Leader-only `timer` creates a deadline `session.defer` continuation (30s–7d,
+  note ≤1000, optional unique label, ≤8 active, 3 delivery attempts) instead of
+  sleeping. Delivery waits for idle; no Worker/Labour slot or plan task is held.
+  Read-only/runtime-managed risk; Manager and lower roles do not receive it.
+- Tool surface: Leader bundle target 52, orchestrator target 44; catalog,
+  role-surface, dynamic MCP, and adversarial bundle tests updated.
+- Evidence: **5,160 Rust passed / 0 failed / 6 ignored**; `vp-core` 2,831 lib
+  (2 ignored); Swift 793 (661 app + 132 helper).
+
 ### Agent focus nudge (2026-12-08)
 
 - Long Leader/Manager/Worker/Labour runs append a bounded `[focus]` tail system

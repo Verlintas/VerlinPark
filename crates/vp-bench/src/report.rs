@@ -24,6 +24,7 @@ use crate::metrics::{
     format_usd, percent_change, priced_cost, ratio_or_none, redact_endpoint, round_usd,
     tokens_per_solved,
 };
+use crate::profile::{HarnessProfile, HarnessProfileId, RunInstrumentation};
 use crate::scenario::Scenario;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -34,7 +35,8 @@ Fake-provider runs measure harness/runtime mechanics, not model quality. Prices 
 recorded `pricing_provenance` (caller, illustrative benchmark default, partial override, or \
 environment) and may not match provider billing. One host and one model are not a universal \
 ranking, and this report does not claim that any configuration is generally faster, cheaper, or \
-better.";
+better. The recorded harness profile is measurement-only; no profile is recommended for adoption, \
+and a profile difference is not a model or runtime comparison.";
 
 /// Host and build metadata recorded once per report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +370,14 @@ pub struct RunRecord {
     /// Role/task token attribution for coordination overhead.
     #[serde(default)]
     pub coordination: crate::reliability::CoordinationUsage,
+    /// Harness measurement profile for this run. Older reports decode as
+    /// `baseline`.
+    #[serde(default)]
+    pub harness_profile: HarnessProfileId,
+    /// Additive measurements recorded only by the `instrumented` profile.
+    /// Baseline runs keep the empty default.
+    #[serde(default)]
+    pub instrumentation: RunInstrumentation,
     pub comparison: ComparisonKey,
     pub pricing: Pricing,
     /// Provenance of `pricing`; older reports decode as `unknown`.
@@ -400,6 +410,9 @@ pub struct ScenarioAggregate {
     pub title: String,
     pub fixture_kind: String,
     pub availability: String,
+    /// Harness measurement profile shared by every run in this aggregate.
+    #[serde(default)]
+    pub harness_profile: HarnessProfileId,
     pub repetitions: usize,
     pub solved_runs: usize,
     pub unsolved_runs: usize,
@@ -452,6 +465,10 @@ pub struct BenchSummary {
 pub struct BenchSelection {
     pub scenario_ids: Vec<String>,
     pub repetitions: usize,
+    /// Harness measurement profile shared by the whole report. Older reports
+    /// decode as `baseline`.
+    #[serde(default)]
+    pub profile: HarnessProfileId,
 }
 
 /// The complete durable report.
@@ -468,6 +485,10 @@ pub struct BenchReport {
     /// Additive provenance for `pricing`; older reports decode as `unknown`.
     #[serde(default)]
     pub pricing_provenance: PricingProvenance,
+    /// Canonical descriptor for `selection.profile`. Older reports decode as
+    /// the baseline descriptor.
+    #[serde(default)]
+    pub harness_profile: HarnessProfile,
     pub selection: BenchSelection,
     pub summary: BenchSummary,
     pub scenarios: Vec<ScenarioAggregate>,
@@ -498,9 +519,13 @@ impl BenchReport {
         let mut provider = runs[0].provider.clone();
         let pricing = runs[0].pricing;
         let pricing_provenance = runs[0].pricing_provenance;
+        let harness_profile = runs[0].harness_profile;
         let mut usage_sources = HashSet::new();
         for run in &runs {
             usage_sources.insert(run.provider.usage_source.clone());
+            if run.harness_profile != harness_profile {
+                bail!("all runs in one report must use the same harness profile");
+            }
             if run.provider.mode != provider.mode
                 || run.provider.id != provider.id
                 || run.provider.model != provider.model
@@ -564,6 +589,7 @@ impl BenchReport {
                 .map(|scenario| scenario.id.clone())
                 .collect(),
             repetitions,
+            profile: harness_profile,
         };
         let report = Self {
             schema_version: SCHEMA_VERSION,
@@ -575,6 +601,7 @@ impl BenchReport {
             provider,
             pricing,
             pricing_provenance,
+            harness_profile: HarnessProfile::for_id(harness_profile),
             selection,
             summary,
             scenarios,
@@ -615,8 +642,25 @@ impl BenchReport {
         self.pricing_provenance
             .validate()
             .map_err(|error| anyhow::anyhow!("report pricing provenance: {error}"))?;
+        if self.harness_profile.id != self.selection.profile {
+            bail!("report harness profile id does not match the selection");
+        }
+        if !self.harness_profile.observation_only {
+            bail!("report harness profile must be observation-only");
+        }
+        if !self.harness_profile.is_canonical() {
+            bail!("report harness profile descriptor is not the canonical profile");
+        }
+        for scenario in &self.scenarios {
+            if scenario.harness_profile != self.selection.profile {
+                bail!("report scenario aggregate harness profile does not match the report");
+            }
+        }
         if !self.runs.is_empty() {
             for run in &self.runs {
+                if run.harness_profile != self.selection.profile {
+                    bail!("report run harness profile does not match the report selection");
+                }
                 if run.pricing != self.pricing {
                     bail!("report run pricing does not match the report pricing profile");
                 }
@@ -687,6 +731,16 @@ fn aggregate_scenario(scenario: &Scenario, runs: &[&RunRecord]) -> Result<Scenar
             scenario.id
         );
     }
+    let harness_profile = runs[0].harness_profile;
+    if runs
+        .iter()
+        .any(|run| run.harness_profile != harness_profile)
+    {
+        bail!(
+            "scenario {} mixes harness profiles across repetitions",
+            scenario.id
+        );
+    }
     let solved_runs = runs.iter().filter(|run| run.solved).count();
     let total_cost_usd = round_usd(runs.iter().map(|run| run.metrics.cost_usd).sum::<f64>());
     let total_input_tokens = runs.iter().map(|run| run.metrics.input_tokens).sum::<u64>();
@@ -751,6 +805,7 @@ fn aggregate_scenario(scenario: &Scenario, runs: &[&RunRecord]) -> Result<Scenar
             crate::scenario::Availability::Available => "available".to_string(),
             crate::scenario::Availability::Unavailable { .. } => "unavailable".to_string(),
         },
+        harness_profile,
         repetitions: runs.len(),
         solved_runs,
         unsolved_runs: runs.len().saturating_sub(solved_runs),
@@ -1020,10 +1075,29 @@ pub fn render_markdown(report: &BenchReport) -> String {
         report.pricing_provenance.cache_write.as_str()
     ));
     text.push_str(&format!(
-        "- Selection: {} scenario(s) × {} repetition(s)\n\n",
+        "- Selection: {} scenario(s) × {} repetition(s)\n",
         report.selection.scenario_ids.len(),
         report.selection.repetitions
     ));
+    text.push_str(&format!(
+        "- Harness profile: `{}` · {} · fingerprint `{}`\n",
+        report.harness_profile.id.as_str(),
+        report.harness_profile.adoption_note,
+        report.harness_profile.fingerprint
+    ));
+    text.push_str(&format!(
+        "- Profile measures: {}\n",
+        report
+            .harness_profile
+            .measures
+            .iter()
+            .map(|measure| measure.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    text.push_str(
+        "- Profile caveat: a profile difference is not a model or runtime comparison.\n\n",
+    );
     text.push_str(&format!("> **Caveat:** {}\n\n", report.caveat));
     text.push_str("## Summary\n\n");
     text.push_str(&format!(
@@ -1109,6 +1183,7 @@ pub fn render_csv(report: &BenchReport) -> String {
         "repetition",
         "run_id",
         "session_id",
+        "harness_profile",
         "solved",
         "acceptance_passed",
         "session_status",
@@ -1169,6 +1244,7 @@ pub fn render_csv(report: &BenchReport) -> String {
             run.repetition.to_string(),
             run.run_id.clone(),
             run.session_id.clone(),
+            run.harness_profile.as_str().to_string(),
             run.solved.to_string(),
             run.acceptance.passed.to_string(),
             run.session_status.clone(),
@@ -1371,6 +1447,8 @@ pub(crate) fn run_record_fixture(run_id: &str, repetition: usize, solved: bool) 
         harness_fault: None,
         trial_evidence: crate::reliability::TrialEvidence::default(),
         coordination: crate::reliability::CoordinationUsage::default(),
+        harness_profile: HarnessProfileId::Baseline,
+        instrumentation: RunInstrumentation::default(),
         comparison: comparison_key(&scenario, &provider, &pricing, &provenance),
         pricing,
         pricing_provenance: provenance,
@@ -1476,6 +1554,8 @@ mod tests {
             harness_fault: None,
             trial_evidence: crate::reliability::TrialEvidence::default(),
             coordination: crate::reliability::CoordinationUsage::default(),
+            harness_profile: HarnessProfileId::Baseline,
+            instrumentation: RunInstrumentation::default(),
             comparison: comparison_key(&scenario, &provider(), &pricing(), &provenance),
             pricing: pricing(),
             pricing_provenance: provenance,
@@ -1664,6 +1744,11 @@ mod tests {
         let report = report();
         let mut value = serde_json::to_value(&report).unwrap();
         value.as_object_mut().unwrap().remove("pricing_provenance");
+        value.as_object_mut().unwrap().remove("harness_profile");
+        value["selection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("profile");
         value["provider"]
             .as_object_mut()
             .unwrap()
@@ -1673,10 +1758,14 @@ mod tests {
             object.remove("trial_evidence");
             object.remove("coordination");
             object.remove("pricing_provenance");
+            object.remove("harness_profile");
+            object.remove("instrumentation");
             run["provider"].as_object_mut().unwrap().remove("base_url");
         }
         for scenario in value["scenarios"].as_array_mut().unwrap() {
-            scenario.as_object_mut().unwrap().remove("reliability");
+            let object = scenario.as_object_mut().unwrap();
+            object.remove("reliability");
+            object.remove("harness_profile");
         }
         let decoded = parse_report(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
         assert!(decoded.runs[0].trial_evidence.signals.is_empty());
@@ -1685,6 +1774,58 @@ mod tests {
         assert_eq!(decoded.scenarios[0].reliability.trials, 0);
         assert_eq!(decoded.pricing_provenance.label(), "unknown");
         assert_eq!(decoded.provider.base_url, None);
+        assert_eq!(decoded.selection.profile, HarnessProfileId::Baseline);
+        assert_eq!(decoded.harness_profile, HarnessProfile::baseline());
+        assert_eq!(decoded.runs[0].harness_profile, HarnessProfileId::Baseline);
+        assert_eq!(
+            decoded.scenarios[0].harness_profile,
+            HarnessProfileId::Baseline
+        );
+        assert_eq!(
+            decoded.runs[0].instrumentation,
+            RunInstrumentation::default()
+        );
+    }
+
+    #[test]
+    fn report_rejects_mixed_harness_profiles() {
+        let scenario = scenario();
+        let baseline = run(true, 1_000, 10);
+        let mut instrumented = run(true, 1_000, 20);
+        instrumented.harness_profile = HarnessProfileId::Instrumented;
+        let error = BenchReport::build(
+            vec![baseline, instrumented],
+            std::slice::from_ref(&scenario),
+            2,
+            "2026-11-11T00:00:00Z",
+            None,
+            None,
+            HostMetadata::detect(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("same harness profile"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn report_records_the_profile_caveat_and_rejects_tampering() {
+        let report = report();
+        let markdown = report.to_markdown();
+        assert!(markdown.contains(crate::profile::PROFILE_ADOPTION_LABEL));
+        assert!(markdown.contains("not a model or runtime comparison"));
+        assert!(markdown.contains(&report.harness_profile.fingerprint));
+
+        let mut tampered = report.clone();
+        tampered.harness_profile.measures.pop();
+        let error = tampered.validate().unwrap_err();
+        assert!(error.to_string().contains("canonical profile"), "{error}");
+
+        let mut missing = report.clone();
+        missing.harness_profile.observation_only = false;
+        let error = missing.validate().unwrap_err();
+        assert!(error.to_string().contains("observation-only"), "{error}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use vp_store::paths;
 
 use crate::compare::{CompareOptions, compare_reports};
 use crate::metrics::{Pricing, PricingProvenance, format_optional, format_percent, format_usd};
+use crate::profile::{HarnessProfileId, PROFILE_ADOPTION_LABEL};
 use crate::provider::RealProviderSettings;
 use crate::reliability::{
     MAX_RELIABILITY_SCENARIOS, MAX_RELIABILITY_TRIALS, ReliabilityArtifacts, ReliabilityReport,
@@ -144,6 +145,10 @@ pub struct RunArgs {
     /// Override every scenario's wall-clock timeout (1-3600 seconds).
     #[arg(long)]
     pub timeout_secs: Option<u64>,
+    /// Measurement-only harness profile (baseline or instrumented). It does
+    /// not change runtime behavior or acceptance.
+    #[arg(long, value_name = "baseline|instrumented")]
+    pub profile: Option<HarnessProfileId>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -214,6 +219,11 @@ pub struct ReliabilityArgs {
     /// Override every scenario's wall-clock timeout (1-3600 seconds).
     #[arg(long)]
     pub timeout_secs: Option<u64>,
+    /// Measurement-only harness profile (baseline or instrumented). It does
+    /// not change runtime behavior or acceptance. Not applicable with
+    /// --from-report, where the saved report selects the profile.
+    #[arg(long, value_name = "baseline|instrumented")]
+    pub profile: Option<HarnessProfileId>,
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +607,7 @@ async fn run_command(args: RunArgs, json_mode: bool) -> Result<CommandOutcome> {
         provider,
         acceptance_timeout_secs: args.acceptance_timeout_secs,
         timeout_override_secs: args.timeout_secs,
+        profile: args.profile.unwrap_or_default(),
     };
     let runs = run_scenarios(&selected, &options).await?;
     let (host, commit, dirty) = report_environment();
@@ -748,9 +759,10 @@ async fn reliability_command(args: ReliabilityArgs, json_mode: bool) -> Result<C
         || args.cache_write_price.is_some()
         || args.keep_worktrees
         || args.timeout_secs.is_some()
+        || args.profile.is_some()
     {
         bail!(
-            "--from-report analyzes a saved report; provider, pricing, worktree, and timeout flags are not applicable"
+            "--from-report analyzes a saved report; provider, pricing, worktree, timeout, and profile flags are not applicable"
         );
     }
     let generated_at = OffsetDateTime::now_utc()
@@ -787,6 +799,7 @@ async fn reliability_command(args: ReliabilityArgs, json_mode: bool) -> Result<C
             provider,
             acceptance_timeout_secs: args.acceptance_timeout_secs,
             timeout_override_secs: args.timeout_secs,
+            profile: args.profile.unwrap_or_default(),
         };
         let runs = run_scenarios(&selected, &options).await?;
         ReliabilityReport::build(&runs, &selected, k, "run", generated_at)?
@@ -838,6 +851,12 @@ fn render_reliability_summary(
             scenario.lucky_pass.flagged_runs
         ));
     }
+    human.push_str(&format!(
+        "profile: {} · {} · fingerprint {}\n",
+        report.harness_profile.id.as_str(),
+        PROFILE_ADOPTION_LABEL,
+        report.harness_profile.fingerprint
+    ));
     human.push_str(&format!(
         "summary: {}/{} runs solved · mean pass@k {} · flaky {} · coordination {} · cost/solved task {} USD\n",
         report.summary.solved_runs,
@@ -943,6 +962,12 @@ fn render_run_summary(report: &BenchReport, artifacts: &ReportArtifacts, exit_co
             format_percent(scenario.merge_rate),
         ));
     }
+    human.push_str(&format!(
+        "profile: {} · {} · fingerprint {}\n",
+        report.harness_profile.id.as_str(),
+        PROFILE_ADOPTION_LABEL,
+        report.harness_profile.fingerprint
+    ));
     human.push_str(&format!(
         "summary: {}/{} runs solved · total cost {} USD · {} harness fault(s)\n",
         report.summary.solved_runs,
@@ -1051,6 +1076,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_measurement_profiles_and_rejects_unknown_names() {
+        let cli = BenchCli::parse_from([
+            "vp-bench",
+            "run",
+            "--scenario",
+            "baseline-single-session",
+            "--profile",
+            "instrumented",
+        ]);
+        match cli.command {
+            BenchCommand::Run(args) => {
+                assert_eq!(args.profile, Some(HarnessProfileId::Instrumented));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = BenchCli::parse_from([
+            "vp-bench",
+            "reliability",
+            "--scenario",
+            "baseline-single-session",
+            "--profile",
+            "baseline",
+        ]);
+        match cli.command {
+            BenchCommand::Reliability(args) => {
+                assert_eq!(args.profile, Some(HarnessProfileId::Baseline));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let error = BenchCli::try_parse_from([
+            "vp-bench",
+            "run",
+            "--scenario",
+            "baseline-single-session",
+            "--profile",
+            "future",
+        ])
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown harness profile"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn list_is_a_successful_compact_summary() {
         let outcome = list_command(false).unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -1077,6 +1149,7 @@ mod tests {
             cache_write_price: None,
             acceptance_timeout_secs: 60,
             timeout_secs: None,
+            profile: None,
         };
         let error = run_command(args, false).await.unwrap_err();
         assert!(error.to_string().contains("only valid"));
@@ -1235,6 +1308,7 @@ mod tests {
             cache_write_price: Some(0.2),
             acceptance_timeout_secs: 60,
             timeout_secs: None,
+            profile: None,
         };
         let pricing = pricing_with_overrides(&args, Pricing::benchmark_default()).unwrap();
         assert_eq!(pricing.input_usd_per_million, 1.0);

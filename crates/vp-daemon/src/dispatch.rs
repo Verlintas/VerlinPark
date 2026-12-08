@@ -22,6 +22,7 @@ use vp_protocol::remote::{
     SetRemoteIntegrationPolicyParams, SetRemoteTestPolicyParams,
 };
 use vp_protocol::replay::ControllerReplayParams;
+use vp_protocol::review::SessionReviewParams;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
 use vp_protocol::runtime::{PlanMigrateParams, SessionCompatibilityParams, SessionReproParams};
 use vp_protocol::scaling::{
@@ -223,6 +224,7 @@ fn family(method: &str) -> Option<Family> {
         | "session.delivery.partial"
         | "session.allocation"
         | "session.tradeoffs"
+        | "session.review"
         | "session.envelope.persist"
         | "session.rescue.status"
         | "session.rescue"
@@ -377,7 +379,7 @@ pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcRespon
 
 /// Conservative read-only RPC allowlist during daemon-wide safe mode. The
 /// containment-clear methods are always allowed so the operator can recover.
-fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
+pub(crate) fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
     if matches!(
         method,
         "ping"
@@ -411,6 +413,7 @@ fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.repro"
             | "session.insight"
             | "session.recipes"
+            | "session.review"
             | "claim.check"
             | "claim.conflicts"
             | "claim.history"

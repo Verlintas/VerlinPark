@@ -1,10 +1,57 @@
 # VerlinPark 进度
 
-> 最后更新：2026-12-06
+> 最后更新：2026-12-09
 > 当前阶段：M2 四层 runtime + M2.5 硬化 + Merge Queue/Integrator/Retry/Conflict Resolve + Opt-in Auto-Resolve + Global Session Queue/Scope Locks + Global Worker/Labour Capacity + Per-role Models/USD/Time Budgets + Per-call Usage Ledger + Task/Department Budgets + Mailbox Retention + Content-Addressed Artifacts + Typed Mailbox/Binary Artifacts/GC + Landing/PR + Session 协作式 Pause/Resume + Shell 沙箱/Policy + Black Crystal Glass UI + EN/CN-S localization + Workspace Shell 硬化 + 多智能体编排控制器/重试策略/持久协调投影/计划修订/会话租约 + 默认开启的 standalone task inbox/autopilot + 懒加载文件树/内容搜索 + 项目知识源/引用 + 项目 skill packs + artifact versions/idempotent publication + deterministic agent tooling (atomic patch/project task/git/code intelligence/process/local HTTP) + optional LSP/web search/PDF/image/office-document/data readers/runtime introspection + sandboxed WKWebView browser/ComputerLease + cache-aware long-task telemetry/stable prompt prefix + operator steering/task progress ledger + policy-gated stall recovery/deferred continuations + evidence-backed project memory v2/long-task operator console + memory conflict review/health/verifier capture + daemon Prometheus metrics/recurring continuations/Gitea-Forgejo PR/rich artifact preview/backup-restore + efficiency playbook E1-E4/cache telemetry/read-only Scout/idempotent operations + durable run journal/crash resume/remote SSH workspaces/project programs/native macOS computer control + tool-output paging/compaction budget/cross-process lease fencing/hybrid memory/cost-per-solved-task bench + context checkpoint/restore/ACP HTTP-WS/IVF ANN memory/encrypted incremental backup + cache-first prompt sections/TTL/warm-plan-audit + unified GUI lease/queue/snapshot generations/stale refs + uniform tool errors/recipes/activity + LSP-first code intelligence + deterministic Worker/Labour scaling + durable process supervisor + semantic project-source index + remote bundle integration + critical-path budget governor + approval templates/dedup/attention + test-result cache/impact map + precise preemption/deadlines + multi-path budget fairness + signed/rotatable backups + source ANN/rerank/expansion + safe archives/media + Bitbucket Cloud forge + backup revocation/rekey/portable anchor + LaunchAgent boot persistence/GUI retention + remote helper bootstrap/test evidence + cache-lossless instruction store/append-only/tool bundles/epochs/benchmark + task contracts/intent authorization/MCP schema pins + effect receipts/postconditions + external gates/durable waits + runtime pinning/controller replay + reliability/OTel + project-scoped identities S1–S8 + failure attribution/cascade + production hardening rounds 1–3 (ADR-0213/0214/0215) + C7 bounded fan-out (ADR-0216) + C8 tool search v2 (ADR-0217) + C9 MCP async tasks (ADR-0218) + C10 Code Mode (ADR-0219) + C11 loopback A2A (ADR-0221) + C12 advisory progress ledger (ADR-0220) + M3.1 store split 已跑通 + Run Contract R3a allocation preview/R3b runtime envelope reallocation/explicit envelope persistence/R4a trade-off preview + opt-in one-shot auto rescue + CUSTOS signed key history/bounded grace/local revocation (ADR-0268) + receipt evidence mirror/tombstones/`db-rebuild` replay/bundle export-import/erase-compact (ADR-0269) + signed key-rotation journal/recovery + read-only Manage Dash receipt card
 > 审计与优先级：[AUDIT.md](AUDIT.md)<br>
 > Agent 工具路线：[TOOLING_ROADMAP.md](TOOLING_ROADMAP.md)<br>
 > 文档索引：[README.md](README.md)
+
+---
+
+## 2026-12-09 Read-only review packet and harness profile
+
+- Added `session.review` / `vp review`: one bounded evidence packet composed
+  from existing session projections, a bounded Verifier event window, and
+  read-only Git inspection. Sections degrade independently to
+  `partial|unavailable|error`; the packet declares `read_only_evidence` and
+  never authorizes approval, a Verifier verdict, merge, or shipping.
+- No event append, provider call, plan/budget/approval/effect/merge change, or
+  worktree creation. Patch excerpts are opt-in (16 KiB default, 64 KiB cap);
+  Markdown is capped at 256 KiB and `--output` writes atomically. Safe-mode
+  allowlist includes `session.review`.
+- Added measurement-only `HarnessProfile` to `vp-bench`: `baseline` (default)
+  and `instrumented` (first prompt-prefix tool surface, post-edit/commit
+  ordering, retry/tool-error taxonomy). Reports persist and validate the
+  profile, `compare` warns on a mismatch, old JSON decodes as baseline, and no
+  profile changes runtime behavior or is recommended for adoption.
+- Tests cover protocol defaults/round-trip, composition/caps/imported
+  partials/no-event-append, CLI parsing/Markdown write, RPC route/safe mode,
+  old-JSON decode, mixed-profile rejection, baseline/instrumented equality, and
+  compare warnings.
+- Tests: **5,160 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **793 (661 app + 132 helper)**. ADR-0281.
+
+---
+
+## 2026-12-09 Leader timer tool
+
+- Added a Leader-only `timer` tool that creates a deadline `session.defer`
+  continuation instead of sleeping in a tool call: `seconds` 30–604800,
+  `note` ≤1000 chars, optional unique `label`, at most 8 active timers, and 3
+  delivery attempts.
+- Delivery waits for the session to become idle through the normal
+  deferred-continuation path; the tool holds no Worker/Labour slot, creates no
+  plan task, and cannot bypass approvals, contracts, sandbox, Verifier, or
+  Integrator. `timer` is read-only/runtime-managed and Leader-only; Manager
+  keeps the read-only orchestrator surface.
+- Tool surface: Leader bundle target 52, orchestrator target 44; catalog
+  ordering and role-surface tests updated. Focus nudge remains the turn-level
+  anti-drift reminder and is unrelated to timer delivery.
+- Tests: input bounds and label parsing; a Leader run test creates a pending
+  `[timer:deploy]` continuation with `tool.finished` success; bundle,
+  role-matrix, duplicate-label, and dynamic-MCP tests pass.
+- Tests: **5,160 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
+  **793 (661 app + 132 helper)**. ADR-0280.
 
 ---
 

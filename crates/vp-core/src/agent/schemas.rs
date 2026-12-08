@@ -478,6 +478,34 @@ pub(super) fn tool_schemas_with_capabilities(
             }),
         });
     }
+    if role == AgentRole::Leader {
+        tools.push(ToolSchema {
+            name: "timer".to_string(),
+            description: "Set a bounded reminder that wakes this session after N seconds. This does not pause the current run, does not hold a Worker/Labour slot, and does not create a plan task. The reminder is delivered as a [timer] message when the session is idle. Use it for external waits or scheduled re-checks; at most 8 timers may be active and a label must be unique.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 30,
+                        "maximum": 604800,
+                        "description": "Delay before the reminder, in seconds (30 seconds to 7 days)."
+                    },
+                    "note": {
+                        "type": "string",
+                        "maxLength": 1000,
+                        "description": "Reminder text shown when the timer wakes."
+                    },
+                    "label": {
+                        "type": "string",
+                        "maxLength": 100,
+                        "description": "Optional unique label; an active timer with the same label is rejected."
+                    }
+                },
+                "required": ["seconds", "note"]
+            }),
+        });
+    }
     if role.child_role().is_some() && allow_delegation {
         let child_role = role.child_role();
         let child_name = child_role.map(AgentRole::as_str).unwrap_or("worker");

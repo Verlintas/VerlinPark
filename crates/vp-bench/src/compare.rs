@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::metrics::{format_optional, format_percent, format_usd, percent_change, point_change};
+use crate::profile::PROFILE_ADOPTION_LABEL;
 use crate::report::{BenchReport, BenchSummary, ScenarioAggregate};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -183,6 +184,14 @@ pub fn compare_reports(
         warnings.push(format!(
             "repetition count differs: A={} B={}",
             a.selection.repetitions, b.selection.repetitions
+        ));
+    }
+    if a.selection.profile != b.selection.profile {
+        warnings.push(format!(
+            "harness profile differs: A={} B={} ({PROFILE_ADOPTION_LABEL}); a profile difference \
+             is not a model or runtime comparison",
+            a.selection.profile.as_str(),
+            b.selection.profile.as_str()
         ));
     }
     if a.commit != b.commit {
@@ -563,6 +572,7 @@ mod tests {
             title: "Baseline".into(),
             fixture_kind: "single-session".into(),
             availability: "available".into(),
+            harness_profile: crate::profile::HarnessProfileId::Baseline,
             repetitions: runs,
             solved_runs: solved,
             unsolved_runs: runs - solved,
@@ -624,9 +634,11 @@ mod tests {
             provider: ProviderMetadata::fake("fake", model, "simulated", 0),
             pricing: Pricing::benchmark_default(),
             pricing_provenance: crate::metrics::PricingProvenance::caller(),
+            harness_profile: crate::profile::HarnessProfile::baseline(),
             selection: BenchSelection {
                 scenario_ids: vec![scenario.scenario_id.clone()],
                 repetitions: scenario.repetitions,
+                profile: crate::profile::HarnessProfileId::Baseline,
             },
             summary,
             scenarios: vec![scenario],
@@ -799,6 +811,37 @@ mod tests {
             None
         );
         assert_eq!(comparison.scenarios[0].cost_per_solved_task_usd.a, None);
+    }
+
+    #[test]
+    fn profile_mismatch_is_a_warning_not_a_refusal() {
+        let a = report(
+            aggregate(1, 1, Some(1.0)),
+            summary(1, 1, Some(1.0)),
+            "bench",
+        );
+        let mut b = a.clone();
+        b.selection.profile = crate::profile::HarnessProfileId::Instrumented;
+        b.harness_profile = crate::profile::HarnessProfile::instrumented();
+        b.scenarios[0].harness_profile = crate::profile::HarnessProfileId::Instrumented;
+        let comparison =
+            compare_reports(&a, &b, "a".into(), "b".into(), CompareOptions::default()).unwrap();
+        assert!(comparison.comparable);
+        assert!(comparison.mismatches.is_empty());
+        assert!(
+            comparison
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("harness profile differs")),
+            "{:?}",
+            comparison.warnings
+        );
+        assert!(
+            comparison
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(PROFILE_ADOPTION_LABEL))
+        );
     }
 
     #[test]

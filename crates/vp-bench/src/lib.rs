@@ -17,6 +17,7 @@ pub mod cli;
 pub mod compare;
 pub mod fixture;
 pub mod metrics;
+pub mod profile;
 pub mod provider;
 pub mod reliability;
 pub mod report;
@@ -46,6 +47,11 @@ pub use fixture::{
 pub use metrics::{
     PriceSource, Pricing, PricingProvenance, TokenUsage, cost_per_solved, priced_cost,
     tokens_per_solved,
+};
+pub use profile::{
+    CheckOutcome, EventOrderingChecks, HarnessMeasure, HarnessProfile, HarnessProfileId,
+    MAX_ERROR_CODE_BUCKETS, PROFILE_ADOPTION_LABEL, RetryTaxonomy, RunInstrumentation,
+    ToolErrorTaxonomy, ToolSurfaceDescriptor, UnknownHarnessProfile,
 };
 pub use provider::{BenchBehavior, FakeProvider, FakeUsageModel, RealProviderSettings};
 pub use reliability::{

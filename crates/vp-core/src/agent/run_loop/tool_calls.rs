@@ -328,6 +328,7 @@ pub(super) async fn execute_tool_calls(
         let is_run_plan = call.name == "run_team_plan" && spec.role == AgentRole::Leader;
         let is_deliberate = call.name == "deliberate_team_plan" && spec.role == AgentRole::Leader;
         let is_todo = call.name == "todo_write" && spec.role == AgentRole::Leader;
+        let is_timer = call.name == "timer" && spec.role == AgentRole::Leader;
         let is_mailbox_tool = matches!(
             call.name.as_str(),
             "send_message"
@@ -2000,6 +2001,20 @@ pub(super) async fn execute_tool_calls(
                 },
                 Err(error) => ToolOutput::error(format!("todo_write failed: {error}")),
             }
+        } else if is_timer {
+            emit(
+                engine,
+                &session.id,
+                spec,
+                "tool.started",
+                serde_json::json!({
+                    "tool_call_id": call_id,
+                    "name": call.name,
+                    "input": input,
+                }),
+            )
+            .await?;
+            run_timer_tool(engine, session, spec, &input).await
         } else if let Some(tool) = registry_tool {
             emit(
                 engine,

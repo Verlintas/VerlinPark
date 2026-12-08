@@ -152,6 +152,81 @@ async fn repeated_runs_are_deterministic_for_tokens_and_cost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instrumented_profile_adds_measurement_without_changing_solved_or_acceptance() {
+    let scenario = baseline();
+    let baseline_run = run_scenarios(std::slice::from_ref(&scenario), &BenchRunOptions::fake(1))
+        .await
+        .unwrap()
+        .remove(0);
+    let instrumented_run = run_scenarios(
+        std::slice::from_ref(&scenario),
+        &BenchRunOptions::fake(1).with_profile(vp_bench::HarnessProfileId::Instrumented),
+    )
+    .await
+    .unwrap()
+    .remove(0);
+
+    assert_eq!(
+        baseline_run.harness_profile,
+        vp_bench::HarnessProfileId::Baseline
+    );
+    assert_eq!(
+        instrumented_run.harness_profile,
+        vp_bench::HarnessProfileId::Instrumented
+    );
+    assert!(baseline_run.solved, "{:?}", baseline_run.unsolved_reasons);
+    assert!(
+        instrumented_run.solved,
+        "{:?}",
+        instrumented_run.unsolved_reasons
+    );
+    assert_eq!(baseline_run.solved, instrumented_run.solved);
+    assert_eq!(
+        baseline_run.acceptance.passed,
+        instrumented_run.acceptance.passed
+    );
+    assert_eq!(
+        baseline_run.acceptance.fingerprint,
+        instrumented_run.acceptance.fingerprint
+    );
+    assert_eq!(
+        baseline_run.metrics.tool_calls,
+        instrumented_run.metrics.tool_calls
+    );
+    assert_eq!(
+        baseline_run.metrics.input_tokens,
+        instrumented_run.metrics.input_tokens
+    );
+    assert_eq!(
+        baseline_run.instrumentation,
+        vp_bench::RunInstrumentation::default()
+    );
+    let surface = instrumented_run
+        .instrumentation
+        .tool_surface
+        .as_ref()
+        .expect("instrumented run records the first prompt-prefix tool surface");
+    assert!(surface.tool_bundle.is_some(), "{surface:?}");
+    assert!(surface.tool_bundle_hash.is_some(), "{surface:?}");
+    assert!(surface.tool_bundle_total_tool_count.unwrap_or(0) > 0);
+
+    let report = build_report(vec![instrumented_run], std::slice::from_ref(&scenario), 1);
+    assert_eq!(
+        report.selection.profile,
+        vp_bench::HarnessProfileId::Instrumented
+    );
+    assert_eq!(
+        report.harness_profile,
+        vp_bench::HarnessProfile::instrumented()
+    );
+    assert!(
+        report
+            .to_markdown()
+            .contains(vp_bench::PROFILE_ADOPTION_LABEL)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_verifier_and_failed_merge_are_unsolved() {
     let mut scenario = Scenario::find("plan-worker-chain").unwrap();
     scenario.config.fake_verifier_approves = false;
@@ -271,6 +346,7 @@ async fn cli_run_report_and_compare_are_consistent() {
         cache_write_price: None,
         acceptance_timeout_secs: 60,
         timeout_secs: None,
+        profile: None,
     };
     let outcome = execute(BenchCommand::Run(args), false).await.unwrap();
     assert_eq!(outcome.exit_code, 0, "{}", outcome.human);
@@ -413,6 +489,7 @@ async fn real_provider_selection_is_gated_and_ignored_by_default() {
         provider: ProviderSelection::Real(settings),
         acceptance_timeout_secs: 60,
         timeout_override_secs: None,
+        profile: vp_bench::HarnessProfileId::Baseline,
     };
     // The environment gate is normally absent in CI. The run must fail before
     // performing any network call, rather than silently using fake data.
@@ -441,6 +518,7 @@ async fn real_provider_baseline_smoke() {
         provider: ProviderSelection::Real(settings),
         acceptance_timeout_secs: 120,
         timeout_override_secs: Some(300),
+        profile: vp_bench::HarnessProfileId::Baseline,
     };
     let runs = run_scenarios(&[scenario], &options).await.unwrap();
     assert_eq!(runs.len(), 1);
@@ -466,6 +544,7 @@ async fn reliability_runs_repeatable_fake_trials_and_writes_artifacts() {
         cache_write_price: None,
         acceptance_timeout_secs: 60,
         timeout_secs: None,
+        profile: None,
     };
     let outcome = execute(BenchCommand::Reliability(args), false)
         .await
@@ -509,6 +588,7 @@ async fn reliability_runs_repeatable_fake_trials_and_writes_artifacts() {
         cache_write_price: None,
         acceptance_timeout_secs: 60,
         timeout_secs: None,
+        profile: None,
     };
     let bench = execute(BenchCommand::Run(run_args), false).await.unwrap();
     assert_eq!(bench.exit_code, 0, "{}", bench.human);
@@ -551,6 +631,7 @@ fn args_for_from_report() -> ReliabilityArgs {
         cache_write_price: None,
         acceptance_timeout_secs: 60,
         timeout_secs: None,
+        profile: None,
     }
 }
 

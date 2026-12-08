@@ -1,4 +1,5 @@
-//! Resource, Run Contract, delivery, rescue, allocation, and trade-off routes.
+//! Resource, Run Contract, delivery, rescue, allocation, trade-off, and review
+//! routes.
 //!
 //! These read-mostly insight surfaces share the deterministic governor inputs.
 //! They are split from the main session router to keep every dispatch module
@@ -125,6 +126,13 @@ pub(super) async fn handle(
                 Err(response) => response_with_id(id, response),
             }
         }
+        "session.review" => match parse_params::<SessionReviewParams>(request.params) {
+            Ok(params) => match state.engine.session_review(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "session.envelope.persist" => {
             match parse_params::<vp_protocol::types::PersistEnvelopeParams>(request.params) {
                 Ok(params) if !params.confirm => RpcResponse::error(
