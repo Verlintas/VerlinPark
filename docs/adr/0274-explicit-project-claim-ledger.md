@@ -25,8 +25,9 @@ Add project-scoped `claims` and `claim_events` tables plus RPC/CLI surfaces:
   `source_id` and `source_url` are supplied, the URL must match the selected
   source's URI.
 - `claim.list`: bounded 1–500 rows, optional stored-status filter, key prefix,
-  derived `stale`, counts for active/stale/superseded/archived/unverified/
-  expiring-soon, and truncation.
+  optional derived `source_stale` filter, derived `stale`, counts for
+  active/stale/superseded/archived/unverified/expiring-soon/source-stale, and
+  truncation.
 - `claim.verify`: sets `last_verified_at`, optionally extends `valid_until`
   (future only), reactivates a stale row, and records a bounded note in the
   event.

@@ -120,6 +120,9 @@ pub struct ClaimListParams {
     /// 1..=500. Default 100.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Filter by derived source freshness. `None` keeps all rows.
+    #[serde(default)]
+    pub source_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -317,6 +320,9 @@ pub struct ClaimCounts {
     /// past.
     #[serde(default)]
     pub expiring_soon: u64,
+    /// Open claims whose linked source is stale by the default freshness rule.
+    #[serde(default)]
+    pub source_stale: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

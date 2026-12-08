@@ -79,7 +79,8 @@
   atomic and same-project/same-key; every mutation writes a bounded audit row.
 - Read-only follow-ups: `claim.check` exact per-chunk quote presence,
   `claim.history` bounded audit events, source-freshness class/age/stale on
-  claim reads, `claim.conflicts` same-key grouping, a read-only Manage Dash claim card
+  claim reads (including a `--source-stale` filter and count), `claim.conflicts`
+  same-key grouping, a read-only Manage Dash claim card
   (counts/filter/window/rows), and a read-only detail sheet that can run
   `claim.check` and show bounded history. No mutation controls.
 - No automatic extraction, network fetch, semantic support verification,

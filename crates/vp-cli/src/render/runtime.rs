@@ -1206,7 +1206,7 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
     {
         let counts = &value["counts"];
         let mut lines = vec![format!(
-            "claims: project={} total={} active={} stale={} superseded={} archived={} unverified={} expiring_soon={} truncated={}",
+            "claims: project={} total={} active={} stale={} superseded={} archived={} unverified={} expiring_soon={} source_stale={} truncated={}",
             value["project_id"].as_str().unwrap_or("?"),
             counts["total"].as_u64().unwrap_or(0),
             counts["active"].as_u64().unwrap_or(0),
@@ -1215,6 +1215,7 @@ pub(crate) fn claim_lines(value: &Value) -> Option<Vec<String>> {
             counts["archived"].as_u64().unwrap_or(0),
             counts["unverified"].as_u64().unwrap_or(0),
             counts["expiring_soon"].as_u64().unwrap_or(0),
+            counts["source_stale"].as_u64().unwrap_or(0),
             value["truncated"].as_bool().unwrap_or(false),
         )];
         for claim in claims.iter().take(100) {

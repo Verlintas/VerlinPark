@@ -1521,7 +1521,8 @@ run completed both tasks end-to-end:
   write bounded audit rows.
 - Read-only follow-ups: `claim.check` exact per-chunk quote presence,
   `claim.history` bounded audit events, source-freshness class/age/stale on
-  claim reads, `claim.conflicts` same-key grouping, a read-only Manage Dash card, and a
+  claim reads (including a source-stale filter/count), `claim.conflicts`
+  same-key grouping, a read-only Manage Dash card, and a
   detail sheet with `claim.check`/bounded history. No mutation controls.
 - Limits: no automatic extraction, network fetch, semantic support
   verification, contradiction auto-resolution, FTS/embeddings, retention sweep,

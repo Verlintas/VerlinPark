@@ -165,6 +165,7 @@ impl Engine {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let source_stale_filter = params.source_stale;
         let limit = params.limit.unwrap_or(LIST_DEFAULT_LIMIT).clamp(1, 500) as usize;
         let store = self.store.clone();
         let project_for_rows = project_id.clone();
@@ -180,6 +181,11 @@ impl Engine {
         rows.retain(|row| {
             if let Some(prefix) = key_prefix.as_deref()
                 && !row.key.starts_with(prefix)
+            {
+                return false;
+            }
+            if let Some(expected) = source_stale_filter
+                && row.source_stale != Some(expected)
             {
                 return false;
             }
@@ -672,6 +678,13 @@ fn claim_counts(rows: &[Claim], now: OffsetDateTime) -> ClaimCounts {
         if row.status == CLAIM_STATUS_ACTIVE && row.last_verified_at.is_none() {
             counts.unverified = counts.unverified.saturating_add(1);
         }
+        if matches!(
+            row.status.as_str(),
+            CLAIM_STATUS_ACTIVE | CLAIM_STATUS_STALE
+        ) && row.source_stale == Some(true)
+        {
+            counts.source_stale = counts.source_stale.saturating_add(1);
+        }
         if row.status == CLAIM_STATUS_ACTIVE
             && (row.stale
                 || row
@@ -773,6 +786,7 @@ mod tests {
                 status: None,
                 key_prefix: None,
                 limit: None,
+                source_stale: None,
             })
             .await
             .unwrap();
@@ -943,6 +957,7 @@ mod tests {
                 status: Some("stale".into()),
                 key_prefix: None,
                 limit: None,
+                source_stale: None,
             })
             .await
             .unwrap();
@@ -954,6 +969,19 @@ mod tests {
             Some("volatile")
         );
         assert_eq!(listed.claims[0].source_stale, Some(true));
+        assert_eq!(listed.counts.source_stale, 1);
+        let filtered = engine
+            .claim_list(ClaimListParams {
+                project_id: project.id.clone(),
+                status: None,
+                key_prefix: None,
+                limit: None,
+                source_stale: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(filtered.claims.len(), 1);
+        assert_eq!(filtered.claims[0].id, "claim-stale");
         assert_eq!(
             store.get_claim("claim-stale").unwrap().unwrap().status,
             "active"

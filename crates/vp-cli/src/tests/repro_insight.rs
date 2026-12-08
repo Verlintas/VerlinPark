@@ -333,7 +333,8 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
             "superseded": 0,
             "archived": 0,
             "unverified": 1,
-            "expiring_soon": 1
+            "expiring_soon": 1,
+            "source_stale": 1
         },
         "truncated": false,
         "warnings": ["claims are explicit operator statements"]
@@ -341,6 +342,7 @@ fn claim_commands_parse_and_render_without_hidden_authority() {
     let rendered = crate::render::claim_lines(&listed).unwrap().join("\n");
     assert!(rendered.contains("claims: project=prj-1"));
     assert!(rendered.contains("stale=1"));
+    assert!(rendered.contains("source_stale=1"));
     assert!(rendered.contains("STALE"));
     assert!(rendered.contains("api.ttl"));
     assert!(rendered.contains("source=stale"));

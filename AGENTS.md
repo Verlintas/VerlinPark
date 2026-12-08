@@ -243,7 +243,8 @@ status or a past `valid_until`; supersede is atomic and requires the same
 project/key; verify/archive are explicit. Mutations write bounded audit rows.
 Read-only follow-ups add `claim.check` (exact per-chunk quote presence, bounded),
 `claim.history` (bounded audit events), source-freshness class/age/stale on
-claim reads, `claim.conflicts` same-key grouping, a read-only Manage Dash claim card,
+claim reads (including a `--source-stale` filter/count), `claim.conflicts`
+same-key grouping, a read-only Manage Dash claim card,
 and a detail sheet that can run `claim.check` and show bounded history. No
 mutation controls. The ledger does not auto-extract claims, fetch
 sources, judge semantic support or truth, resolve contradictions automatically,

@@ -53,6 +53,7 @@ pub(super) async fn dispatch(
             status,
             key_prefix,
             limit,
+            source_stale,
         } => {
             let mut params = json!({"project_id": project});
             if let Some(status) = status {
@@ -63,6 +64,9 @@ pub(super) async fn dispatch(
             }
             if let Some(limit) = limit {
                 params["limit"] = json!(limit);
+            }
+            if source_stale {
+                params["source_stale"] = json!(true);
             }
             rpc(&discovery, "claim.list", params).await?
         }

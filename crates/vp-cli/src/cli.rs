@@ -2828,6 +2828,9 @@ pub(crate) enum Command {
         key_prefix: Option<String>,
         #[arg(long)]
         limit: Option<u32>,
+        /// Only claims whose linked source is stale by the default threshold.
+        #[arg(long = "source-stale")]
+        source_stale: bool,
     },
     /// Mark one claim as verified now, optionally extending valid_until.
     ClaimVerify {
