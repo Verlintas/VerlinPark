@@ -718,7 +718,7 @@ distributed containment; REC-04 does not by itself prevent new dispatch. These
 are not claimed as implemented.
 
 Verification: `cargo test --workspace --no-fail-fast -- --test-threads=1`
-5,128 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,821 lib
+5,129 passed / 0 failed / 6 ignored (79 test binaries); `vp-core` 2,822 lib
 (2 ignored); `vp-protocol` 341; `vp-store` 461; `vp-daemon` 97; `vp-cli` 205
 + 10 backup integration + 1 module governance; `vp-custos` 74 lib + 4
 observe-CLI + 1 module governance; `vp-custos-root` 106 lib + 3 bin; workspace
@@ -1189,8 +1189,8 @@ scale/soak evidence.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,128 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
-| `vp-core` lib | 2,821 passed / 2 ignored |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | 5,129 passed / 0 failed / 6 ignored (79 test binaries); two unrelated `vp-store` timing tests flaked only under parallel load and pass alone |
+| `vp-core` lib | 2,822 passed / 2 ignored |
 | `vp-protocol` | 341 passed |
 | `vp-store` | 461 passed plus module governance |
 | `vp-daemon` | 97 passed plus module governance |
@@ -1462,8 +1462,8 @@ run completed both tasks end-to-end:
   role pricing is reported as presence only; a worktree head can be
   unavailable; there is no deterministic replay, full artifact capture,
   cross-session manifest, or signed attestation.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
   793 (661 app + 132 helper).
 
 ### Read-only adaptation ledgers (2026-12-06)
@@ -1487,8 +1487,8 @@ run completed both tasks end-to-end:
 - Limits: no per-round outcome attribution, no causal ROI, no cross-session
   mining, no recipe promotion/tool pack, no claim/freshness ledger, no UI, and
   no automatic team or tool change.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
   793 (661 app + 132 helper).
 
 ### Source freshness audit (2026-12-06)
@@ -1504,8 +1504,8 @@ run completed both tasks end-to-end:
 - Limits: local timestamps are not publication dates; categories are
   heuristics; there is no claim ledger, quote-span support check, scheduled
   refresh, policy persistence, UI, or agent tool.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-cli` 205 unit; `vp-daemon` 97; Swift
   793 (661 app + 132 helper).
 
 ### Explicit project claim ledger v1 (2026-12-06)
@@ -1529,8 +1529,8 @@ run completed both tasks end-to-end:
   bundle export/import, `db-rebuild` reconstruction, agent tool, or merge
   authority. Claims live in SQLite and normal backups; keys are operator
   strings.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).
 
 ### Deterministic adaptation proposals (2026-12-07)
@@ -1542,8 +1542,20 @@ run completed both tasks end-to-end:
 - Every proposal carries bounded evidence and risk, is non-automatic, and
   requires operator approval. No apply endpoint, policy write, team mutation,
   or tool registration exists. Thresholds are heuristics.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+  `vp-daemon` 97; Swift 793 (661 app + 132 helper).
+
+### Agent focus nudge (2026-12-08)
+
+- Long Leader/Manager/Worker/Labour runs append a bounded `[focus]` tail system
+  message every 6 turns (env override 0/2..50) with objective, task, write
+  scope, acceptance, and an evidence rule. It emits `agent.focus_nudge`; no
+  provider call, tool schema, plan/budget/approval, or authority change.
+- Verifier/Scout and the final turn are skipped; it is a reminder, not a
+  correctness guarantee or a timer.
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).
 
 ### Recipe promotion preview (2026-12-07)
@@ -1552,8 +1564,8 @@ run completed both tasks end-to-end:
   the built-in registry, blocks unknown/control tools, and returns a fixed
   six-gate promotion checklist with `auto_register=false` and
   `requires_operator_approval=true`. Nothing is registered or executed.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).
 
 ### Same-key claim conflict audit (2026-12-07)
@@ -1562,8 +1574,8 @@ run completed both tasks end-to-end:
   classifies duplicate vs competing groups, and returns bounded statements and
   metadata. It is read-only and never resolves, verifies, supersedes, or
   mutates a claim; grouping is not semantic contradiction detection.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).
 
 ### Deterministic claim quote check (2026-12-07)
@@ -1575,6 +1587,6 @@ run completed both tasks end-to-end:
 - It fetches no URL, re-hashes nothing, judges no semantic support, and changes
   no claim. Per-chunk matching can miss boundary-spanning quotes; presence is
   not truth or approval.
-- Evidence: 5,128 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,821 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
+- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
+  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
   `vp-daemon` 97; Swift 793 (661 app + 132 helper).

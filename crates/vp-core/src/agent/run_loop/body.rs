@@ -648,6 +648,7 @@ pub(in crate::agent) async fn run_loop_body(
     // calls before replaying the entire task in a new run.
     let mut truncation_recoveries = 0u32;
     let mut finalize_nudged = false;
+    let focus_nudge_turns = focus_nudge_turns();
 
     for turn in 0..max_turns {
         // A long plan can outlive the assignment/workspace lease taken when
@@ -1145,6 +1146,34 @@ pub(in crate::agent) async fn run_loop_body(
                 )
                 .await?;
             }
+        }
+        if focus_nudge_turns > 0
+            && turn > 0
+            && turn.is_multiple_of(focus_nudge_turns)
+            && turn + 1 < max_turns
+            && matches!(
+                spec.role,
+                AgentRole::Leader | AgentRole::Manager | AgentRole::Worker | AgentRole::Labour
+            )
+        {
+            let notice = focus_nudge_text(session, spec, run_contract.as_ref());
+            let stored = engine
+                .append_message(&session.id, "system", &notice, serde_json::json!([]), None)
+                .await?;
+            conversation_ids.push(Some(stored.id));
+            conversation.push(ChatMessage::system(notice));
+            emit(
+                engine,
+                &session.id,
+                spec,
+                "agent.focus_nudge",
+                serde_json::json!({
+                    "turn": turn + 1,
+                    "cadence": focus_nudge_turns,
+                    "task_id": spec.task_id,
+                }),
+            )
+            .await?;
         }
         let mut request = ChatRequest {
             model: model_name.clone(),
@@ -2417,4 +2446,69 @@ pub(in crate::agent) async fn run_loop_body(
     }
 
     Err(anyhow!("maximum turns reached"))
+}
+
+/// Bounded reorientation reminder cadence. `0` disables the nudge. The default
+/// is deliberately conservative; the message is tail-only and appends no plan,
+/// budget, or approval authority.
+fn focus_nudge_turns() -> u32 {
+    std::env::var("VERLINPARK_FOCUS_NUDGE_TURNS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(6)
+        .min(50)
+}
+
+fn focus_nudge_text(
+    session: &Session,
+    spec: &AgentSpec,
+    contract: Option<&crate::contract::TaskContract>,
+) -> String {
+    let goal = truncate_chars(session.goal.trim(), 300);
+    let mut text = format!("[focus] Reorient before the next action. Objective: {goal}");
+    if let Some(task_id) = spec.task_id.as_deref() {
+        text.push_str(&format!(" Task: {task_id}"));
+        if let Some(title) = spec.title.as_deref() {
+            text.push_str(&format!(" ({title})"));
+        }
+    }
+    let paths = contract
+        .map(|contract| {
+            contract
+                .allowed_paths
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|paths| !paths.is_empty())
+        .unwrap_or_else(|| spec.write_scope.iter().take(6).cloned().collect());
+    if !paths.is_empty() {
+        text.push_str(&format!(" Write scope: {}.", paths.join(", ")));
+    }
+    if let Some(contract) = contract {
+        let acceptance = contract
+            .acceptance
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !acceptance.is_empty() {
+            text.push_str(&format!(" Acceptance evidence: {}.", acceptance.join("; ")));
+        }
+    }
+    text.push_str(
+        " Evidence rule: use tools before claiming results; never claim tests, commits, or merges you did not run or create. Next: state the current evidence, the next concrete action, and any blocker.",
+    );
+    truncate_chars(&text, 1_200)
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let truncated = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }

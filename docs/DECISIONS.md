@@ -282,6 +282,7 @@
 | [0276](adr/0276-deterministic-claim-quote-check.md) | `claim.check` pages local source chunks and reports exact per-chunk quote presence with bounded scan/truncation; it does not fetch, re-hash, judge support, or modify the claim | Accepted (2026-12-07) | Claims/Observability |
 | [0277](adr/0277-claim-conflict-audit.md) | `claim.conflicts` groups open claims by operator key into duplicate/competing groups with bounded evidence; it does not decide truth, resolve, verify, supersede, or mutate claims | Accepted (2026-12-07) | Claims/Observability |
 | [0278](adr/0278-recipe-promotion-preview.md) | `agent.recipe_preview` validates 2–8 candidate tool names against the built-in registry, blocks unknown/control tools, and returns the six promotion gates; nothing is registered or executed | Accepted (2026-12-07) | Tooling/Safety |
+| [0279](adr/0279-agent-focus-nudge.md) | Long Leader/Manager/Worker/Labour runs get a bounded tail `[focus]` reminder every N turns with objective/task/scope/acceptance and an evidence rule; it adds no tool, provider call, or authority | Accepted (2026-12-08) | Runtime/Observability |
 
 ---
 

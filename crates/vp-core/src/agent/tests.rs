@@ -4340,6 +4340,58 @@ async fn injects_a_finalize_nudge_before_the_turn_limit() {
 }
 
 #[tokio::test]
+async fn injects_a_bounded_focus_nudge_on_a_long_run() {
+    let dir = TempDir::new().unwrap();
+    let mut responses = VecDeque::new();
+    for index in 0..8 {
+        responses.push_back(vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: format!("focus_read_{index}"),
+                name: "read_file".into(),
+                arguments: r#"{"path":"README.md"}"#.into(),
+            }),
+            StreamEvent::Done,
+        ]);
+    }
+    let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+        responses: Mutex::new(responses),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    {
+        let mut config = service.config.read().unwrap().as_ref().unwrap().clone();
+        config.max_turns = Some(8);
+        *service.config.write().unwrap() = Some(config);
+    }
+    let session = engine
+        .create_session(project.id, "focus nudge".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    service.start(&session.id, "focus nudge").await.unwrap();
+    let _ = wait_until_idle(&engine, &session).await;
+    let events = engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap();
+    let nudges = events
+        .iter()
+        .filter(|event| event.kind == "agent.focus_nudge")
+        .collect::<Vec<_>>();
+    assert_eq!(nudges.len(), 1);
+    assert_eq!(nudges[0].payload["turn"], 7);
+    assert_eq!(nudges[0].payload["cadence"], 6);
+    let messages = engine.list_messages(&session.id).await.unwrap();
+    assert!(messages.iter().any(|message| {
+        message.role == "system"
+            && message.content.contains("[focus]")
+            && message.content.contains("Evidence rule")
+    }));
+}
+
+#[tokio::test]
 async fn delivers_a_sealed_custos_notice_at_the_turn_boundary() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
