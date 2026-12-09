@@ -501,6 +501,30 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::Timers {
+            session,
+            all,
+            limit,
+            cancel,
+        } => {
+            if let Some(id) = cancel {
+                rpc(&discovery, "session.continuation.cancel", json!({"id": id})).await?
+            } else {
+                // Timers are ordinary deferred continuations; the daemon has no
+                // timer filter, so this view fetches a bounded page and filters
+                // client-side. Active-only reads request the store's maximum
+                // page so an old terminal row cannot hide a live timer behind
+                // `--limit`.
+                let fetch_limit = if all { limit } else { limit.max(2000) };
+                let value = rpc(
+                    &discovery,
+                    "session.continuations",
+                    json!({"session_id": session, "limit": fetch_limit}),
+                )
+                .await?;
+                timer_list_result(&value, all, limit)
+            }
+        }
         Command::Continuations {
             session,
             status,

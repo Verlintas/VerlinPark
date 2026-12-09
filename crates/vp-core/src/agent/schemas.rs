@@ -481,28 +481,49 @@ pub(super) fn tool_schemas_with_capabilities(
     if role == AgentRole::Leader {
         tools.push(ToolSchema {
             name: "timer".to_string(),
-            description: "Set a bounded reminder that wakes this session after N seconds. This does not pause the current run, does not hold a Worker/Labour slot, and does not create a plan task. The reminder is delivered as a [timer] message when the session is idle. Use it for external waits or scheduled re-checks; at most 8 timers may be active and a label must be unique.".to_string(),
+            description: "Manage bounded reminders that wake this session after N seconds. action=set (default) creates a timer, action=list shows timers, and action=cancel cancels one by timer_id or label. A timer does not pause the current run, hold a Worker/Labour slot, or create a plan task. It is delivered as a [timer] message when the session is idle. At most 8 timers may be active; a label must be unique while active. Repeating timers use every_secs/max_runs.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["set", "list", "cancel"],
+                        "description": "Action to perform; defaults to set."
+                    },
                     "seconds": {
                         "type": "integer",
                         "minimum": 30,
                         "maximum": 604800,
-                        "description": "Delay before the reminder, in seconds (30 seconds to 7 days)."
+                        "description": "For set: delay before the first reminder, in seconds (30 seconds to 7 days)."
                     },
                     "note": {
                         "type": "string",
                         "maxLength": 1000,
-                        "description": "Reminder text shown when the timer wakes."
+                        "description": "For set: reminder text shown when the timer wakes."
                     },
                     "label": {
                         "type": "string",
                         "maxLength": 100,
-                        "description": "Optional unique label; an active timer with the same label is rejected."
+                        "description": "Optional unique label for set, or the label to cancel."
+                    },
+                    "every_secs": {
+                        "type": "integer",
+                        "minimum": 30,
+                        "maximum": 604800,
+                        "description": "For set: repeat after each successful delivery, in seconds."
+                    },
+                    "max_runs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "For repeating set: total delivery cap (default 10). Requires every_secs."
+                    },
+                    "timer_id": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "For cancel: the timer id shown by list."
                     }
-                },
-                "required": ["seconds", "note"]
+                }
             }),
         });
     }

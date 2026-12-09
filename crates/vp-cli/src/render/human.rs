@@ -17,10 +17,13 @@ mod review;
 mod sessions;
 mod sources;
 mod status;
+mod timers;
 mod tradeoffs;
 
 #[allow(unused_imports)]
 pub(crate) use operator::{agent_inspect_lines, agent_message_lines};
+#[allow(unused_imports)]
+pub(crate) use timers::timer_list_result;
 
 use super::*;
 use crate::cli::Command;
@@ -38,6 +41,7 @@ pub(crate) fn human_hint(command: &Command) -> Option<&'static str> {
         Command::Gc { .. } => Some("artifact.gc"),
         Command::MemoryDelete { .. } => Some("memory.delete"),
         Command::MemoryPrune { .. } => Some("memory.prune"),
+        Command::Timers { .. } => Some("session.timers"),
         _ => None,
     }
 }
@@ -165,6 +169,9 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
         return;
     }
     if programs::print(value) {
+        return;
+    }
+    if hint == Some("session.timers") && timers::print(value) {
         return;
     }
     if sessions::print(value) {

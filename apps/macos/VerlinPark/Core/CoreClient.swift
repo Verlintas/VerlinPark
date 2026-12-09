@@ -62,7 +62,7 @@ enum RPCTimeouts {
              "session.compact", "session.cache.warm", "session.transcript",
              "session.usage_csv", "test_cache.impact", "program.tick":
             long
-        case "session.replay", "orchestration.replay", "session.diagnosis",
+        case "session.replay", "orchestration.replay", "session.diagnosis", "session.review",
              "merge_queue.resolve", "merge_queue.retry",
              "session.fork", "session.fork.merge", "session.checkpoint.restore",
              "session.context.restore", "session.checkpoint",
@@ -1524,6 +1524,20 @@ actor CoreClient {
             params: ["session_id": .string(sessionID)]
         )
         .decode(TradeoffView.self)
+    }
+
+    /// Read-only `session.review` evidence packet. The patch body is never
+    /// requested (`include_patch` is always false); the packet is bounded
+    /// evidence, not an approval, Verifier verdict, merge, or shipping record.
+    func sessionReview(sessionID: String) async throws -> SessionReviewResultView {
+        try await request(
+            method: "session.review",
+            params: [
+                "session_id": .string(sessionID),
+                "include_patch": .bool(false),
+            ]
+        )
+        .decode(SessionReviewResultView.self)
     }
 
     func sessionDelivery(sessionID: String) async throws -> SessionDeliveryResultView {

@@ -42,6 +42,11 @@ read-only Git inspection:
 - CLI: `vp review <session> [--patch] [--max-patch-bytes N]
   [--diagnosis-limit N] [--markdown] [--output PATH]`; Markdown output uses an
   atomic write. Human output repeats the non-authority warning.
+- Manage Dash → Usage & Budget renders a `ReviewPacketCard` for the selected
+  session. It calls `session.review` with `include_patch=false`, rejects a
+  packet for another session, shows section status/counts, warnings, and the
+  Markdown in a read-only sheet, and exposes no approve/merge/retry/cancel/ship
+  control. It loads when visible or on explicit Refresh, never by polling.
 
 ### `HarnessProfile` in `vp-bench`
 
@@ -74,9 +79,10 @@ Add a benchmark-only measurement profile:
   record; later bundle changes are not tracked. Error-code buckets are capped at
   32 with `other` overflow. `baseline` and `instrumented` measure the same runs;
   no profile is recommended for adoption.
-- No review UI, packet cache, review approval flow, behavior-changing benchmark
-  variant, reduced tool registry, synthetic check pass, or fake usage constant
-  is introduced.
+- The review UI is read-only: no approval, Verifier, merge, retry, cancel, or
+  shipping control, and no automatic refresh loop. There is no packet cache,
+  review approval flow, behavior-changing benchmark variant, reduced tool
+  registry, synthetic check pass, or fake usage constant.
 
 ## Verification
 
@@ -90,6 +96,9 @@ Add a benchmark-only measurement profile:
 - `vp-bench` tests cover old JSON decode, mixed-profile rejection, baseline vs
   instrumented solved/acceptance/token equality, descriptor presence/absence,
   ordering outcomes, compare warning, and typed unknown-profile errors.
-- Full workspace: **5,160 Rust passed / 0 failed / 6 ignored**; Swift
-  unchanged at **793 (661 app + 132 helper)**. Targeted `vp-bench` run: 182
-  passed, 0 failed, 1 ignored (real-provider smoke).
+- Swift tests cover packet decoding, authority labels, absent sections,
+  degraded statuses, stale-session rejection, and the Markdown sheet model;
+  `xcodebuild test` builds and runs the full app/helper suites.
+- Full workspace: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797
+  passed (665 app + 132 helper)**. Targeted `vp-bench` run: 182 passed, 0
+  failed, 1 ignored (real-provider smoke).

@@ -1,10 +1,11 @@
 # Review Packet and Harness Benchmark Plan
 
-Status: v1 implemented locally (2026-12-09). `session.review` is a read-only
-evidence packet with a CLI; `HarnessProfile` is measurement-only in `vp-bench`.
-Neither implies approval, merge, or shipping authority. A review UI and
-behavior-changing benchmark variants remain deferred. Evidence: 5,160 Rust
-passed / 0 failed / 6 ignored; Swift 793 (661 app + 132 helper).
+Status: v1 implemented locally (2026-12-09), with a read-only Manage Dash card
+on 2026-12-10. `session.review` is a read-only evidence packet with CLI and UI;
+`HarnessProfile` is measurement-only in `vp-bench`. Neither implies approval,
+merge, or shipping authority, and the card has no approve/merge/retry/cancel/
+ship control. Behavior-changing benchmark variants remain deferred. Evidence:
+5,172 Rust passed / 0 failed / 6 ignored; Swift 797 (665 app + 132 helper).
 
 Original design: this note records the bounded design produced from the
 2026-12-05 harness survey. It is not a commitment to ship either
@@ -102,7 +103,8 @@ compare/reliability/lib plus tests.
 1. Harness profile (S, isolated).
 2. `session.review` engine + RPC (M).
 3. `vp review` Markdown/human surfaces (S).
-4. Defer review UI and any behavior-changing benchmark variant.
+4. Review UI v1 (read-only Manage Dash card) is implemented; behavior-changing
+   benchmark variants and review approval/merge controls remain deferred.
 
 The deterministic prompt-audit baseline gate is already wired into
 `scripts/release-preflight.sh`, so it is not repeated here.

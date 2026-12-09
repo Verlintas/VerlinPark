@@ -391,6 +391,7 @@ pub(crate) async fn run_command(
         | Command::SteerCancel { .. }
         | Command::Defer { .. }
         | Command::Continuations { .. }
+        | Command::Timers { .. }
         | Command::ContinuationCancel { .. }
         | Command::ContinuationStatus { .. }
         | Command::ContinuationReclaim { .. }

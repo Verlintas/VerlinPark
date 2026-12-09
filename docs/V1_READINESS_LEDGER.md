@@ -1562,21 +1562,29 @@ run completed both tasks end-to-end:
   prompt-prefix tool surface, post-edit/commit ordering, retry/tool-error
   taxonomy. Reports validate one shared profile, old JSON decodes as baseline,
   `compare` warns on mismatch, and no profile is recommended for adoption.
-- Evidence: **5,160 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 345;
-  `vp-core` 2,831 lib (2 ignored); `vp-store` 461; `vp-cli` 208 unit (+10
+- Manage Dash → Usage & Budget has a read-only `ReviewPacketCard`: authority
+  banner, section status/counts, warnings, and a Markdown sheet. It never
+  requests the patch, rejects another session's packet, and has no
+  approve/merge/retry/cancel/ship control or polling.
+- Evidence: **5,172 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 345;
+  `vp-core` 2,835 lib (2 ignored); `vp-store` 461; `vp-cli` 216 unit (+10
   integration +1 governance); `vp-daemon` 98; `vp-bench` 166 lib + 12 harness +
-  4 scale/fault (1 ignored); Swift 793 (661 app + 132 helper).
+  4 scale/fault (1 ignored); Swift 797 (665 app + 132 helper).
 
-### Leader timer tool (2026-12-09)
+### Leader timer tool (2026-12-09, revised 2026-12-10)
 
-- Leader-only `timer` creates a deadline `session.defer` continuation (30s–7d,
-  note ≤1000, optional unique label, ≤8 active, 3 delivery attempts) instead of
-  sleeping. Delivery waits for idle; no Worker/Labour slot or plan task is held.
-  Read-only/runtime-managed risk; Manager and lower roles do not receive it.
+- Leader-only `timer` manages deadline `session.defer` continuations: set
+  (30s–7d, note ≤1000, unique label, optional `every_secs` and `max_runs`
+  1–100), list (bounded rows), or cancel by id/label. ≤8 active and 3 delivery
+  attempts. Delivery waits for idle; no Worker/Labour slot or plan task is held.
+  Recurrence is delivery-relative, not cron. Read-only/runtime-managed risk;
+  Manager and lower roles do not receive it.
+- Operator surface: `vp timers <session> [--all] [--limit N] [--cancel ID]`
+  filters existing continuation rows and uses the existing cancel RPC.
 - Tool surface: Leader bundle target 52, orchestrator target 44; catalog,
   role-surface, dynamic MCP, and adversarial bundle tests updated.
-- Evidence: **5,160 Rust passed / 0 failed / 6 ignored**; `vp-core` 2,831 lib
-  (2 ignored); Swift 793 (661 app + 132 helper).
+- Evidence: **5,172 Rust passed / 0 failed / 6 ignored**; `vp-core` 2,835 lib
+  (2 ignored); `vp-cli` 216 unit; Swift 797 (665 app + 132 helper).
 
 ### Agent focus nudge (2026-12-08)
 

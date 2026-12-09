@@ -298,16 +298,21 @@ Scout runs and the final turn are skipped. No provider call, tool schema,
 plan/budget/approval change, or new authority is added. Tests: 5,129 Rust passed
 / 0 failed / 6 ignored; Swift 793 (661 app + 132 helper).
 
-**Leader timer tool (2026-12-09).** A Leader-only `timer` tool creates one
-deadline `session.defer` continuation instead of sleeping in a tool call. Inputs
-are `seconds` (30–604800), `note` (≤1000 chars), and an optional unique
-`label`; the body is `[timer] …` or `[timer:<label>] …`. At most 8 timers may
-be active per session, attempts are bounded to 3, and delivery waits for the
-session to become idle through the normal deferred-continuation path. The tool
-holds no Worker/Labour slot, creates no plan task, and cannot bypass approvals,
-contracts, sandbox, Verifier, or Integrator. It is Leader-only (Manager keeps
-the read-only orchestrator surface); the Leader bundle target is now 52 and the
-orchestrator target 44. See ADR-0280.
+**Leader timer tool (2026-12-09, revised 2026-12-10).** A Leader-only `timer`
+tool manages deadline `session.defer` continuations instead of sleeping in a
+tool call. `action=set` (default) takes `seconds` (30–604800), `note` (≤1000),
+optional unique `label`, optional `every_secs`, and optional `max_runs`
+(1–100, default 10). `action=list` returns bounded timer rows, and
+`action=cancel` cancels by `timer_id` or `label`. The body is `[timer] …` or
+`[timer:<label>] …`. At most 8 timers may be active per session, attempts are
+bounded to 3, and delivery waits for the session to become idle through the
+normal deferred-continuation path. Recurrence is delivery-relative, not cron.
+The tool holds no Worker/Labour slot, creates no plan task, and cannot bypass
+approvals, contracts, sandbox, Verifier, or Integrator. It is Leader-only
+(Manager keeps the read-only orchestrator surface); the Leader bundle target is
+52 and the orchestrator target 44. `vp timers <session>` exposes the same rows
+to the operator. See ADR-0280. Tests: 5,172 Rust passed / 0 failed / 6 ignored;
+Swift 797 (665 app + 132 helper).
 
 **Read-only review packet and harness profile (2026-12-09).**
 `session.review` / `vp review` composes one bounded, regenerated evidence packet
@@ -317,12 +322,16 @@ compatibility, budget, usage, cache, citations, and warnings. Sections degrade
 to `partial|unavailable|error` independently; the packet declares
 `authority=read_only_evidence` and never authorizes approval, a Verifier
 verdict, merge, or shipping. It appends no event, calls no provider, and never
-creates a worktree; patch excerpts are opt-in and capped. `vp-bench` adds
+creates a worktree; patch excerpts are opt-in and capped. Manage Dash →
+Usage & Budget renders a read-only `ReviewPacketCard` (no patch, no
+approve/merge/retry/cancel/ship control, no polling; a packet for another
+session is rejected). `vp-bench` adds
 `--profile baseline|instrumented`; `instrumented` only records the first
 prompt-prefix tool surface, post-edit/commit event ordering, and retry/tool-error
 taxonomy. All runs in one report must share a profile, old JSON decodes as
 baseline, and `compare` warns on a profile mismatch without claiming a model or
-runtime comparison. See ADR-0281.
+runtime comparison. See ADR-0281. Tests: 5,172 Rust passed / 0 failed / 6
+ignored; Swift 797 (665 app + 132 helper).
 
 ## Commands
 

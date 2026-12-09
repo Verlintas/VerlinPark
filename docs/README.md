@@ -25,7 +25,7 @@
 | **Reference** | [AGENT_PROMPT_RESEARCH.md](AGENT_PROMPT_RESEARCH.md) | 主流编码 Agent 系统提示词调研：OpenCode/Codex/Claude Code/Gemini CLI/Cline/Aider/Cursor/Devin 的组装方式、共同模式、差异与证据边界（2026-11-30，附 3 份源码级详细报告） |
 | **Reference** | [PROMPT_ABLATION_2026-11-30.md](PROMPT_ABLATION_2026-11-30.md) | `plan-worker-chain` 3+3 真实 DeepSeek prompt ablation：baseline/current 均 3/3，但 current +38% tokens、+6.8% illustrative cost；明确是描述性小样本，任务不覆盖失败测试/陈旧证据场景 |
 | **Current** | [EFFICIENCY_PLAYBOOK.md](EFFICIENCY_PLAYBOOK.md) | OpenCode + Orca 效率研究的本地基线、E1–E8 实现清单、验收与并行边界；防止上下文压缩丢失计划 |
-| **Plan** | [REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md](REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md) | `session.review` 只读审查包与 measurement-only harness profile 的 v1 实现（2026-12-09）；明确非审批/合并/发布权威，审查 UI 与行为型变体未实现 |
+| **Plan** | [REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md](REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md) | `session.review` 只读审查包（CLI + Manage Dash 只读卡片）与 measurement-only harness profile 的 v1 实现（2026-12-09/10）；明确非审批/合并/发布权威，行为型变体未实现 |
 | **Reference** | [DELIBERATION_TEAM_TOOLING_RESEARCH.md](DELIBERATION_TEAM_TOOLING_RESEARCH.md) | 2026-12-06 前沿调研：深思考/多 Agent 讨论的实证边界、来源时效与引用校验、团队自优化的证据门槛、Agent 自制工具的供应链风险与晋升门禁 |
 | **Current** | [LONG_TASK_RUNTIME_PLAN.md](LONG_TASK_RUNTIME_PLAN.md) | R1–R4 长任务 runtime 计划与实现记录：durable run journal、remote workspace、program/milestone、native computer；已完成 +42k 行验收 |
 | **Current** | [CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md](CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md) | C1–C4 长任务第二轮计划与实现记录：tool-output paging/compaction、cross-process fencing、hybrid memory、cost-per-solved-task harness；已完成 +38k 行验收 |

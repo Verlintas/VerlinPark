@@ -8876,3 +8876,51 @@ mod custos_cli_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod timer_cli_tests {
+    use super::*;
+
+    #[test]
+    fn timer_command_parses_default_all_limit_and_cancel() {
+        let cli = Cli::try_parse_from(["vp", "timers", "ses-1"]).expect("parse timers");
+        match cli.command {
+            Command::Timers {
+                session,
+                all,
+                limit,
+                cancel,
+            } => {
+                assert_eq!(session, "ses-1");
+                assert!(!all);
+                assert_eq!(limit, 100);
+                assert!(cancel.is_none());
+            }
+            other => panic!("expected timers, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["vp", "timers", "ses-1", "--all", "--limit", "25"])
+            .expect("parse timers --all");
+        match cli.command {
+            Command::Timers {
+                all, limit, cancel, ..
+            } => {
+                assert!(all);
+                assert_eq!(limit, 25);
+                assert!(cancel.is_none());
+            }
+            other => panic!("expected timers, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["vp", "timers", "ses-1", "--cancel", "con-42"])
+            .expect("parse timers --cancel");
+        match cli.command {
+            Command::Timers { cancel, .. } => {
+                assert_eq!(cancel.as_deref(), Some("con-42"));
+            }
+            other => panic!("expected timers, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["vp", "timers"]).is_err());
+    }
+}

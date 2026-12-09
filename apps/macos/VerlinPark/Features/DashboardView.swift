@@ -440,6 +440,7 @@ struct DashboardView: View {
                 if model.selectedSessionID != nil {
                     AllocationInsightCard()
                     TradeoffQualityCard()
+                    ReviewPacketCard()
                 }
                 ProgressCard(
                     ledger: model.sessionProgress,

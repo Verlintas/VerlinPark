@@ -4463,6 +4463,161 @@ async fn timer_tool_rejects_a_duplicate_active_label() {
 }
 
 #[tokio::test]
+async fn timer_tool_lists_and_cancels_timers() {
+    let dir = TempDir::new().unwrap();
+    let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+        responses: Mutex::new(VecDeque::from(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "timer_set".into(),
+                    name: "timer".into(),
+                    arguments: serde_json::json!({
+                        "seconds": 60,
+                        "note": "check the deploy",
+                        "label": "deploy"
+                    })
+                    .to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "timer_list".into(),
+                    name: "timer".into(),
+                    arguments: serde_json::json!({"action": "list"}).to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "timer_cancel".into(),
+                    name: "timer".into(),
+                    arguments: serde_json::json!({"action": "cancel", "label": "deploy"})
+                        .to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("timers handled".into()),
+                StreamEvent::Done,
+            ],
+        ])),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session(project.id, "timer management".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    service
+        .start(&session.id, "timer management")
+        .await
+        .unwrap();
+    let _ = wait_until_idle(&engine, &session).await;
+
+    let continuations = engine
+        .session_continuations(&session.id, None, Some(200))
+        .await
+        .unwrap()
+        .continuations;
+    let timer = continuations
+        .iter()
+        .find(|continuation| continuation.body.starts_with("[timer:deploy]"))
+        .expect("cancelled timer row remains");
+    assert_eq!(timer.status, "cancelled");
+    assert!(!continuations.iter().any(|continuation| {
+        continuation.body.starts_with("[timer:deploy]")
+            && matches!(
+                continuation.status.as_str(),
+                "pending" | "ready" | "delivering"
+            )
+    }));
+
+    let events = engine.list_events(session.id, 0, 300).await.unwrap();
+    let outputs = events
+        .iter()
+        .filter(|event| event.kind == "tool.finished" && event.payload["name"] == "timer")
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 3);
+    assert!(outputs.iter().any(|event| {
+        event.payload["structured"]["action"] == "set"
+            && event.payload["structured"]["timer_id"].as_str().is_some()
+    }));
+    assert!(outputs.iter().any(|event| {
+        event.payload["structured"]["action"] == "list"
+            && event.payload["structured"]["count"] == 1
+            && event.payload["structured"]["timers"][0]["label"] == "deploy"
+    }));
+    assert!(outputs.iter().any(|event| {
+        event.payload["structured"]["action"] == "cancel"
+            && event.payload["structured"]["status"] == "cancelled"
+    }));
+}
+
+#[tokio::test]
+async fn timer_tool_sets_a_repeating_timer() {
+    let dir = TempDir::new().unwrap();
+    let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
+        responses: Mutex::new(VecDeque::from(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "timer_repeat".into(),
+                    name: "timer".into(),
+                    arguments: serde_json::json!({
+                        "seconds": 60,
+                        "note": "poll the deploy",
+                        "label": "deploy",
+                        "every_secs": 120,
+                        "max_runs": 3
+                    })
+                    .to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("timer set".into()),
+                StreamEvent::Done,
+            ],
+        ])),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session(project.id, "repeating timer".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    service.start(&session.id, "repeating timer").await.unwrap();
+    let _ = wait_until_idle(&engine, &session).await;
+
+    let continuations = engine
+        .session_continuations(&session.id, None, Some(200))
+        .await
+        .unwrap()
+        .continuations;
+    let timer = continuations
+        .iter()
+        .find(|continuation| continuation.body.starts_with("[timer:deploy]"))
+        .expect("repeating timer");
+    assert_eq!(timer.recurrence_every_secs, Some(120));
+    assert_eq!(timer.recurrence_max_runs, 3);
+
+    let events = engine.list_events(session.id, 0, 200).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == "tool.finished"
+            && event.payload["name"] == "timer"
+            && event.payload["structured"]["recurring"] == true
+            && event.payload["structured"]["every_secs"] == 120
+            && event.payload["structured"]["max_runs"] == 3
+    }));
+}
+
+#[tokio::test]
 async fn injects_a_bounded_focus_nudge_on_a_long_run() {
     let dir = TempDir::new().unwrap();
     let mut responses = VecDeque::new();

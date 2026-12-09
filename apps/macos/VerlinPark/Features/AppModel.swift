@@ -199,6 +199,12 @@ final class AppModel {
     var sessionTradeoffs: TradeoffView?
     var sessionTradeoffsError: String?
     var sessionTradeoffsBusy = false
+    // Read-only `session.review` packet. Loaded only by the visible review card
+    // or an explicit refresh; a packet for another session is rejected.
+    var reviewPacket: SessionReviewPacketView?
+    var reviewMarkdown: String?
+    var reviewError: String?
+    var reviewBusy = false
     var sessionResourceTopUpBusy = false
     var sessionResourceTopUpError: String?
     var sessionResourceTopUpNotice: String?
@@ -1116,6 +1122,17 @@ final class AppModel {
         return sessionTradeoffs
     }
 
+    /// Read-only review packet for the selected session only. A packet for a
+    /// different session is never shown as current.
+    var selectedReviewPacket: SessionReviewPacketView? {
+        guard let sessionID = selectedSessionID, let reviewPacket,
+              reviewPacket.isForSession(sessionID)
+        else {
+            return nil
+        }
+        return reviewPacket
+    }
+
     /// A disabled rescue action must explain itself. This mirrors only the
     /// client-side proof; daemon eligibility remains authoritative for every
     /// allowed request.
@@ -1364,6 +1381,10 @@ final class AppModel {
         sessionTradeoffs = nil
         sessionTradeoffsError = nil
         sessionTradeoffsBusy = false
+        reviewPacket = nil
+        reviewMarkdown = nil
+        reviewError = nil
+        reviewBusy = false
         sessionResourceTopUpBusy = false
         sessionResourceTopUpError = nil
         sessionResourceTopUpNotice = nil
@@ -5638,6 +5659,63 @@ final class AppModel {
     /// Explicit refresh for the visible trade-off/quality card.
     func refreshSessionTradeoffs() async {
         await loadSessionTradeoffs()
+    }
+
+    /// Read-only `session.review` evidence packet for the selected session.
+    /// The card loads it when visible or on explicit refresh; there is no
+    /// background polling. A response for another session is rejected rather
+    /// than displayed, and the patch body is never requested.
+    func loadReviewPacket(silent: Bool = false) async {
+        guard let sessionID = selectedSessionID else {
+            reviewPacket = nil
+            reviewMarkdown = nil
+            reviewError = nil
+            reviewBusy = false
+            return
+        }
+        guard !reviewBusy else { return }
+        let generation = selectionGeneration
+        if !silent {
+            reviewBusy = true
+        }
+        defer {
+            if isCurrent(sessionID: sessionID, generation: generation) {
+                reviewBusy = false
+            }
+        }
+        do {
+            let result = try await core.sessionReview(sessionID: sessionID)
+            guard isCurrent(sessionID: sessionID, generation: generation) else { return }
+            guard let review = result.review else {
+                reviewPacket = nil
+                reviewMarkdown = nil
+                reviewError = BudgetValidationIssue(
+                    code: "INVALID_REVIEW_RESPONSE",
+                    message: "The daemon returned no review packet; no local state was changed."
+                ).displayText
+                return
+            }
+            guard review.isForSession(sessionID) else {
+                reviewPacket = nil
+                reviewMarkdown = nil
+                reviewError = BudgetValidationIssue(
+                    code: "INVALID_REVIEW_RESPONSE",
+                    message: "The daemon returned a review packet for a different session; no local state was changed."
+                ).displayText
+                return
+            }
+            reviewPacket = review
+            reviewMarkdown = result.markdown
+            reviewError = nil
+        } catch {
+            guard isCurrent(sessionID: sessionID, generation: generation) else { return }
+            reviewError = BudgetValidationIssue.from(error).displayText
+        }
+    }
+
+    /// Explicit refresh for the visible review packet card.
+    func refreshReviewPacket() async {
+        await loadReviewPacket()
     }
 
     /// Read-only delivery state for the selected session. It carries the

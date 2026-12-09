@@ -19,6 +19,10 @@
   worktree creation. Patch excerpts are opt-in (16 KiB default, 64 KiB cap);
   Markdown is capped at 256 KiB and `--output` writes atomically. Safe-mode
   allowlist includes `session.review`.
+- Manage Dash → Usage & Budget adds a read-only `ReviewPacketCard`: authority
+  banner, section status/counts, warnings, and a selectable Markdown sheet,
+  loaded only when visible or on Refresh. It never requests the patch, rejects a
+  packet for another session, and has no approve/merge/retry/cancel/ship control.
 - Added measurement-only `HarnessProfile` to `vp-bench`: `baseline` (default)
   and `instrumented` (first prompt-prefix tool surface, post-edit/commit
   ordering, retry/tool-error taxonomy). Reports persist and validate the
@@ -28,30 +32,30 @@
   partials/no-event-append, CLI parsing/Markdown write, RPC route/safe mode,
   old-JSON decode, mixed-profile rejection, baseline/instrumented equality, and
   compare warnings.
-- Tests: **5,160 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **793 (661 app + 132 helper)**. ADR-0281.
+- Tests: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797 passed
+  (665 app + 132 helper)**. ADR-0281.
 
 ---
 
-## 2026-12-09 Leader timer tool
+## 2026-12-09 Leader timer tool (revised 2026-12-10)
 
-- Added a Leader-only `timer` tool that creates a deadline `session.defer`
-  continuation instead of sleeping in a tool call: `seconds` 30–604800,
-  `note` ≤1000 chars, optional unique `label`, at most 8 active timers, and 3
-  delivery attempts.
-- Delivery waits for the session to become idle through the normal
-  deferred-continuation path; the tool holds no Worker/Labour slot, creates no
-  plan task, and cannot bypass approvals, contracts, sandbox, Verifier, or
-  Integrator. `timer` is read-only/runtime-managed and Leader-only; Manager
-  keeps the read-only orchestrator surface.
-- Tool surface: Leader bundle target 52, orchestrator target 44; catalog
-  ordering and role-surface tests updated. Focus nudge remains the turn-level
-  anti-drift reminder and is unrelated to timer delivery.
-- Tests: input bounds and label parsing; a Leader run test creates a pending
-  `[timer:deploy]` continuation with `tool.finished` success; bundle,
-  role-matrix, duplicate-label, and dynamic-MCP tests pass.
-- Tests: **5,160 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **793 (661 app + 132 helper)**. ADR-0280.
+- Leader-only `timer` manages deadline `session.defer` continuations instead of
+  sleeping: `action=set` (default) takes `seconds` 30–604800, `note` ≤1000,
+  optional unique `label`, `every_secs`, and `max_runs` (1–100, default 10);
+  `action=list` returns bounded rows; `action=cancel` cancels by id or label.
+- At most 8 active timers and 3 delivery attempts; recurrence is
+  delivery-relative (not cron), and cancelling the current row stops the series.
+- Delivery waits for idle through the normal deferred-continuation path; the
+  tool holds no Worker/Labour slot, creates no plan task, and cannot bypass
+  approvals, contracts, sandbox, Verifier, or Integrator. `timer` is
+  read-only/runtime-managed and Leader-only; Manager keeps the read-only
+  orchestrator surface. `vp timers <session>` exposes the same rows to operators.
+- Tool surface: Leader bundle target 52, orchestrator target 44; catalog,
+  role-matrix, and dynamic-MCP tests still pass.
+- Tests: action/bounds/recurrence parsing; run tests for set, list+cancel,
+  repeat, duplicate label, and bundle/role matrices.
+- Tests: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797 passed
+  (665 app + 132 helper)**. ADR-0280.
 
 ---
 

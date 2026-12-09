@@ -2167,6 +2167,18 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// List `[timer]` deferred continuations for a session.
+    Timers {
+        session: String,
+        /// Include terminal timers (delivered, cancelled, failed).
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Cancel one timer continuation by id and print the result.
+        #[arg(long, value_name = "ID")]
+        cancel: Option<String>,
+    },
     /// Cancel a pending or ready deferred continuation.
     ContinuationCancel { id: String },
     /// Show the token-free delivery claim state for one continuation.

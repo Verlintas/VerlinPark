@@ -1,6 +1,6 @@
 # Agent tool access matrix
 
-- Snapshot: 2026-12-09
+- Snapshot: 2026-12-10
 - Source of truth: `crates/vp-core/src/agent/schemas.rs` (advertised schema) and
   `crates/vp-core/src/agent.rs` (`AgentRole::allows_tool` / `role_tool_surface`).
 - This lists **advertised built-in tools**. Actual execution still passes the
@@ -120,6 +120,10 @@
 - `delegate_acp` is Leader/Manager only. `delegate_many` and `scout` are
   Manager only; `submit_verdict` is Verifier only; the plan tools are Leader
   only.
+- `timer` is Leader-only and manages `[timer]` deferred continuations:
+  `action=set` (optional `every_secs`/`max_runs`), `action=list`, and
+  `action=cancel` by id or label. `vp timers <session>` exposes the same rows
+  to the operator.
 - `browser` and `computer` require the packaged helper/permissions and the
   daemon-wide GUI lease. They are advertised only to Leader and coding
   Worker/Labour.
