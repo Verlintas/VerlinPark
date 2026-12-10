@@ -11,6 +11,11 @@
 - Scope note: **CUSTOS Observer and CUSTOS Advanced are V1. VP Advanced is a
   future private product/fork and is not V1.** Do not shorten “CUSTOS
   Advanced” to “Advanced” in normative text.
+- Target repo (owner clarification 2026-12-10): **V1 is VerlinPark itself**
+  (`/Users/apple/orca/projects/VerlinPark`). There is no separate target
+  project to choose; Phase 0 still needs the VerlinPark baseline, not a new
+  repository. VP Advanced is a later copy of the V1 repository, not a V1
+  target.
 
 ## Verdict
 
@@ -24,7 +29,8 @@ worktrees, Verifier, deterministic Integrator, budgets, approvals, recovery,
 and a very large test suite. The weakest parts are the V1 Definition of Done:
 the S0/S1 ledger is not empty, Phase 0/2/3/4 are not complete, CUSTOS Advanced
 L4 does not exist, CUSTOS has never been installed on the primary machine, and
-no acceptance scenario has run on a confirmed target project.
+no acceptance scenario has run on the real VerlinPark repo with recorded V1
+evidence.
 
 ## Scorecard
 
@@ -55,7 +61,7 @@ materially accurate.
 
 ## Open S0/S1 blockers
 
-V1 requires S0/S1 empty and S2 items affecting the target project empty
+V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 (`docs/V1_FINAL_PLAN.md:685`). Current ledger:
 
 | Item | Sev | Status | What closes it |
@@ -87,14 +93,15 @@ closed.
 | 7 | Backup/restore | Partial | Restore a real data directory; 100k-blob cap drill |
 | 8 | Collab Inspector/Direct Channel | Partial | GUI send to running Worker; idle identity inbox; every role; redaction/bounds |
 
-No scenario has run on a confirmed V1 target project. Phase 0 was never
-completed; live work used temp/isolated repos.
+No scenario has run on VerlinPark itself. Phase 0 was never completed; live
+work used temp/isolated repos. The target is not a separate project: it is this
+repository.
 
 ## Phases
 
 | Phase | Status |
 |---|---|
-| 0 — target project + baseline | **Not done** |
+| 0 — VerlinPark baseline | **Not done** |
 | 1 — correctness/data safety/truthfulness | Partial (S0/S1 above) |
 | 2 — scale/precision/Inspector | Partial (10-task live, 100-task structural, no soak) |
 | 3 — personal dogfood | **Not done** |
@@ -170,9 +177,9 @@ target-only banner. Remaining:
 
 ## Shortest credible path
 
-1. **Phase 0**: confirm the real target repo; record languages/build/test/
-   duration; run 3 baseline tasks; freeze scope and choose `v1.0.0` vs
-   `v0.1.0`.
+1. **Phase 0**: baseline the VerlinPark repo itself; record languages/build/
+   test/duration; run 3 baseline tasks on it; freeze scope and choose `v1.0.0`
+   vs `v0.1.0`.
 2. **Close S0/S1**: SEC-PERSIST → COMPUTER-CODE/SHELL-TRUST → PLAN-REVISE /
    BACKUP-CAP; then live BUDGET-TEAMPLAN/EFFECT-RECOVERY evidence.
 3. **CUSTOS**: primary-machine Observer acceptance; implement/VM-drill L4
@@ -196,7 +203,7 @@ the full current CUSTOS design and remote evidence remain in scope.
 
 ## Top five blockers, in order
 
-1. **Phase 0 target project + baseline** — gates every acceptance scenario.
+1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **SEC-PERSIST (S0)** — the only S0; content/messages/artifacts/journal still
    un-redacted.
 3. **COMPUTER-CODE + SHELL-TRUST (S1)** — unsandboxed native execution and

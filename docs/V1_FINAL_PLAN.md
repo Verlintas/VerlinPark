@@ -420,7 +420,9 @@ cost and the missing live GUI running-Worker send, are listed in
 
 No business-code changes.
 
-- Confirm the target project is a single Git repository for V1.
+- Target project (owner clarification 2026-12-10): **VerlinPark itself** is the
+  single V1 target repository. Do not choose or require a separate target
+  project; VP Advanced is a later copy of the V1 repository, not a V1 target.
 - Record languages, build/test commands, test duration, branch/review policy,
   CI, secrets, and expected task sizes.
 - Define the 8 acceptance scenarios above.
