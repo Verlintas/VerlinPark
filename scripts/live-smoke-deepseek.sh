@@ -134,6 +134,10 @@ PY
 
 PROJECT_JSON=$("$VP" --data-dir "$DATA" --json project-add "$REPO" --name live-smoke)
 PROJECT=$(printf '%s' "$PROJECT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+# This throwaway smoke runs with unattended approvals so no operator is present.
+# Acknowledge CUSTOS Observer for this temporary project only; the gate remains
+# active for real projects and high-value work still requires Advanced.
+"$VP" --data-dir "$DATA" --json custos-policy-set "$PROJECT" --acknowledge-observer >/dev/null
 
 SESSION_JSON=$(
     "$VP" --data-dir "$DATA" --json session-new "$PROJECT" \

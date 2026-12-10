@@ -17,6 +17,28 @@ authoritative for items discovered before the live round. Those rows are not
 silently re-marked here without a new audit; they are tracked as `OPEN (carried)`
 until their own evidence closes them.
 
+## Live round evidence (2026-12-10)
+
+Real provider: `deepseek-v4.1-flash-1017` (single model) at
+`https://www.zhongkeyunx.com/v1` via an environment-only key. The key is stored
+outside the repository in a 0600 file for explicit test runs; it was not written
+to the repository, events, logs, UI, or this document. The data directory and
+repository were temporary test fixtures, not the owner's live daemon data.
+
+| Run | Result |
+|---|---|
+| Provider stream | 27 chunks; 65 input / 233 output; completion contained `DONE` |
+| Tool-calling probe | `tool_calling=true`, tool `probe_echo`, latency 2,618 ms |
+| Cache bench (4 turns, small prefix) | 19,298 input / 14,208 cache read / 5,090 miss; 73.62% hit; p50 96.79% / p95 98.63%; $0.002029. Scenario is explicitly unrealistic/small-prefix and does **not** claim the 99.5% long-prefix acceptance target. |
+| Full Leader E2E | 6 provider calls; 83,025 input / 1,683 output / 68,224 cache read; 82.17% hit; session ended `idle`; exact `write_file` content passed; no key persisted |
+
+The smoke script now acknowledges CUSTOS Observer for its temporary project
+only, because unattended approvals are gated by the CUSTOS policy. No CUSTOS
+install, root action, VM drill, or primary-machine operation was performed.
+
+This is a baseline provider/tool-loop run, not the Phase 2 multi-Worker/Auto
+Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence.
+
 ## Live round evidence (2026-11-23)
 
 Real provider: DeepSeek `deepseek-flash` at `https://api.deepseek.com` via an
