@@ -8,6 +8,29 @@
 
 ---
 
+## 2026-12-10 V1 S1 safety gates: native execution consent and shell trust
+
+- `computer` and `run_script` are now gated by explicit project consent:
+  `ProjectRunPolicy.experimental_tools` (default off) sets
+  `ToolCapabilities::ExperimentalTools`; `computer` needs both the packaged
+  helper and consent, `run_script` needs consent. All budget modes consult the
+  project policy; a capability probe alone is not consent. CLI
+  `project-run-policy-set --experimental-tools` and the Manage Dash RunPolicy
+  sheet expose the toggle. Approvals/contract/effects/GUI lease/Verifier/
+  Integrator remain in force; neither surface is an OS sandbox.
+- `project.add` now records shell trust. Omitted `shell_trust` defaults to
+  hardened (`network=deny`, `restrict_home`, `read_jail`); `standard` is an
+  explicit permissive decision. Unknown values fail closed with
+  `SHELL_TRUST_INVALID` before insertion, and a failed policy write removes the
+  new project row. CLI defaults to hardened and supports `--standard-shell`.
+- Tests: tool capability/gate counts and helper+consent pairs; fixed/Auto
+  default-off and explicit opt-in surfaces; daemon default-hardened, explicit
+  standard, and invalid-trust paths; CLI/Swift decode and toggle tests.
+- Evidence: **5,188 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. Live/VM verification of these gates is still
+  pending. ADR-0282.
+
+---
 ## 2026-12-09 Read-only review packet and harness profile
 
 - Added `session.review` / `vp review`: one bounded evidence packet composed

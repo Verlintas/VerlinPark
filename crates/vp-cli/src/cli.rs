@@ -842,9 +842,13 @@ pub(crate) enum Command {
         name: Option<String>,
         /// Explicit first-run trust decision: deny shell network access and
         /// deny HOME/volume reads outside the worktree, scratch, and toolchain
-        /// allowlist. The policy can be relaxed later with `shell-policy-set`.
-        #[arg(long)]
+        /// allowlist. This is the default; the flag is kept for clarity.
+        #[arg(long, conflicts_with = "standard_shell")]
         hardened_shell: bool,
+        /// Record the permissive shell/network policy explicitly instead of the
+        /// default hardened policy.
+        #[arg(long, conflicts_with = "hardened_shell")]
+        standard_shell: bool,
     },
     /// Remove a project entry that has no sessions, identities, workspaces, or
     /// intake tasks. Repository files are never touched.
@@ -2604,6 +2608,13 @@ pub(crate) enum Command {
         /// Restrict reallocation sources to the target department.
         #[arg(long, conflicts_with = "auto_reallocate_cross_department")]
         no_auto_reallocate_cross_department: bool,
+        /// Explicitly enable unsandboxed native execution surfaces
+        /// (`computer` and `run_script`). Default off.
+        #[arg(long, conflicts_with = "no_experimental_tools")]
+        experimental_tools: bool,
+        /// Disable unsandboxed native execution surfaces.
+        #[arg(long, conflicts_with = "experimental_tools")]
+        no_experimental_tools: bool,
     },
     /// Enable or disable unlimited budget mode for a session.
     SessionUnlimited {

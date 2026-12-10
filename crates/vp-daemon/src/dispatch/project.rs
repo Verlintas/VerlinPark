@@ -8,13 +8,51 @@ pub(super) async fn handle(
     match request.method.as_str() {
         "project.add" => match parse_params::<AddProjectParams>(request.params) {
             Ok(params) => {
+                let trust = params
+                    .shell_trust
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("hardened")
+                    .to_ascii_lowercase();
+                let policy = match trust.as_str() {
+                    "hardened" => vp_protocol::types::ShellPolicy {
+                        network: "deny".into(),
+                        read_deny: Vec::new(),
+                        restrict_home: true,
+                        read_jail: true,
+                    },
+                    "standard" => vp_protocol::types::ShellPolicy::default(),
+                    other => {
+                        return RpcResponse::error(
+                            id,
+                            RpcError::with_data(
+                                codes::INVALID_PARAMS,
+                                format!(
+                                    "shell_trust must be 'hardened' or 'standard', got '{other}'"
+                                ),
+                                json!({"code": "SHELL_TRUST_INVALID"}),
+                            ),
+                        );
+                    }
+                };
                 if let Err(error) = state.engine.preflight_project(&params.root).await {
                     return internal_error(id, error);
                 }
-                match state.engine.add_project(params.root, params.name).await {
-                    Ok(project) => RpcResponse::success(id, project),
-                    Err(error) => internal_error(id, error),
+                let project = match state.engine.add_project(params.root, params.name).await {
+                    Ok(project) => project,
+                    Err(error) => return internal_error(id, error),
+                };
+                if let Err(error) = state
+                    .engine
+                    .set_shell_policy(project.id.as_str(), policy)
+                    .await
+                {
+                    // Do not leave a project without its recorded trust policy.
+                    let _ = state.engine.remove_project(project.id.clone()).await;
+                    return internal_error(id, error);
                 }
+                RpcResponse::success(id, project)
             }
             Err(response) => response_with_id(id, response),
         },

@@ -338,6 +338,22 @@ baseline, and `compare` warns on a profile mismatch without claiming a model or
 runtime comparison. See ADR-0281. Tests: 5,184 Rust passed / 0 failed / 6
 ignored; Swift 802 (670 app + 132 helper).
 
+**V1 S1 safety gates (2026-12-10).** `computer` and `run_script` now require
+explicit project consent via `ProjectRunPolicy.experimental_tools` (default
+off), surfaced as `ToolCapability::ExperimentalTools`; `computer` also needs the
+packaged helper, and `run_script` needs consent. All budget modes consult the
+project policy; a capability probe is not consent. CLI
+`project-run-policy-set --experimental-tools` and the Manage Dash RunPolicy
+sheet expose it. Approvals, contracts, effects, GUI lease, Verifier, and
+Integrator remain in force; neither surface is an OS sandbox. `project.add`
+records shell trust: omitted trust defaults to hardened (`network=deny`,
+`restrict_home`, `read_jail`), `standard` is explicit, unknown values fail
+closed with `SHELL_TRUST_INVALID`, and a failed policy write removes the new
+project row. `vp project-add` defaults hardened and supports
+`--standard-shell`. See ADR-0282. Tests: 5,188 Rust passed / 0 failed / 6
+ignored; Swift 802 (670 app + 132 helper). Live/VM acceptance of these gates
+is still pending.
+
 ## Commands
 
 ```bash

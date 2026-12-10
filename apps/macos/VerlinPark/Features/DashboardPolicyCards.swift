@@ -662,6 +662,7 @@ struct ProjectRunPolicySheet: View {
                     stopPolicy
                     autoRescuePolicy
                     autoEnvelopePolicy
+                    experimentalToolsPolicy
                     validationLine
                     feedback
                     note
@@ -820,6 +821,24 @@ struct ProjectRunPolicySheet: View {
             .controlSize(.small)
             Text(
                 "Explicit project opt-in. The daemon grants at most one automatic completion-reserve rescue per session, only for eligible fixed-budget near-completion work. It never adds budget, removes caps, changes model routing, or bypasses Verifier/Integrator; approvals, sandbox, and task contracts still apply. Off by default."
+            )
+            .font(VPTheme.mono(7))
+            .foregroundStyle(VPTheme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(!projectMatches || model.projectRunPolicyBusy)
+    }
+
+    private var experimentalToolsPolicy: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(
+                "Allow unsandboxed native execution (computer, run_script)",
+                isOn: valueBinding(\.experimentalTools)
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            Text(
+                "Explicit project opt-in. When off, the daemon does not advertise native Accessibility/CGEvent `computer` or in-process QuickJS `run_script`, even if the helper is installed. When on, those tools still pass the normal approvals, task contract, effect receipts, GUI lease, and audit paths; they are not an OS sandbox. Off by default."
             )
             .font(VPTheme.mono(7))
             .foregroundStyle(VPTheme.textTertiary)

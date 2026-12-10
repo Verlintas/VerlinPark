@@ -108,39 +108,22 @@ pub(super) async fn dispatch(
         Command::ProjectAdd {
             path,
             name,
-            hardened_shell,
+            hardened_shell: _,
+            standard_shell,
         } => {
             let root = path
                 .canonicalize()
                 .with_context(|| format!("resolving {}", path.display()))?;
-            let project = rpc(
+            rpc(
                 &discovery,
                 "project.add",
-                json!({"root": root, "name": name}),
+                json!({
+                    "root": root,
+                    "name": name,
+                    "shell_trust": if standard_shell { "standard" } else { "hardened" },
+                }),
             )
-            .await?;
-            if hardened_shell {
-                let project_id = project["id"]
-                    .as_str()
-                    .context("project.add did not return an id")?;
-                let current = rpc(
-                    &discovery,
-                    "project.shell_policy.get",
-                    json!({"project_id": project_id}),
-                )
-                .await?;
-                let mut policy = current["policy"].clone();
-                policy["network"] = json!("deny");
-                policy["restrict_home"] = json!(true);
-                policy["read_jail"] = json!(true);
-                rpc(
-                    &discovery,
-                    "project.shell_policy.set",
-                    json!({"project_id": project_id, "policy": policy}),
-                )
-                .await?;
-            }
-            project
+            .await?
         }
         Command::ProjectRemove { project, yes } => {
             if !yes {
@@ -697,6 +680,8 @@ pub(super) async fn dispatch(
             no_auto_persist_envelopes,
             auto_reallocate_cross_department,
             no_auto_reallocate_cross_department,
+            experimental_tools,
+            no_experimental_tools,
         } => {
             if profile.is_none()
                 && reserve.is_none()
@@ -710,9 +695,11 @@ pub(super) async fn dispatch(
                 && !no_auto_persist_envelopes
                 && !auto_reallocate_cross_department
                 && !no_auto_reallocate_cross_department
+                && !experimental_tools
+                && !no_experimental_tools
             {
                 bail!(
-                    "pass at least one of --profile, --reserve, --attention-cap, --no-progress-turns, --auto-rescue, --no-auto-rescue, --auto-reallocate-envelopes, --no-auto-reallocate-envelopes, --auto-persist-envelopes, --no-auto-persist-envelopes, --auto-reallocate-cross-department, or --no-auto-reallocate-cross-department"
+                    "pass at least one of --profile, --reserve, --attention-cap, --no-progress-turns, --auto-rescue, --no-auto-rescue, --auto-reallocate-envelopes, --no-auto-reallocate-envelopes, --auto-persist-envelopes, --no-auto-persist-envelopes, --auto-reallocate-cross-department, --no-auto-reallocate-cross-department, --experimental-tools, or --no-experimental-tools"
                 );
             }
             if auto_rescue && no_auto_rescue {
@@ -732,6 +719,9 @@ pub(super) async fn dispatch(
                 bail!(
                     "--auto-reallocate-cross-department and --no-auto-reallocate-cross-department are mutually exclusive"
                 );
+            }
+            if experimental_tools && no_experimental_tools {
+                bail!("--experimental-tools and --no-experimental-tools are mutually exclusive");
             }
             // Read-modify-write: unspecified fields keep the stored policy.
             let current = rpc(
@@ -783,6 +773,12 @@ pub(super) async fn dispatch(
             }
             if no_auto_reallocate_cross_department {
                 policy.auto_reallocate_cross_department = false;
+            }
+            if experimental_tools {
+                policy.experimental_tools = true;
+            }
+            if no_experimental_tools {
+                policy.experimental_tools = false;
             }
             rpc(
                 &discovery,
@@ -1285,6 +1281,8 @@ mod tests {
                 no_auto_persist_envelopes,
                 auto_reallocate_cross_department,
                 no_auto_reallocate_cross_department,
+                experimental_tools,
+                no_experimental_tools,
             } => {
                 assert_eq!(project, "proj-1");
                 assert_eq!(profile.as_deref(), Some("fast"));
@@ -1299,6 +1297,8 @@ mod tests {
                 assert!(!no_auto_persist_envelopes);
                 assert!(auto_reallocate_cross_department);
                 assert!(!no_auto_reallocate_cross_department);
+                assert!(!experimental_tools);
+                assert!(!no_experimental_tools);
             }
             other => panic!("expected project-run-policy-set, got {other:?}"),
         }

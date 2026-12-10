@@ -2597,6 +2597,11 @@ mod governor_cli_tests {
             Command::ProjectAdd { hardened_shell, .. } => assert!(hardened_shell),
             other => panic!("expected project-add, got {other:?}"),
         }
+        let cli = parse(&["vp", "project-add", "/tmp/repo", "--standard-shell"]);
+        match cli.command {
+            Command::ProjectAdd { standard_shell, .. } => assert!(standard_shell),
+            other => panic!("expected project-add, got {other:?}"),
+        }
         let cli = parse(&["vp", "project-remove", "project-1", "--yes"]);
         match cli.command {
             Command::ProjectRemove { project, yes } => {

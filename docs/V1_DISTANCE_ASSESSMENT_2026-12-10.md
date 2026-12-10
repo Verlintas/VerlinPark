@@ -67,8 +67,8 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | Item | Sev | Status | What closes it |
 |---|---|---|---|
 | SEC-PERSIST | **S0** | Partial | Redactor covers tool/approval event+row payloads only; file content, messages, artifacts/sources, journal/effect inputs still persist. Close with persistence-boundary redaction or an owner-signed non-goal. |
-| COMPUTER-CODE | S1 | Open | `computer` and `run_script` remain advertised by default; add an explicit project-level opt-in or remove them from default bundles. Capability checks are not consent. |
-| SHELL-TRUST | S1 | Partial | GUI wizard records a trust decision; non-GUI `project.add` still gets permissive defaults. Require a recorded decision on every path; consider `network=deny`/read-jail defaults. |
+| COMPUTER-CODE | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `ProjectRunPolicy.experimental_tools` defaults off and gates `computer`/`run_script`; helper/probe is not consent. ADR-0282. |
+| SHELL-TRUST | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `project.add` records hardened (default) or standard trust; invalid values fail closed. ADR-0282. |
 | BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
 | PLAN-REVISE | S1 | Open | Only `plan_fanout` + operator RPC/CLI; no general in-run bounded revision tool. |
 | BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
@@ -137,8 +137,9 @@ an explicit V1 de-scope ADR.
   `read_jail=false`. A prompt-injected command classified as safe can read or
   exfiltrate un-denylisted data. V1 §6.1 requires a safe first-run posture or
   explicit trust.
-- Native `computer` and `run_script` are capability-gated, not safety-gated;
-  this is the same COMPUTER-CODE S1 gap.
+- Native `computer` and `run_script` now require explicit project consent
+  (ADR-0282); live/VM acceptance is still pending. They remain unsandboxed
+  surfaces, not OS sandboxes.
 - Verifier “read-only” means no write/edit tools; it still has `shell`,
   `run_project_task`, `process`, `local_http`, and `remote_exec`, mitigated by a
   detached clone and post-run guard. The docs should state the exact guarantee.
@@ -206,8 +207,8 @@ the full current CUSTOS design and remote evidence remain in scope.
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **SEC-PERSIST (S0)** — the only S0; content/messages/artifacts/journal still
    un-redacted.
-3. **COMPUTER-CODE + SHELL-TRUST (S1)** — unsandboxed native execution and
-   permissive non-GUI trust defaults.
+3. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
+   run the live/VM acceptance that proves default-off and hardened project-add.
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
    (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
 5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release

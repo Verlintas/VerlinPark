@@ -1683,6 +1683,7 @@ mod project_run_policy_rebuild_tests {
                 auto_reallocate_envelopes: true,
                 auto_persist_envelopes: true,
                 auto_reallocate_cross_department: true,
+                experimental_tools: false,
             };
             engine
                 .set_project_run_policy(SetProjectRunPolicyParams {

@@ -422,14 +422,21 @@ pub(in crate::agent) async fn resolve_tool_surface(
             BudgetMode::Unlimited => "unlimited_standard",
             _ => "fixed_standard",
         };
-        return ToolSurface::standard_with(crate::tool_bundle::ToolCapabilities::default(), reason);
+        let experimental = experimental_tools_enabled(engine, &session.project_id).await;
+        let capabilities = crate::tool_bundle::ToolCapabilities {
+            experimental_tools_enabled: experimental,
+            ..Default::default()
+        };
+        return ToolSurface::standard_with(capabilities, reason);
     }
     let policy = status.policy.unwrap_or_default();
     if !policy.auto_tool_bundle {
-        return ToolSurface::standard_with(
-            crate::tool_bundle::ToolCapabilities::default(),
-            "auto_tool_bundle_disabled_standard",
-        );
+        let experimental = experimental_tools_enabled(engine, &session.project_id).await;
+        let capabilities = crate::tool_bundle::ToolCapabilities {
+            experimental_tools_enabled: experimental,
+            ..Default::default()
+        };
+        return ToolSurface::standard_with(capabilities, "auto_tool_bundle_disabled_standard");
     }
     let capabilities = probe_tool_capabilities(engine, &session.project_id).await;
     if spec.role == AgentRole::Leader {
@@ -465,6 +472,19 @@ pub(in crate::agent) async fn resolve_tool_surface(
 /// an unavailable server is reported as a typed `LSP_UNAVAILABLE` tool error.
 /// The artifact store also defaults to available because `ArtifactPolicy` has no
 /// enabled bit; a failed policy read is permissive.
+/// Project policy is the consent for unsandboxed native execution. A missing
+/// or failed policy read is false, so neither `computer` nor `run_script` is
+/// advertised until the operator explicitly opts in.
+async fn experimental_tools_enabled(engine: &Engine, project_id: &str) -> bool {
+    match engine.get_project_run_policy(project_id).await {
+        Ok(result) => result.policy.experimental_tools,
+        Err(error) => {
+            tracing::warn!(%error, project_id, "experimental-tools policy probe failed; hiding native execution");
+            false
+        }
+    }
+}
+
 async fn probe_tool_capabilities(
     engine: &Engine,
     project_id: &str,
@@ -490,6 +510,7 @@ async fn probe_tool_capabilities(
         gui_tool_available_from("browser", |name| std::env::var(name).ok());
     capabilities.computer_helper_available =
         gui_tool_available_from("computer", |name| std::env::var(name).ok());
+    capabilities.experimental_tools_enabled = experimental_tools_enabled(engine, project_id).await;
     capabilities.web_search_configured =
         web_search_configured_from(|name| std::env::var(name).ok());
     capabilities.artifacts_enabled = match engine.get_artifact_policy(project_id).await {
@@ -1099,10 +1120,11 @@ mod tool_surface_tests {
         let spec = preview_spec(AgentRole::Leader, AgentProfile::Coding, None);
         let surface = resolve_tool_surface(&engine, &session, &spec).await;
         assert_eq!(surface.mode, crate::tool_bundle::ToolBundleMode::Standard);
-        assert_eq!(
-            surface.capabilities,
-            crate::tool_bundle::ToolCapabilities::default()
-        );
+        let expected = crate::tool_bundle::ToolCapabilities {
+            experimental_tools_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(surface.capabilities, expected);
         assert_eq!(surface.reason, "fixed_standard");
 
         let config = test_config(&engine);
@@ -1111,10 +1133,44 @@ mod tool_surface_tests {
             frozen.selection.kind,
             crate::tool_bundle::ToolBundleKind::Leader
         );
-        for expected in ["shell", "write_file", "apply_patch", "browser", "computer"] {
+        for expected in ["shell", "write_file", "apply_patch", "browser"] {
             assert!(frozen.contains(expected), "missing {expected}");
         }
+        // Unsandboxed native execution is opted in per project, not implied by
+        // a fixed/unlimited budget mode.
+        assert!(!frozen.contains("computer"));
+        assert!(!frozen.contains("run_script"));
         assert_no_duplicate_tools(&frozen);
+    }
+
+    #[tokio::test]
+    async fn experimental_tools_require_an_explicit_project_opt_in() {
+        let (_data, _repo, engine, project) = fixture().await;
+        let session = fixed_session(&engine, &project.id).await;
+        let spec = preview_spec(AgentRole::Leader, AgentProfile::Coding, None);
+        let hidden = resolve_tool_surface(&engine, &session, &spec).await;
+        let config = test_config(&engine);
+        let hidden = frozen_tool_bundle_with_surface(&config, &spec, &[], hidden);
+        assert!(!hidden.contains("computer"));
+        assert!(!hidden.contains("run_script"));
+
+        let mut policy = engine
+            .get_project_run_policy(&project.id)
+            .await
+            .unwrap()
+            .policy;
+        policy.experimental_tools = true;
+        engine
+            .set_project_run_policy(vp_protocol::types::SetProjectRunPolicyParams {
+                project_id: project.id.clone(),
+                policy,
+            })
+            .await
+            .unwrap();
+        let shown = resolve_tool_surface(&engine, &session, &spec).await;
+        let shown = frozen_tool_bundle_with_surface(&config, &spec, &[], shown);
+        assert!(shown.contains("computer"));
+        assert!(shown.contains("run_script"));
     }
 
     #[tokio::test]
@@ -1124,10 +1180,11 @@ mod tool_surface_tests {
         let spec = preview_spec(AgentRole::Leader, AgentProfile::Generic, None);
         let surface = resolve_tool_surface(&engine, &session, &spec).await;
         assert_eq!(surface.mode, crate::tool_bundle::ToolBundleMode::Standard);
-        assert_eq!(
-            surface.capabilities,
-            crate::tool_bundle::ToolCapabilities::default()
-        );
+        let expected = crate::tool_bundle::ToolCapabilities {
+            experimental_tools_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(surface.capabilities, expected);
         assert_eq!(surface.reason, "auto_tool_bundle_disabled_standard");
     }
 

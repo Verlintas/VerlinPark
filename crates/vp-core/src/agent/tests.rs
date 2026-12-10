@@ -24968,7 +24968,7 @@ async fn tool_bundle_now_reports_minimal_worker_and_catalog_without_a_run() {
         .find(|role| role.role == "leader")
         .unwrap();
     assert_eq!(default_leader.bundle, "leader");
-    assert_eq!(default_leader.builtin_count, 50);
+    assert_eq!(default_leader.builtin_count, 49);
 }
 
 #[tokio::test]
@@ -24990,7 +24990,7 @@ async fn cache_plan_reports_the_frozen_bundle_for_each_role() {
     assert_eq!(plan.roles.len(), 1);
     let leader = &plan.roles[0];
     assert_eq!(leader.tool_bundle, "leader");
-    assert_eq!(leader.tool_bundle_tool_count, 50);
+    assert_eq!(leader.tool_bundle_tool_count, 49);
     assert_eq!(leader.tool_bundle_within_target, Some(true));
     assert!(!leader.tool_bundle_fallback);
     assert_eq!(leader.tool_bundle_hash.len(), 64);
@@ -25634,7 +25634,7 @@ async fn tool_bundle_history_is_bounded_newest_first_and_role_filtered() {
         assert_eq!(entry.bundle, "leader");
         assert_eq!(entry.bundle_hash.len(), 64);
         assert_eq!(entry.tools_hash.len(), 64);
-        assert_eq!(entry.tool_count, 50);
+        assert_eq!(entry.tool_count, 49);
         assert!(!entry.fallback);
         assert!(!entry.created_at.is_empty());
     }
@@ -25812,7 +25812,7 @@ for line in sys.stdin:
                 .all(|name| !name.starts_with("mcp_")),
             "MCP tools are appended once after built-ins"
         );
-        assert_eq!(first_mcp, 50);
+        assert_eq!(first_mcp, 49);
         assert_eq!(&names[first_mcp..], ["mcp_mock_alpha", "mcp_mock_zeta"]);
         assert_eq!(
             recorded[0]
@@ -25839,8 +25839,8 @@ for line in sys.stdin:
         .expect("prompt prefix");
     assert_eq!(prefix.payload["tool_bundle"], "leader");
     assert_eq!(prefix.payload["tool_bundle_mcp_count"], 2);
-    assert_eq!(prefix.payload["tool_bundle_tool_count"], 50);
-    assert_eq!(prefix.payload["tool_count"], 52);
+    assert_eq!(prefix.payload["tool_bundle_tool_count"], 49);
+    assert_eq!(prefix.payload["tool_count"], 51);
     let manifest = events
         .iter()
         .find(|event| event.kind == "context.tool_bundle")

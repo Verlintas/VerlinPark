@@ -2897,6 +2897,12 @@ pub struct AddProjectParams {
     pub root: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// Recorded first-use shell/network trust decision. `hardened` (the
+    /// default when omitted) denies shell network access and jails HOME/volume
+    /// reads outside the worktree, scratch, and toolchain allowlist;
+    /// `standard` records the permissive policy explicitly.
+    #[serde(default)]
+    pub shell_trust: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3838,6 +3844,12 @@ pub struct ProjectRunPolicy {
     /// still bounds how much can be applied. Default off.
     #[serde(default)]
     pub auto_reallocate_cross_department: bool,
+    /// Explicit project opt-in for unsandboxed native execution surfaces:
+    /// the Accessibility/CGEvent `computer` helper and the in-process QuickJS
+    /// `run_script` Code Mode. Default off; capability probes alone are not
+    /// consent.
+    #[serde(default)]
+    pub experimental_tools: bool,
 }
 
 fn default_project_run_completion_reserve_ratio() -> f64 {
@@ -3859,6 +3871,7 @@ impl Default for ProjectRunPolicy {
             auto_reallocate_envelopes: false,
             auto_persist_envelopes: false,
             auto_reallocate_cross_department: false,
+            experimental_tools: false,
         }
     }
 }

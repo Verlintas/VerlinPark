@@ -100,6 +100,9 @@ pub enum ToolCapability {
     BrowserHelper,
     /// The packaged Accessibility/CGEvent computer helper is installed.
     ComputerHelper,
+    /// The project explicitly opted into unsandboxed native execution
+    /// (`computer` and `run_script`). This is consent, not a probe.
+    ExperimentalTools,
     /// A `web_search` provider is configured.
     WebSearch,
     /// The content-addressed session artifact store accepts file-backed
@@ -116,6 +119,7 @@ impl ToolCapability {
         Self::ArchiveMedia,
         Self::BrowserHelper,
         Self::ComputerHelper,
+        Self::ExperimentalTools,
         Self::WebSearch,
         Self::Artifacts,
         Self::Lsp,
@@ -128,6 +132,7 @@ impl ToolCapability {
             Self::ArchiveMedia => "archive_media",
             Self::BrowserHelper => "browser_helper",
             Self::ComputerHelper => "computer_helper",
+            Self::ExperimentalTools => "experimental_tools",
             Self::WebSearch => "web_search",
             Self::Artifacts => "artifacts",
             Self::Lsp => "lsp",
@@ -160,7 +165,10 @@ pub const TOOL_CAPABILITY_GATES: &[ToolCapabilityGate] = &[
     },
     ToolCapabilityGate {
         tool: "computer",
-        requires: &[ToolCapability::ComputerHelper],
+        requires: &[
+            ToolCapability::ComputerHelper,
+            ToolCapability::ExperimentalTools,
+        ],
     },
     ToolCapabilityGate {
         tool: "lsp_query",
@@ -207,6 +215,10 @@ pub const TOOL_CAPABILITY_GATES: &[ToolCapabilityGate] = &[
         requires: &[ToolCapability::RemoteHost],
     },
     ToolCapabilityGate {
+        tool: "run_script",
+        requires: &[ToolCapability::ExperimentalTools],
+    },
+    ToolCapabilityGate {
         tool: "web_search",
         requires: &[ToolCapability::WebSearch],
     },
@@ -249,6 +261,7 @@ pub struct ToolCapabilities {
     pub archive_media_available: bool,
     pub browser_helper_available: bool,
     pub computer_helper_available: bool,
+    pub experimental_tools_enabled: bool,
     pub web_search_configured: bool,
     pub artifacts_enabled: bool,
     pub lsp_available: bool,
@@ -269,6 +282,7 @@ impl ToolCapabilities {
             archive_media_available: true,
             browser_helper_available: true,
             computer_helper_available: true,
+            experimental_tools_enabled: true,
             web_search_configured: true,
             artifacts_enabled: true,
             lsp_available: true,
@@ -284,6 +298,7 @@ impl ToolCapabilities {
             archive_media_available: false,
             browser_helper_available: false,
             computer_helper_available: false,
+            experimental_tools_enabled: false,
             web_search_configured: false,
             artifacts_enabled: false,
             lsp_available: false,
@@ -304,6 +319,7 @@ impl ToolCapabilities {
             ToolCapability::ArchiveMedia => self.archive_media_available = available,
             ToolCapability::BrowserHelper => self.browser_helper_available = available,
             ToolCapability::ComputerHelper => self.computer_helper_available = available,
+            ToolCapability::ExperimentalTools => self.experimental_tools_enabled = available,
             ToolCapability::WebSearch => self.web_search_configured = available,
             ToolCapability::Artifacts => self.artifacts_enabled = available,
             ToolCapability::Lsp => self.lsp_available = available,
@@ -317,6 +333,7 @@ impl ToolCapabilities {
             ToolCapability::ArchiveMedia => self.archive_media_available,
             ToolCapability::BrowserHelper => self.browser_helper_available,
             ToolCapability::ComputerHelper => self.computer_helper_available,
+            ToolCapability::ExperimentalTools => self.experimental_tools_enabled,
             ToolCapability::WebSearch => self.web_search_configured,
             ToolCapability::Artifacts => self.artifacts_enabled,
             ToolCapability::Lsp => self.lsp_available,
@@ -350,6 +367,7 @@ impl ToolCapabilities {
             "archive_media_available": self.archive_media_available,
             "browser_helper_available": self.browser_helper_available,
             "computer_helper_available": self.computer_helper_available,
+            "experimental_tools_enabled": self.experimental_tools_enabled,
             "web_search_configured": self.web_search_configured,
             "artifacts_enabled": self.artifacts_enabled,
             "lsp_available": self.lsp_available,
@@ -3377,7 +3395,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), TOOL_CAPABILITY_GATES.len());
-        assert_eq!(ToolCapability::ALL.len(), 8);
+        assert_eq!(ToolCapability::ALL.len(), 9);
     }
 
     #[test]
@@ -3386,7 +3404,7 @@ mod tests {
         assert_eq!(permissive, ToolCapabilities::all());
         assert!(permissive.gated_off().is_empty());
         let conservative = ToolCapabilities::none();
-        assert_eq!(conservative.gated_off().len(), 8);
+        assert_eq!(conservative.gated_off().len(), 9);
         for tool in [
             "mcp",
             "remote_read",
@@ -3427,9 +3445,9 @@ mod tests {
         }
         let payload = conservative.payload();
         assert_eq!(payload["mcp_configured"], false);
-        assert_eq!(payload["gated_off"].as_array().unwrap().len(), 8);
+        assert_eq!(payload["gated_off"].as_array().unwrap().len(), 9);
         assert_eq!(payload["gated_off"][0], "mcp");
-        assert_eq!(payload["gated_off"][7], "lsp");
+        assert_eq!(payload["gated_off"][8], "lsp");
     }
 
     #[test]
@@ -3439,7 +3457,7 @@ mod tests {
             (ToolCapability::RemoteHost, "remote_write", "mcp"),
             (ToolCapability::ArchiveMedia, "media_info", "browser"),
             (ToolCapability::BrowserHelper, "browser", "computer"),
-            (ToolCapability::ComputerHelper, "computer", "browser"),
+            (ToolCapability::ExperimentalTools, "run_script", "browser"),
             (ToolCapability::WebSearch, "web_search", "lsp_query"),
             (
                 ToolCapability::Artifacts,
@@ -3460,6 +3478,11 @@ mod tests {
                 capability.as_str()
             );
         }
+        // computer needs both the packaged helper and explicit project consent.
+        let helper_only = ToolCapabilities::none().with(ToolCapability::ComputerHelper, true);
+        assert!(!helper_only.allows_tool("computer"));
+        let computer = helper_only.with(ToolCapability::ExperimentalTools, true);
+        assert!(computer.allows_tool("computer"));
         // archive_extract needs both the archive reader and the artifact store.
         let archive_only = ToolCapabilities::none().with(ToolCapability::ArchiveMedia, true);
         assert!(archive_only.allows_tool("archive_list"));

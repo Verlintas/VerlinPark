@@ -125,8 +125,10 @@
   `action=cancel` by id or label. `vp timers <session>` exposes the same rows
   to the operator.
 - `browser` and `computer` require the packaged helper/permissions and the
-  daemon-wide GUI lease. They are advertised only to Leader and coding
-  Worker/Labour.
+  daemon-wide GUI lease. `computer` additionally requires explicit project
+  consent via `ProjectRunPolicy.experimental_tools` (default off), the same
+  consent that gates `run_script`. They are advertised only to Leader and
+  coding Worker/Labour.
 - `fetch_url`, `web_search`, `local_http`, `remote_*`, `media_transcode`,
   `archive_extract`, `lsp_query`, and `read_pdf`/`read_image` may return a
   typed "unavailable" error when the required provider/tool/endpoint is not

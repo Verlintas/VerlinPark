@@ -39,6 +39,22 @@ install, root action, VM drill, or primary-machine operation was performed.
 This is a baseline provider/tool-loop run, not the Phase 2 multi-Worker/Auto
 Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence.
 
+## V1 S1 safety gates (2026-12-10)
+
+- **COMPUTER-CODE**: `ProjectRunPolicy.experimental_tools` defaults off and
+  gates `computer` (helper + consent) and `run_script` (consent) through
+  `ToolCapability::ExperimentalTools` in every budget mode. A helper/probe is
+  not consent. CLI and Manage Dash expose the toggle. Implementation and
+  local tests are recorded below; live/VM acceptance is still pending.
+- **SHELL-TRUST**: `project.add` now records `shell_trust`; omitted trust
+  defaults to hardened (`network=deny`, `restrict_home`, `read_jail`),
+  `standard` is explicit, unknown values fail closed with
+  `SHELL_TRUST_INVALID`, and a failed policy write removes the new project
+  row. `vp project-add` defaults hardened and supports `--standard-shell`.
+- Evidence: **5,188 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. This closes the implementation gap, not a
+  live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
+
 ## Live round evidence (2026-11-23)
 
 Real provider: DeepSeek `deepseek-flash` at `https://api.deepseek.com` via an
@@ -786,8 +802,10 @@ The following groups are carried from [V1_FINAL_PLAN.md](V1_FINAL_PLAN.md) §6.
 They stay `OPEN (carried)` until a dedicated audit records evidence. This
 ledger does not claim they are fixed.
 
-- **Data safety/security**: tool-secret redaction; safe shell/fetch defaults;
-  native computer/Code Mode experimental gating.
+- **Data safety/security**: tool-secret redaction; safe shell/fetch defaults
+  (shell trust now recorded on project add, ADR-0282); native computer/Code
+  Mode experimental gating (implemented as project consent, ADR-0282; live/VM
+  acceptance pending).
 - **Core runtime**: Auto Budget across TeamPlan Workers/Labour (R2b adds
   token/cost/time request-fit, but first-call pricing, parallel reservation
   accuracy, and live multi-Worker evidence remain open); in-run plan revision;

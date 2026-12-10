@@ -910,6 +910,9 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
     let autoPersistEnvelopes: Bool
     /// Opt-in cross-department sources for the runtime envelope overlay.
     let autoReallocateCrossDepartment: Bool
+    /// Explicit project opt-in for unsandboxed native execution surfaces
+    /// (`computer` and `run_script`). Off by default.
+    let experimentalTools: Bool
 
     enum CodingKeys: String, CodingKey {
         case defaultProfile = "default_profile"
@@ -920,6 +923,7 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         case autoReallocateEnvelopes = "auto_reallocate_envelopes"
         case autoPersistEnvelopes = "auto_persist_envelopes"
         case autoReallocateCrossDepartment = "auto_reallocate_cross_department"
+        case experimentalTools = "experimental_tools"
     }
 
     init(
@@ -930,7 +934,8 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         autoRescue: Bool = false,
         autoReallocateEnvelopes: Bool = false,
         autoPersistEnvelopes: Bool = false,
-        autoReallocateCrossDepartment: Bool = false
+        autoReallocateCrossDepartment: Bool = false,
+        experimentalTools: Bool = false
     ) {
         self.defaultProfile = defaultProfile
         self.completionReserveRatio = completionReserveRatio
@@ -940,6 +945,7 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         self.autoReallocateEnvelopes = autoReallocateEnvelopes
         self.autoPersistEnvelopes = autoPersistEnvelopes
         self.autoReallocateCrossDepartment = autoReallocateCrossDepartment
+        self.experimentalTools = experimentalTools
     }
 
     init(from decoder: Decoder) throws {
@@ -960,6 +966,8 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
             try container.decodeIfPresent(Bool.self, forKey: .autoPersistEnvelopes) ?? false
         autoReallocateCrossDepartment =
             try container.decodeIfPresent(Bool.self, forKey: .autoReallocateCrossDepartment) ?? false
+        experimentalTools =
+            try container.decodeIfPresent(Bool.self, forKey: .experimentalTools) ?? false
     }
 
     var profileTitle: String {
@@ -1153,6 +1161,7 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
     var autoReallocateEnvelopes = false
     var autoPersistEnvelopes = false
     var autoReallocateCrossDepartment = false
+    var experimentalTools = false
 
     init() {}
 
@@ -1168,6 +1177,7 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
         autoReallocateEnvelopes = policy.autoReallocateEnvelopes
         autoPersistEnvelopes = policy.autoPersistEnvelopes
         autoReallocateCrossDepartment = policy.autoReallocateCrossDepartment
+        experimentalTools = policy.experimentalTools
     }
 
     var validationIssue: BudgetValidationIssue? {
@@ -1227,7 +1237,8 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
             autoRescue: autoRescue,
             autoReallocateEnvelopes: autoReallocateEnvelopes,
             autoPersistEnvelopes: autoPersistEnvelopes,
-            autoReallocateCrossDepartment: autoReallocateCrossDepartment
+            autoReallocateCrossDepartment: autoReallocateCrossDepartment,
+            experimentalTools: experimentalTools
         )
         try policy.validate()
         return policy
