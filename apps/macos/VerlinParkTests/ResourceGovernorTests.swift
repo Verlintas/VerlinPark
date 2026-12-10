@@ -1882,11 +1882,14 @@ final class ResourceGovernorTests: XCTestCase {
         XCTAssertFalse(ProjectRunPolicyDraft().autoReallocateEnvelopes)
         XCTAssertFalse(ProjectRunPolicyView().experimentalTools)
         XCTAssertFalse(ProjectRunPolicyDraft().experimentalTools)
+        XCTAssertFalse(ProjectRunPolicyView().acknowledgeExecutionInputs)
+        XCTAssertFalse(ProjectRunPolicyDraft().acknowledgeExecutionInputs)
 
         let enabled = try XCTUnwrap("""
         {"default_profile":"fast","completion_reserve_ratio":0.1,
          "attention_cap":5,"stop_policy":{},"auto_rescue":true,
-         "auto_reallocate_envelopes":true,"experimental_tools":true}
+         "auto_reallocate_envelopes":true,"experimental_tools":true,
+         "acknowledge_execution_inputs":true}
         """.data(using: .utf8))
         let decodedEnabled = try JSONDecoder().decode(ProjectRunPolicyView.self, from: enabled)
         XCTAssertTrue(decodedEnabled.autoRescue)
@@ -1896,6 +1899,7 @@ final class ResourceGovernorTests: XCTestCase {
         XCTAssertEqual(decodedEnabled.autoReallocateLabel, "On")
         XCTAssertTrue(decodedEnabled.autoReallocateDetail.contains("stored TeamPlan"))
         XCTAssertTrue(decodedEnabled.experimentalTools)
+        XCTAssertTrue(decodedEnabled.acknowledgeExecutionInputs)
 
         var draft = ProjectRunPolicyDraft(policy: decodedEnabled)
         XCTAssertTrue(draft.autoRescue)
@@ -1903,6 +1907,7 @@ final class ResourceGovernorTests: XCTestCase {
         XCTAssertEqual(try draft.makePolicy().autoRescue, true)
         XCTAssertEqual(try draft.makePolicy().autoReallocateEnvelopes, true)
         XCTAssertEqual(try draft.makePolicy().experimentalTools, true)
+        XCTAssertEqual(try draft.makePolicy().acknowledgeExecutionInputs, true)
         draft.autoRescue = false
         draft.autoReallocateEnvelopes = false
         XCTAssertEqual(try draft.makePolicy().autoRescue, false)
@@ -1913,10 +1918,12 @@ final class ResourceGovernorTests: XCTestCase {
         XCTAssertEqual(encoded["auto_rescue"]?.boolValue, true)
         XCTAssertEqual(encoded["auto_reallocate_envelopes"]?.boolValue, true)
         XCTAssertEqual(encoded["experimental_tools"]?.boolValue, true)
+        XCTAssertEqual(encoded["acknowledge_execution_inputs"]?.boolValue, true)
         let encodedOff = try XCTUnwrap(ProjectRunPolicyView().jsonValue().objectValue)
         XCTAssertEqual(encodedOff["auto_rescue"]?.boolValue, false)
         XCTAssertEqual(encodedOff["auto_reallocate_envelopes"]?.boolValue, false)
         XCTAssertEqual(encodedOff["experimental_tools"]?.boolValue, false)
+        XCTAssertEqual(encodedOff["acknowledge_execution_inputs"]?.boolValue, false)
     }
 
     private func rescueStatus(

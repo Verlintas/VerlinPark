@@ -2615,6 +2615,13 @@ pub(crate) enum Command {
         /// Disable unsandboxed native execution surfaces.
         #[arg(long, conflicts_with = "experimental_tools")]
         no_experimental_tools: bool,
+        /// Acknowledge that A-class execution inputs persist raw because the
+        /// provider/resume path reads them. Does not redact or encrypt them.
+        #[arg(long, conflicts_with = "no_acknowledge_execution_inputs")]
+        acknowledge_execution_inputs: bool,
+        /// Clear the execution-input acknowledgement.
+        #[arg(long, conflicts_with = "acknowledge_execution_inputs")]
+        no_acknowledge_execution_inputs: bool,
     },
     /// Enable or disable unlimited budget mode for a session.
     SessionUnlimited {
@@ -2888,6 +2895,13 @@ pub(crate) enum Command {
     ClaimArchive { claim_id: String },
     /// Read-only deliberation and team health ledger.
     Insight { session: String },
+    /// Read-only audit of persisted secret-shaped text for one session.
+    SecretExposure {
+        session: String,
+        /// Maximum messages and events inspected (1-5000, default 1000).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Read-only review packet: evidence, not approval, merge, or shipping authority.
     Review {
         session: String,

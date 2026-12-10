@@ -483,3 +483,40 @@ fn recipe_preview_parses_and_renders_read_only_gates() {
     assert!(rendered.contains("nothing was registered"));
     assert!(!rendered.contains("auto_register=true"));
 }
+
+#[test]
+fn secret_exposure_parses_and_renders_read_only_audit() {
+    let cli = Cli::try_parse_from(["vp", "secret-exposure", "ses-1", "--limit", "50"]).unwrap();
+    match cli.command {
+        Command::SecretExposure { session, limit } => {
+            assert_eq!(session, "ses-1");
+            assert_eq!(limit, Some(50));
+        }
+        other => panic!("expected secret-exposure, got {other:?}"),
+    }
+    let value = serde_json::json!({
+        "session_id": "ses-1",
+        "read_only": true,
+        "pattern_only": true,
+        "acknowledged": false,
+        "findings": 2,
+        "scanned_messages": 3,
+        "scanned_events": 4,
+        "scanned_effects": 1,
+        "counts": [{"surface": "messages", "count": 1}, {"surface": "events", "count": 1}],
+        "entries": [
+            {"surface": "messages", "row_id": "m1", "field": "content", "match_kind": "credential_shape"},
+            {"surface": "events", "row_id": "7", "field": "agent.message", "match_kind": "sensitive_key"}
+        ],
+        "truncated": false,
+        "caveat": "pattern only"
+    });
+    let rendered = crate::render::secret_exposure_lines(&value)
+        .unwrap()
+        .join("\n");
+    assert!(rendered.contains("findings=2"));
+    assert!(rendered.contains("acknowledged=no"));
+    assert!(rendered.contains("surface messages: 1"));
+    assert!(rendered.contains("pattern only"));
+    assert!(!rendered.contains("sk_live"));
+}

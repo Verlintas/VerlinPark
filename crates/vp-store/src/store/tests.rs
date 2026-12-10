@@ -19900,6 +19900,7 @@ fn project_run_policy_round_trips_manifest_and_legacy_defaults() {
         auto_persist_envelopes: true,
         auto_reallocate_cross_department: true,
         experimental_tools: false,
+        acknowledge_execution_inputs: false,
     };
     let saved_at = store.set_project_run_policy(&project.id, &policy).unwrap();
     assert!(!saved_at.is_empty());

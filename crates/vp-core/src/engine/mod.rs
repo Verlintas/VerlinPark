@@ -32,6 +32,7 @@ pub(crate) mod rescue;
 pub(crate) mod resources;
 pub(crate) mod review;
 pub(crate) mod runs;
+pub(crate) mod security;
 pub(crate) mod sessions;
 pub(crate) mod sources;
 pub(crate) mod support;

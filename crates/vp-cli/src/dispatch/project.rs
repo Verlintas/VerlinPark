@@ -682,6 +682,8 @@ pub(super) async fn dispatch(
             no_auto_reallocate_cross_department,
             experimental_tools,
             no_experimental_tools,
+            acknowledge_execution_inputs,
+            no_acknowledge_execution_inputs,
         } => {
             if profile.is_none()
                 && reserve.is_none()
@@ -697,9 +699,11 @@ pub(super) async fn dispatch(
                 && !no_auto_reallocate_cross_department
                 && !experimental_tools
                 && !no_experimental_tools
+                && !acknowledge_execution_inputs
+                && !no_acknowledge_execution_inputs
             {
                 bail!(
-                    "pass at least one of --profile, --reserve, --attention-cap, --no-progress-turns, --auto-rescue, --no-auto-rescue, --auto-reallocate-envelopes, --no-auto-reallocate-envelopes, --auto-persist-envelopes, --no-auto-persist-envelopes, --auto-reallocate-cross-department, --no-auto-reallocate-cross-department, --experimental-tools, or --no-experimental-tools"
+                    "pass at least one of --profile, --reserve, --attention-cap, --no-progress-turns, --auto-rescue, --no-auto-rescue, --auto-reallocate-envelopes, --no-auto-reallocate-envelopes, --auto-persist-envelopes, --no-auto-persist-envelopes, --auto-reallocate-cross-department, --no-auto-reallocate-cross-department, --experimental-tools, --no-experimental-tools, --acknowledge-execution-inputs, or --no-acknowledge-execution-inputs"
                 );
             }
             if auto_rescue && no_auto_rescue {
@@ -722,6 +726,11 @@ pub(super) async fn dispatch(
             }
             if experimental_tools && no_experimental_tools {
                 bail!("--experimental-tools and --no-experimental-tools are mutually exclusive");
+            }
+            if acknowledge_execution_inputs && no_acknowledge_execution_inputs {
+                bail!(
+                    "--acknowledge-execution-inputs and --no-acknowledge-execution-inputs are mutually exclusive"
+                );
             }
             // Read-modify-write: unspecified fields keep the stored policy.
             let current = rpc(
@@ -779,6 +788,12 @@ pub(super) async fn dispatch(
             }
             if no_experimental_tools {
                 policy.experimental_tools = false;
+            }
+            if acknowledge_execution_inputs {
+                policy.acknowledge_execution_inputs = true;
+            }
+            if no_acknowledge_execution_inputs {
+                policy.acknowledge_execution_inputs = false;
             }
             rpc(
                 &discovery,
@@ -1283,6 +1298,8 @@ mod tests {
                 no_auto_reallocate_cross_department,
                 experimental_tools,
                 no_experimental_tools,
+                acknowledge_execution_inputs,
+                no_acknowledge_execution_inputs,
             } => {
                 assert_eq!(project, "proj-1");
                 assert_eq!(profile.as_deref(), Some("fast"));
@@ -1299,6 +1316,8 @@ mod tests {
                 assert!(!no_auto_reallocate_cross_department);
                 assert!(!experimental_tools);
                 assert!(!no_experimental_tools);
+                assert!(!acknowledge_execution_inputs);
+                assert!(!no_acknowledge_execution_inputs);
             }
             other => panic!("expected project-run-policy-set, got {other:?}"),
         }

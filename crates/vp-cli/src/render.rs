@@ -12,6 +12,7 @@ mod identity;
 mod instructions;
 mod repository;
 mod runtime;
+mod security;
 mod support;
 
 #[allow(unused_imports)]
@@ -32,5 +33,6 @@ pub(crate) use instructions::*;
 pub(crate) use repository::*;
 #[allow(unused_imports)]
 pub(crate) use runtime::*;
+pub(crate) use security::*;
 #[allow(unused_imports)]
 pub(crate) use support::*;

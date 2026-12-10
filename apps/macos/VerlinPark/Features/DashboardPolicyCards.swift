@@ -663,6 +663,7 @@ struct ProjectRunPolicySheet: View {
                     autoRescuePolicy
                     autoEnvelopePolicy
                     experimentalToolsPolicy
+                    persistenceAcknowledgementPolicy
                     validationLine
                     feedback
                     note
@@ -839,6 +840,24 @@ struct ProjectRunPolicySheet: View {
             .controlSize(.small)
             Text(
                 "Explicit project opt-in. When off, the daemon does not advertise native Accessibility/CGEvent `computer` or in-process QuickJS `run_script`, even if the helper is installed. When on, those tools still pass the normal approvals, task contract, effect receipts, GUI lease, and audit paths; they are not an OS sandbox. Off by default."
+            )
+            .font(VPTheme.mono(7))
+            .foregroundStyle(VPTheme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(!projectMatches || model.projectRunPolicyBusy)
+    }
+
+    private var persistenceAcknowledgementPolicy: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(
+                "Acknowledge raw execution-input persistence",
+                isOn: valueBinding(\.acknowledgeExecutionInputs)
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            Text(
+                "Explicit project acknowledgement that provider-facing messages, tool calls, artifact/source bytes, spill output, and mailbox/memory/compaction text persist raw because the provider or resume path reads them. This does not redact them, encrypt the database, or wipe backups; duplicate journal/effect copies are redacted separately. Off by default."
             )
             .font(VPTheme.mono(7))
             .foregroundStyle(VPTheme.textTertiary)

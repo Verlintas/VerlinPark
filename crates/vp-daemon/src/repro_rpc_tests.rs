@@ -377,3 +377,55 @@ async fn claim_rpcs_cover_the_explicit_lifecycle() {
     .await;
     assert!(missing.error.is_some(), "missing project must fail");
 }
+
+#[tokio::test]
+async fn session_secret_exposure_rpc_is_read_only_and_never_echoes_the_secret() {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("secret-rpc"))
+        .unwrap();
+    let session = store.create_session(&project.id, "secret rpc").unwrap();
+    let engine = Engine::new(store);
+    let secret = "sk_live_1234567890abcdef";
+    engine
+        .append_message(
+            &session.id,
+            "assistant",
+            &format!("Authorization: Bearer {secret}"),
+            json!([]),
+            None,
+        )
+        .await
+        .unwrap();
+    let before = engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    let state = app_state(data.path(), engine.clone());
+
+    let response = call(
+        &state,
+        "session.secret_exposure",
+        json!({"session_id": session.id, "limit": 50}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.expect("exposure result");
+    assert_eq!(result["read_only"], true);
+    assert_eq!(result["pattern_only"], true);
+    assert!(result["findings"].as_u64().unwrap() >= 1);
+    assert!(!serde_json::to_string(&result).unwrap().contains(secret));
+    assert!(crate::dispatch::daemon_safe_mode_rpc_allowed(
+        "session.secret_exposure"
+    ));
+    let after = state
+        .engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(before, after, "secret exposure must not append events");
+}

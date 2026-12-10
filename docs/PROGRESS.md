@@ -8,6 +8,27 @@
 
 ---
 
+## 2026-12-10 Execution-input acknowledgement and secret-exposure audit
+
+- Added read-only `session.secret_exposure` / `vp secret-exposure`: bounded
+  (1–5,000 messages/events, default 1,000, 200 entries) scan of messages,
+  events, and effect receipts with the deterministic pattern/key redactor. It
+  returns only surface/row/field/match-kind/counts, never the matched value,
+  appends no event, mutates nothing, and is allowed in safe mode.
+- Added `ProjectRunPolicy.acknowledge_execution_inputs` (default off) and
+  CLI/Manage Dash controls. It records that A-class execution inputs
+  (messages/tool calls, artifact/source bytes, spill output, mailbox/steering/
+  questions/memory/compaction summaries) persist raw because the provider or
+  resume path reads them.
+- SEC-PERSIST closes for the V1 personal-coding scope by explicit
+  acknowledgement + detector + ADR-0283 duplicate-copy redaction. It does not
+  claim DB encryption, historical scrubbing, bundle/backup sanitization, or
+  artifact/source byte redaction; novel credential shapes can pass and
+  historical rows remain.
+- Tests: **5,194 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0284.
+
+---
 ## 2026-12-10 Duplicate persistence redaction (SEC-PERSIST partial)
 
 - Journal `run_tool_calls.result_json` and its error text are redacted at write

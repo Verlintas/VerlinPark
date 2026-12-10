@@ -150,6 +150,12 @@ pub(crate) fn print_human_for(hint: Option<&str>, value: &Value) {
         }
         return;
     }
+    if let Some(lines) = secret_exposure_lines(value) {
+        for line in lines {
+            println!("{line}");
+        }
+        return;
+    }
     if review::print(value) {
         return;
     }

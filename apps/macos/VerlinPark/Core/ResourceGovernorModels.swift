@@ -913,6 +913,8 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
     /// Explicit project opt-in for unsandboxed native execution surfaces
     /// (`computer` and `run_script`). Off by default.
     let experimentalTools: Bool
+    /// Acknowledgement that A-class execution inputs persist raw by design.
+    let acknowledgeExecutionInputs: Bool
 
     enum CodingKeys: String, CodingKey {
         case defaultProfile = "default_profile"
@@ -924,6 +926,7 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         case autoPersistEnvelopes = "auto_persist_envelopes"
         case autoReallocateCrossDepartment = "auto_reallocate_cross_department"
         case experimentalTools = "experimental_tools"
+        case acknowledgeExecutionInputs = "acknowledge_execution_inputs"
     }
 
     init(
@@ -935,7 +938,8 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         autoReallocateEnvelopes: Bool = false,
         autoPersistEnvelopes: Bool = false,
         autoReallocateCrossDepartment: Bool = false,
-        experimentalTools: Bool = false
+        experimentalTools: Bool = false,
+        acknowledgeExecutionInputs: Bool = false
     ) {
         self.defaultProfile = defaultProfile
         self.completionReserveRatio = completionReserveRatio
@@ -946,6 +950,7 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
         self.autoPersistEnvelopes = autoPersistEnvelopes
         self.autoReallocateCrossDepartment = autoReallocateCrossDepartment
         self.experimentalTools = experimentalTools
+        self.acknowledgeExecutionInputs = acknowledgeExecutionInputs
     }
 
     init(from decoder: Decoder) throws {
@@ -968,6 +973,8 @@ struct ProjectRunPolicyView: Codable, Sendable, Equatable {
             try container.decodeIfPresent(Bool.self, forKey: .autoReallocateCrossDepartment) ?? false
         experimentalTools =
             try container.decodeIfPresent(Bool.self, forKey: .experimentalTools) ?? false
+        acknowledgeExecutionInputs =
+            try container.decodeIfPresent(Bool.self, forKey: .acknowledgeExecutionInputs) ?? false
     }
 
     var profileTitle: String {
@@ -1162,6 +1169,7 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
     var autoPersistEnvelopes = false
     var autoReallocateCrossDepartment = false
     var experimentalTools = false
+    var acknowledgeExecutionInputs = false
 
     init() {}
 
@@ -1178,6 +1186,7 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
         autoPersistEnvelopes = policy.autoPersistEnvelopes
         autoReallocateCrossDepartment = policy.autoReallocateCrossDepartment
         experimentalTools = policy.experimentalTools
+        acknowledgeExecutionInputs = policy.acknowledgeExecutionInputs
     }
 
     var validationIssue: BudgetValidationIssue? {
@@ -1238,7 +1247,8 @@ struct ProjectRunPolicyDraft: Equatable, Sendable {
             autoReallocateEnvelopes: autoReallocateEnvelopes,
             autoPersistEnvelopes: autoPersistEnvelopes,
             autoReallocateCrossDepartment: autoReallocateCrossDepartment,
-            experimentalTools: experimentalTools
+            experimentalTools: experimentalTools,
+            acknowledgeExecutionInputs: acknowledgeExecutionInputs
         )
         try policy.validate()
         return policy

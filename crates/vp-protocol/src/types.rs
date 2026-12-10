@@ -3850,6 +3850,12 @@ pub struct ProjectRunPolicy {
     /// consent.
     #[serde(default)]
     pub experimental_tools: bool,
+    /// Explicit project acknowledgement that A-class execution inputs
+    /// (messages, tool calls, artifact/source bytes, spill output, mailbox/
+    /// memory/compaction summaries) persist raw because they are read back by
+    /// the provider or resume path. Default false.
+    #[serde(default)]
+    pub acknowledge_execution_inputs: bool,
 }
 
 fn default_project_run_completion_reserve_ratio() -> f64 {
@@ -3872,6 +3878,7 @@ impl Default for ProjectRunPolicy {
             auto_persist_envelopes: false,
             auto_reallocate_cross_department: false,
             experimental_tools: false,
+            acknowledge_execution_inputs: false,
         }
     }
 }
@@ -5004,6 +5011,70 @@ pub struct SourceFreshnessRow {
     pub missing_uri: bool,
     #[serde(default)]
     pub missing_hash: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretExposureParams {
+    pub session_id: String,
+    /// Maximum messages and events inspected. Clamped to 1..=5000 each.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretExposureEntry {
+    /// `messages`, `events`, or `effects`.
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default)]
+    pub row_id: String,
+    #[serde(default)]
+    pub field: String,
+    /// Coarse rule class only; never the matched value.
+    #[serde(default)]
+    pub match_kind: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretExposureCount {
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default)]
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretExposureResult {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub generated_at: String,
+    /// Always true: this is evidence, not a mutation or approval.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Always true: matching is the existing deterministic pattern/key grammar,
+    /// not an entropy classifier or a truth guarantee.
+    #[serde(default)]
+    pub pattern_only: bool,
+    /// Project acknowledgement for A-class execution-input persistence.
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default)]
+    pub scanned_messages: u64,
+    #[serde(default)]
+    pub scanned_events: u64,
+    #[serde(default)]
+    pub scanned_effects: u64,
+    #[serde(default)]
+    pub findings: u64,
+    #[serde(default)]
+    pub counts: Vec<SecretExposureCount>,
+    #[serde(default)]
+    pub entries: Vec<SecretExposureEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub caveat: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

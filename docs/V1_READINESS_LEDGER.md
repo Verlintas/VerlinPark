@@ -56,6 +56,24 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## SEC-PERSIST closure (2026-12-10)
+
+- Duplicate audit copies are redacted at write: run-journal result/error and
+  effect `external_id`/`note` (ADR-0283).
+- `session.secret_exposure` / `vp secret-exposure` is a read-only, bounded,
+  pattern-only detector over messages, events, and effect receipts. It returns
+  surface/row/field/match-kind/counts, never the matched value, appends no
+  event, and is allowed in safe mode.
+- `ProjectRunPolicy.acknowledge_execution_inputs` (default off) records the
+  project acknowledgement that A-class execution inputs persist raw because the
+  provider/resume path reads them. CLI and Manage Dash expose it.
+- **Closed for V1 personal-coding scope** with explicit non-goals: no database
+  encryption, no historical/row/bundle/backup scrub, no artifact/source byte
+  redaction, no entropy classifier, and no guarantee that a secret echoed into
+  an A-class surface cannot persist. The detector is evidence, not approval.
+- Evidence: **5,194 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0283/0284.
+
 ## Live round evidence (2026-11-23)
 
 Real provider: DeepSeek `deepseek-flash` at `https://api.deepseek.com` via an
@@ -1182,20 +1200,20 @@ four-tier path with a deliberately non-human spatial output.
   This is CI-scale structural evidence, not the Phase 2 live 10-Worker/soak
   proof.
 
-Still open in the same area: A-class execution inputs (provider-facing
-conversation messages, tool calls, artifact/source bytes, spill output,
-mailbox/steering/questions/memory/compaction summaries) are not redacted
-because they are read back by the provider or resume path; legacy rows, bundles,
-and backups are not rewritten. The journal result/error and effect
-note/external-id duplicate copies are redacted (ADR-0283), but SEC-PERSIST
-remains open until the exposure audit and explicit execution-input
-acknowledgement exist. Matching is pattern/key based, not entropy detection.
-Native computer and Code Mode now require explicit project consent (ADR-0282;
-live/VM acceptance pending), and `project.add` records hardened-or-standard
-shell trust (ADR-0282). Keychain/TCC first-run still needs a real-machine pass,
-and the scale/fault harness does not replace live multi-Worker, merge-conflict,
-daemon restart, or 72-hour soak evidence. The live DeepSeek run is one small
-session, not that scale/soak evidence.
+SEC-PERSIST is closed for V1 personal-coding scope by ADR-0283/0284 with
+explicit non-goals: A-class execution inputs (provider-facing messages, tool
+calls, artifact/source bytes, spill output, mailbox/steering/questions/memory/
+compaction summaries) are not redacted because they are read back by the
+provider or resume path; legacy rows, bundles, and backups are not rewritten;
+and matching is pattern/key based, not entropy detection. The read-only
+exposure audit reports credential-shaped content without returning it; the
+project acknowledgement records the residual. Native computer and Code Mode
+require explicit project consent (ADR-0282; live/VM acceptance pending), and
+`project.add` records hardened-or-standard shell trust (ADR-0282). Keychain/TCC
+first-run still needs a real-machine pass, and the scale/fault harness does not
+replace live multi-Worker, merge-conflict, daemon restart, or 72-hour soak
+evidence. The live DeepSeek run is one small session, not that scale/soak
+evidence.
 
 ### Evidence run (2026-11-29/30)
 

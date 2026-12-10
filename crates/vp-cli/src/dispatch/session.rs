@@ -630,6 +630,13 @@ pub(super) async fn dispatch(
             }
             rpc(&discovery, "session.recipes", params).await?
         }
+        Command::SecretExposure { session, limit } => {
+            let mut params = json!({"session_id": session});
+            if let Some(limit) = limit {
+                params["limit"] = json!(limit);
+            }
+            rpc(&discovery, "session.secret_exposure", params).await?
+        }
         Command::Review {
             session,
             patch,

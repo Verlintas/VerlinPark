@@ -32,6 +32,7 @@ use vp_protocol::test_cache::{
     SetTestCachePolicyParams, TestCacheClearParams, TestCacheEntriesParams, TestCacheImpactParams,
     TestCachePolicyParams, TestCachePruneParams, TestCacheScopePreviewParams, TestCacheStatsParams,
 };
+use vp_protocol::types::SecretExposureParams;
 use vp_protocol::types::{
     AcpAgentConfig, AcpAgentIdParams, AcpProbeParams, AddAcpAgentParams, AddMcpServerParams,
     AddProjectParams, AgentCoordinationReplayParams, AgentEmploymentReplayParams,
@@ -225,6 +226,7 @@ fn family(method: &str) -> Option<Family> {
         | "session.allocation"
         | "session.tradeoffs"
         | "session.review"
+        | "session.secret_exposure"
         | "session.envelope.persist"
         | "session.rescue.status"
         | "session.rescue"
@@ -414,6 +416,7 @@ pub(crate) fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.insight"
             | "session.recipes"
             | "session.review"
+            | "session.secret_exposure"
             | "claim.check"
             | "claim.conflicts"
             | "claim.history"

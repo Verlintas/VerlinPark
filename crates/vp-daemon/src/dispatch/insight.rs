@@ -126,6 +126,13 @@ pub(super) async fn handle(
                 Err(response) => response_with_id(id, response),
             }
         }
+        "session.secret_exposure" => match parse_params::<SecretExposureParams>(request.params) {
+            Ok(params) => match state.engine.session_secret_exposure(params).await {
+                Ok(result) => RpcResponse::success(id, result),
+                Err(error) => internal_error(id, error),
+            },
+            Err(response) => response_with_id(id, response),
+        },
         "session.review" => match parse_params::<SessionReviewParams>(request.params) {
             Ok(params) => match state.engine.session_review(params).await {
                 Ok(result) => RpcResponse::success(id, result),

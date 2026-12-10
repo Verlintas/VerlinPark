@@ -361,9 +361,12 @@ execution inputs are unchanged. A-class surfaces (messages/tool calls,
 artifact/source bytes, spill output, mailbox/steering/questions/memory/
 compaction summaries) are deliberately not redacted because they are read back
 by the provider or resume path. Historical rows, bundles, and backups are not
-rewritten. SEC-PERSIST remains **OPEN** until a read-only exposure audit and an
-explicit execution-input acknowledgement are added. ADR-0283. Tests: 5,190
-Rust passed / 0 failed / 6 ignored; Swift 802 (670 app + 132 helper).
+rewritten. `session.secret_exposure` is a read-only pattern-only detector, and
+`ProjectRunPolicy.acknowledge_execution_inputs` records the project decision;
+SEC-PERSIST is **closed for V1 scope** with explicit non-goals (no DB
+encryption, historical scrub, bundle/backup sanitization, or artifact/source
+byte redaction). ADR-0283/0284. Tests: 5,194 Rust passed / 0 failed / 6 ignored;
+Swift 802 (670 app + 132 helper).
 
 ## Commands
 
