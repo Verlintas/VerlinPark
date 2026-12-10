@@ -31,6 +31,7 @@ repository were temporary test fixtures, not the owner's live daemon data.
 | Tool-calling probe | `tool_calling=true`, tool `probe_echo`, latency 2,618 ms |
 | Cache bench (4 turns, small prefix) | 19,298 input / 14,208 cache read / 5,090 miss; 73.62% hit; p50 96.79% / p95 98.63%; $0.002029. Scenario is explicitly unrealistic/small-prefix and does **not** claim the 99.5% long-prefix acceptance target. |
 | Full Leader E2E | 6 provider calls; 83,025 input / 1,683 output / 68,224 cache read; 82.17% hit; session ended `idle`; exact `write_file` content passed; no key persisted |
+| Post-S1-gates live smoke | 3 provider calls; 39,076 input / 283 output / 0 cache read; session ended `idle`; exact `write_file` content passed with the default hardened project policy; native `computer`/`run_script` remained opted out. Cache hit was 0 because the provider missed; no cache-quality claim. |
 
 The smoke script now acknowledges CUSTOS Observer for its temporary project
 only, because unattended approvals are gated by the CUSTOS policy. No CUSTOS

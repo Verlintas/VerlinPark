@@ -141,7 +141,7 @@ PROJECT=$(printf '%s' "$PROJECT_JSON" | python3 -c 'import json,sys; print(json.
 
 SESSION_JSON=$(
     "$VP" --data-dir "$DATA" --json session-new "$PROJECT" \
-        "Create a file named LIVE_SMOKE.md at the repository root. Its exact content must be: live provider smoke ok. Do not modify README.md. Use the write_file tool, then report success in one sentence." \
+        "Create a file named LIVE_SMOKE.md at the repository root. Its exact content must be exactly \"live provider smoke ok\" with no trailing period and no trailing newline. Do not modify README.md. Use the write_file tool, then report success in one sentence." \
         --token-budget "$TOKEN_BUDGET" \
         --time-budget-secs "$TIMEOUT_SECS"
 )
