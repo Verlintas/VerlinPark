@@ -3,7 +3,7 @@
 - Repository: `/Users/apple/orca/workspaces/VerlinPark/m3-round`
 - HEAD: `2a23ce56` (2026-12-10), clean working tree, no git tags
 - Review mode: read-only; no provider calls, GUI runs, installs, root
-  operations, or full test-suite re-runs. Current recorded suite: **5,184 Rust
+  operations, or full test-suite re-runs. Current recorded suite: **5,190 Rust
   passed / 0 failed / 6 ignored; 802 Swift (670 app + 132 helper)**.
 - Supersedes the 2026-11-30 assessment as the current distance snapshot. That
   document remains useful for its detailed CUSTOS derivation but its HEAD,
@@ -157,7 +157,7 @@ Applied in this commit: STATUS counts/date, README date/index/status fixes,
 CUSTOS scope banner, identity/contracted plan status, and the ARCHITECTURE
 target-only banner. Remaining:
 
-1. `docs/STATUS.md:15-17`: fixed here (ADR 0281, 5,184/802).
+1. `docs/STATUS.md:15-17`: fixed here (ADR 0281; latest run 5,190/802).
 2. `docs/README.md`: dates (2026-12-04), STATUS/V1/ledger/TOOLS_MATRIX
    annotations, ADR index stops at 0234, REVIEW_PACKET still labeled Plan, and
    CUSTOS wordmark still “未实现”.
@@ -225,4 +225,4 @@ the full current CUSTOS design and remote evidence remain in scope.
 - `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
 - `scripts/release-preflight.sh`, `package-release.sh`,
   `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
-- Current recorded suite: 5,184 Rust / 0 failed / 6 ignored; 802 Swift.
+- Current recorded suite: 5,190 Rust / 0 failed / 6 ignored; 802 Swift.
