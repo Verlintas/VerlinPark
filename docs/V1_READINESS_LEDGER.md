@@ -1181,18 +1181,20 @@ four-tier path with a deliberately non-human spatial output.
   This is CI-scale structural evidence, not the Phase 2 live 10-Worker/soak
   proof.
 
-Still open in the same area: redaction covers tool/approval event and row
-payloads only; legacy rows are not rewritten, and provider-facing conversation
-messages, artifacts/sources, file content, and journal/effect inputs are not
-filtered, so a secret echoed into those surfaces can still persist. Matching is
-pattern/key based, not entropy detection. Native computer and Code Mode are not
-yet a project-level explicit opt-in (computer remains helper/TCC-gated and Code
-Mode remains capability-limited, but both are still advertised by default);
-Keychain/TCC first-run needs a real-machine pass; automatic project creation
-from non-GUI clients does not force a shell trust decision; and the scale/fault
-harness does not replace live multi-Worker, merge-conflict, daemon restart, or
-72-hour soak evidence. The live DeepSeek run is one small session, not that
-scale/soak evidence.
+Still open in the same area: A-class execution inputs (provider-facing
+conversation messages, tool calls, artifact/source bytes, spill output,
+mailbox/steering/questions/memory/compaction summaries) are not redacted
+because they are read back by the provider or resume path; legacy rows, bundles,
+and backups are not rewritten. The journal result/error and effect
+note/external-id duplicate copies are redacted (ADR-0283), but SEC-PERSIST
+remains open until the exposure audit and explicit execution-input
+acknowledgement exist. Matching is pattern/key based, not entropy detection.
+Native computer and Code Mode now require explicit project consent (ADR-0282;
+live/VM acceptance pending), and `project.add` records hardened-or-standard
+shell trust (ADR-0282). Keychain/TCC first-run still needs a real-machine pass,
+and the scale/fault harness does not replace live multi-Worker, merge-conflict,
+daemon restart, or 72-hour soak evidence. The live DeepSeek run is one small
+session, not that scale/soak evidence.
 
 ### Evidence run (2026-11-29/30)
 

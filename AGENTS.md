@@ -354,6 +354,17 @@ project row. `vp project-add` defaults hardened and supports
 ignored; Swift 802 (670 app + 132 helper). Live/VM acceptance of these gates
 is still pending.
 
+**Duplicate persistence redaction (2026-12-10).** The run-journal tool result
+and error copies plus effect `external_id`/evidence `note` are redacted at
+persistence with the deterministic pattern/key filter; targets, hashes, and
+execution inputs are unchanged. A-class surfaces (messages/tool calls,
+artifact/source bytes, spill output, mailbox/steering/questions/memory/
+compaction summaries) are deliberately not redacted because they are read back
+by the provider or resume path. Historical rows, bundles, and backups are not
+rewritten. SEC-PERSIST remains **OPEN** until a read-only exposure audit and an
+explicit execution-input acknowledgement are added. ADR-0283. Tests: 5,190
+Rust passed / 0 failed / 6 ignored; Swift 802 (670 app + 132 helper).
+
 ## Commands
 
 ```bash

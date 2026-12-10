@@ -66,7 +66,7 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 
 | Item | Sev | Status | What closes it |
 |---|---|---|---|
-| SEC-PERSIST | **S0** | Partial | Redactor covers tool/approval event+row payloads only; file content, messages, artifacts/sources, journal/effect inputs still persist. Close with persistence-boundary redaction or an owner-signed non-goal. |
+| SEC-PERSIST | **S0** | Partial (duplicate-copy slice redacted 2026-12-10) | Journal result/error and effect note/external-id copies are now redacted. A-class execution inputs (messages/tool calls, artifact/source bytes, spill output, mailbox/steering/questions/memory/compaction summaries) still persist raw by design; an exposure audit and explicit acknowledgement are still needed. |
 | COMPUTER-CODE | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `ProjectRunPolicy.experimental_tools` defaults off and gates `computer`/`run_script`; helper/probe is not consent. ADR-0282. |
 | SHELL-TRUST | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `project.add` records hardened (default) or standard trust; invalid values fail closed. ADR-0282. |
 | BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
@@ -205,8 +205,9 @@ the full current CUSTOS design and remote evidence remain in scope.
 ## Top five blockers, in order
 
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
-2. **SEC-PERSIST (S0)** — the only S0; content/messages/artifacts/journal still
-   un-redacted.
+2. **SEC-PERSIST (S0)** — duplicate journal/effect copies are redacted, but
+   A-class execution inputs remain raw by design; add the exposure audit and
+   explicit acknowledgement before calling S0 closed.
 3. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
    run the live/VM acceptance that proves default-off and hardened project-add.
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4

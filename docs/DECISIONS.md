@@ -286,6 +286,7 @@
 | [0280](adr/0280-leader-timer-tool.md) | Leader-only `timer` tool creates, lists, and cancels bounded deferred continuations (30s–7d, 8 active, label dedup, optional 1–100 recurring runs) instead of sleeping; delivery waits for idle and creates no plan task, budget, or authority | Accepted (2026-12-09, revised 2026-12-10) | Runtime/Tooling |
 | [0281](adr/0281-review-packet-and-harness-profile.md) | Read-only `session.review` evidence packet and CLI plus measurement-only `HarnessProfile` in `vp-bench`; neither is an approval/merge/shipping authority and neither changes runtime behavior | Accepted (2026-12-09) | Review/Benchmark |
 | [0282](adr/0282-project-consent-and-shell-trust.md) | `ProjectRunPolicy.experimental_tools` (default off) gates `computer`/`run_script` by explicit project consent; `project.add` records hardened-or-standard shell trust and defaults to hardened | Accepted (2026-12-10) | Security/Tooling |
+| [0283](adr/0283-duplicate-persistence-redaction.md) | Journal result/error and effect note/external-id duplicate copies are redacted at persistence; A-class execution inputs, artifact/source bytes, and workspaces are explicitly not redacted, so SEC-PERSIST remains open | Accepted (2026-12-10) | Security/Persistence |
 
 ---
 

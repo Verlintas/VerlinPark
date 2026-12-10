@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-10 Duplicate persistence redaction (SEC-PERSIST partial)
+
+- Journal `run_tool_calls.result_json` and its error text are redacted at write
+  with the deterministic persistence filter; the tool message row keeps the
+  real output for execution. Effect `external_id` and evidence `note` are
+  redacted on begin/settle/settled-record while targets and hashes stay intact.
+- A-class execution inputs (messages/tool calls, artifact/source bytes, spill
+  output, mailbox/steering/questions/memory/compaction summaries) are
+  **not** redacted; redacting them would corrupt user data or change provider
+  context. Historical rows, bundles, and backups are not rewritten.
+- SEC-PERSIST therefore remains **OPEN**: this closes the safe duplicate-copy
+  slice only. A read-only exposure audit and an explicit execution-input
+  acknowledgement are still needed.
+- Tests: **5,190 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0283.
+
+---
 ## 2026-12-10 V1 S1 safety gates: native execution consent and shell trust
 
 - `computer` and `run_script` are now gated by explicit project consent:

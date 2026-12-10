@@ -1,5 +1,20 @@
 use super::*;
 
+/// Persisted effect prose is audit metadata, not an execution input. Keep
+/// targets/hashes intact, but remove credential-shaped text from note/external
+/// id copies.
+fn redact_effect_receipt(mut receipt: EffectReceipt) -> EffectReceipt {
+    if let Some(external_id) = receipt.external_id.as_deref() {
+        receipt.external_id = Some(crate::tooling::redaction::redact_persisted_text(
+            external_id,
+        ));
+    }
+    if let Some(note) = receipt.evidence.note.as_deref() {
+        receipt.evidence.note = Some(crate::tooling::redaction::redact_persisted_text(note));
+    }
+    receipt
+}
+
 impl Engine {
     pub async fn get_contract_policy(&self, project_id: &str) -> Result<ContractPolicy> {
         let store = self.store.clone();
@@ -120,6 +135,7 @@ impl Engine {
     /// PR creation, landing, or remote integration). Returns the stored row and
     /// whether a new intent was actually inserted.
     pub async fn begin_effect(&self, receipt: EffectReceipt) -> Result<(EffectReceipt, bool)> {
+        let receipt = redact_effect_receipt(receipt);
         let store = self.store.clone();
         let (stored, events, inserted) =
             tokio::task::spawn_blocking(move || store.begin_effect(&receipt)).await??;
@@ -132,6 +148,7 @@ impl Engine {
     /// Settle a standalone effect with bounded evidence. The stored state is
     /// terminal for that attempt.
     pub async fn settle_effect(&self, receipt: EffectReceipt) -> Result<EffectReceipt> {
+        let receipt = redact_effect_receipt(receipt);
         let store = self.store.clone();
         let (stored, events, _) =
             tokio::task::spawn_blocking(move || store.settle_effect(&receipt)).await??;
@@ -145,6 +162,7 @@ impl Engine {
     /// merge). The row and event commit together; an existing logical receipt
     /// is returned unchanged.
     pub async fn record_settled_effect(&self, receipt: EffectReceipt) -> Result<EffectReceipt> {
+        let receipt = redact_effect_receipt(receipt);
         let store = self.store.clone();
         let (stored, event, _) =
             tokio::task::spawn_blocking(move || store.record_settled_effect(&receipt)).await??;
@@ -636,4 +654,32 @@ impl Engine {
     // ---------------------------------------------------------------------
     // MCP tool schema pins
     // ---------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn effect_prose_is_redacted_but_target_and_hash_are_kept() {
+        let receipt = EffectReceipt {
+            id: "effect-1".into(),
+            session_id: "ses-1".into(),
+            tool: "local_http".into(),
+            target: crate::effect::EffectTarget::new("workspace", "src/lib.rs"),
+            request_hash: "abc".into(),
+            state: crate::effect::EffectState::Unknown,
+            external_id: Some("Bearer sk_live_1234567890abcdef".into()),
+            evidence: vp_protocol::types::EffectEvidence {
+                note: Some("API_KEY=super-secret".into()),
+                ..Default::default()
+            },
+            ..EffectReceipt::default()
+        };
+        let redacted = redact_effect_receipt(receipt);
+        assert_eq!(redacted.request_hash, "abc");
+        assert!(redacted.target.label().contains("src/lib.rs"));
+        assert!(!redacted.external_id.unwrap().contains("sk_live"));
+        assert!(!redacted.evidence.note.unwrap().contains("super-secret"));
+    }
 }
