@@ -5,6 +5,8 @@
 > 关联：[PLAN.md](PLAN.md)、[DECISIONS.md](DECISIONS.md)、[PROGRESS.md](PROGRESS.md)、[AUDIT.md](AUDIT.md)  
 > 2026-10-23 修订：组织改为四层（Leader → Manager → Worker → Labour），Computer Lease 只串行 GUI/浏览器，UI 改为 Glass Park，Aviiya 外置到 NovaBAIC。旧的三层/旧 UI 章节视为历史设计；以 ADR-0011 ~ ADR-0014 为准。  
 > 2026-10-29 修订：本文主要描述**目标架构**，不是当前实现清单。当前实现边界、已知 enforcement 缺口和测试情况以 [PROGRESS.md](PROGRESS.md) / [AUDIT.md](AUDIT.md) 为准。事件溯源目前是“审计事件 + SQLite 投影”的部分实现，尚未做到完整 replay。
+>
+> 2026-12-10 note：本文仍是目标架构，不是当前实现清单。角色表、plan caps、prompt 结构、artifact 上限、provider idle timeout、PR adapter、并行只读工具等章节含历史设计；当前行为以 PROGRESS/AGENTS/DECISIONS 为准。已知文档漂移见 [V1_DISTANCE_ASSESSMENT_2026-12-10.md](V1_DISTANCE_ASSESSMENT_2026-12-10.md)。
 
 ---
 

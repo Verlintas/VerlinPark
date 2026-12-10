@@ -1,20 +1,20 @@
 # VerlinPark Status
 
-> 最后更新：2026-12-04
+> 最后更新：2026-12-10（状态摘要；V1 距离复审见 [V1_DISTANCE_ASSESSMENT_2026-12-10.md](V1_DISTANCE_ASSESSMENT_2026-12-10.md)）
 > 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247–0269：SELFTEST-01、完整 L2 RPR-01–RPR-07、完整 L3、project/daemon REC-03 safe mode、REC-04 stop-all-sessions、daemon 侧 marker 签名与 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + explicit/opt-in automatic vault repair + role/install-key rotation + signed key history/bounded grace/local revocation + signed key-rotation journal/recovery + history-generation anti-rollback + receipt inspection/retention + hash-chained receipt evidence mirror/`db-rebuild` replay/backup inclusion/bundle export-import/imported-bundle retention/erase-compact + read-only Manage Dash receipt card with filter/window/detail + SELF-04/opt-in automatic peer restart）；下一阶段为剩余 L4 restart/restore、non-baseline automatic repair、signed/anchored receipt evidence + true cryptographic erasure、remote revocation/transparency、running-image/start-time-confirmed peer recovery 与主机验收。
 
 ## 1. 一句话
 
-VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust daemon 拥有状态与调度，SwiftUI 是客户端，四层组织、worktree、Verifier、merge queue、预算、审批、事件回放和长期运行能力均已实现。当前最大的风险不是功能缺失，而是发布链路、跨主机语义和 UI 自动化。
+VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust daemon 拥有状态与调度，SwiftUI 是客户端，四层组织、worktree、Verifier、merge queue、预算、审批、事件回放和关键长期运行能力已实现。当前最大的风险是 S0/S1 安全/一致性缺口、CUSTOS L4/主机验收与发布链路，而不是核心功能缺失。
 
 ## 2. 代码与验证
 
 | 项 | 当前值 |
 |---|---:|
 | Rust crates | 12（含 `vp-custos`、`vp-custos-root`） |
-| ADR | 279 |
-| 最近全量 Rust 测试 | 5,129 passed / 0 failed / 6 ignored |
-| Swift | 793 passed（661 app + 132 helper），`xcodebuild test` 通过 |
+| ADR | 0281 |
+| 最近全量 Rust 测试 | 5,184 passed / 0 failed / 6 ignored |
+| Swift | 802 passed（670 app + 132 helper），`xcodebuild test` 通过 |
 | Live provider | DeepSeek `deepseek-flash` 流式/provider-test/完整 Leader 写文件通过；小前缀 cache 97.1–97.4% |
 | 当前分支 | `Verlintas/m3-round`（本轮审查前不合并） |
 

@@ -1,5 +1,12 @@
 # ◇ CUSTOS — deterministic integrity and repair supervisor
 
+> **Scope correction (2026-12-10):** CUSTOS Advanced (one-time local root
+> guardian, L2–L4) is a V1 deliverable per `V1_FINAL_PLAN.md` §12b. Statements
+> later in this document that a system-wide guardian is “Advanced, explicitly
+> not planned for V1” or that “V1 remains a no-sudo, user-level ring” describe an
+> earlier design and are superseded. Current V1 distance and open CUSTOS gates:
+> `V1_DISTANCE_ASSESSMENT_2026-12-10.md`.
+
 Status: **Observer foundation, admission gate, setup card, SELFTEST-01, the
 full L2 action catalog (L2a–L2d), L3a, L3b, L3c, L3d, project/daemon REC-03,
 REC-04, daemon-side Advanced marker signature verification, independent daemon

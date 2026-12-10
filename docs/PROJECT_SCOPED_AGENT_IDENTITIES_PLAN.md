@@ -1,6 +1,6 @@
 # Project-Scoped Agent Identities Plan: stable班组 + 临时 Labour
 
-> **Status:** active planning; not implemented.
+> **Status:** implemented (S1–S8; see PROGRESS.md, AGENTS.md, and ADR-0205–0212).
 > **Created:** 2026-11-12
 > **Base:** `7f805e7` (Contracted Execution plan stored).
 > **Relationship:** companion program to

@@ -1,0 +1,219 @@
+# V1 distance reassessment (2026-12-10)
+
+- Repository: `/Users/apple/orca/workspaces/VerlinPark/m3-round`
+- HEAD: `2a23ce56` (2026-12-10), clean working tree, no git tags
+- Review mode: read-only; no provider calls, GUI runs, installs, root
+  operations, or full test-suite re-runs. Current recorded suite: **5,184 Rust
+  passed / 0 failed / 6 ignored; 802 Swift (670 app + 132 helper)**.
+- Supersedes the 2026-11-30 assessment as the current distance snapshot. That
+  document remains useful for its detailed CUSTOS derivation but its HEAD,
+  artifact, and scenario details are historical.
+- Scope note: **CUSTOS Observer and CUSTOS Advanced are V1. VP Advanced is a
+  future private product/fork and is not V1.** Do not shorten “CUSTOS
+  Advanced” to “Advanced” in normative text.
+
+## Verdict
+
+**The coding loop is near a private release candidate. V1 delivery is not
+done.** The remaining distance is mostly evidence, safety gates, CUSTOS L4,
+real-machine acceptance, soak/dogfood, and release mechanics — not another
+large feature program. Do not tag V1 or call it V1-ready yet.
+
+The strongest part is the single-project coding loop: four-tier team,
+worktrees, Verifier, deterministic Integrator, budgets, approvals, recovery,
+and a very large test suite. The weakest parts are the V1 Definition of Done:
+the S0/S1 ledger is not empty, Phase 0/2/3/4 are not complete, CUSTOS Advanced
+L4 does not exist, CUSTOS has never been installed on the primary machine, and
+no acceptance scenario has run on a confirmed target project.
+
+## Scorecard
+
+| Area | Current state | V1 status | Main gap |
+|---|---|---|---|
+| Core coding loop | Live 1-, 2-, 10-task runs; Verifier/Integrator; crash recovery | Near RC, partial acceptance | Live land on target, live rejection/fix, live conflict/retry |
+| Four-tier team / profiles | Implemented and tested | Strong | Live multi-Manager work |
+| Verifier / merge queue | Isolated Verifier, 10/10 live merges | Strong | Live conflict injection; operator land |
+| Budgets / capacity / approvals | Implemented; R1–R4a previews | Strong but partial | Live Auto Budget multi-Worker proof; cost settlement/automatic reallocation |
+| Recovery / crash | Three `kill -9`, no duplicate merges | **PASS (narrow)** | Top-level journal resume; mid-merge kill; disk/network fault injection |
+| GUI | Broad native UI, manual smoke | Partial | Full acceptance scenarios 6 and 8 |
+| Scale / performance | 10-task live; 100-task structural | Partial | Live 50–100 tasks, real conflict, performance budgets |
+| 72h soak | Not run | **Not done** | Soak with logs/cost/recovery |
+| Dogfood | Intermittent smokes | **Not done** | Continuous owner use on the target |
+| CUSTOS Observer | Implemented/tested; isolated socket smoke | Partial / blocker | Primary-machine LaunchAgent install and acceptance |
+| CUSTOS Advanced | L2/L3/REC-03/04 implemented and unit-tested | Partial / blocker | L4 REC-01/02 absent; only 3 actions VM-drilled; intelligence/bench/charter gaps |
+| Docs / release | Tests green, clean tree | **Not done** | No tag; stale DMG/source archive; docs contradictory |
+
+## What changed since 2026-11-30
+
+54 commits landed (`0acaa47..2a23ce56`): CUSTOS receipt/key lifecycle, claim
+ledger/source freshness/insight/recipes, session repro, review packet + UI,
+harness profile, focus nudge, timer. They are mostly read-only, advisory, or
+operational surfaces. **None adds live acceptance evidence for scenarios 1–8,
+a live Auto Budget multi-Worker run, a 72h soak, a primary-machine CUSTOS
+install, or a V1 tag.** The prior assessment's acceptance table remains
+materially accurate.
+
+## Open S0/S1 blockers
+
+V1 requires S0/S1 empty and S2 items affecting the target project empty
+(`docs/V1_FINAL_PLAN.md:685`). Current ledger:
+
+| Item | Sev | Status | What closes it |
+|---|---|---|---|
+| SEC-PERSIST | **S0** | Partial | Redactor covers tool/approval event+row payloads only; file content, messages, artifacts/sources, journal/effect inputs still persist. Close with persistence-boundary redaction or an owner-signed non-goal. |
+| COMPUTER-CODE | S1 | Open | `computer` and `run_script` remain advertised by default; add an explicit project-level opt-in or remove them from default bundles. Capability checks are not consent. |
+| SHELL-TRUST | S1 | Partial | GUI wizard records a trust decision; non-GUI `project.add` still gets permissive defaults. Require a recorded decision on every path; consider `network=deny`/read-jail defaults. |
+| BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
+| PLAN-REVISE | S1 | Open | Only `plan_fanout` + operator RPC/CLI; no general in-run bounded revision tool. |
+| BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
+| EFFECT-RECOVERY | S1 | Mitigated | `EFFECT_UNKNOWN` marks the task blocked, but reconciliation is operator-CLI only; a guided/agent surface is still missing. |
+| BACKUP-CAP | S1 (test) | Partial | 100k-blob cap/valid/list/anchor drill still needs a fixture or configurable limit. |
+| CUSTOS Observer real-machine | S1 | Open | Install/status/diagnostics/vault/notice on the owner's machine. |
+| CUSTOS Advanced L4 | V1 blocker | Missing | REC-01 daemon restart and REC-02 verified restore are `implemented: false`. |
+
+V1-D03/D04/D05/D06/D07/D11/D12 remain open or partial; D01/D02/D08/D09/D10 are
+closed.
+
+## Acceptance scenarios
+
+| # | Scenario | Status | Missing proof |
+|---|---|---|---|
+| 1 | Small bug fix + land | Partial | Live `session.land` into a real target branch; priced cost |
+| 2 | Cross-module feature | Partial | Multiple live Managers; live Verifier rejection → fix; live land |
+| 3 | Large plan | Partial | Live 50–100 tasks, real conflict, retry |
+| 4 | Long session | Partial | Live 50+ turns, compaction, Auto Budget, pause/resume, stream failure |
+| 5 | Crash/restart | Pass (narrow) | Top-level journal resume; mid-merge kill; disk/network faults |
+| 6 | GUI real-machine | Partial | Pause/resume, diff, commit/discard, land, restart, backup/restore |
+| 7 | Backup/restore | Partial | Restore a real data directory; 100k-blob cap drill |
+| 8 | Collab Inspector/Direct Channel | Partial | GUI send to running Worker; idle identity inbox; every role; redaction/bounds |
+
+No scenario has run on a confirmed V1 target project. Phase 0 was never
+completed; live work used temp/isolated repos.
+
+## Phases
+
+| Phase | Status |
+|---|---|
+| 0 — target project + baseline | **Not done** |
+| 1 — correctness/data safety/truthfulness | Partial (S0/S1 above) |
+| 2 — scale/precision/Inspector | Partial (10-task live, 100-task structural, no soak) |
+| 3 — personal dogfood | **Not done** |
+| 4 — freeze/tag/archive | **Not done** (no tag, stale DMG, docs drift) |
+
+## CUSTOS
+
+Observer is code-ready but has never been installed on the primary machine.
+CUSTOS Advanced implements L2 (RPR-01–07), L3 (CTN-01–07), REC-03/04,
+marker/quorum verification, vault/anchor, rotation/key history, receipts, and
+SELF-04/peer restart, all test-covered. But:
+
+- **L4 REC-01 daemon restart and REC-02 verified restore are not implemented**
+  (`crates/vp-custos/src/charter.rs:189-202`, `implemented: false`).
+- Only SELFTEST-01, RPR-01, and CTN-01/02 have disposable-VM drill evidence;
+  L2b–L3d/REC-03/04/key-history/receipts/SELF-04/peer-restart are not VM-drilled.
+- Non-baseline automatic repair, remote revocation/transparency,
+  signed/anchored receipt evidence, true cryptographic erasure, and
+  running-image/start-time-confirmed peer recovery remain open.
+- ADR-0247's deterministic diagnosis engine (`expected_loss`, `counterfactual`,
+  EWMA/CUSUM) and `custos bench` are not implemented; the current surface is
+  capacity + score + probes.
+- `CUSTOS_CHARTER_V0.md` is still `UNSIGNED-DRAFT`.
+
+If the current CUSTOS design is fully in V1, these are real implementation
+gates, not documentation polish. The owner must either implement them or record
+an explicit V1 de-scope ADR.
+
+## Architecture / security residuals
+
+- Shell writes are confined; **reads, network, and daemon-mediated writes are
+  not**. Defaults are `network=allow`, `restrict_home=false`,
+  `read_jail=false`. A prompt-injected command classified as safe can read or
+  exfiltrate un-denylisted data. V1 §6.1 requires a safe first-run posture or
+  explicit trust.
+- Native `computer` and `run_script` are capability-gated, not safety-gated;
+  this is the same COMPUTER-CODE S1 gap.
+- Verifier “read-only” means no write/edit tools; it still has `shell`,
+  `run_project_task`, `process`, `local_http`, and `remote_exec`, mitigated by a
+  detached clone and post-run guard. The docs should state the exact guarantee.
+- Event sourcing is audit + projections, not full replay; same-host SQLite
+  leases are not distributed fencing; ACP/remote agents are trusted external
+  services; Code Mode is not an OS sandbox. These are documented limits and
+  must remain so.
+- Identity/workspace worktrees are not included in worktree retention; a busy
+  component falls back to a legacy task worktree whose commit is not
+  automatically part of the component workspace.
+
+## Documentation hygiene (must-fix before V1)
+
+Applied in this commit: STATUS counts/date, README date/index/status fixes,
+CUSTOS scope banner, identity/contracted plan status, and the ARCHITECTURE
+target-only banner. Remaining:
+
+1. `docs/STATUS.md:15-17`: fixed here (ADR 0281, 5,184/802).
+2. `docs/README.md`: dates (2026-12-04), STATUS/V1/ledger/TOOLS_MATRIX
+   annotations, ADR index stops at 0234, REVIEW_PACKET still labeled Plan, and
+   CUSTOS wordmark still “未实现”.
+3. `docs/CUSTOS_PLAN.md` §15.1/§17.2: says a system-wide guardian is not planned
+   for V1 / V1 remains no-sudo; this contradicts `V1_FINAL_PLAN.md` and the
+   current implementation. The 2026-12-10 scope banner now marks those
+   sections historical; finish the rewrite or keep the banner.
+4. `docs/EFFICIENCY_PLAYBOOK.md`: E1–E4 checkboxes are unchecked while the
+   same document says they are complete.
+5. `docs/PROJECT_SCOPED_AGENT_IDENTITIES_PLAN.md:3` and
+   `docs/CONTRACTED_EXECUTION_PLAN.md:3`: fixed here (status now implemented).
+6. `docs/ARCHITECTURE.md`: many stale target/current claims (roles, plan caps,
+   prompt layout, artifact cap, idle timeout, PR adapters, parallel tools).
+   Mark it clearly as target-only or refresh it.
+7. `AGENTS.md` CUSTOS status paragraph, `CUSTOS_PLAN.md` status/counts, and
+   `V1_FINAL_PLAN.md:529`: historical counts are presented near “current”;
+   label them with their dates.
+
+## Shortest credible path
+
+1. **Phase 0**: confirm the real target repo; record languages/build/test/
+   duration; run 3 baseline tasks; freeze scope and choose `v1.0.0` vs
+   `v0.1.0`.
+2. **Close S0/S1**: SEC-PERSIST → COMPUTER-CODE/SHELL-TRUST → PLAN-REVISE /
+   BACKUP-CAP; then live BUDGET-TEAMPLAN/EFFECT-RECOVERY evidence.
+3. **CUSTOS**: primary-machine Observer acceptance; implement/VM-drill L4
+   REC-01/02; drill the remaining L2b–L3d/REC-03/04; decide whether the
+   deterministic diagnosis engine/`custos bench` are V1 or explicitly
+   de-scoped.
+4. **Acceptance**: run scenarios 1–8 on the target, then 72h soak and fault
+   injection; fix findings.
+5. **Dogfood** daily on the target; keep the ledger current.
+6. **Freeze/release**: refresh docs, run `just release-preflight` at the tag,
+   rebuild DMG/root evidence, tag and archive.
+
+## Distance estimate
+
+The V1 plan's own baseline is **12–18 focused weeks for one engineer**, or
+roughly **9–14 weeks with parallel subagents**. Given how much code exists, the
+residual is dominated by evidence/drills/dogfood/release rather than new
+features: approximately **9–14 focused weeks** if CUSTOS deterministic
+intelligence and remote proofs are explicitly de-scoped, and **12–18 weeks** if
+the full current CUSTOS design and remote evidence remain in scope.
+
+## Top five blockers, in order
+
+1. **Phase 0 target project + baseline** — gates every acceptance scenario.
+2. **SEC-PERSIST (S0)** — the only S0; content/messages/artifacts/journal still
+   un-redacted.
+3. **COMPUTER-CODE + SHELL-TRUST (S1)** — unsandboxed native execution and
+   permissive non-GUI trust defaults.
+4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
+   (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
+5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release
+   tag/artifacts** — no target-project proof, no soak, no tag, stale DMG.
+
+## Evidence sources
+
+- `docs/V1_FINAL_PLAN.md` §2, §5–§9, §12b, §13
+- `docs/V1_READINESS_LEDGER.md` V1-D01–D12, CUSTOS sections, live-evidence tail
+- `docs/V1_DISTANCE_ASSESSMENT_2026-11-30.md` (prior snapshot)
+- `docs/CUSTOS_PLAN.md`, `docs/CUSTOS_CHARTER_V0.md`, ADR-0235/0247/0268/0269
+- `docs/ARCHITECTURE.md`, `docs/AUDIT.md`, `docs/DECISIONS.md`, AGENTS.md
+- `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
+- `scripts/release-preflight.sh`, `package-release.sh`,
+  `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
+- Current recorded suite: 5,184 Rust / 0 failed / 6 ignored; 802 Swift.

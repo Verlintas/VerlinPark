@@ -1,6 +1,6 @@
 # VerlinPark 文档索引
 
-> 最后更新：2026-12-04
+> 最后更新：2026-12-10
 > 仓库：<https://github.com/Verlintas/VerlinPark>
 
 文档分成三类，避免把“设计目标”误读成“已经实现”：
@@ -8,24 +8,25 @@
 | 类型 | 文档 | 用途 |
 |---|---|---|
 | **Current** | [PROGRESS.md](PROGRESS.md) | 当前真实可用的能力、限制、测试结果；状态以这里为准 |
-| **Current** | [STATUS.md](STATUS.md) | 当前项目状态、路线完成度、已知边界与下一阶段建议（2026-11-22） |
+| **Current** | [STATUS.md](STATUS.md) | 当前项目状态摘要、路线完成度、已知边界与下一阶段建议（2026-12-10 摘要） |
 | **Current** | [V1_FINAL_PLAN.md](V1_FINAL_PLAN.md) | V1 单项目 coding 最终计划：范围、Collab Agent Inspector/Direct Channel、零遗留缺陷门禁、验收场景、阶段与 fork 点（2026-11-22，live 更新 2026-11-23） |
-| **Current** | [V1_READINESS_LEDGER.md](V1_READINESS_LEDGER.md) | V1 缺陷/证据台账：2026-11-23 真实 DeepSeek/GUI 运行、已关闭的 steering 与 provider reconnect 缺陷、未关闭的 effect-recovery/状态投影项、carried §6 与剩余验收缺口 |
-| **Current** | [V1_DISTANCE_ASSESSMENT_2026-11-30.md](V1_DISTANCE_ASSESSMENT_2026-11-30.md) | 2026-11-30 V1 距离审计：8 个验收场景、Phase 0–4、S0/S1 缺陷、CUSTOS Observer/Advanced 两种口径、发布机制与建议顺序；结论是功能够了但 V1 未达标 |
+| **Current** | [V1_READINESS_LEDGER.md](V1_READINESS_LEDGER.md) | V1 缺陷/证据台账：2026-12-10 当前状态（含 2026-11-23 真实 DeepSeek/GUI 运行）、已关闭的 steering 与 provider reconnect 缺陷、未关闭的 effect-recovery/状态投影项、carried §6 与剩余验收缺口 |
+| **Current** | [V1_DISTANCE_ASSESSMENT_2026-12-10.md](V1_DISTANCE_ASSESSMENT_2026-12-10.md) | 2026-12-10 V1 距离复审（四路只读审计合并）：S0/S1、验收场景、Phase 0–4、CUSTOS L4、架构/安全残余、文档卫生与最短路径；结论是编码闭环接近 RC，但 V1 交付未达标 |
+| **Historical** | [V1_DISTANCE_ASSESSMENT_2026-11-30.md](V1_DISTANCE_ASSESSMENT_2026-11-30.md) | 2026-11-30 V1 距离审计：8 个验收场景、Phase 0–4、S0/S1 缺陷、CUSTOS Observer/Advanced 两种口径、发布机制与建议顺序；已被 2026-12-10 复审取代，保留为历史证据 |
 | **Reference** | [HOST_SYSPOLICYD_INVESTIGATION.md](HOST_SYSPOLICYD_INVESTIGATION.md) | 开发宿主机 syspolicyd/XProtect 500%+ CPU + 新 binary `_dyld_start` 卡死的只读调查、证据、缓解与禁止事项（macOS 27 系统缺陷，不是仓库 bug） |
 | **Current** | [AUDIT.md](AUDIT.md) | 最近一次项目重审：P0/P1/P2 问题、证据、建议顺序 |
 | **Current** | [audit/2026-11-09-findings.md](audit/2026-11-09-findings.md) | 2026-11-09 全量审查完整台账（[CSV](audit/2026-11-09-findings.csv)）；116 个原始 finding 合并为 65 条并保留全部来源 ID |
 | **Design** | [ARCHITECTURE.md](ARCHITECTURE.md) | 目标架构、协议、数据模型、状态机；实现状态见 PROGRESS/AUDIT |
 | **Design** | [PLAN.md](PLAN.md) | 长期产品计划、范围、里程碑、风险；保留早期设计章节作为背景 |
 | **Current** | [TOOLING_ROADMAP.md](TOOLING_ROADMAP.md) | Agent 工具完整清单、已实现 wave 状态、剩余 media/search/introspection/GUI 缺口与设计预算 |
-| **Current** | [TOOLS_MATRIX.md](TOOLS_MATRIX.md) | 当前 advertised built-in tool × Leader/Manager/Worker/Verifier/Labour/Scout 访问矩阵（2026-11-21） |
+| **Current** | [TOOLS_MATRIX.md](TOOLS_MATRIX.md) | 当前 advertised built-in tool × Leader/Manager/Worker/Verifier/Labour/Scout 访问矩阵（2026-12-10） |
 | **Reference** | [DECISIONS.md](DECISIONS.md) | Accepted ADR 索引；改架构先加 ADR |
 | **Reference** | [RESEARCH.md](RESEARCH.md) | 2026-10 的竞品/技术调研；历史背景，不是当前状态 |
 | **Reference** | [AGENT_ORCHESTRATION_AND_CACHE_RESEARCH.md](AGENT_ORCHESTRATION_AND_CACHE_RESEARCH.md) | Prompt/KV cache 命中率、Codex/Claude Code/OpenHands/Aider/Magentic-One 等架构对比与 VerlinPark 改进建议 |
 | **Reference** | [AGENT_PROMPT_RESEARCH.md](AGENT_PROMPT_RESEARCH.md) | 主流编码 Agent 系统提示词调研：OpenCode/Codex/Claude Code/Gemini CLI/Cline/Aider/Cursor/Devin 的组装方式、共同模式、差异与证据边界（2026-11-30，附 3 份源码级详细报告） |
 | **Reference** | [PROMPT_ABLATION_2026-11-30.md](PROMPT_ABLATION_2026-11-30.md) | `plan-worker-chain` 3+3 真实 DeepSeek prompt ablation：baseline/current 均 3/3，但 current +38% tokens、+6.8% illustrative cost；明确是描述性小样本，任务不覆盖失败测试/陈旧证据场景 |
 | **Current** | [EFFICIENCY_PLAYBOOK.md](EFFICIENCY_PLAYBOOK.md) | OpenCode + Orca 效率研究的本地基线、E1–E8 实现清单、验收与并行边界；防止上下文压缩丢失计划 |
-| **Plan** | [REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md](REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md) | `session.review` 只读审查包（CLI + Manage Dash 只读卡片）与 measurement-only harness profile 的 v1 实现（2026-12-09/10）；明确非审批/合并/发布权威，行为型变体未实现 |
+| **Current** | [REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md](REVIEW_PACKET_AND_HARNESS_BENCH_PLAN.md) | `session.review` 只读审查包（CLI + Manage Dash 只读卡片）与 measurement-only harness profile 的 v1 实现（2026-12-09/10）；明确非审批/合并/发布权威，行为型变体未实现 |
 | **Reference** | [DELIBERATION_TEAM_TOOLING_RESEARCH.md](DELIBERATION_TEAM_TOOLING_RESEARCH.md) | 2026-12-06 前沿调研：深思考/多 Agent 讨论的实证边界、来源时效与引用校验、团队自优化的证据门槛、Agent 自制工具的供应链风险与晋升门禁 |
 | **Current** | [LONG_TASK_RUNTIME_PLAN.md](LONG_TASK_RUNTIME_PLAN.md) | R1–R4 长任务 runtime 计划与实现记录：durable run journal、remote workspace、program/milestone、native computer；已完成 +42k 行验收 |
 | **Current** | [CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md](CONTEXT_OWNERSHIP_MEMORY_BENCH_PLAN.md) | C1–C4 长任务第二轮计划与实现记录：tool-output paging/compaction、cross-process fencing、hybrid memory、cost-per-solved-task harness；已完成 +38k 行验收 |
@@ -36,7 +37,7 @@
 | **Current** | [GAP_CLOSURE_PLAN.md](GAP_CLOSURE_PLAN.md) | I1–I6 第七轮计划与实现记录：source ANN/rerank/expansion、archive/media、Bitbucket、backup revocation/rekey、boot persistence/retention、remote bootstrap/test evidence；已完成 +45.3k 行验收，含完整已知缺口清单与非目标 |
 | **Current** | [CACHE_LOSSLESS_PLAN.md](CACHE_LOSSLESS_PLAN.md) | L1–L5 第八轮已实现：99.84% DeepSeek cache 目标、instruction store、append-only prefix、tool bundle 分区、cache epoch/compaction、telemetry/benchmark/GUI；Rust 3,363 tests，simulator 99.9077%@420k/100 turns，live 待 env key |
 | **Current** | [cache-lossless-plan.json](cache-lossless-plan.json) | 第八轮机器可读无损计划：任务、依赖、文件、测试、验收、非目标 |
-| **Current** | [CONTRACTED_EXECUTION_PLAN.md](CONTRACTED_EXECUTION_PLAN.md) | 第九轮计划：C1–C6 已实现并完成生产硬化（ADR-0213；contract/intent/MCP pins、effect receipts、durable gates、runtime pinning/replay、reliability/OTel、failure attribution）；C7–C12 与 S1–S8 分阶段 |
+| **Current** | [CONTRACTED_EXECUTION_PLAN.md](CONTRACTED_EXECUTION_PLAN.md) | 第九轮计划：C1–C6 已实现并完成生产硬化（ADR-0213；contract/intent/MCP pins、effect receipts、durable gates、runtime pinning/replay、reliability/OTel、failure attribution）；C7–C12 与 S1–S8 已完成 |
 | **Current** | [contracted-execution-plan.json](contracted-execution-plan.json) | 第九轮机器可读计划：C1–C12、依赖、文件、测试、验收、非目标 |
 | **Current** | [PROJECT_SCOPED_AGENT_IDENTITIES_PLAN.md](PROJECT_SCOPED_AGENT_IDENTITIES_PLAN.md) | 并行计划：project-scoped 稳定 Leader/Manager/Worker 身份（S1–S8 已完成）、session assignment、agent inbox、Worker workspace、身份记忆、招聘/退休/绩效、团队模板；Labour 仍 task-scoped |
 | **Current** | [project-scoped-agent-identities-plan.json](project-scoped-agent-identities-plan.json) | project-scoped 身份计划 S1–S8、依赖、迁移、测试、验收、非目标 |
@@ -62,11 +63,12 @@
 | **Current** | [adr/0232-collab-agent-inspector-and-direct-channel.md](adr/0232-collab-agent-inspector-and-direct-channel.md) | V1 Collab Agent Inspector + operator 直连通道：bounded `agent.inspect`、agent-scoped event index、`agent.message.send` 的 steering/inbox/`AGENT_NOT_ACTIVE` 语义、bounded/redacted Context/Conversation；live 硬化后 steering 要求 live durable run |
 | **Current** | [adr/0233-non-destructive-provider-reconnect.md](adr/0233-non-destructive-provider-reconnect.md) | 非破坏性 provider reconnect：daemon 未配置或 provider identity 完全匹配时才自动应用客户端设置；不匹配必须由 Settings 显式保存替换 |
 | **Current** | [adr/0234-run-contract-and-anytime-execution.md](adr/0234-run-contract-and-anytime-execution.md) | Run Contract + anytime execution：多资源治理（钱/时间/注意力/风险/上下文/容量/质量/进展）、profile、收尾 reserve、证据驱动停止、partial delivery；P0 + R1 + R2a + R2b 已实现（lean turn pause/resume、token/cost/time child request-fit、attention batch prompt、explicit partial delivery、rescue reserve/allocation preview、readiness snapshot cache、macOS top-up/pause banner/project policy editor） |
-| **Current** | [RUN_CONTRACT_AND_RESOURCE_GOVERNOR_PLAN.md](RUN_CONTRACT_AND_RESOURCE_GOVERNOR_PLAN.md) | R1–R4 实施计划：resource math、profiles、run contract、governor、anytime delivery、attention/trust、metareasoning、RPC/CLI/UI、测试矩阵；R2b 完成：project RunPolicy + attention batch prompt + explicit partial delivery + rescue reserve/allocation preview + readiness snapshot cache + macOS operator surfaces；R3 per-task envelope/automatic reallocation 与 R4 开放 |
+| **Index** | [DECISIONS.md](DECISIONS.md) | ADR 0235–0281（CUSTOS 0235/0247–0269、硬化 0236–0246、observability/claims 0270–0278、focus/timer/review 0279–0281）未逐条重复在本索引，权威列表见 DECISIONS.md |
+| **Current** | [RUN_CONTRACT_AND_RESOURCE_GOVERNOR_PLAN.md](RUN_CONTRACT_AND_RESOURCE_GOVERNOR_PLAN.md) | R1–R4 实施计划：resource math、profiles、run contract、governor、anytime delivery、attention/trust、metareasoning、RPC/CLI/UI、测试矩阵；R2b 完成：project RunPolicy + attention batch prompt + explicit partial delivery + rescue reserve/allocation preview + readiness snapshot cache + macOS operator surfaces；R3a/R3b/R4a 已实现；automatic reallocation with reservation semantics 与 daily attention schedule 仍开放 |
 | **Current** | [CUSTOS_PLAN.md](CUSTOS_PLAN.md) | ◇CUSTOS：Observer 基础与部分 Advanced 已实现（ADR-0235/0247–0269：`vp-custos`/`custosd`/`custos` + 普通 SwiftUI 只读窗口；四进程 launchd 安装器/heartbeat/watchdog；本地 diagnostic；SELFTEST-01；完整 L2 RPR-01–RPR-07；完整 L3 CTN-01–CTN-07；project/daemon REC-03 safe mode；REC-04 stop-all-sessions；daemon 侧 Advanced marker 签名验证与独立 2-of-3 quorum 验证；root-owned baseline vault + 本地 generation anchor + explicit/opt-in automatic vault repair + fixed-service restart + role/install-key rotation + signed key history/bounded grace/local revocation + signed pending-rotation journal recovery + history-generation anti-rollback + receipt inspection/retention with hash-chained mirror/tombstones/`db-rebuild` replay/backup inclusion/hash-verified bundle export-import/imported-bundle retention/erase-compact + read-only Manage Dash receipt card with filter/window/detail/imported bundles + manual SELF-04 / opt-in automatic peer restart）；真实主机安装验证、L4 restart/verified restore、non-baseline automatic repair、signed/anchored receipt evidence + true cryptographic erasure、running-image/start-time-confirmed peer recovery、remote revocation/transparency 仍未完成（本地 key overlap/grace/revocation 与 receipt mirror/rebuild replay 已实现）；进程采样为只读 shadow evidence，hash vault 为显式 init/verify/repair + opt-in plist/binary auto-repair，可选 local Ed25519；hash-chained audit + 单向 shadow notice（process owner 精确路由） |
 | **Design** | [CUSTOS_CHARTER_V0.md](CUSTOS_CHARTER_V0.md) | ◇CUSTOS Charter v0 草案：L0–L5 权力、容量归一化与工作负载校准评分、动作目录、notice 模板、诊断包清单、GUI 信息层级、四进程自保/自愈与残余风险；未签名，observe-only 层已按 ADR-0235 实现 |
 | **Design** | [CUSTOS_GUI_ASCII.md](CUSTOS_GUI_ASCII.md) | **已废弃**：CUSTOS 是全 GUI 窗口，只有 wordmark 是字符艺术；此 ASCII 窗口布局仅保留为早期探索，不得实现 |
-| **Design** | [CUSTOS_WORDMARK_ASCII.md](CUSTOS_WORDMARK_ASCII.md) | CUSTOS 名称字符画：保留已接受的四行 `Custos` wordmark，不加小菱形；8 帧打印头启动、glow-only 空闲、7 帧 / ~580ms CRITICAL 抖动（无扫描线/无 carrier）；未实现 |
+| **Design** | [CUSTOS_WORDMARK_ASCII.md](CUSTOS_WORDMARK_ASCII.md) | CUSTOS 名称字符画：保留已接受的四行 `Custos` wordmark，不加小菱形；8 帧打印头启动、glow-only 空闲、7 帧 / ~580ms CRITICAL 抖动（无扫描线/无 carrier）；已实现 |
 | **Reference** | [OBSCURA_ASSESSMENT.md](OBSCURA_ASSESSMENT.md) | Obscura（Rust/V8/CDP/MCP headless browser）评估：适用场景、安全约束、三种集成方案、结论为 cache 轮之后再做可选外部网页后端 |
 | **Reference** | [PRIDE_FLAGS.md](PRIDE_FLAGS.md) | Pride flag 资产来源与许可 |
 | **Reference** | [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | FlagKit 等第三方资产许可 |

@@ -1,6 +1,6 @@
 # Contracted Execution Plan: authority, effects, durability, and tool execution v2
 
-> **Status:** active implementation plan.
+> **Status:** implemented (C1–C12; see PROGRESS.md, AGENTS.md, and ADR-0193–0221).
 > **Created:** 2026-11-12
 > **Base:** `448f1b5` (cache-lossless L1–L5 merged).
 > **Goal:** make long-horizon multi-agent runs authority-safe, effect-safe,
