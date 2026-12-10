@@ -155,7 +155,279 @@ final class ReviewPacketTests: XCTestCase {
         XCTAssertFalse(empty.isForSession("ses-1"))
     }
 
+    // MARK: - Plan tasks
+
+    func testReviewTasksSectionDecodesFullRows() throws {
+        let data = try XCTUnwrap(Self.tasksPacketJSON.data(using: .utf8))
+        let packet = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: data).review
+        )
+        let tasks = packet.resolvedTasks
+
+        XCTAssertEqual(tasks.statusText, "ok")
+        XCTAssertNil(tasks.error)
+        XCTAssertEqual(tasks.count, 2)
+        XCTAssertEqual(tasks.total, 2)
+        XCTAssertEqual(tasks.countLabel, "2/2")
+        XCTAssertEqual(tasks.truncated, false)
+        XCTAssertEqual(tasks.resolvedEntries.count, 2)
+        XCTAssertEqual(tasks.visibleEntries.count, 2)
+        XCTAssertEqual(tasks.hiddenEntryCount, 0)
+
+        let first = try XCTUnwrap(tasks.resolvedEntries.first)
+        XCTAssertEqual(first.id, "T1")
+        XCTAssertEqual(first.taskID, "T1")
+        XCTAssertEqual(first.title, "Add review card")
+        XCTAssertEqual(first.titleText, "Add review card")
+        XCTAssertEqual(first.status, "completed")
+        XCTAssertEqual(first.statusText, "completed")
+        XCTAssertEqual(first.department, "engineering")
+        XCTAssertEqual(first.departmentText, "engineering")
+        XCTAssertEqual(first.priority, 0)
+        XCTAssertEqual(first.attempts, 2)
+        XCTAssertEqual(first.attemptsText, "2 attempts")
+        XCTAssertEqual(first.dependencies, ["T0"])
+        XCTAssertEqual(first.dependencyHint, "1 dependency")
+        XCTAssertEqual(first.writeScope, ["src/a.rs", "src/b.rs"])
+        XCTAssertEqual(first.writeScopeHint, "2 paths")
+        XCTAssertEqual(first.acceptance, ["tests pass", "no warnings", "docs updated"])
+        XCTAssertEqual(first.acceptanceHint, "3 checks")
+        XCTAssertEqual(first.contextHint, "2 paths · 3 checks · 1 dependency")
+        XCTAssertNil(first.lastErrorText)
+
+        let second = try XCTUnwrap(tasks.resolvedEntries.last)
+        XCTAssertEqual(second.statusText, "failed")
+        XCTAssertEqual(second.attemptsText, "1 attempt")
+        XCTAssertEqual(second.lastErrorText, "test suite failed")
+        XCTAssertEqual(second.contextHint, "1 path")
+    }
+
+    func testReviewTasksSectionAbsentDecodesAsUnavailable() throws {
+        let data = try XCTUnwrap(
+            """
+            {
+              "review": {
+                "session_id": "ses-4",
+                "summary": {"status": "ok"},
+                "tasks": {}
+              }
+            }
+            """.data(using: .utf8)
+        )
+        let packet = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: data).review
+        )
+
+        XCTAssertNotNil(packet.tasks)
+        let tasks = packet.resolvedTasks
+        XCTAssertEqual(tasks.statusText, "unavailable")
+        XCTAssertEqual(tasks.resolvedEntries, [])
+        XCTAssertEqual(tasks.visibleEntries, [])
+        XCTAssertNil(tasks.countLabel)
+        XCTAssertEqual(tasks.emptyMessage, "The daemon did not report a plan-task section.")
+
+        let missing = try XCTUnwrap(
+            try JSONDecoder().decode(
+                SessionReviewResultView.self,
+                from: XCTUnwrap(
+                    """
+                    {"review": {"session_id": "ses-5"}}
+                    """.data(using: .utf8)
+                )
+            ).review
+        )
+        XCTAssertNil(missing.tasks)
+        XCTAssertEqual(missing.resolvedTasks.statusText, "unavailable")
+        XCTAssertEqual(missing.resolvedTasks.resolvedEntries, [])
+    }
+
+    func testReviewTasksSectionRendersPartialAndErrorStatus() throws {
+        let data = try XCTUnwrap(
+            """
+            {
+              "review": {
+                "session_id": "ses-6",
+                "tasks": {
+                  "status": "partial",
+                  "entries": [{"task_id": "T1", "status": "running", "department": "research"}],
+                  "count": 1,
+                  "total": 3,
+                  "truncated": true
+                }
+              }
+            }
+            """.data(using: .utf8)
+        )
+        let partial = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: data).review
+        ).resolvedTasks
+
+        XCTAssertEqual(partial.statusText, "partial")
+        XCTAssertTrue(ReviewSectionStatus.isDegraded(partial.status))
+        XCTAssertEqual(partial.countLabel, "1/3")
+        XCTAssertEqual(partial.truncated, true)
+        XCTAssertEqual(partial.resolvedEntries.count, 1)
+        XCTAssertEqual(partial.emptyMessage, "No plan tasks reported.")
+
+        let errorData = try XCTUnwrap(
+            """
+            {
+              "review": {
+                "session_id": "ses-7",
+                "tasks": {"status": "error", "error": "projection read failed", "entries": []}
+              }
+            }
+            """.data(using: .utf8)
+        )
+        let error = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: errorData).review
+        ).resolvedTasks
+
+        XCTAssertEqual(error.statusText, "error")
+        XCTAssertEqual(error.error, "projection read failed")
+        XCTAssertNil(error.countLabel)
+        XCTAssertEqual(error.emptyMessage, "The plan-task section failed; no task rows are available.")
+
+        let partialEmpty = try XCTUnwrap(
+            """
+            {"review": {"session_id": "ses-8", "tasks": {"status": "partial", "entries": []}}}
+            """.data(using: .utf8)
+        )
+        let emptyPartial = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: partialEmpty).review
+        ).resolvedTasks
+        XCTAssertEqual(emptyPartial.emptyMessage, "No task rows returned; the plan-task evidence is partial.")
+    }
+
+    func testReviewTasksSectionBoundsVisibleRowsAndCountLabels() throws {
+        let entries = (1 ... 15)
+            .map { #"{"task_id": "T\#($0)", "title": "Task \#($0)", "status": "pending"}"# }
+            .joined(separator: ",")
+        let data = try XCTUnwrap(
+            """
+            {"review": {"session_id": "ses-10", "tasks": {
+              "status": "ok",
+              "entries": [\(entries)],
+              "count": 15,
+              "total": 40,
+              "truncated": true
+            }}}
+            """.data(using: .utf8)
+        )
+        let tasks = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: data).review
+        ).resolvedTasks
+
+        XCTAssertEqual(tasks.resolvedEntries.count, 15)
+        XCTAssertEqual(tasks.visibleEntries.count, ReviewTaskText.maxVisibleRows)
+        XCTAssertEqual(tasks.visibleEntries.last?.taskID, "T12")
+        XCTAssertEqual(tasks.hiddenEntryCount, 3)
+        XCTAssertEqual(tasks.countLabel, "15/40")
+
+        let countOnly = ReviewTasksSectionView(status: "ok", count: 4)
+        XCTAssertEqual(countOnly.countLabel, "4")
+        let totalOnly = ReviewTasksSectionView(status: "ok", total: 9)
+        XCTAssertEqual(totalOnly.countLabel, "—/9")
+        let neither = ReviewTasksSectionView(status: "ok")
+        XCTAssertNil(neither.countLabel)
+    }
+
+    func testReviewTaskEntryBoundsLongDisplayStrings() throws {
+        let longTitle = String(repeating: "A", count: 400)
+        let longDepartment = String(repeating: "B", count: 200)
+        let longTaskID = String(repeating: "C", count: 120)
+        let longError = String(repeating: "D", count: 300)
+        let data = try XCTUnwrap(
+            """
+            {"review": {"session_id": "ses-11", "tasks": {"status": "ok", "entries": [{
+              "task_id": "\(longTaskID)",
+              "title": "\(longTitle)",
+              "status": "BLOCKED",
+              "department": "\(longDepartment)",
+              "write_scope": ["a", "b", "c", "d"],
+              "acceptance": ["a"],
+              "last_error": "\(longError)"
+            }]}}}
+            """.data(using: .utf8)
+        )
+        let entry = try XCTUnwrap(
+            try JSONDecoder().decode(SessionReviewResultView.self, from: data)
+                .review?.resolvedTasks.resolvedEntries.first
+        )
+
+        XCTAssertEqual(entry.taskIDText.count, ReviewTaskText.maxTaskIDChars)
+        XCTAssertTrue(entry.taskIDText.hasSuffix("…"))
+        XCTAssertEqual(entry.titleText.count, ReviewTaskText.maxTitleChars)
+        XCTAssertTrue(entry.titleText.hasSuffix("…"))
+        XCTAssertEqual(entry.departmentText.count, ReviewTaskText.maxDepartmentChars)
+        XCTAssertTrue(entry.departmentText.hasSuffix("…"))
+        XCTAssertEqual(entry.statusText, "blocked")
+        XCTAssertEqual(entry.lastErrorText?.count, ReviewTaskText.maxTitleChars)
+        XCTAssertEqual(entry.writeScopeHint, "4 paths")
+        XCTAssertEqual(entry.acceptanceHint, "1 check")
+        XCTAssertLessThanOrEqual(
+            try XCTUnwrap(entry.contextHint).count,
+            ReviewTaskText.maxHintChars
+        )
+
+        XCTAssertEqual(ReviewTaskText.bounded("short", limit: 10), "short")
+        XCTAssertEqual(ReviewTaskText.bounded("  padded  ", limit: 10), "padded")
+        XCTAssertEqual(ReviewTaskText.bounded("abcdefghij", limit: 5).count, 5)
+        XCTAssertNil(ReviewTaskText.optionalText("   ", limit: 5))
+
+        let blank = ReviewTaskEntryView()
+        XCTAssertEqual(blank.taskIDText, "—")
+        XCTAssertEqual(blank.titleText, "Untitled task")
+        XCTAssertEqual(blank.statusText, "unknown")
+        XCTAssertEqual(blank.departmentText, "—")
+        XCTAssertEqual(blank.attemptsText, "0 attempts")
+        XCTAssertNil(blank.contextHint)
+        XCTAssertNil(blank.lastErrorText)
+    }
+
     // MARK: - Fixtures
+
+    private static let tasksPacketJSON = """
+    {
+      "review": {
+        "schema": "verlinpark.session_review/v1",
+        "session_id": "ses-3",
+        "tasks": {
+          "status": "ok",
+          "error": null,
+          "entries": [
+            {
+              "task_id": "T1",
+              "title": "Add review card",
+              "status": "completed",
+              "department": "engineering",
+              "priority": 0,
+              "attempts": 2,
+              "dependencies": ["T0"],
+              "write_scope": ["src/a.rs", "src/b.rs"],
+              "acceptance": ["tests pass", "no warnings", "docs updated"],
+              "last_error": null
+            },
+            {
+              "task_id": "T2",
+              "title": "Fix flaky test",
+              "status": "failed",
+              "department": "engineering",
+              "priority": 1,
+              "attempts": 1,
+              "dependencies": [],
+              "write_scope": ["tests/b.rs"],
+              "acceptance": [],
+              "last_error": "test suite failed"
+            }
+          ],
+          "count": 2,
+          "total": 2,
+          "truncated": false
+        }
+      }
+    }
+    """
 
     private static let fullPacketJSON = """
     {

@@ -9,6 +9,7 @@
 use super::*;
 
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -34,6 +35,14 @@ const WARNING_CAP: usize = 12;
 const GOAL_CAP: usize = 500;
 const DETAIL_CAP: usize = 300;
 const TEST_COMMAND_CAP: usize = 500;
+const TASK_CAP: usize = 100;
+const TASK_DEP_CAP: usize = 16;
+const TASK_SCOPE_CAP: usize = 8;
+const TASK_ACCEPTANCE_CAP: usize = 5;
+const TASK_TITLE_CAP: usize = 200;
+const TASK_DEPARTMENT_CAP: usize = 100;
+const TASK_ERROR_CAP: usize = 300;
+const TASK_TEXT_CAP: usize = 300;
 
 struct GitSnapshot {
     head: Option<String>,
@@ -95,18 +104,25 @@ impl Engine {
         };
 
         let task_result = self.task_queue(None, Some(session.id.clone())).await;
-        let tasks = match task_result {
-            Ok(queue) => Some(queue.tasks),
+        let (tasks, task_queue_error) = match task_result {
+            Ok(queue) => (Some(queue.tasks), None),
             Err(error) => {
                 metadata_degraded = true;
+                let detail = bounded_detail(&error.to_string());
+                push_warning(&mut warnings, format!("task queue unavailable: {detail}"));
+                (None, Some(detail))
+            }
+        };
+        let (task_plan, task_plan_error) = match self.get_team_plan(&session.id).await {
+            Ok(plan) => (plan, None),
+            Err(error) => {
+                metadata_degraded = true;
+                let detail = bounded_detail(&error.to_string());
                 push_warning(
                     &mut warnings,
-                    format!(
-                        "task queue unavailable: {}",
-                        bounded_detail(&error.to_string())
-                    ),
+                    format!("stored TeamPlan unavailable: {detail}"),
                 );
-                None
+                (None, Some(detail))
             }
         };
         let (task_total, task_completed, task_failed, task_blocked) = task_counts(tasks.as_deref());
@@ -261,6 +277,13 @@ impl Engine {
             &diagnosis,
             &attention,
         );
+        let tasks_section = build_tasks(
+            tasks.as_deref(),
+            task_queue_error.as_deref(),
+            task_plan.as_ref(),
+            task_plan_error.as_deref(),
+            &mut warnings,
+        );
 
         if tests.count > 0 && tests.latest_test_passed == Some(false) {
             push_warning(
@@ -379,6 +402,7 @@ impl Engine {
             usage,
             cache,
             citations,
+            tasks: tasks_section,
             warnings: warnings_section,
         };
         let markdown = render_review_markdown(&review);
@@ -1431,6 +1455,110 @@ fn task_counts(tasks: Option<&[ScheduledTask]>) -> (u32, u32, u32, u32) {
     (total, completed, failed, blocked)
 }
 
+fn build_tasks(
+    queue: Option<&[ScheduledTask]>,
+    queue_error: Option<&str>,
+    plan: Option<&TeamPlan>,
+    plan_error: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> ReviewTasksSection {
+    let Some(queue) = queue else {
+        return ReviewTasksSection {
+            status: section_status::ERROR.into(),
+            error: Some(
+                cap_text(
+                    queue_error.unwrap_or("task queue read failed"),
+                    TASK_ERROR_CAP,
+                    "…",
+                )
+                .0,
+            ),
+            ..ReviewTasksSection::default()
+        };
+    };
+    let acceptance: HashMap<&str, &[String]> = plan
+        .map(|plan| {
+            plan.tasks
+                .iter()
+                .map(|task| (task.id.as_str(), task.acceptance.as_slice()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rows = queue.iter().collect::<Vec<&ScheduledTask>>();
+    rows.sort_by(|left, right| {
+        left.plan_seq
+            .cmp(&right.plan_seq)
+            .then_with(|| left.task_id.cmp(&right.task_id))
+    });
+    let total = rows.len();
+    let entries = rows
+        .iter()
+        .take(TASK_CAP)
+        .map(|task| ReviewTaskEntry {
+            task_id: task.task_id.clone(),
+            title: cap_text(&task.title, TASK_TITLE_CAP, "…").0,
+            status: task.status.clone(),
+            department: cap_text(&task.department, TASK_DEPARTMENT_CAP, "…").0,
+            priority: task.priority,
+            attempts: task.attempts,
+            dependencies: task
+                .deps
+                .iter()
+                .take(TASK_DEP_CAP)
+                .map(|dependency| cap_text(dependency, TASK_TEXT_CAP, "…").0)
+                .collect(),
+            write_scope: task
+                .write_scope
+                .iter()
+                .take(TASK_SCOPE_CAP)
+                .map(|path| cap_text(path, TASK_TEXT_CAP, "…").0)
+                .collect(),
+            acceptance: acceptance
+                .get(task.task_id.as_str())
+                .map(|items| {
+                    items
+                        .iter()
+                        .take(TASK_ACCEPTANCE_CAP)
+                        .map(|item| cap_text(item, TASK_TEXT_CAP, "…").0)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            last_error: task
+                .last_error
+                .as_deref()
+                .map(|error| cap_text(error, TASK_ERROR_CAP, "…").0),
+        })
+        .collect::<Vec<_>>();
+    let truncated = total > TASK_CAP;
+    if truncated {
+        push_warning(
+            warnings,
+            format!("plan task list truncated to {TASK_CAP} of {total} rows"),
+        );
+    }
+    let (status, error) = if let Some(error) = plan_error {
+        (
+            section_status::ERROR,
+            Some(cap_text(error, TASK_ERROR_CAP, "…").0),
+        )
+    } else if plan.is_none() {
+        (
+            section_status::PARTIAL,
+            Some("stored TeamPlan is unavailable; acceptance criteria are omitted".to_string()),
+        )
+    } else {
+        (section_status::OK, None)
+    };
+    ReviewTasksSection {
+        status: status.to_string(),
+        error,
+        count: u32_of(entries.len()),
+        total: u32_of(total),
+        truncated,
+        entries,
+    }
+}
+
 fn read_git_snapshot(path: &Path) -> GitSnapshot {
     let mut errors = Vec::new();
     let head = match crate::worktree::git_output(path, &["rev-parse", "HEAD"]) {
@@ -1765,6 +1893,51 @@ fn render_review_markdown(review: &SessionReview) -> String {
             summary.changed_paths.len(),
             summary.changed_paths.join(", ")
         );
+    }
+
+    section(
+        &mut out,
+        "Plan tasks",
+        &review.tasks.status,
+        review.tasks.error.as_deref(),
+    );
+    let tasks = &review.tasks;
+    let _ = writeln!(
+        out,
+        "- Rows: {} shown of {} total{}",
+        tasks.count,
+        tasks.total,
+        if tasks.truncated { " (truncated)" } else { "" }
+    );
+    if tasks.entries.is_empty() {
+        let _ = writeln!(out, "- none");
+    }
+    for entry in &tasks.entries {
+        let _ = writeln!(
+            out,
+            "  - `{}` {} · status {} · dept {} · priority {} · attempts {}",
+            entry.task_id,
+            one_line(&entry.title, TASK_TITLE_CAP),
+            entry.status,
+            one_line(&entry.department, TASK_DEPARTMENT_CAP),
+            entry.priority,
+            entry.attempts
+        );
+        if !entry.dependencies.is_empty() {
+            let _ = writeln!(out, "    - deps: {}", entry.dependencies.join(", "));
+        }
+        if !entry.write_scope.is_empty() {
+            let _ = writeln!(out, "    - scope: {}", entry.write_scope.join(", "));
+        }
+        if !entry.acceptance.is_empty() {
+            let _ = writeln!(out, "    - acceptance: {}", entry.acceptance.join("; "));
+        }
+        if let Some(error) = &entry.last_error {
+            let _ = writeln!(out, "    - last error: {}", one_line(error, TASK_ERROR_CAP));
+        }
+    }
+    if tasks.truncated {
+        let _ = writeln!(out, "  - … task list truncated");
     }
 
     section(
@@ -2505,6 +2678,247 @@ mod tests {
         assert!(result.review.diff.error.is_some());
         assert!(!result.review.warnings.warnings.is_empty());
         assert!(result.markdown.contains("imported archive"));
+    }
+
+    #[tokio::test]
+    async fn review_tasks_section_composes_plan_queue_and_acceptance() {
+        use vp_protocol::types::{PlanDepartment, PlanTask};
+
+        let (engine, session, _data, _repo) = review_fixture().await;
+        let plan = TeamPlan {
+            goal: "ship two tasks".into(),
+            departments: vec![PlanDepartment {
+                name: "impl".into(),
+                manager_title: "Implementation".into(),
+                profile: "coding".into(),
+                objective: "write code".into(),
+                token_budget: None,
+                cost_budget_usd: None,
+            }],
+            tasks: vec![
+                PlanTask {
+                    id: "T2".into(),
+                    department: "impl".into(),
+                    title: "Second task".into(),
+                    kind: "coding".into(),
+                    priority: 3,
+                    profile: None,
+                    deps: vec!["T1".into()],
+                    write_scope: vec!["src/second.rs".into()],
+                    acceptance: vec!["second accepted".into(), "tests pass".into()],
+                    token_budget: None,
+                    cost_budget_usd: None,
+                    parent_task_id: None,
+                    fanout_key: None,
+                    fanout_join_for: None,
+                },
+                PlanTask {
+                    id: "T1".into(),
+                    department: "impl".into(),
+                    title: "First task".into(),
+                    kind: "coding".into(),
+                    priority: 0,
+                    profile: None,
+                    deps: Vec::new(),
+                    write_scope: vec!["src/first.rs".into()],
+                    acceptance: vec!["first accepted".into()],
+                    token_budget: None,
+                    cost_budget_usd: None,
+                    parent_task_id: None,
+                    fanout_key: None,
+                    fanout_join_for: None,
+                },
+            ],
+        };
+        engine.set_team_plan(&session.id, &plan).await.unwrap();
+
+        let before = engine.store().event_count(&session.id).unwrap();
+        let result = engine
+            .session_review(SessionReviewParams {
+                session_id: session.id.clone(),
+                include_patch: false,
+                max_patch_bytes: 1_024,
+                diagnosis_limit: 500,
+            })
+            .await
+            .unwrap();
+        let after = engine.store().event_count(&session.id).unwrap();
+        assert_eq!(before, after, "session.review must not append events");
+
+        let tasks = &result.review.tasks;
+        assert_eq!(tasks.status, section_status::OK);
+        assert_eq!(tasks.count, 2);
+        assert_eq!(tasks.total, 2);
+        assert!(!tasks.truncated);
+        assert_eq!(
+            tasks
+                .entries
+                .iter()
+                .map(|entry| entry.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["T1", "T2"],
+            "rows sort by plan_seq then task_id"
+        );
+        assert_eq!(tasks.entries[0].department, "impl");
+        assert_eq!(tasks.entries[0].acceptance, vec!["first accepted"]);
+        assert_eq!(tasks.entries[1].dependencies, vec!["T1"]);
+        assert_eq!(tasks.entries[1].write_scope, vec!["src/second.rs"]);
+        assert_eq!(tasks.entries[1].priority, 3);
+        assert_eq!(tasks.entries[1].acceptance.len(), 2);
+        assert!(result.markdown.contains("## Plan tasks"));
+        assert!(result.markdown.contains("`T1`"));
+        assert!(result.markdown.contains("acceptance: first accepted"));
+    }
+
+    fn synthetic_task(plan_seq: u64, task_id: &str) -> ScheduledTask {
+        ScheduledTask {
+            session_id: "ses-synthetic".into(),
+            project_id: "prj-synthetic".into(),
+            plan_seq,
+            task_id: task_id.into(),
+            department: "impl".into(),
+            title: task_id.into(),
+            priority: 0,
+            status: "pending".into(),
+            deps: Vec::new(),
+            write_scope: Vec::new(),
+            attempts: 0,
+            enqueued_at: "2026-12-10T00:00:00Z".into(),
+            started_at: None,
+            finished_at: None,
+            last_error: None,
+            next_attempt_at: None,
+        }
+    }
+
+    #[test]
+    fn build_tasks_caps_rows_fields_and_reports_truncation() {
+        let mut rows = (0..105)
+            .map(|index| synthetic_task(7, &format!("T{index:03}")))
+            .collect::<Vec<_>>();
+        rows[0].title = "t".repeat(500);
+        rows[0].department = "d".repeat(200);
+        rows[0].deps = (0..20).map(|index| format!("D{index}")).collect();
+        rows[0].write_scope = (0..12).map(|index| format!("src/{index}.rs")).collect();
+        rows[0].last_error = Some("e".repeat(400));
+        let mut plan_acceptance = (0..8)
+            .map(|index| format!("{index}-{}", "a".repeat(400)))
+            .collect::<Vec<_>>();
+        plan_acceptance.truncate(8);
+        let plan = TeamPlan {
+            goal: "caps".into(),
+            departments: Vec::new(),
+            tasks: vec![vp_protocol::types::PlanTask {
+                id: "T000".into(),
+                department: "impl".into(),
+                title: "T000".into(),
+                kind: "coding".into(),
+                priority: 0,
+                profile: None,
+                deps: Vec::new(),
+                write_scope: Vec::new(),
+                acceptance: plan_acceptance,
+                token_budget: None,
+                cost_budget_usd: None,
+                parent_task_id: None,
+                fanout_key: None,
+                fanout_join_for: None,
+            }],
+        };
+
+        let mut warnings = Vec::new();
+        let section = build_tasks(Some(&rows), None, Some(&plan), None, &mut warnings);
+
+        assert_eq!(section.status, section_status::OK);
+        assert_eq!(section.entries.len(), TASK_CAP);
+        assert_eq!(section.count as usize, TASK_CAP);
+        assert_eq!(section.total, 105);
+        assert!(section.truncated);
+        assert!(warnings.iter().any(|warning| warning.contains("truncated")));
+
+        let first = &section.entries[0];
+        assert_eq!(first.task_id, "T000");
+        assert!(first.title.len() <= TASK_TITLE_CAP);
+        assert!(first.department.len() <= TASK_DEPARTMENT_CAP);
+        assert_eq!(first.dependencies.len(), TASK_DEP_CAP);
+        assert_eq!(first.write_scope.len(), TASK_SCOPE_CAP);
+        assert_eq!(first.acceptance.len(), TASK_ACCEPTANCE_CAP);
+        assert!(
+            first
+                .acceptance
+                .iter()
+                .all(|item| item.len() <= TASK_TEXT_CAP)
+        );
+        let last_error = first.last_error.as_deref().unwrap();
+        assert!(last_error.len() <= TASK_ERROR_CAP);
+    }
+
+    #[test]
+    fn build_tasks_sorts_by_plan_seq_then_task_id() {
+        let rows = vec![
+            synthetic_task(2, "B"),
+            synthetic_task(1, "Z"),
+            synthetic_task(1, "A"),
+            synthetic_task(2, "A"),
+        ];
+        let mut warnings = Vec::new();
+        let section = build_tasks(Some(&rows), None, None, None, &mut warnings);
+        assert_eq!(section.status, section_status::PARTIAL);
+        assert_eq!(
+            section
+                .entries
+                .iter()
+                .map(|entry| entry.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "Z", "A", "B"]
+        );
+    }
+
+    #[test]
+    fn build_tasks_reports_partial_and_error_states() {
+        let mut warnings = Vec::new();
+
+        let no_plan = build_tasks(Some(&[]), None, None, None, &mut warnings);
+        assert_eq!(no_plan.status, section_status::PARTIAL);
+        assert!(no_plan.error.is_some());
+        assert_eq!(no_plan.count, 0);
+        assert_eq!(no_plan.total, 0);
+
+        let queue_failure = build_tasks(None, Some("store read failed"), None, None, &mut warnings);
+        assert_eq!(queue_failure.status, section_status::ERROR);
+        assert_eq!(queue_failure.error.as_deref(), Some("store read failed"));
+
+        let plan_failure = build_tasks(
+            Some(&[synthetic_task(1, "T1")]),
+            None,
+            None,
+            Some("plan read failed"),
+            &mut warnings,
+        );
+        assert_eq!(plan_failure.status, section_status::ERROR);
+        assert_eq!(plan_failure.error.as_deref(), Some("plan read failed"));
+        assert_eq!(plan_failure.count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_tasks_section_is_partial_without_a_stored_plan() {
+        let (engine, session, _data, _repo) = review_fixture().await;
+        let result = engine
+            .session_review(SessionReviewParams {
+                session_id: session.id.clone(),
+                include_patch: false,
+                max_patch_bytes: 1_024,
+                diagnosis_limit: 500,
+            })
+            .await
+            .unwrap();
+        let tasks = &result.review.tasks;
+        assert_eq!(tasks.status, section_status::PARTIAL);
+        assert!(tasks.entries.is_empty());
+        assert_eq!(tasks.total, 0);
+        assert!(tasks.error.is_some());
+        assert!(result.markdown.contains("## Plan tasks"));
+        assert!(result.markdown.contains("- none"));
     }
 
     #[test]

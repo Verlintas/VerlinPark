@@ -132,6 +132,7 @@ fn packet_lines(review: &Value) -> Vec<String> {
         "usage",
         "cache",
         "citations",
+        "tasks",
     ] {
         let Some(section) = review.get(name).filter(|value| value.is_object()) else {
             lines.push(format!("  {name}: unavailable"));
@@ -171,6 +172,35 @@ fn packet_lines(review: &Value) -> Vec<String> {
             number(verifier.get("approvals")),
             number(verifier.get("rejections"))
         ));
+    }
+    if let Some(tasks) = review.get("tasks").filter(|value| value.is_object()) {
+        let mut line = format!(
+            "    plan tasks: {} shown of {} total",
+            number(tasks.get("count")),
+            number(tasks.get("total"))
+        );
+        if boolean(tasks.get("truncated")) {
+            line.push_str(" · truncated");
+        }
+        lines.push(line);
+        let pairs = tasks
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .take(5)
+                    .filter_map(|entry| {
+                        let task_id = entry.get("task_id").and_then(Value::as_str)?;
+                        let status = entry.get("status").and_then(Value::as_str).unwrap_or("?");
+                        Some(format!("{task_id}={status}"))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !pairs.is_empty() {
+            lines.push(format!("    task rows: {}", pairs.join(" · ")));
+        }
     }
     if let Some(effects) = review.get("effects").filter(|value| value.is_object()) {
         lines.push(format!(
@@ -280,6 +310,50 @@ mod tests {
                 .any(|line| line.contains("attention: 2 pending"))
         );
         assert!(lines.iter().any(|line| line.contains("evidence only")));
+    }
+
+    #[test]
+    fn review_human_lines_render_plan_task_summary() {
+        let value = json!({
+            "review": {
+                "schema": "verlinpark.session_review/v1",
+                "session_id": "ses-1",
+                "project_id": "prj-1",
+                "generated_at": "2026-12-10T00:00:00Z",
+                "authority": "read_only_evidence",
+                "not_authority_for": ["approval", "verifier_verdict", "merge", "shipping"],
+                "summary": {"status": "ok", "headline": "session idle"},
+                "tasks": {
+                    "status": "ok",
+                    "count": 2,
+                    "total": 5,
+                    "truncated": true,
+                    "entries": [
+                        {"task_id": "T1", "status": "completed"},
+                        {"task_id": "T2", "status": "running"}
+                    ]
+                }
+            },
+            "markdown": "# Session review\n"
+        });
+        let lines = review_lines(&value).expect("review lines");
+        assert!(lines.iter().any(|line| line == "  tasks: ok"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("plan tasks: 2 shown of 5 total · truncated"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("task rows: T1=completed · T2=running"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("title") || line.contains("acceptance")),
+            "human summary must not dump per-task detail"
+        );
     }
 
     #[test]

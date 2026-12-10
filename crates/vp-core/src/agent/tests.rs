@@ -4618,6 +4618,58 @@ async fn timer_tool_sets_a_repeating_timer() {
 }
 
 #[tokio::test]
+async fn timer_continuation_delivers_after_its_deadline() {
+    let dir = TempDir::new().unwrap();
+    let (engine, service, project) = test_service(&dir);
+    acknowledge_custos_observer(&engine, &project.id);
+    let session = engine
+        .create_session(project.id, "timer delivery".into(), None)
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "test")
+        .await
+        .unwrap();
+    let timer = engine
+        .defer_session(
+            &session.id,
+            "[timer:deploy] check the deploy",
+            Vec::new(),
+            None,
+            None,
+            Some(1),
+            Some(3),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .continuation;
+    assert_eq!(timer.status, "pending");
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    engine
+        .update_session_status(&session.id, "idle")
+        .await
+        .unwrap();
+    assert_eq!(service.reconcile_session_continuations().await.unwrap(), 1);
+    let _ = wait_until_idle(&engine, &session).await;
+    let delivered = engine
+        .session_continuations(&session.id, None, Some(10))
+        .await
+        .unwrap()
+        .continuations;
+    assert_eq!(delivered[0].id, timer.id);
+    assert_eq!(delivered[0].status, "delivered");
+    let messages = engine.list_messages(&session.id).await.unwrap();
+    assert!(messages.iter().any(|message| {
+        message.role == "user"
+            && message.content.contains("Deferred continuation")
+            && message.content.contains("check the deploy")
+    }));
+}
+
+#[tokio::test]
 async fn injects_a_bounded_focus_nudge_on_a_long_run() {
     let dir = TempDir::new().unwrap();
     let mut responses = VecDeque::new();
@@ -4661,10 +4713,12 @@ async fn injects_a_bounded_focus_nudge_on_a_long_run() {
     assert_eq!(nudges.len(), 1);
     assert_eq!(nudges[0].payload["turn"], 7);
     assert_eq!(nudges[0].payload["cadence"], 6);
+    assert!(nudges[0].payload.get("evidence_level").is_some());
     let messages = engine.list_messages(&session.id).await.unwrap();
     assert!(messages.iter().any(|message| {
         message.role == "system"
             && message.content.contains("[focus]")
+            && message.content.contains("Evidence snapshot")
             && message.content.contains("Evidence rule")
     }));
 }

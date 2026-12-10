@@ -66,6 +66,7 @@ struct SessionReviewPacketView: Codable, Sendable, Equatable {
     var cache: ReviewCacheSectionView?
     var citations: ReviewCitationsSectionView?
     var warnings: ReviewWarningsSectionView?
+    var tasks: ReviewTasksSectionView?
 
     enum CodingKeys: String, CodingKey {
         case schema
@@ -76,6 +77,7 @@ struct SessionReviewPacketView: Codable, Sendable, Equatable {
         case notAuthorityFor = "not_authority_for"
         case snapshot, summary, diff, tests, verifier, merge, effects, diagnosis
         case attention, contract, compatibility, budget, usage, cache, citations, warnings
+        case tasks
     }
 
     var schemaLabel: String {
@@ -108,6 +110,12 @@ struct SessionReviewPacketView: Codable, Sendable, Equatable {
 
     var resolvedWarnings: ReviewWarningsSectionView {
         warnings ?? ReviewWarningsSectionView()
+    }
+
+    /// An absent plan-task section is an honest evidence gap, not a decode
+    /// failure: it resolves to an `unavailable` section with no rows.
+    var resolvedTasks: ReviewTasksSectionView {
+        tasks ?? ReviewTasksSectionView(status: ReviewSectionStatus.unavailable)
     }
 
     /// Strict selection guard. A packet for another session is never applied.
@@ -599,5 +607,172 @@ struct ReviewWarningsSectionView: Codable, Sendable, Equatable {
 
     var statusText: String {
         ReviewSectionStatus.normalized(status)
+    }
+}
+
+/// Display-side bounds for the plan-task section. The daemon already bounds
+/// its payload; these limits keep legacy or hand-written rows compact and
+/// stop a hostile title from dominating the card.
+enum ReviewTaskText {
+    static let maxTaskIDChars = 48
+    static let maxTitleChars = 96
+    static let maxDepartmentChars = 48
+    static let maxStatusChars = 24
+    static let maxHintChars = 72
+    static let maxVisibleRows = 12
+
+    static func bounded(_ value: String, limit: Int) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0, trimmed.count > limit else { return trimmed }
+        let end = trimmed.index(trimmed.startIndex, offsetBy: limit - 1)
+        return String(trimmed[..<end]) + "…"
+    }
+
+    static func optionalText(_ value: String?, limit: Int) -> String? {
+        guard let value else { return nil }
+        let bounded = bounded(value, limit: limit)
+        return bounded.isEmpty ? nil : bounded
+    }
+}
+
+/// One read-only plan-task row from `review.tasks.entries`. Every field is
+/// optional and default-tolerant; the row never implies retry, cancellation,
+/// or edit authority.
+struct ReviewTaskEntryView: Codable, Sendable, Equatable, Identifiable {
+    var taskID: String?
+    var title: String?
+    var status: String?
+    var department: String?
+    var priority: Int?
+    var attempts: Int?
+    var dependencies: [String]?
+    var writeScope: [String]?
+    var acceptance: [String]?
+    var lastError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title, status, department, priority, attempts, dependencies, acceptance
+        case taskID = "task_id"
+        case writeScope = "write_scope"
+        case lastError = "last_error"
+    }
+
+    var id: String {
+        taskIDText
+    }
+
+    var taskIDText: String {
+        ReviewTaskText.optionalText(taskID, limit: ReviewTaskText.maxTaskIDChars) ?? "—"
+    }
+
+    var titleText: String {
+        ReviewTaskText.optionalText(title, limit: ReviewTaskText.maxTitleChars) ?? "Untitled task"
+    }
+
+    /// Task status is a task lifecycle value, not a section status. Unknown
+    /// values are kept rather than replaced with a local guess.
+    var statusText: String {
+        let raw = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.isEmpty ? "unknown" : ReviewTaskText.bounded(raw, limit: ReviewTaskText.maxStatusChars)
+    }
+
+    var departmentText: String {
+        ReviewTaskText.optionalText(department, limit: ReviewTaskText.maxDepartmentChars) ?? "—"
+    }
+
+    var attemptsText: String {
+        "\(attempts ?? 0) attempt\(attempts == 1 ? "" : "s")"
+    }
+
+    /// Counts only; the card never dumps the full scope or acceptance list.
+    var writeScopeHint: String? {
+        Self.hint(writeScope, singular: "path", plural: "paths")
+    }
+
+    var acceptanceHint: String? {
+        Self.hint(acceptance, singular: "check", plural: "checks")
+    }
+
+    var dependencyHint: String? {
+        Self.hint(dependencies, singular: "dependency", plural: "dependencies")
+    }
+
+    /// Compact one-line context: `2 paths · 3 checks · 1 dependency`.
+    var contextHint: String? {
+        let parts = [writeScopeHint, acceptanceHint, dependencyHint].compactMap(\.self)
+        guard !parts.isEmpty else { return nil }
+        return ReviewTaskText.bounded(
+            parts.joined(separator: " · "),
+            limit: ReviewTaskText.maxHintChars
+        )
+    }
+
+    var lastErrorText: String? {
+        ReviewTaskText.optionalText(lastError, limit: ReviewTaskText.maxTitleChars)
+    }
+
+    private static func hint(_ values: [String]?, singular: String, plural: String) -> String? {
+        guard let values else { return nil }
+        let count = values.count
+        guard count > 0 else { return nil }
+        return "\(count) \(count == 1 ? singular : plural)"
+    }
+}
+
+/// The `review.tasks` section: a bounded list of plan-task rows plus its own
+/// status, count, and truncation marker.
+struct ReviewTasksSectionView: Codable, Sendable, Equatable {
+    var status: String?
+    var error: String?
+    var entries: [ReviewTaskEntryView]?
+    var count: Int?
+    var total: Int?
+    var truncated: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status, error, entries, count, total, truncated
+    }
+
+    var statusText: String {
+        ReviewSectionStatus.normalized(status)
+    }
+
+    var resolvedEntries: [ReviewTaskEntryView] {
+        entries ?? []
+    }
+
+    var visibleEntries: [ReviewTaskEntryView] {
+        Array(resolvedEntries.prefix(ReviewTaskText.maxVisibleRows))
+    }
+
+    var hiddenEntryCount: Int {
+        max(0, resolvedEntries.count - ReviewTaskText.maxVisibleRows)
+    }
+
+    /// `count/total` when the daemon reports both, otherwise whichever exists.
+    var countLabel: String? {
+        switch (count, total) {
+        case let (count?, total?):
+            "\(count)/\(total)"
+        case let (count?, nil):
+            "\(count)"
+        case let (nil, total?):
+            "—/\(total)"
+        case (nil, nil):
+            nil
+        }
+    }
+
+    var emptyMessage: String {
+        if statusText == ReviewSectionStatus.unavailable {
+            return "The daemon did not report a plan-task section."
+        }
+        if statusText == ReviewSectionStatus.error {
+            return "The plan-task section failed; no task rows are available."
+        }
+        if statusText == ReviewSectionStatus.partial, resolvedEntries.isEmpty {
+            return "No task rows returned; the plan-task evidence is partial."
+        }
+        return "No plan tasks reported."
     }
 }

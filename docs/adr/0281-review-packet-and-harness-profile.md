@@ -30,13 +30,16 @@ read-only Git inspection:
 - Composition reads the session, plan revision, task queue, event count,
   readiness, test cache, bounded Verifier `agent.finished` window, merge queue,
   unresolved effects, bounded diagnosis, approvals/open gates, contract,
-  compatibility, budget, usage, cache, and citation audit. The diff uses
+  compatibility, budget, usage, cache, citation audit, and bounded per-task
+  plan/scheduler evidence (id, title, status, department, attempts,
+  dependencies, write scope, acceptance, last error). The diff uses
   read-only `git rev-parse`/`diff` helpers and never calls
   `ensure_session_worktree`; imported or missing worktrees are `partial`.
 - Caps: 200 diff files, 64 KiB opt-in patch (16 KiB default), 50 tests, 20
   verdicts from a 2,000-event window, 50 merge rows, 50 effects, 16 diagnosis
-  findings, 50 approvals/gates, 20 contract/compatibility/usage rows, 12
-  warnings, and 256 KiB Markdown. Stale test/verifier evidence is labeled.
+  findings, 50 approvals/gates, 20 contract/compatibility/usage rows, 100 task
+  rows (with bounded deps/scope/acceptance), 12 warnings, and 256 KiB
+  Markdown. Stale test/verifier evidence is labeled.
 - No event is appended, no provider is called, and no plan, budget, approval,
   effect, merge, or worktree state changes. The RPC is allowed in safe mode.
 - CLI: `vp review <session> [--patch] [--max-patch-bytes N]
@@ -44,9 +47,10 @@ read-only Git inspection:
   atomic write. Human output repeats the non-authority warning.
 - Manage Dash → Usage & Budget renders a `ReviewPacketCard` for the selected
   session. It calls `session.review` with `include_patch=false`, rejects a
-  packet for another session, shows section status/counts, warnings, and the
-  Markdown in a read-only sheet, and exposes no approve/merge/retry/cancel/ship
-  control. It loads when visible or on explicit Refresh, never by polling.
+  packet for another session, shows section status/counts, per-task plan
+  evidence, warnings, and the Markdown in a read-only sheet, and exposes no
+  approve/merge/retry/cancel/ship control. It loads when visible or on explicit
+  Refresh, never by polling.
 
 ### `HarnessProfile` in `vp-bench`
 
@@ -89,7 +93,8 @@ Add a benchmark-only measurement profile:
 - `vp-protocol` tests cover parameter defaults, round-trip, absent sections, and
   the absence of top-level `approved`/`mergeable`/`shippable`/`authorized`.
 - `vp-core` tests cover composition, caps/truncation, imported/no-worktree
-  partials, no appended events, stale evidence, and unresolved effects.
+  partials, no appended events, stale evidence, unresolved effects, and
+  deterministic per-task rows/acceptance without a plan.
 - `vp-cli` tests cover command parsing, Markdown rendering, and atomic output.
 - `vp-daemon` tests cover the RPC route, missing sessions, safe-mode allowlist,
   and no event append.
@@ -99,6 +104,6 @@ Add a benchmark-only measurement profile:
 - Swift tests cover packet decoding, authority labels, absent sections,
   degraded statuses, stale-session rejection, and the Markdown sheet model;
   `xcodebuild test` builds and runs the full app/helper suites.
-- Full workspace: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797
-  passed (665 app + 132 helper)**. Targeted `vp-bench` run: 182 passed, 0
+- Full workspace: **5,184 Rust passed / 0 failed / 6 ignored**; Swift **802
+  passed (670 app + 132 helper)**. Targeted `vp-bench` run: 182 passed, 0
   failed, 1 ignored (real-provider smoke).

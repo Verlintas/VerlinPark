@@ -18,11 +18,14 @@
 - No event append, provider call, plan/budget/approval/effect/merge change, or
   worktree creation. Patch excerpts are opt-in (16 KiB default, 64 KiB cap);
   Markdown is capped at 256 KiB and `--output` writes atomically. Safe-mode
-  allowlist includes `session.review`.
+  allowlist includes `session.review`. A bounded per-task section adds plan
+  status, department, attempts, dependencies, write scope, acceptance, and last
+  error (100 rows, deterministic plan order).
 - Manage Dash → Usage & Budget adds a read-only `ReviewPacketCard`: authority
-  banner, section status/counts, warnings, and a selectable Markdown sheet,
-  loaded only when visible or on Refresh. It never requests the patch, rejects a
-  packet for another session, and has no approve/merge/retry/cancel/ship control.
+  banner, section status/counts, bounded plan-task rows, warnings, and a
+  selectable Markdown sheet, loaded only when visible or on Refresh. It never
+  requests the patch, rejects a packet for another session, and has no
+  approve/merge/retry/cancel/ship control.
 - Added measurement-only `HarnessProfile` to `vp-bench`: `baseline` (default)
   and `instrumented` (first prompt-prefix tool surface, post-edit/commit
   ordering, retry/tool-error taxonomy). Reports persist and validate the
@@ -32,8 +35,8 @@
   partials/no-event-append, CLI parsing/Markdown write, RPC route/safe mode,
   old-JSON decode, mixed-profile rejection, baseline/instrumented equality, and
   compare warnings.
-- Tests: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797 passed
-  (665 app + 132 helper)**. ADR-0281.
+- Tests: **5,184 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0281.
 
 ---
 
@@ -54,22 +57,26 @@
   role-matrix, and dynamic-MCP tests still pass.
 - Tests: action/bounds/recurrence parsing; run tests for set, list+cancel,
   repeat, duplicate label, and bundle/role matrices.
-- Tests: **5,172 Rust passed / 0 failed / 6 ignored**; Swift **797 passed
-  (665 app + 132 helper)**. ADR-0280.
+- Tests: **5,184 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0280.
 
 ---
 
-## 2026-12-08 Agent focus nudge
+## 2026-12-08 Agent focus nudge (revised 2026-12-10)
 
-- Long Leader/Manager/Worker/Labour runs now append a bounded `[focus]` tail
-  system message every 6 turns (env `VERLINPARK_FOCUS_NUDGE_TURNS`, 0 disables,
-  max 50). It restates objective, task, write scope, acceptance, and the
-  evidence rule against claiming untested success.
-- Emits `agent.focus_nudge` (turn/cadence/task only); no provider call, tool
-  schema, plan/budget/approval change, or new authority. Verifier/Scout and the
-  final turn are skipped.
-- Tests: **5,129 Rust passed / 0 failed / 6 ignored**; Swift unchanged at
-  **793 (661 app + 132 helper)**.
+- Long Leader/Manager/Worker/Labour runs append a bounded `[focus]` tail system
+  message every 6 turns (env `VERLINPARK_FOCUS_NUDGE_TURNS`, 0 disables, max 50)
+  restating objective, task, write scope, acceptance, a session-level evidence
+  snapshot, and the evidence rule against claiming untested success.
+- The snapshot uses the read-only readiness projection: level, latest test
+  (`FAILED` when failing), Verifier, merge, up to two blockers, session
+  changed-path count, and open-task count. Missing/failed reads are omitted.
+- Emits `agent.focus_nudge` with turn/cadence/task plus `evidence_level`,
+  `latest_test_passed`, and `evidence_blockers`; no provider call, tool schema,
+  plan/budget/approval change, or new authority. Verifier/Scout and the final
+  turn are skipped.
+- Tests: **5,184 Rust passed / 0 failed / 6 ignored**; Swift **802 passed
+  (670 app + 132 helper)**. ADR-0279.
 
 ---
 

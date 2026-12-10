@@ -5,7 +5,7 @@ on 2026-12-10. `session.review` is a read-only evidence packet with CLI and UI;
 `HarnessProfile` is measurement-only in `vp-bench`. Neither implies approval,
 merge, or shipping authority, and the card has no approve/merge/retry/cancel/
 ship control. Behavior-changing benchmark variants remain deferred. Evidence:
-5,172 Rust passed / 0 failed / 6 ignored; Swift 797 (665 app + 132 helper).
+5,184 Rust passed / 0 failed / 6 ignored; Swift 802 (670 app + 132 helper).
 
 Original design: this note records the bounded design produced from the
 2026-12-05 harness survey. It is not a commitment to ship either

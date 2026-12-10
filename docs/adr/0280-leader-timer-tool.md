@@ -73,6 +73,7 @@ Add a Leader-only `timer` tool over deadline continuations:
   continuation with the note; list/cancel produces structured `set`/`list`/
   `cancel` results and leaves one cancelled row; a repeating timer records
   `every_secs`/`max_runs`; a duplicate active label is rejected with
-  `INVALID_ARGUMENT`.
+  `INVALID_ARGUMENT`; a due timer continuation is marked ready and delivered
+  as a deferred user prompt, not a sleeping tool call.
 - Tool bundle tests pin the Leader/orchestrator membership, catalog ordering,
   and target limits; the role-surface matrix includes `timer` for Leader only.

@@ -165,6 +165,13 @@ fn default_warnings_section() -> ReviewWarningsSection {
     }
 }
 
+fn default_tasks_section() -> ReviewTasksSection {
+    ReviewTasksSection {
+        status: default_unavailable_status(),
+        ..Default::default()
+    }
+}
+
 fn default_max_patch_bytes() -> u32 {
     REVIEW_DEFAULT_MAX_PATCH_BYTES
 }
@@ -869,6 +876,67 @@ pub struct ReviewCitationsSection {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTaskEntry {
+    #[serde(default)]
+    pub task_id: String,
+    /// Plan task title, bounded by the engine.
+    #[serde(default)]
+    pub title: String,
+    /// Scheduler status: `pending`, `running`, `completed`, `failed`, and so on.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub department: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub attempts: u32,
+    /// Plan dependency task ids, bounded by the engine.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// Plan write scopes, bounded by the engine.
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    /// Stored TeamPlan acceptance items. Empty when the plan is unavailable.
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// Latest recorded scheduler failure detail, bounded by the engine.
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTasksSection {
+    #[serde(default = "default_unavailable_status")]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<ReviewTaskEntry>,
+    /// Rows included in `entries`.
+    #[serde(default)]
+    pub count: u32,
+    /// Rows the scheduler queue reported before caps.
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl Default for ReviewTasksSection {
+    fn default() -> Self {
+        Self {
+            status: default_unavailable_status(),
+            error: None,
+            entries: Vec::new(),
+            count: 0,
+            total: 0,
+            truncated: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewWarningsSection {
     #[serde(default = "default_unavailable_status")]
     pub status: String,
@@ -926,6 +994,8 @@ pub struct SessionReview {
     pub cache: ReviewCacheSection,
     #[serde(default = "default_citations_section")]
     pub citations: ReviewCitationsSection,
+    #[serde(default = "default_tasks_section")]
+    pub tasks: ReviewTasksSection,
     #[serde(default = "default_warnings_section")]
     pub warnings: ReviewWarningsSection,
 }
@@ -954,6 +1024,7 @@ impl Default for SessionReview {
             usage: default_usage_section(),
             cache: default_cache_section(),
             citations: default_citations_section(),
+            tasks: default_tasks_section(),
             warnings: default_warnings_section(),
         }
     }
@@ -1049,5 +1120,72 @@ mod tests {
         assert_eq!(decoded.diff.status, "unavailable");
         assert_eq!(decoded.tests.status, "error");
         assert_eq!(decoded.diagnosis.status, "unavailable");
+    }
+
+    #[test]
+    fn review_tasks_section_defaults_are_unavailable_and_empty() {
+        let section = ReviewTasksSection::default();
+        assert_eq!(section.status, section_status::UNAVAILABLE);
+        assert_eq!(section.error, None);
+        assert!(section.entries.is_empty());
+        assert_eq!(section.count, 0);
+        assert_eq!(section.total, 0);
+        assert!(!section.truncated);
+
+        let review = SessionReview::default();
+        assert_eq!(review.tasks.status, section_status::UNAVAILABLE);
+        assert!(review.tasks.entries.is_empty());
+    }
+
+    #[test]
+    fn review_tasks_section_round_trips() {
+        let review = SessionReview {
+            session_id: "ses-1".into(),
+            project_id: "prj-1".into(),
+            tasks: ReviewTasksSection {
+                status: section_status::OK.into(),
+                error: None,
+                entries: vec![ReviewTaskEntry {
+                    task_id: "T2".into(),
+                    title: "Wire the parser".into(),
+                    status: "completed".into(),
+                    department: "impl".into(),
+                    priority: 3,
+                    attempts: 2,
+                    dependencies: vec!["T1".into()],
+                    write_scope: vec!["src/parser.rs".into()],
+                    acceptance: vec!["parser tests pass".into()],
+                    last_error: Some("previous attempt failed".into()),
+                }],
+                count: 1,
+                total: 4,
+                truncated: true,
+            },
+            ..SessionReview::default()
+        };
+        let encoded = serde_json::to_value(&review).unwrap();
+        let decoded: SessionReview = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, review);
+        assert_eq!(decoded.tasks.entries[0].priority, 3);
+        assert_eq!(decoded.tasks.entries[0].dependencies, vec!["T1"]);
+        assert_eq!(decoded.tasks.total, 4);
+        assert!(decoded.tasks.truncated);
+    }
+
+    #[test]
+    fn old_review_json_without_tasks_decodes() {
+        let decoded: SessionReview = serde_json::from_value(json!({
+            "schema": "verlinpark.session_review/v1",
+            "session_id": "ses-old",
+            "project_id": "prj-old",
+            "snapshot": {"status": "ok"},
+            "warnings": {"status": "ok", "warnings": []}
+        }))
+        .unwrap();
+        assert_eq!(decoded.tasks.status, section_status::UNAVAILABLE);
+        assert!(decoded.tasks.entries.is_empty());
+        assert_eq!(decoded.tasks.count, 0);
+        assert_eq!(decoded.tasks.total, 0);
+        assert!(!decoded.tasks.truncated);
     }
 }

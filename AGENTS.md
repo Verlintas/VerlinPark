@@ -289,14 +289,18 @@ checklist. It always sets `auto_register=false` and
 fetched. Dynamic MCP tools are not built-in and are blocked. Tests: 5,129 Rust
 passed / 0 failed / 6 ignored; Swift 793 (661 app + 132 helper).
 
-**Agent focus nudge (2026-12-08).** Long Leader/Manager/Worker/Labour runs
-append a bounded tail `[focus]` system message every 6 turns (override
-`VERLINPARK_FOCUS_NUDGE_TURNS`, 0 disables, max 50) restating objective, task,
-write scope, acceptance, and the evidence rule against claiming untested
-success. It emits `agent.focus_nudge` with turn/cadence/task only; Verifier and
-Scout runs and the final turn are skipped. No provider call, tool schema,
-plan/budget/approval change, or new authority is added. Tests: 5,129 Rust passed
-/ 0 failed / 6 ignored; Swift 793 (661 app + 132 helper).
+**Agent focus nudge (2026-12-08, revised 2026-12-10).** Long
+Leader/Manager/Worker/Labour runs append a bounded tail `[focus]` system message
+every 6 turns (override `VERLINPARK_FOCUS_NUDGE_TURNS`, 0 disables, max 50)
+restating objective, task, write scope, acceptance, a session-level evidence
+snapshot, and the evidence rule against claiming untested success. The snapshot
+uses the read-only readiness projection: level, latest test (`FAILED` when
+failing), Verifier, merge, up to two blockers, session changed-path count, and
+open-task count; missing or failed reads are omitted. It emits
+`agent.focus_nudge` with turn/cadence/task plus `evidence_level`,
+`latest_test_passed`, and `evidence_blockers`; Verifier and Scout runs and the
+final turn are skipped. No provider call, tool schema, plan/budget/approval
+change, or new authority is added. See ADR-0279.
 
 **Leader timer tool (2026-12-09, revised 2026-12-10).** A Leader-only `timer`
 tool manages deadline `session.defer` continuations instead of sleeping in a
@@ -311,27 +315,28 @@ The tool holds no Worker/Labour slot, creates no plan task, and cannot bypass
 approvals, contracts, sandbox, Verifier, or Integrator. It is Leader-only
 (Manager keeps the read-only orchestrator surface); the Leader bundle target is
 52 and the orchestrator target 44. `vp timers <session>` exposes the same rows
-to the operator. See ADR-0280. Tests: 5,172 Rust passed / 0 failed / 6 ignored;
-Swift 797 (665 app + 132 helper).
+to the operator. See ADR-0280. Tests: 5,184 Rust passed / 0 failed / 6 ignored;
+Swift 802 (670 app + 132 helper).
 
 **Read-only review packet and harness profile (2026-12-09).**
 `session.review` / `vp review` composes one bounded, regenerated evidence packet
 from existing projections and read-only Git inspection: snapshot, summary, diff,
 tests, Verifier quotes, merge queue, effects, diagnosis, attention, contract,
-compatibility, budget, usage, cache, citations, and warnings. Sections degrade
-to `partial|unavailable|error` independently; the packet declares
+compatibility, budget, usage, cache, citations, bounded per-task plan rows, and
+warnings. Sections degrade to `partial|unavailable|error` independently; the packet declares
 `authority=read_only_evidence` and never authorizes approval, a Verifier
 verdict, merge, or shipping. It appends no event, calls no provider, and never
 creates a worktree; patch excerpts are opt-in and capped. Manage Dash →
 Usage & Budget renders a read-only `ReviewPacketCard` (no patch, no
 approve/merge/retry/cancel/ship control, no polling; a packet for another
-session is rejected). `vp-bench` adds
+session is rejected) with section counts, warnings, Markdown, and bounded task
+rows. `vp-bench` adds
 `--profile baseline|instrumented`; `instrumented` only records the first
 prompt-prefix tool surface, post-edit/commit event ordering, and retry/tool-error
 taxonomy. All runs in one report must share a profile, old JSON decodes as
 baseline, and `compare` warns on a profile mismatch without claiming a model or
-runtime comparison. See ADR-0281. Tests: 5,172 Rust passed / 0 failed / 6
-ignored; Swift 797 (665 app + 132 helper).
+runtime comparison. See ADR-0281. Tests: 5,184 Rust passed / 0 failed / 6
+ignored; Swift 802 (670 app + 132 helper).
 
 ## Commands
 

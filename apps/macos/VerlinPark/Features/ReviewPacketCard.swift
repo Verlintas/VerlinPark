@@ -134,6 +134,7 @@ struct ReviewPacketCard: View {
         } else if let packet {
             snapshotSection(packet)
             summarySection(packet)
+            tasksSection(packet)
             sectionRows(packet)
             warningsSection(packet)
         } else if model.reviewBusy {
@@ -279,6 +280,57 @@ struct ReviewPacketCard: View {
                     .lineLimit(2)
             }
             if let error = summary.error, !error.isEmpty {
+                sectionError(error)
+            }
+        }
+        .padding(9)
+        .background(
+            VPTheme.surfaceRaised.opacity(0.35),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+    }
+
+    /// Compact plan-task evidence. Bounded rows only: the card shows ids,
+    /// titles, status, department, attempts, and count hints. It never dumps
+    /// scope or acceptance lists and exposes no retry, cancel, or edit control.
+    private func tasksSection(_ packet: SessionReviewPacketView) -> some View {
+        let tasks = packet.resolvedTasks
+        let rows = tasks.visibleEntries
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                sectionTitle("PLAN TASKS")
+                statusBadge(tasks.status)
+                if let countLabel = tasks.countLabel {
+                    Text("\(countLabel) tasks")
+                        .font(VPTheme.mono(7, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VPTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                if tasks.truncated == true {
+                    badge("TRUNCATED", tint: VPTheme.textTertiary)
+                }
+                Spacer(minLength: 0)
+                if tasks.hiddenEntryCount > 0 {
+                    Text("+\(tasks.hiddenEntryCount) more rows")
+                        .font(VPTheme.mono(7))
+                        .foregroundStyle(VPTheme.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+            if rows.isEmpty {
+                Text(tasks.emptyMessage)
+                    .font(VPTheme.mono(8))
+                    .foregroundStyle(VPTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, entry in
+                        ReviewTaskRow(entry: entry)
+                    }
+                }
+            }
+            if let error = tasks.error, !error.isEmpty {
                 sectionError(error)
             }
         }
@@ -767,6 +819,88 @@ private struct ReviewSectionRow: View {
             VPTheme.surfaceRaised.opacity(0.30),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+    }
+}
+
+/// One compact plan-task row. Status comes from the daemon; a missing or
+/// unknown status is shown as `UNKNOWN`, never assumed complete.
+private struct ReviewTaskRow: View {
+    let entry: ReviewTaskEntryView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(entry.taskIDText)
+                    .font(VPTheme.mono(7, weight: .semibold))
+                    .foregroundStyle(VPTheme.textSecondary)
+                    .frame(width: 62, alignment: .leading)
+                    .lineLimit(1)
+                Text(entry.titleText)
+                    .font(VPTheme.mono(8))
+                    .foregroundStyle(VPTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                statusChip
+            }
+            HStack(spacing: 5) {
+                Text(entry.departmentText)
+                Text("·")
+                Text(entry.attemptsText)
+                if let hint = entry.contextHint {
+                    Text("·")
+                    Text(hint)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(VPTheme.mono(6.5))
+            .foregroundStyle(VPTheme.textTertiary)
+            .lineLimit(1)
+            if let error = entry.lastErrorText {
+                Text(error)
+                    .font(VPTheme.mono(6.5))
+                    .foregroundStyle(VPTheme.warning)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(
+            VPTheme.surfaceRaised.opacity(0.30),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+    }
+
+    private var statusChip: some View {
+        let tint = Self.tint(for: entry.status)
+        return Text(entry.statusText.uppercased())
+            .font(VPTheme.mono(6, weight: .semibold))
+            .tracking(0.3)
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 1)
+            }
+    }
+
+    private static func tint(for status: String?) -> Color {
+        switch ReviewSectionStatus.normalized(status) {
+        case "completed", "complete", "merged", "done", "ok", "passed":
+            VPTheme.success
+        case "running", "active", "in_progress", "in-progress":
+            VPTheme.info
+        case "failed", "error", "errored":
+            VPTheme.danger
+        case "blocked", "stalled":
+            VPTheme.warning
+        case "cancelled", "canceled", "skipped", "pending", "queued", "unavailable":
+            VPTheme.textTertiary
+        default:
+            VPTheme.warning
+        }
     }
 }
 

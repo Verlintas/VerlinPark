@@ -1551,25 +1551,27 @@ run completed both tasks end-to-end:
 - `session.review` / `vp review` composes a bounded read-only evidence packet
   (snapshot, summary, diff, tests, Verifier quotes, merge, effects, diagnosis,
   attention, contract, compatibility, budget, usage, cache, citations,
-  warnings). Sections degrade independently; `authority=read_only_evidence`
-  and `not_authority_for` exclude approval, Verifier verdict, merge, and
-  shipping. No event append, provider call, worktree creation, or state change.
+  warnings, plus bounded per-task plan status/acceptance). Sections degrade
+  independently; `authority=read_only_evidence` and `not_authority_for` exclude
+  approval, Verifier verdict, merge, and shipping. No event append, provider
+  call, worktree creation, or state change.
 - Caps: 200 files, 64 KiB patch (16 KiB default, opt-in), 50 tests, 20 verdicts
   from a 2,000-event window, 50 merge/effect rows, 16 diagnosis findings,
-  50 approvals/gates, 12 warnings, 256 KiB Markdown. Imported/missing worktrees
-  are `partial`; stale test/Verifier evidence is labeled.
+  50 approvals/gates, 100 task rows, 12 warnings, 256 KiB Markdown.
+  Imported/missing worktrees are `partial`; stale test/Verifier evidence is
+  labeled.
 - `vp-bench --profile baseline|instrumented` adds measurement only: first
   prompt-prefix tool surface, post-edit/commit ordering, retry/tool-error
   taxonomy. Reports validate one shared profile, old JSON decodes as baseline,
   `compare` warns on mismatch, and no profile is recommended for adoption.
 - Manage Dash → Usage & Budget has a read-only `ReviewPacketCard`: authority
-  banner, section status/counts, warnings, and a Markdown sheet. It never
-  requests the patch, rejects another session's packet, and has no
-  approve/merge/retry/cancel/ship control or polling.
-- Evidence: **5,172 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 345;
-  `vp-core` 2,835 lib (2 ignored); `vp-store` 461; `vp-cli` 216 unit (+10
+  banner, section status/counts, bounded task rows, warnings, and a Markdown
+  sheet. It never requests the patch, rejects another session's packet, and has
+  no approve/merge/retry/cancel/ship control or polling.
+- Evidence: **5,184 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 348;
+  `vp-core` 2,843 lib (2 ignored); `vp-store` 461; `vp-cli` 217 unit (+10
   integration +1 governance); `vp-daemon` 98; `vp-bench` 166 lib + 12 harness +
-  4 scale/fault (1 ignored); Swift 797 (665 app + 132 helper).
+  4 scale/fault (1 ignored); Swift 802 (670 app + 132 helper).
 
 ### Leader timer tool (2026-12-09, revised 2026-12-10)
 
@@ -1583,20 +1585,26 @@ run completed both tasks end-to-end:
   filters existing continuation rows and uses the existing cancel RPC.
 - Tool surface: Leader bundle target 52, orchestrator target 44; catalog,
   role-surface, dynamic MCP, and adversarial bundle tests updated.
-- Evidence: **5,172 Rust passed / 0 failed / 6 ignored**; `vp-core` 2,835 lib
-  (2 ignored); `vp-cli` 216 unit; Swift 797 (665 app + 132 helper).
+- Evidence: **5,184 Rust passed / 0 failed / 6 ignored**; `vp-core` 2,843 lib
+  (2 ignored); `vp-cli` 217 unit; Swift 802 (670 app + 132 helper).
 
-### Agent focus nudge (2026-12-08)
+### Agent focus nudge (2026-12-08, revised 2026-12-10)
 
 - Long Leader/Manager/Worker/Labour runs append a bounded `[focus]` tail system
   message every 6 turns (env override 0/2..50) with objective, task, write
-  scope, acceptance, and an evidence rule. It emits `agent.focus_nudge`; no
-  provider call, tool schema, plan/budget/approval, or authority change.
+  scope, acceptance, a session-level evidence snapshot, and an evidence rule.
+  The snapshot uses read-only readiness: level, latest test (`FAILED` when
+  failing), Verifier, merge, up to two blockers, session changed-path count,
+  and open-task count; missing/failed reads are omitted.
+- Emits `agent.focus_nudge` with turn/cadence/task plus `evidence_level`,
+  `latest_test_passed`, and `evidence_blockers`; no provider call, tool schema,
+  plan/budget/approval, or authority change.
 - Verifier/Scout and the final turn are skipped; it is a reminder, not a
-  correctness guarantee or a timer.
-- Evidence: 5,129 Rust passed / 0 failed / 6 ignored; `vp-protocol` 341;
-  `vp-core` 2,822 lib (2 ignored); `vp-store` 461; `vp-cli` 205 unit;
-  `vp-daemon` 97; Swift 793 (661 app + 132 helper).
+  correctness guarantee or a timer. The snapshot is session-level, not
+  task-local.
+- Evidence: **5,184 Rust passed / 0 failed / 6 ignored**; `vp-protocol` 348;
+  `vp-core` 2,843 lib (2 ignored); `vp-store` 461; `vp-cli` 217 unit;
+  `vp-daemon` 98; Swift 802 (670 app + 132 helper).
 
 ### Recipe promotion preview (2026-12-07)
 
