@@ -70,7 +70,7 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | COMPUTER-CODE | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `ProjectRunPolicy.experimental_tools` defaults off and gates `computer`/`run_script`; helper/probe is not consent. ADR-0282. |
 | SHELL-TRUST | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `project.add` records hardened (default) or standard trust; invalid values fail closed. ADR-0282. |
 | BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
-| PLAN-REVISE | S1 | Open | Only `plan_fanout` + operator RPC/CLI; no general in-run bounded revision tool. |
+| PLAN-REVISE | S1 | Implemented locally (2026-12-12) | Leader-only `revise_team_plan` appends 1–5 tasks in-run; active/completed tasks protected; normal scheduler/Verifier/Integrator gates. ADR-0285. |
 | BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
 | EFFECT-RECOVERY | S1 | Mitigated | `EFFECT_UNKNOWN` marks the task blocked, but reconciliation is operator-CLI only; a guided/agent surface is still missing. |
 | BACKUP-CAP | S1 (test) | Partial | 100k-blob cap/valid/list/anchor drill still needs a fixture or configurable limit. |
@@ -182,8 +182,8 @@ target-only banner. Remaining:
    test/duration; run 3 baseline tasks on it; freeze scope and choose `v1.0.0`
    vs `v0.1.0`.
 2. **Close S1**: run the COMPUTER-CODE/SHELL-TRUST live/VM acceptance, then
-   PLAN-REVISE and BACKUP-CAP; get live BUDGET-TEAMPLAN/EFFECT-RECOVERY
-   evidence. SEC-PERSIST is closed for V1 scope by ADR-0283/0284.
+   BACKUP-CAP; get live BUDGET-TEAMPLAN/EFFECT-RECOVERY evidence. SEC-PERSIST
+   is closed for V1 scope by ADR-0283/0284; PLAN-REVISE landed 2026-12-12.
 3. **CUSTOS**: primary-machine Observer acceptance; implement/VM-drill L4
    REC-01/02; drill the remaining L2b–L3d/REC-03/04; decide whether the
    deterministic diagnosis engine/`custos bench` are V1 or explicitly
@@ -208,8 +208,8 @@ the full current CUSTOS design and remote evidence remain in scope.
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
    run the live/VM acceptance that proves default-off and hardened project-add.
-3. **PLAN-REVISE and live BUDGET-TEAMPLAN/EFFECT-RECOVERY evidence** — the
-   remaining S1 implementation/evidence gaps.
+3. **Live BUDGET-TEAMPLAN, EFFECT-RECOVERY, BACKUP-CAP evidence** — the
+   remaining S1 evidence gaps.
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
    (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
 5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release
@@ -225,4 +225,4 @@ the full current CUSTOS design and remote evidence remain in scope.
 - `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
 - `scripts/release-preflight.sh`, `package-release.sh`,
   `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
-- Current recorded suite: 5,194 Rust / 0 failed / 6 ignored; 802 Swift.
+- Current recorded suite: 5,197 Rust / 0 failed / 6 ignored; 802 Swift.

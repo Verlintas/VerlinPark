@@ -365,8 +365,20 @@ rewritten. `session.secret_exposure` is a read-only pattern-only detector, and
 `ProjectRunPolicy.acknowledge_execution_inputs` records the project decision;
 SEC-PERSIST is **closed for V1 scope** with explicit non-goals (no DB
 encryption, historical scrub, bundle/backup sanitization, or artifact/source
-byte redaction). ADR-0283/0284. Tests: 5,194 Rust passed / 0 failed / 6 ignored;
+byte redaction). ADR-0283/0284. Tests: 5,197 Rust passed / 0 failed / 6 ignored;
 Swift 802 (670 app + 132 helper).
+
+**Bounded in-run plan revision (2026-12-12).** Leader-only
+`revise_team_plan` / `Engine::append_plan_tasks_in_run` appends 1–5 tasks to a
+running plan without quiescence. Existing tasks are never rewritten or removed;
+new ids must be unique, write scopes must not overlap non-terminal tasks,
+fan-out metadata is rejected, and `validate_team_plan` enforces departments,
+dependencies, and the 100-task cap. The tool is HostState-approved, writes one
+`team_plan.revised` event (`author=leader`) with a pinned runtime snapshot and
+scheduler sync, and does not interrupt active tasks. New tasks use the normal
+Worker/Verifier/Integrator and budget/capacity gates. Leader target 53;
+orchestrator stays 44; Manager filters the tool out. ADR-0285. Tests: 5,197 Rust
+passed / 0 failed / 6 ignored; Swift 802 (670 app + 132 helper).
 
 ## Commands
 

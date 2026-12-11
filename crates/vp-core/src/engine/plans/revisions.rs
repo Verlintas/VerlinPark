@@ -1,5 +1,7 @@
 use super::*;
 
+use vp_protocol::types::PlanTask;
+
 impl Engine {
     pub async fn plan_revisions(&self, session_id: &str) -> Result<Vec<PlanRevisionInfo>> {
         let store = self.store.clone();
@@ -18,6 +20,99 @@ impl Engine {
         expected_revision: Option<u32>,
         max_managers: usize,
     ) -> Result<ReviseTeamPlanResult> {
+        self.revise_team_plan_inner(
+            session_id,
+            plan,
+            reason,
+            author,
+            expected_revision,
+            max_managers,
+            true,
+        )
+        .await
+    }
+
+    /// Leader in-run revision: append new tasks to the stored plan without
+    /// requiring quiescence. Active/completed tasks are never rewritten; the
+    /// new tasks enter the normal scheduler/Worker/Verifier/Integrator path.
+    pub async fn append_plan_tasks_in_run(
+        &self,
+        session_id: &str,
+        tasks: Vec<PlanTask>,
+        reason: &str,
+        expected_revision: Option<u32>,
+        max_managers: usize,
+    ) -> Result<ReviseTeamPlanResult> {
+        if tasks.is_empty() || tasks.len() > 5 {
+            anyhow::bail!("a run revision may add 1-5 tasks");
+        }
+        let current = self
+            .get_team_plan(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session has no TeamPlan to revise"))?;
+        let queued = self.task_queue(None, Some(session_id.to_string())).await?;
+        let terminal =
+            |status: &str| matches!(status, "completed" | "failed" | "cancelled" | "skipped");
+        let mut new_ids = std::collections::HashSet::new();
+        for task in &tasks {
+            let id = task.id.trim();
+            if id.is_empty() || !new_ids.insert(id.to_string()) {
+                anyhow::bail!("new task ids must be non-empty and unique");
+            }
+            if current.tasks.iter().any(|existing| existing.id == id) {
+                anyhow::bail!("task id already exists in the plan: {id}");
+            }
+            if task.write_scope.is_empty() {
+                anyhow::bail!("new task {id} must declare a non-empty write scope");
+            }
+            let scope = task
+                .write_scope
+                .iter()
+                .map(|scope| crate::agent::normalize_scope(scope))
+                .collect::<Vec<_>>();
+            for existing in &current.tasks {
+                let status = queued
+                    .tasks
+                    .iter()
+                    .find(|row| row.task_id == existing.id)
+                    .map(|row| row.status.as_str())
+                    .unwrap_or("pending");
+                if terminal(status) {
+                    continue;
+                }
+                if crate::agent::scopes_overlap(&scope, &existing.write_scope) {
+                    anyhow::bail!(
+                        "new task {id} overlaps the non-terminal task {} write scope",
+                        existing.id
+                    );
+                }
+            }
+        }
+        let mut plan = current;
+        plan.tasks.extend(tasks);
+        self.revise_team_plan_inner(
+            session_id,
+            plan,
+            reason,
+            "leader",
+            expected_revision,
+            max_managers,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn revise_team_plan_inner(
+        &self,
+        session_id: &str,
+        plan: TeamPlan,
+        reason: &str,
+        author: &str,
+        expected_revision: Option<u32>,
+        max_managers: usize,
+        require_quiescent: bool,
+    ) -> Result<ReviseTeamPlanResult> {
         let reason = reason.trim();
         if reason.is_empty() || reason.chars().count() > 1_000 {
             anyhow::bail!("revision reason must be 1-1000 chars");
@@ -35,7 +130,11 @@ impl Engine {
         })
         .await??
         .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))?;
-        crate::ensure_session_quiescent(&session, "revise the team plan")?;
+        if require_quiescent {
+            crate::ensure_session_quiescent(&session, "revise the team plan")?;
+        } else if matches!(session.status.as_str(), "imported" | "landed") {
+            anyhow::bail!("cannot revise {} sessions", session.status);
+        }
         let current_raw = tokio::task::spawn_blocking({
             let store = store.clone();
             let session_id = session_id.clone();
@@ -514,5 +613,170 @@ mod tests {
         );
         assert_eq!(t1.attempts, 0);
         assert!(t1.last_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod in_run_revision_tests {
+    use super::*;
+    use tempfile::TempDir;
+    use vp_protocol::types::{PlanDepartment, TeamPlan};
+
+    async fn fixture() -> (TempDir, Engine, vp_protocol::types::Session) {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        std::fs::write(repo.path().join("README.md"), "revision\n").unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["add", "README.md"],
+            vec![
+                "-c",
+                "user.name=Revision Test",
+                "-c",
+                "user.email=revision@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .store()
+            .add_project(repo.path().to_str().unwrap(), Some("revision"))
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "revision".into(), None)
+            .await
+            .unwrap();
+        let plan = TeamPlan {
+            goal: "revision".into(),
+            departments: vec![PlanDepartment {
+                name: "Core".into(),
+                manager_title: "Core Manager".into(),
+                profile: "coding".into(),
+                objective: "implement".into(),
+                token_budget: None,
+                cost_budget_usd: None,
+            }],
+            tasks: vec![PlanTask {
+                id: "T1".into(),
+                department: "Core".into(),
+                title: "First".into(),
+                kind: "coding".into(),
+                priority: 0,
+                profile: None,
+                deps: Vec::new(),
+                write_scope: vec!["src/a.rs".into()],
+                acceptance: vec!["tests pass".into()],
+                token_budget: None,
+                cost_budget_usd: None,
+                parent_task_id: None,
+                fanout_key: None,
+                fanout_join_for: None,
+            }],
+        };
+        engine.set_team_plan(&session.id, &plan).await.unwrap();
+        engine
+            .update_session_status(&session.id, "running")
+            .await
+            .unwrap();
+        (data, engine, session)
+    }
+
+    fn new_task(id: &str, path: &str) -> PlanTask {
+        PlanTask {
+            id: id.into(),
+            department: "Core".into(),
+            title: format!("Follow-up {id}"),
+            kind: "coding".into(),
+            priority: 0,
+            profile: None,
+            deps: Vec::new(),
+            write_scope: vec![path.into()],
+            acceptance: vec!["tests pass".into()],
+            token_budget: None,
+            cost_budget_usd: None,
+            parent_task_id: None,
+            fanout_key: None,
+            fanout_join_for: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn appends_tasks_while_running_without_touching_existing_tasks() {
+        let (_data, engine, session) = fixture().await;
+        let result = engine
+            .append_plan_tasks_in_run(
+                &session.id,
+                vec![new_task("T2", "src/b.rs")],
+                "discovered a follow-up",
+                Some(1),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.revision.revision, 2);
+        assert_eq!(result.revision.added, vec!["T2"]);
+        assert_eq!(result.plan.tasks.len(), 2);
+        assert_eq!(result.plan.tasks[0].id, "T1");
+        assert_eq!(result.plan.tasks[1].id, "T2");
+        assert!(
+            engine
+                .list_events(session.id, 0, 200)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "team_plan.revised"
+                    && event.payload["author"] == "leader")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_stale_revision_scope_overlap_and_existing_ids() {
+        let (_data, engine, session) = fixture().await;
+        assert!(
+            engine
+                .append_plan_tasks_in_run(
+                    &session.id,
+                    vec![new_task("T2", "src/b.rs")],
+                    "stale",
+                    Some(99),
+                    5,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .append_plan_tasks_in_run(
+                    &session.id,
+                    vec![new_task("T2", "src/a.rs")],
+                    "overlap",
+                    None,
+                    5,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .append_plan_tasks_in_run(
+                    &session.id,
+                    vec![new_task("T1", "src/b.rs")],
+                    "duplicate",
+                    None,
+                    5,
+                )
+                .await
+                .is_err()
+        );
     }
 }

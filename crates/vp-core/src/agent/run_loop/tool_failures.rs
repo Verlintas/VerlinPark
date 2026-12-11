@@ -56,7 +56,9 @@ impl ToolFailureGuard {
 
 fn limit_for(tool: &str) -> u32 {
     match tool {
-        "submit_team_plan" | "submit_verdict" | "plan_fanout" => DETERMINISTIC_TOOL_LIMIT,
+        "submit_team_plan" | "submit_verdict" | "plan_fanout" | "revise_team_plan" => {
+            DETERMINISTIC_TOOL_LIMIT
+        }
         _ => GENERAL_TOOL_LIMIT,
     }
 }

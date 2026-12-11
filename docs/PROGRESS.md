@@ -8,6 +8,24 @@
 
 ---
 
+## 2026-12-12 Bounded in-run plan revision
+
+- Added Leader-only `revise_team_plan` and
+  `Engine::append_plan_tasks_in_run`: append 1–5 new tasks to a running plan
+  with 1–500 char reason and optional `expected_revision`. Existing tasks are
+  never rewritten or removed; active/completed tasks are protected; new scopes
+  must not overlap non-terminal tasks; fan-out metadata is rejected.
+- HostState approval; one `team_plan.revised` event (`author=leader`) with a
+  pinned runtime snapshot and scheduler sync. New tasks go through the normal
+  scheduler/Worker/Verifier/Integrator and budget/capacity gates and do not
+  interrupt active work.
+- Leader bundle target 53; orchestrator stays 44; Manager filters the tool out.
+  CLI/RPC operator revision remains the quiescent full-plan path.
+- Tests: engine append/conflict/overlap/duplicate tests; parser bounds and
+  fan-out rejection; bundle/role counts. **5,197 Rust passed / 0 failed / 6
+  ignored**; Swift **802** (unchanged). ADR-0285.
+
+---
 ## 2026-12-10 Execution-input acknowledgement and secret-exposure audit
 
 - Added read-only `session.secret_exposure` / `vp secret-exposure`: bounded

@@ -91,6 +91,7 @@
 | `remote_write` | all | — | coding, research | — | coding, research | — |
 | `repo_map` | all | all | all | all | all | all |
 | `report_progress` | all | all | — | — | — | — |
+| `revise_team_plan` | all | — | — | — | — | — |
 | `run_project_task` | all | — | coding, verification | all | coding, verification | — |
 | `run_script` | all | — | all | — | all | — |
 | `run_team_plan` | all | — | — | — | — | — |
@@ -119,7 +120,8 @@
   Worker → Labour. Labour/Verifier/Scout have no delegation tool.
 - `delegate_acp` is Leader/Manager only. `delegate_many` and `scout` are
   Manager only; `submit_verdict` is Verifier only; the plan tools are Leader
-  only.
+  only. `revise_team_plan` appends 1–5 tasks while a Leader run is active and
+  never rewrites active/completed tasks.
 - `timer` is Leader-only and manages `[timer]` deferred continuations:
   `action=set` (optional `every_secs`/`max_runs`), `action=list`, and
   `action=cancel` by id or label. `vp timers <session>` exposes the same rows

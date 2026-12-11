@@ -56,6 +56,17 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Bounded in-run plan revision (2026-12-12)
+
+- Leader-only `revise_team_plan` appends 1–5 tasks to a running plan without
+  quiescence or rewriting active/completed tasks. New ids must be unique, write
+  scopes must not overlap non-terminal tasks, and fan-out metadata is rejected.
+- HostState approval; one `team_plan.revised` event (`author=leader`), pinned
+  runtime snapshot, scheduler sync. New tasks use the normal Worker/Verifier/
+  Integrator and budget/capacity gates; no gate is bypassed.
+- Leader bundle target 53; orchestrator remains 44; Manager filters the tool.
+- Evidence: **5,197 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0285.
+
 ## SEC-PERSIST closure (2026-12-10)
 
 - Duplicate audit copies are redacted at write: run-journal result/error and

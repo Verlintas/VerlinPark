@@ -1622,6 +1622,7 @@ pub(crate) fn role_tool_surface(role: AgentRole, profile: AgentProfile) -> Vec<S
             names.push("report_progress".to_string());
             names.push("submit_team_plan".to_string());
             names.push("plan_fanout".to_string());
+            names.push("revise_team_plan".to_string());
             names.push("run_team_plan".to_string());
             names.push("deliberate_team_plan".to_string());
         }

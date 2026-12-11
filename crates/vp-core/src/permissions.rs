@@ -394,6 +394,10 @@ pub fn assess_tool_call_with_gui(
             RiskLevel::HostState,
             "rewrites the plan DAG and expands bounded fan-out tasks",
         ),
+        "revise_team_plan" => PermissionAssessment::new(
+            RiskLevel::HostState,
+            "appends bounded tasks to the running plan",
+        ),
         "read_file"
         | "list_dir"
         | "grep"

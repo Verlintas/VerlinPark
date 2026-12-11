@@ -4,6 +4,7 @@ mod artifacts;
 mod coordination;
 mod discovery;
 mod integrations;
+mod plan_revision;
 mod timer;
 
 // Flat sibling visibility, unchanged from the pre-split single module. The
@@ -13,4 +14,5 @@ pub(super) use artifacts::*;
 pub(super) use coordination::*;
 pub(super) use discovery::*;
 pub(super) use integrations::*;
+pub(super) use plan_revision::*;
 pub(super) use timer::*;

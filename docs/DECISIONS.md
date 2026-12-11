@@ -288,6 +288,7 @@
 | [0282](adr/0282-project-consent-and-shell-trust.md) | `ProjectRunPolicy.experimental_tools` (default off) gates `computer`/`run_script` by explicit project consent; `project.add` records hardened-or-standard shell trust and defaults to hardened | Accepted (2026-12-10) | Security/Tooling |
 | [0283](adr/0283-duplicate-persistence-redaction.md) | Journal result/error and effect note/external-id duplicate copies are redacted at persistence; A-class execution inputs, artifact/source bytes, and workspaces are explicitly not redacted, so SEC-PERSIST remains open | Accepted (2026-12-10) | Security/Persistence |
 | [0284](adr/0284-execution-input-acknowledgement.md) | `session.secret_exposure` is a read-only pattern-only audit and `ProjectRunPolicy.acknowledge_execution_inputs` records the project decision; SEC-PERSIST closes for V1 scope with explicit non-goals, not a claim that secrets cannot persist | Accepted (2026-12-10) | Security/Persistence |
+| [0285](adr/0285-in-run-plan-revision.md) | Leader-only `revise_team_plan` appends 1–5 bounded tasks to a running plan without rewriting active/completed tasks; HostState approval, normal scheduler/Verifier/Integrator gates, Leader target 53 | Accepted (2026-12-12) | Orchestration/Tooling |
 
 ---
 

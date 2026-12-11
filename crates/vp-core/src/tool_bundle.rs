@@ -53,7 +53,7 @@ use vp_providers::ToolSchema;
 pub const TOOL_BUNDLE_VERSION: u32 = 1;
 
 /// Default Leader cap, down from the previous role-wide list (72 tools).
-pub const LEADER_TOOL_LIMIT: usize = 52;
+pub const LEADER_TOOL_LIMIT: usize = 53;
 /// Target cap for the opt-in read-only Leader orchestration surface. It is
 /// intentionally below [`LEADER_TOOL_LIMIT`]: an orchestrator plans, inspects,
 /// delegates, reviews, and coordinates, but never writes the workspace.
@@ -622,6 +622,12 @@ pub const BUNDLE_TOOL_CATALOG: &[BundleToolSpec] = &[
         false,
     ),
     BundleToolSpec::new("plan_fanout", ToolCategory::Orchestration, false, false),
+    BundleToolSpec::new(
+        "revise_team_plan",
+        ToolCategory::Orchestration,
+        false,
+        false,
+    ),
     BundleToolSpec::new("run_team_plan", ToolCategory::Orchestration, false, false),
     BundleToolSpec::new(
         "deliberate_team_plan",
@@ -713,6 +719,7 @@ pub const LEADER_TOOLS: &[&str] = &[
     "delegate_acp",
     "submit_team_plan",
     "plan_fanout",
+    "revise_team_plan",
     "run_team_plan",
     "deliberate_team_plan",
     "scout",
@@ -1278,7 +1285,7 @@ pub fn bundle_tool_names(kind: ToolBundleKind, role: &str, profile: &str) -> Vec
                 names.push("delegate_many");
                 // The timer tool is Leader-only; Manager keeps the read-only
                 // orchestration surface otherwise.
-                names.retain(|name| *name != "timer");
+                names.retain(|name| *name != "timer" && *name != "revise_team_plan");
             }
             if profile == PROFILE_CODING {
                 names.push("browser");
@@ -1292,7 +1299,7 @@ pub fn bundle_tool_names(kind: ToolBundleKind, role: &str, profile: &str) -> Vec
                 names.push("delegate_many");
                 // The timer tool is Leader-only; Manager keeps the read-only
                 // orchestration surface otherwise.
-                names.retain(|name| *name != "timer");
+                names.retain(|name| *name != "timer" && *name != "revise_team_plan");
             }
         }
         ToolBundleKind::Coding => {
@@ -2189,7 +2196,7 @@ mod tests {
     #[test]
     fn leader_bundle_membership_is_exact() {
         let generic = selected_names(ToolBundleKind::Leader, "leader", "generic");
-        assert_eq!(generic.len(), 50);
+        assert_eq!(generic.len(), 51);
         assert_eq!(
             generic,
             vec![
@@ -2226,6 +2233,7 @@ mod tests {
                 "recall",
                 "remember",
                 "repo_map",
+                "revise_team_plan",
                 "run_script",
                 "run_team_plan",
                 "scout",
@@ -2247,7 +2255,7 @@ mod tests {
         );
         let coding = selected_names(ToolBundleKind::Leader, "leader", "coding");
         assert!(coding.len() <= LEADER_TOOL_LIMIT);
-        assert_eq!(coding.len(), 52);
+        assert_eq!(coding.len(), 53);
         assert!(coding.contains(&"browser"));
         assert!(coding.contains(&"computer"));
         let research = selected_names(ToolBundleKind::Leader, "leader", "research");
@@ -2845,7 +2853,7 @@ mod tests {
             .iter()
             .find(|entry| entry.kind == ToolBundleKind::Leader)
             .unwrap();
-        assert_eq!(leader.requested_count, 50);
+        assert_eq!(leader.requested_count, 51);
         let orchestrator = entries
             .iter()
             .find(|entry| entry.kind == ToolBundleKind::LeaderOrchestrator)
@@ -2909,7 +2917,7 @@ mod tests {
 
     #[test]
     fn target_limits_and_mcp_semantics_are_explicit() {
-        assert_eq!(ToolBundleKind::Leader.target_limit(), Some(52));
+        assert_eq!(ToolBundleKind::Leader.target_limit(), Some(53));
         assert_eq!(
             ToolBundleKind::LeaderOrchestrator.target_limit(),
             Some(LEADER_ORCHESTRATOR_TOOL_LIMIT)
@@ -3858,8 +3866,8 @@ mod tests {
         // These are the static request counts before role-policy resolution.
         // Actual runtime counts are asserted by the agent matrix test.
         let expected = [
-            (ToolBundleKind::Leader, "leader", "generic", 50),
-            (ToolBundleKind::Leader, "leader", "coding", 52),
+            (ToolBundleKind::Leader, "leader", "generic", 51),
+            (ToolBundleKind::Leader, "leader", "coding", 53),
             (ToolBundleKind::Leader, "manager", "coding", 44),
             (ToolBundleKind::LeaderOrchestrator, "leader", "generic", 44),
             (ToolBundleKind::LeaderOrchestrator, "leader", "coding", 44),

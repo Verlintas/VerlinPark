@@ -707,6 +707,44 @@ pub(super) fn tool_schemas_with_capabilities(
     }
     if role == AgentRole::Leader {
         tools.push(ToolSchema {
+            name: "revise_team_plan".to_string(),
+            description: "Append 1-5 new tasks to the stored TeamPlan while the run is active. Active/completed tasks are never rewritten; new tasks must have new ids and non-empty write scopes that do not overlap non-terminal tasks. Use plan_fanout for replacing a template. New tasks enter the normal scheduler, Worker, Verifier, and Integrator gates; this never adds budget or capacity.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "maxLength": 40},
+                                "department": {"type": "string", "maxLength": 40},
+                                "title": {"type": "string", "maxLength": 200},
+                                "kind": {"type": "string", "maxLength": 40},
+                                "priority": {"type": "integer", "minimum": -100, "maximum": 100},
+                                "profile": {"type": "string", "enum": ["coding", "research", "verification", "generic"]},
+                                "deps": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                                "write_scope": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
+                                "acceptance": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                                "token_budget": {"type": "integer", "minimum": 1},
+                                "cost_budget_usd": {"type": "number", "exclusiveMinimum": 0}
+                            },
+                            "required": ["id", "department", "title", "write_scope"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "reason": {"type": "string", "maxLength": 500},
+                    "expected_revision": {"type": "integer", "minimum": 1}
+                },
+                "required": ["tasks", "reason"],
+                "additionalProperties": false
+            }),
+        });
+    }
+    if role == AgentRole::Leader {
+        tools.push(ToolSchema {
             name: "run_team_plan".to_string(),
             description: "Execute the submitted TeamPlan automatically. Runs ready tasks in dependency batches, creates task workers and verifies their output.".to_string(),
             parameters: serde_json::json!({

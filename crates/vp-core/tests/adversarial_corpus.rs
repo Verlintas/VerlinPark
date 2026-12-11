@@ -2817,7 +2817,7 @@ fn bundle_catalog_entries_and_hashes_are_stable() {
         assert!(!entry.representative_profile.is_empty());
     }
     assert_eq!(definition(ToolBundleKind::Full).kind, ToolBundleKind::Full);
-    assert_eq!(definition(ToolBundleKind::Leader).target_limit, Some(52));
+    assert_eq!(definition(ToolBundleKind::Leader).target_limit, Some(53));
     assert_eq!(
         definition(ToolBundleKind::LeaderOrchestrator).target_limit,
         Some(LEADER_ORCHESTRATOR_TOOL_LIMIT)

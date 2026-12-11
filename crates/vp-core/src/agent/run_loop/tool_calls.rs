@@ -325,6 +325,7 @@ pub(super) async fn execute_tool_calls(
         let is_verdict = call.name == "submit_verdict" && spec.role == AgentRole::Verifier;
         let is_team_plan = call.name == "submit_team_plan" && spec.role == AgentRole::Leader;
         let is_plan_fanout = call.name == "plan_fanout" && spec.role == AgentRole::Leader;
+        let is_revise_plan = call.name == "revise_team_plan" && spec.role == AgentRole::Leader;
         let is_run_plan = call.name == "run_team_plan" && spec.role == AgentRole::Leader;
         let is_deliberate = call.name == "deliberate_team_plan" && spec.role == AgentRole::Leader;
         let is_todo = call.name == "todo_write" && spec.role == AgentRole::Leader;
@@ -771,6 +772,20 @@ pub(super) async fn execute_tool_calls(
                     format!("invalid plan fanout arguments: {error}"),
                 ),
             }
+        } else if is_revise_plan {
+            emit(
+                engine,
+                &session.id,
+                spec,
+                "tool.started",
+                serde_json::json!({
+                    "tool_call_id": call_id,
+                    "name": call.name,
+                    "input": input,
+                }),
+            )
+            .await?;
+            run_revise_plan_tool(engine, session, config, &input).await
         } else if is_coordination_tool {
             emit(
                 engine,
