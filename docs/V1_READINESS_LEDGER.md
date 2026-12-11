@@ -32,6 +32,7 @@ repository were temporary test fixtures, not the owner's live daemon data.
 | Cache bench (4 turns, small prefix) | 19,298 input / 14,208 cache read / 5,090 miss; 73.62% hit; p50 96.79% / p95 98.63%; $0.002029. Scenario is explicitly unrealistic/small-prefix and does **not** claim the 99.5% long-prefix acceptance target. |
 | Full Leader E2E | 6 provider calls; 83,025 input / 1,683 output / 68,224 cache read; 82.17% hit; session ended `idle`; exact `write_file` content passed; no key persisted |
 | Post-S1-gates live smoke | 3 provider calls; 39,076 input / 283 output / 0 cache read; session ended `idle`; exact `write_file` content passed with the default hardened project policy; native `computer`/`run_script` remained opted out. Cache hit was 0 because the provider missed; no cache-quality claim. |
+| Two-task TeamPlan live smoke (2026-12-10/11) | 110 provider calls; 1,870,560 input / 48,224 output / 1,721,216 cache read; 92.02% hit; 2/2 tasks completed; 2/2 merge entries `merged` with `diff check passed`; 8 done effects, 0 unknown; 11 unittest cases pass; both Worker/Verifier rows returned `idle`; `agent.updated` shows 2 `verifying` and 2 `merging` transitions. This validates the D04/D07 status projection and the default hardened project policy in a two-task Worker/Verifier/Integrator run. |
 
 The smoke script now acknowledges CUSTOS Observer for its temporary project
 only, because unattended approvals are gated by the CUSTOS policy. No CUSTOS

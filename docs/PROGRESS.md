@@ -8,6 +8,21 @@
 
 ---
 
+## 2026-12-12 Live two-task TeamPlan validation
+
+- Live `deepseek-v4.1-flash-1017` two-task TeamPlan: 110 calls, 1,870,560 input
+  / 48,224 output / 1,721,216 cache read (92.02% hit); 2/2 tasks completed;
+  2/2 merge entries `merged` with `diff check passed`; 8 `done` effects, 0
+  `unknown`; 11 unittest cases pass.
+- Both Worker and Verifier rows returned `idle`; `agent.updated` recorded two
+  `verifying` and two `merging` transitions, validating the D04/D07 status fix.
+- The run used the default hardened project policy and a 2.5M fixed token
+  budget; it is not Auto Budget, multi-Manager, conflict/retry, 72h soak, or
+  GUI evidence.
+- Added `scripts/live-team-smoke.sh` (live-only, key env-only). **5,197 Rust
+  passed / 0 failed / 6 ignored**; Swift 802.
+
+---
 ## 2026-12-12 Worker verifying/merging status truthfulness
 
 - A plan Worker row now moves from `running` to `verifying` after its commit and
