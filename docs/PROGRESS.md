@@ -8,6 +8,19 @@
 
 ---
 
+## 2026-12-12 Worker verifying/merging status truthfulness
+
+- A plan Worker row now moves from `running` to `verifying` after its commit and
+  before the independent Verifier, then to `merging` before the Integrator, and
+  finally to `idle`, `changes_requested`, `failed`, or `cancelled`. The Collab
+  graph already treats `verifying`/`merging` as active states.
+- This closes the V1-D04/D07 local projection defect; a live GUI visual pass is
+  still required by acceptance scenario 8.
+- Tests: the verifier-rejection run asserts an `agent.updated` event with
+  `status=verifying` for the Worker. **5,197 Rust passed / 0 failed / 6
+  ignored**; Swift 802 (unchanged).
+
+---
 ## 2026-12-12 Bounded in-run plan revision
 
 - Added Leader-only `revise_team_plan` and

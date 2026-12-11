@@ -3165,6 +3165,11 @@ async fn blocks_integration_when_the_verifier_rejects() {
             && event.payload["status"] == "changes_requested"
             && event.payload["approved"] == false
     }));
+    assert!(events.iter().any(|event| {
+        event.kind == "agent.updated"
+            && event.payload["agent"]["role"] == "worker"
+            && event.payload["status"] == "verifying"
+    }));
 }
 
 #[tokio::test]

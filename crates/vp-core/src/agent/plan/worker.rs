@@ -81,6 +81,11 @@ pub(in crate::agent) async fn finish_worker(
 
     record_worker_commit_effect(engine, session, worker_spec, &commit).await;
     let changed_paths = bounded_worker_changed_paths(worker_spec, &commit);
+    // The provider run has finished; keep the team graph truthful while the
+    // independent Verifier and Integrator work on this commit.
+    engine
+        .update_agent_status(&worker_spec.id, "verifying")
+        .await?;
     let verification = verify_worker(
         engine,
         config,
@@ -131,6 +136,9 @@ pub(in crate::agent) async fn finish_worker(
                 .await?;
                 return Ok(WorkerFinish::Cancelled);
             }
+            engine
+                .update_agent_status(&worker_spec.id, "merging")
+                .await?;
             match integrate_worker(
                 engine,
                 session,

@@ -77,7 +77,8 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | CUSTOS Observer real-machine | S1 | Open | Install/status/diagnostics/vault/notice on the owner's machine. |
 | CUSTOS Advanced L4 | V1 blocker | Missing | REC-01 daemon restart and REC-02 verified restore are `implemented: false`. |
 
-V1-D03/D04/D05/D06/D07/D11/D12 remain open or partial; D01/D02/D08/D09/D10 are
+V1-D03/D05/D06/D11/D12 remain open or partial; D01/D02/D04/D07/D08/D09/D10 are
+closed (D04/D07 local projection; live GUI visual pass still pending).
 closed.
 
 ## Acceptance scenarios
