@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use vp_providers::ToolSchema;
 
-pub(crate) const MAX_TOOL_OUTPUT: usize = 40_000;
+pub(crate) const MAX_TOOL_OUTPUT: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Files above this size are not loaded into memory by read_file. The agent can
 /// use shell tools (head/sed/grep) for targeted reads instead.
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -461,7 +461,7 @@ struct WriteFile;
 /// Bound one tool-call argument so a model that hits the provider output cap
 /// gets a typed split hint instead of a truncated turn. Files can grow through
 /// `append: true` across multiple calls.
-const MAX_WRITE_FILE_BYTES: usize = 48 * 1024;
+const MAX_WRITE_FILE_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 struct Shell;
 struct FetchUrl;
 
@@ -849,7 +849,7 @@ impl AgentTool for FetchUrl {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Public http(s) URL"},
-                "max_chars": {"type": "integer", "minimum": 100, "maximum": 20000},
+                "max_chars": {"type": "integer", "minimum": 100, "maximum": 1000000},
                 "include_links": {"type": "boolean", "description": "Return extracted links; default true"}
             },
             "required": ["url"]
@@ -865,7 +865,7 @@ impl AgentTool for FetchUrl {
             .get("max_chars")
             .and_then(Value::as_u64)
             .unwrap_or(8000)
-            .clamp(100, 20000) as usize;
+            .clamp(100, 1_000_000) as usize;
         let include_links = input
             .get("include_links")
             .and_then(Value::as_bool)
@@ -2549,7 +2549,7 @@ pub(crate) fn path_is_git_metadata(root: &Path, path: &Path) -> bool {
 /// provider-facing text is already bounded; this prevents a verbose structured
 /// result from bloating persisted events.
 pub(crate) fn bounded_structured(value: Option<Value>) -> Option<Value> {
-    const MAX_STRUCTURED_BYTES: usize = 32 * 1024;
+    const MAX_STRUCTURED_BYTES: usize = 1_000_000;
     let value = value?;
     let text = serde_json::to_string(&value).ok()?;
     if text.len() <= MAX_STRUCTURED_BYTES {

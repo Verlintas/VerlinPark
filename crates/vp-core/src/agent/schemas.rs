@@ -44,7 +44,7 @@ pub(super) fn source_tool_schemas() -> Vec<ToolSchema> {
                 "properties": {
                     "source_id": {"type": "string"},
                     "chunk_no": {"type": "integer", "minimum": 1},
-                    "max_chars": {"type": "integer", "minimum": 300, "maximum": 20000}
+                    "max_chars": {"type": "integer", "minimum": 300, "maximum": 1000000}
                 },
                 "required": ["source_id"]
             }),
@@ -271,7 +271,7 @@ pub(super) fn tool_schemas_with_capabilities(
                 "name": {"type": "string"},
                 "kind": {"type": "string"},
                 "mime_type": {"type": "string"},
-                "content": {"type": "string", "maxLength": 100000},
+                "content": {"type": "string", "maxLength": 8388608},
                 "artifact_id": {"type": "string", "description": "Update this inline artifact instead of creating a new one"},
                 "expected_version": {"type": "integer", "minimum": 1, "description": "Optimistic concurrency guard for updates"},
                 "request_key": {"type": "string", "maxLength": 160, "description": "Idempotency key scoped to this session; a repeated key returns the first artifact"}
@@ -362,7 +362,7 @@ pub(super) fn tool_schemas_with_capabilities(
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "question": {"type": "string", "maxLength": 2000},
+                    "question": {"type": "string", "maxLength": 1000000},
                     "options": {
                         "type": "array",
                         "maxItems": 8,
@@ -386,7 +386,7 @@ pub(super) fn tool_schemas_with_capabilities(
                     },
                     "task_id": {"type": "string", "maxLength": 40},
                     "target_agent_id": {"type": "string"},
-                    "message": {"type": "string", "maxLength": 2000, "description": "Required body text for every action except list (note, blocker, unblock, handoff, escalate, decision)"},
+                    "message": {"type": "string", "maxLength": 1000000, "description": "Required body text for every action except list (note, blocker, unblock, handoff, escalate, decision)"},
                     "severity": {
                         "type": "string",
                         "enum": ["info", "warning", "critical"]
@@ -652,7 +652,7 @@ pub(super) fn tool_schemas_with_capabilities(
                                 },
                                 "deps": {"type": "array", "items": {"type": "string"}, "description": "Task ids that must finish first; must exist in this plan"},
                                 "write_scope": {"type": "array", "items": {"type": "string"}, "description": "Repo-relative paths this task may write. Leave empty for verification, research, and other read-only tasks."},
-                                "acceptance": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 300}, "description": "1–8 concrete acceptance items; split larger work into separate tasks"},
+                                "acceptance": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 1000000}, "description": "1–8 concrete acceptance items; split larger work into separate tasks"},
                                 "token_budget": {"type": "integer", "minimum": 1, "description": "Optional task token cap"},
                                 "cost_budget_usd": {"type": "number", "exclusiveMinimum": 0, "description": "Optional task USD cap"}
                             },
@@ -735,7 +735,7 @@ pub(super) fn tool_schemas_with_capabilities(
                             "additionalProperties": false
                         }
                     },
-                    "reason": {"type": "string", "maxLength": 500},
+                    "reason": {"type": "string", "maxLength": 1000000},
                     "expected_revision": {"type": "integer", "minimum": 1}
                 },
                 "required": ["tasks", "reason"],
@@ -775,7 +775,7 @@ pub(super) fn tool_schemas_with_capabilities(
                 "type": "object",
                 "properties": {
                     "approved": {"type": "boolean"},
-                    "summary": {"type": "string", "maxLength": 2000, "description": "Evidence and decision; keep it under 2000 chars (longer text is truncated)"}
+                    "summary": {"type": "string", "maxLength": 1000000, "description": "Evidence and decision; the full text is preserved up to a pathological 1,000,000-char guard"}
                 },
                 "required": ["approved", "summary"]
             }),
@@ -792,7 +792,7 @@ pub(super) fn tool_schemas_with_capabilities(
                     "objective": {
                         "type": "string",
                         "minLength": 1,
-                        "maxLength": 4000,
+                        "maxLength": 1000000,
                         "description": "The focused question or map to produce"
                     },
                     "files": {
@@ -943,7 +943,7 @@ pub(super) fn tool_schemas_with_capabilities(
                 "type": "object",
                 "properties": {
                     "gate_id": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "note": {"type": "string", "maxLength": 2000, "description": "Optional context for the resumed run"}
+                    "note": {"type": "string", "maxLength": 1000000, "description": "Optional context for the resumed run"}
                 },
                 "required": ["gate_id"],
                 "additionalProperties": false
@@ -997,7 +997,7 @@ pub(super) fn tool_schemas_with_capabilities(
                             "commit": {"type": "string", "maxLength": 128},
                             "external_id": {"type": "string", "maxLength": 256},
                             "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
-                            "note": {"type": "string", "maxLength": 1000}
+                            "note": {"type": "string", "maxLength": 1000000}
                         },
                         "additionalProperties": false
                     }
@@ -1083,7 +1083,7 @@ pub(super) fn tool_schemas_with_capabilities(
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "script": {"type": "string", "maxLength": 65536, "description": "JavaScript body; use `return` for the final JSON value"},
+                    "script": {"type": "string", "maxLength": 8388608, "description": "JavaScript body; use `return` for the final JSON value"},
                     "input": {"type": ["object", "array"], "description": "Optional JSON input frozen and exposed as `input`"},
                     "allow_write": {"type": "boolean", "default": false, "description": "Bind write_file/edit_file/apply_patch; each inner call still needs normal approval and effect tracking. Default false."},
                     "max_calls": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Pre-declared inner-call budget; default 16"},

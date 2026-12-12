@@ -7688,6 +7688,22 @@ async fn intake_validation_and_one_task_plan_are_deterministic() {
     assert_eq!(plan.tasks[0].id, "T1");
     assert_eq!(plan.tasks[0].department, plan.departments[0].name);
     assert_eq!(plan.tasks[0].token_budget, Some(30_000));
+    assert!(
+        plan.tasks[0]
+            .acceptance
+            .iter()
+            .any(|item| item.contains("Read the docs and return a concise review.")),
+        "{:?}",
+        plan.tasks[0].acceptance
+    );
+    assert!(
+        plan.tasks[0]
+            .acceptance
+            .iter()
+            .any(|item| item.contains("the review cites concrete sections")),
+        "{:?}",
+        plan.tasks[0].acceptance
+    );
 
     let snapshots = vp_store::store::read_project_manifest(data.path()).unwrap();
     assert_eq!(snapshots.len(), 1);
@@ -8690,7 +8706,7 @@ async fn deferred_continuations_validate_creation_and_replay_repair_bundle() {
         engine
             .defer_session(
                 &session.id,
-                &"x".repeat(4_001),
+                &"x".repeat(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS + 1),
                 vec!["T1".into()],
                 None,
                 None,

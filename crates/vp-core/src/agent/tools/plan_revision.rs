@@ -1,7 +1,7 @@
 use super::*;
 
 const MAX_NEW_TASKS: usize = 5;
-const MAX_REASON_CHARS: usize = 500;
+const MAX_REASON_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 
 #[derive(Debug)]
 struct RevisePlanRequest {

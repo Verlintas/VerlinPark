@@ -54,10 +54,11 @@ pub(in crate::agent) async fn run_coordination_tool(
         .map(str::trim)
         .filter(|message| !message.is_empty())
         .ok_or_else(|| anyhow!("message is required"))?;
-    if message.chars().count() > 2_000 {
-        return Ok(ToolOutput::error(
-            "coordination message is limited to 2000 chars",
-        ));
+    if message.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS {
+        return Ok(ToolOutput::error(format!(
+            "coordination message exceeds the pathological {} character guard",
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        )));
     }
     let task_id = input
         .get("task_id")

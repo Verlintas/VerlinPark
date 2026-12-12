@@ -3409,7 +3409,13 @@ async fn computer_tool_schema_is_limited_to_leader_and_coding_workers() {
 #[test]
 fn scout_input_is_bounded() {
     assert!(parse_scout(&serde_json::json!({"objective": ""})).is_err());
-    assert!(parse_scout(&serde_json::json!({"objective": "x".repeat(4_001)})).is_err());
+    assert!(
+        parse_scout(&serde_json::json!({
+            "objective": "x".repeat(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS + 1)
+        }))
+        .is_err()
+    );
+    assert!(parse_scout(&serde_json::json!({"objective": "x".repeat(4_001)})).is_ok());
     let default = parse_scout(&serde_json::json!({"objective": "map it"})).unwrap();
     assert_eq!(default.max_steps, 6);
     assert_eq!(

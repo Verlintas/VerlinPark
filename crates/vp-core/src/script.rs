@@ -41,15 +41,15 @@ use crate::tools::ToolOutput;
 
 /// Hard cap on user script source. Scripts are glue, not programs: anything
 /// larger is an application and belongs in a file edited by normal tools.
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_SOURCE_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 /// Hard cap on the optional JSON input passed into a script.
-pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_INPUT_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 /// Hard cap on one inner tool's arguments.
-pub const MAX_CALL_ARGUMENT_BYTES: usize = 64 * 1024;
+pub const MAX_CALL_ARGUMENT_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 /// Hard cap on the final returned JSON value.
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 /// Hard cap on captured stdout.
-pub const MAX_STDOUT_BYTES: usize = 64 * 1024;
+pub const MAX_STDOUT_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Hard cap on the structured value returned to one inner call.
 pub const MAX_CALL_VALUE_BYTES: usize = 32 * 1024;
 const MAX_CALL_TEXT_BYTES: usize = 128 * 1024;
@@ -596,7 +596,10 @@ fn run_sync(
                         if arguments_json.len() > MAX_CALL_ARGUMENT_BYTES {
                             return Err(Exception::throw_message(
                                 &js_ctx,
-                                "script tool arguments exceed the 64 KiB limit",
+                                &format!(
+                                    "script tool arguments exceed the {} MiB limit",
+                                    MAX_CALL_ARGUMENT_BYTES / 1024 / 1024
+                                ),
                             ));
                         }
                         let arguments: Value =
@@ -1235,7 +1238,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_stdout_is_truncated() {
         let (result, _) = run_with_reply(
-            "for (let i = 0; i < 20000; i++) print('abcdefgh');",
+            "print('x'.repeat(1001024));",
             json!({}),
             read_bindings(),
             ScriptLimits::default(),

@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use vp_protocol::types::{ContinuationOutcome, ScheduledTask};
 
-pub const MAX_BODY_CHARS: usize = 4_000;
+pub const MAX_BODY_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const MAX_WATCH_TASKS: usize = 100;
 pub const MAX_DEADLINE_SECS: i64 = 30 * 24 * 60 * 60;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;

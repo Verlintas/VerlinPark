@@ -18,7 +18,28 @@ impl Engine {
         } else {
             "Delivery Manager"
         };
-        let objective = format!("{}: {}", task.title, first_line(&task.instructions, 240));
+        let instructions = task.instructions.trim();
+        let objective = if instructions.is_empty() {
+            task.title.clone()
+        } else {
+            format!("{}\n\n{}", task.title, instructions)
+        };
+        // The plan task has no separate description field, so the full
+        // operator instructions must travel in acceptance; a first-line
+        // preview is not enough to execute the task.
+        let mut acceptance = Vec::new();
+        if !instructions.is_empty() {
+            acceptance.push(format!("Instructions:\n{instructions}"));
+        }
+        let existing = task
+            .acceptance
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>();
+        if !existing.is_empty() {
+            acceptance.push(format!("Acceptance:\n{}", existing.join("\n")));
+        }
         TeamPlan {
             goal: task.title.clone(),
             departments: vec![vp_protocol::types::PlanDepartment {
@@ -38,7 +59,7 @@ impl Engine {
                 profile: Some(task.profile.clone()),
                 deps: Vec::new(),
                 write_scope: task.write_scope.clone(),
-                acceptance: task.acceptance.clone(),
+                acceptance,
                 token_budget: task.token_budget,
                 cost_budget_usd: task.cost_budget_usd,
                 parent_task_id: None,

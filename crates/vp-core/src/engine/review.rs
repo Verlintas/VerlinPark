@@ -32,8 +32,8 @@ const COMPATIBILITY_CHANGE_CAP: usize = 20;
 const USAGE_ROLE_CAP: usize = 20;
 const CITATION_MESSAGE_CAP: usize = 20;
 const WARNING_CAP: usize = 12;
-const GOAL_CAP: usize = 500;
-const DETAIL_CAP: usize = 300;
+const GOAL_CAP: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
+const DETAIL_CAP: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const TEST_COMMAND_CAP: usize = 500;
 const TASK_CAP: usize = 100;
 const TASK_DEP_CAP: usize = 16;
@@ -42,7 +42,7 @@ const TASK_ACCEPTANCE_CAP: usize = 5;
 const TASK_TITLE_CAP: usize = 200;
 const TASK_DEPARTMENT_CAP: usize = 100;
 const TASK_ERROR_CAP: usize = 300;
-const TASK_TEXT_CAP: usize = 300;
+const TASK_TEXT_CAP: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 
 struct GitSnapshot {
     head: Option<String>,

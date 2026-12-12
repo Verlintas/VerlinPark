@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::tools::{AgentTool, ToolContext, ToolOutput};
 
 const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PATCH_CHARS: usize = 60_000;
+const MAX_PATCH_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const MAX_STATUS_ENTRIES: usize = 500;
 const MAX_LOG_ENTRIES: usize = 100;
 const MAX_FILES: usize = 2_000;

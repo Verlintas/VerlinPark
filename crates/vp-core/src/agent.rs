@@ -2658,12 +2658,10 @@ impl AutoBudgetRuntime {
         status: Option<&SessionBudgetStatus>,
         details: serde_json::Value,
     ) -> Result<bool> {
-        self.pause(engine, session, control, budget, reason, status, details)
-            .await?;
-        // The session is paused and the run is waiting; the acting agent must
-        // not keep advertising `running` while no provider/tool call can run.
-        // Data-path sessions always have a Leader row; a bare test/service
-        // session may not, so only update an existing row.
+        // Mark the acting agent before the session projection flips to
+        // `paused`, so a reader can never observe a paused session with an
+        // agent still advertising `running`. Data-path sessions always have a
+        // Leader row; a bare test/service session may not.
         if engine
             .list_agents(&session.id)
             .await?
@@ -2672,6 +2670,8 @@ impl AutoBudgetRuntime {
         {
             engine.update_agent_status(&spec.id, "paused").await?;
         }
+        self.pause(engine, session, control, budget, reason, status, details)
+            .await?;
         // Stop the active wall clock before the wait. The guard keeps repeated
         // pause transitions idempotent; `resume_clock` shifts the run clock
         // forward by exactly the paused interval.

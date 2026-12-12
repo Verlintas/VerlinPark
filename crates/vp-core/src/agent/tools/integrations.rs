@@ -643,8 +643,9 @@ pub(in crate::agent) async fn run_source_tool(
             let max_chars = input
                 .get("max_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(6_000)
-                .clamp(300, 20_000) as usize;
+                .unwrap_or(64_000)
+                .clamp(300, vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS as u64)
+                as usize;
             let Some(result) = engine
                 .get_source_in_project(
                     &project.id,
@@ -889,7 +890,10 @@ pub(in crate::agent) async fn run_memory_tool(
                         memory.kind,
                         memory.title,
                         memory.agent_name,
-                        truncate_to(&memory.body, 1200),
+                        truncate_to(
+                            &memory.body,
+                            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+                        ),
                         memory.id
                     ));
                 }
@@ -952,7 +956,10 @@ pub(in crate::agent) async fn run_memory_tool(
                     memory.scope,
                     status,
                     memory.source,
-                    truncate_to(&memory.content, 1200),
+                    truncate_to(
+                        &memory.content,
+                        vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+                    ),
                     if provenance.is_empty() {
                         String::new()
                     } else {

@@ -57,14 +57,20 @@ impl Engine {
         if kind.trim().is_empty() || kind.len() > 64 {
             anyhow::bail!("message kind must be 1-64 characters");
         }
-        if body.len() > 20_000 {
-            anyhow::bail!("message body exceeds 20000 bytes");
+        if body.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS {
+            anyhow::bail!(
+                "message body exceeds the pathological {} character guard",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            );
         }
         if serde_json::to_string(&payload)
-            .map(|encoded| encoded.len() > 20_000)
+            .map(|encoded| encoded.len() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES)
             .unwrap_or(true)
         {
-            anyhow::bail!("message payload exceeds 20000 bytes");
+            anyhow::bail!(
+                "message payload exceeds the pathological {} byte guard",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES
+            );
         }
         let store = self.store.clone();
         let session_id = session_id.to_string();

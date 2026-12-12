@@ -42,8 +42,8 @@ use crate::Engine;
 use crate::continuation::{MAX_CONTEXT_NOTE_CHARS, validate_body};
 
 const MAX_GATE_LABEL_CHARS: usize = 200;
-const MAX_GATE_NOTE_CHARS: usize = 2_000;
-const MAX_GATE_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_GATE_NOTE_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
+const MAX_GATE_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_GATE_TOKEN_CHARS: usize = 200;
 const MAX_GATE_ACTOR_CHARS: usize = 200;
 const MAX_DEADLINE_SECS: i64 = 30 * 24 * 60 * 60;
@@ -1862,7 +1862,7 @@ mod engine_tests {
 
         let mut params = base;
         params.kind = Some("custom".into());
-        params.payload = Some(json!({"blob": "x".repeat(17 * 1024)}));
+        params.payload = Some(json!({"blob": "x".repeat(MAX_GATE_PAYLOAD_BYTES + 1)}));
         let error = fixture.engine.open_gate(params).await.unwrap_err();
         assert_eq!(code(&error), codes::GATE_INVALID);
     }

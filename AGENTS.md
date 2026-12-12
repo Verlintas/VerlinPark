@@ -401,6 +401,23 @@ A clean live Auto Budget two-Worker rerun then ended `idle` with 2/2 merged and
 rejected. ADR-0286. Tests: 5,203 Rust passed / 0 failed / 6 ignored; Swift 802
 (670 app + 132 helper).
 
+**Capability-first authoritative text bounds (2026-12-12).** Authoritative
+operator/agent text has one pathological guard: `AUTHORITATIVE_TEXT_MAX_CHARS`
+(1,000,000) and `AUTHORITATIVE_TEXT_MAX_BYTES` (8 MiB). Below it the full value
+is preserved; above it the call fails explicitly instead of silently
+truncating. `submit_verdict.summary` accepts and preserves long reports (a live
+2,000-char rejection failed a Verifier task), and the same policy covers plan
+acceptance, coordination, `ask_user`, delegation briefs (no silent instruction
+drop), mailbox, scoped memory, steering/defer, timer notes, effect notes,
+claims, program/gate text, partial delivery, transcript/review export, and
+context checkpoints. `write_file` is 8 MiB, artifacts 8 MiB, session
+goal/prompt 8 MiB, script/remote/browser/workspace input and HTTP/Git/tool
+output use the same class. Task Inbox dispatch carries the full instructions
+into plan acceptance and the session goal; `run_project_task` returns its spill
+`output_ref`. Display briefs and provider-context shaping may stay short, but
+the full value stays retrievable. ADR-0287. Tests: 5,204 Rust passed / 0 failed
+/ 6 ignored; Swift 802 (670 app + 132 helper).
+
 ## Commands
 
 ```bash

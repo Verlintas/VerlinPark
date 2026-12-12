@@ -214,8 +214,13 @@ impl Engine {
             anyhow::bail!("unsupported coordination action: {action}");
         }
         let message = message.trim();
-        if message.is_empty() || message.chars().count() > 2_000 {
-            anyhow::bail!("coordination message must be 1-2000 chars");
+        if message.is_empty()
+            || message.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
+            anyhow::bail!(
+                "coordination message must be 1-{} chars",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            );
         }
         let task_id = task_id.map(str::trim).filter(|task| !task.is_empty());
         if let Some(task_id) = task_id {

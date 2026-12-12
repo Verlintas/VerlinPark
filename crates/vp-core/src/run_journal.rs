@@ -54,7 +54,7 @@ pub(crate) const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "apply_patc
 /// but interrupted/missing outcomes are surfaced as unknown.
 pub(crate) const AMBIGUOUS_TOOLS: &[&str] = &["shell", "process", "local_http", "browser"];
 
-const MAX_OBJECTIVE_CHARS: usize = 500;
+const MAX_OBJECTIVE_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const MAX_RESULT_CHARS: usize = 8_000;
 const MAX_NOTE_CHARS: usize = 4_000;
 const MAX_NOTE_TOOLS: usize = 24;

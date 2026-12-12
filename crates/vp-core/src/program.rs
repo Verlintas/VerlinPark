@@ -1284,7 +1284,9 @@ pub fn milestone_session_goal(program: &Program, milestone: &ProgramMilestone) -
 
 pub fn validate_program_goal(goal: &str) -> Result<()> {
     let trimmed = goal.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+    {
         anyhow::bail!("program goal must be 1-2000 characters");
     }
     Ok(())
@@ -1357,14 +1359,18 @@ pub fn validate_milestone_fields(
     if title.trim().is_empty() || title.trim().chars().count() > 300 {
         anyhow::bail!("milestone title must be 1-300 characters");
     }
-    if objective.trim().is_empty() || objective.chars().count() > 8_000 {
+    if objective.trim().is_empty()
+        || objective.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+    {
         anyhow::bail!("milestone objective must be 1-8000 characters");
     }
     if acceptance.is_empty() || acceptance.len() > 32 {
         anyhow::bail!("milestone acceptance must contain 1-32 criteria");
     }
     for criterion in acceptance {
-        if criterion.trim().is_empty() || criterion.chars().count() > 2_000 {
+        if criterion.trim().is_empty()
+            || criterion.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
             anyhow::bail!("milestone acceptance criteria must be 1-2000 characters");
         }
     }
@@ -1650,7 +1656,11 @@ fn retry_deadline(program: &Program, attempt: u32) -> Result<String> {
 }
 
 fn bounded_reason(reason: &str) -> String {
-    reason.trim().chars().take(4_000).collect()
+    reason
+        .trim()
+        .chars()
+        .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+        .collect()
 }
 
 fn program_aging() -> Duration {

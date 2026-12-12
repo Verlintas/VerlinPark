@@ -9,7 +9,7 @@ use vp_protocol::types::{
 /// The wire string is stable; the daemon maps it like the other operator codes.
 const AGENT_TASK_INVALID: &str = "AGENT_TASK_INVALID";
 const AGENT_IMPORTED_READONLY: &str = "SESSION_IMPORTED_READONLY";
-const AGENT_MESSAGE_BODY_MAX_CHARS: usize = 4_000;
+const AGENT_MESSAGE_BODY_MAX_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const AGENT_INBOX_VIEW_TEXT_CHARS: usize = 1_200;
 
 impl Engine {

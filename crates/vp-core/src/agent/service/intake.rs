@@ -80,19 +80,13 @@ impl AgentService {
                 .await;
             return Err(error);
         }
-        let goal = format!(
-            "{} · {}",
-            claimed.title,
-            claimed
-                .instructions
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(180)
-                .collect::<String>()
-        );
+        // Keep the complete operator brief on the session; a first-line
+        // preview would silently drop requirements after line one.
+        let goal = if claimed.instructions.trim().is_empty() {
+            claimed.title.clone()
+        } else {
+            format!("{}\n\n{}", claimed.title, claimed.instructions.trim())
+        };
         let session = match self
             .engine
             .create_session_with_options(

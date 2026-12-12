@@ -21,7 +21,7 @@ use crate::orchestration::{diff_plan, ensure_revision_safe, plan_revision};
 pub const MAX_FANOUT_CHILDREN: usize = 20;
 pub const MAX_FANOUT_KEY_CHARS: usize = 64;
 pub const MAX_FANOUT_ITEM_BYTES: usize = 128 * 1024;
-pub const MAX_FANOUT_REASON_CHARS: usize = 1_000;
+pub const MAX_FANOUT_REASON_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const MAX_FANOUT_AUTHOR_CHARS: usize = 80;
 
 pub mod codes {

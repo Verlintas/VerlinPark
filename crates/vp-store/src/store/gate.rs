@@ -25,7 +25,7 @@ use super::{
     query_session_continuation_tx,
 };
 
-const MAX_GATE_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_GATE_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// Result of a terminal gate transition. `changed` is false only for an exact
 /// idempotent replay or a sweep touching a row that was already terminal.

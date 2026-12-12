@@ -153,13 +153,12 @@ pub(crate) fn validate_team_plan(plan: &TeamPlan, max_managers: usize) -> Result
                 task.acceptance.len()
             ));
         }
-        if let Some(item) = task
-            .acceptance
-            .iter()
-            .find(|item| item.trim().is_empty() || item.chars().count() > 300)
-        {
+        if let Some(item) = task.acceptance.iter().find(|item| {
+            item.trim().is_empty()
+                || item.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        }) {
             return Err(anyhow!(
-                "task '{id}' has an empty or over-300-character acceptance item: {}",
+                "task '{id}' has an empty or over-limit acceptance item: {}",
                 item.chars().take(80).collect::<String>()
             ));
         }

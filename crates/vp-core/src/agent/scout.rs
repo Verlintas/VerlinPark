@@ -19,7 +19,7 @@ pub(super) fn parse_scout(input: &serde_json::Value) -> Result<ScoutRequest> {
         .map(str::trim)
         .filter(|objective| {
             let chars = objective.chars().count();
-            (1..=4000).contains(&chars)
+            (1..=vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS).contains(&chars)
         })
         .ok_or_else(|| anyhow!("objective is required (1 to 4000 chars)"))?
         .to_string();

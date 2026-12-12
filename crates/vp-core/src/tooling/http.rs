@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::tools::{AgentTool, ToolContext, ToolOutput, truncate};
 
-const MAX_BODY_BYTES: usize = 512 * 1024;
+const MAX_BODY_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 32;
 const MAX_REDIRECTS: usize = 5;

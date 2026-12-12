@@ -13,7 +13,7 @@ use vp_protocol::types::{
 
 const MAX_ENTRIES: usize = 5_000;
 const MAX_DEPTH: usize = 20;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_FILE_BYTES: u64 = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES as u64;
 const BINARY_PREVIEW_BYTES: usize = 1_024;
 
 pub fn tree(root: &Path) -> Result<WorkspaceTreeResult> {

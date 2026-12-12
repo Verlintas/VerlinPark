@@ -6,11 +6,11 @@ use super::*;
 /// `session/context` instruction section together with fixed metadata; a goal
 /// at or above that section cap would make every run of the session fail
 /// closed with no edit surface. Reject it at creation instead.
-pub const MAX_SESSION_GOAL_BYTES: usize = 32 * 1024;
+pub const MAX_SESSION_GOAL_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum admitted user prompt size. Prompts are persisted both as a message
 /// and in the `agent.queued` payload; an unbounded prompt grows the event log
 /// and can crowd out the conversation budget.
-pub const MAX_SESSION_PROMPT_BYTES: usize = 64 * 1024;
+pub const MAX_SESSION_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Stable local validation failure for session input bounds. It carries a
 /// code so callers/tests can distinguish admission rejection from an

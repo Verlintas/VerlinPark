@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 const TIMER_MIN_SECS: u64 = 30;
 const TIMER_MAX_SECS: u64 = 7 * 24 * 60 * 60;
 const TIMER_MAX_ACTIVE: usize = 8;
-const TIMER_MAX_NOTE_CHARS: usize = 1_000;
+const TIMER_MAX_NOTE_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const TIMER_MAX_LABEL_CHARS: usize = 100;
 const TIMER_MAX_ID_CHARS: usize = 200;
 const TIMER_MAX_LIST: usize = 50;

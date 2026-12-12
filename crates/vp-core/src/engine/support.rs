@@ -538,24 +538,6 @@ pub(crate) fn replay_session_cost(events: &[Event]) -> f64 {
         .sum()
 }
 
-pub(crate) fn first_line(value: &str, limit: usize) -> String {
-    let line = value
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let line = line.trim();
-    if line.chars().count() <= limit {
-        line.to_string()
-    } else {
-        let mut truncated = line
-            .chars()
-            .take(limit.saturating_sub(1))
-            .collect::<String>();
-        truncated.push('…');
-        truncated
-    }
-}
-
 pub(crate) fn tool_activity_entry(event: Event) -> ToolActivityEntry {
     let payload = &event.payload;
     let is_error = payload

@@ -52,7 +52,6 @@ const MAX_EFFECT_PATH_CHARS: usize = 512;
 /// Maximum SHA-256 digest length accepted from a tool or operator.
 const MAX_HASH_CHARS: usize = 128;
 /// Maximum short note persisted in evidence.
-const MAX_EFFECT_NOTE_CHARS: usize = 500;
 /// Maximum external id (PR URL, remote commit) persisted.
 pub const MAX_EXTERNAL_ID_CHARS: usize = 2_048;
 /// Maximum bytes of one file hashed by a probe. Larger files are still probed
@@ -1124,7 +1123,7 @@ fn probe_workspace_manage(
         .and_then(|warnings| warnings.first())
         .and_then(Value::as_str)
     {
-        evidence.note = Some(note.chars().take(MAX_EFFECT_NOTE_CHARS).collect());
+        evidence.note = Some(note.to_string());
     }
     if !ok {
         evidence.outcome = "mismatch".to_string();
@@ -1572,7 +1571,7 @@ pub fn reconcile_evidence(
             .as_deref()
             .map(str::trim)
             .filter(|note| !note.is_empty())
-            .map(|note| note.chars().take(MAX_EFFECT_NOTE_CHARS).collect()),
+            .map(str::to_string),
         ..EffectEvidence::default()
     };
     if decision == EffectState::Done && !evidence.has_resolution_evidence() {

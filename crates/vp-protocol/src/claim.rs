@@ -18,10 +18,10 @@ pub const CLAIM_CONFIDENCE_MEDIUM: &str = "medium";
 pub const CLAIM_CONFIDENCE_HIGH: &str = "high";
 
 pub const CLAIM_MAX_KEY_CHARS: usize = 200;
-pub const CLAIM_MAX_STATEMENT_CHARS: usize = 4_000;
-pub const CLAIM_MAX_QUOTE_CHARS: usize = 4_000;
+pub const CLAIM_MAX_STATEMENT_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
+pub const CLAIM_MAX_QUOTE_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const CLAIM_MAX_URL_CHARS: usize = 2_048;
-pub const CLAIM_MAX_NOTE_CHARS: usize = 500;
+pub const CLAIM_MAX_NOTE_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Claim {

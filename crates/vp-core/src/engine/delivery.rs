@@ -50,9 +50,10 @@ impl std::fmt::Display for PartialDeliveryError {
 impl std::error::Error for PartialDeliveryError {}
 
 const DEFAULT_PARTIAL_DELIVERY_SUMMARY: &str = "Partial delivery recorded by operator.";
-const MAX_PARTIAL_DELIVERY_SUMMARY_CHARS: usize = 2_000;
+const MAX_PARTIAL_DELIVERY_SUMMARY_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const MAX_PARTIAL_DELIVERY_REMAINING_ITEMS: usize = 50;
-const MAX_PARTIAL_DELIVERY_REMAINING_CHARS: usize = 500;
+const MAX_PARTIAL_DELIVERY_REMAINING_CHARS: usize =
+    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const MAX_PARTIAL_DELIVERY_RECORDED_BY_CHARS: usize = 120;
 
 impl Engine {
@@ -571,14 +572,14 @@ mod tests {
                 .iter()
                 .any(|path| path.contains("src/lib.rs"))
         );
-        assert!(result.record.summary.chars().count() <= 2_000);
+        assert_eq!(result.record.summary.chars().count(), 3_000);
         assert_eq!(result.record.remaining_work.len(), 50);
         assert!(
             result
                 .record
                 .remaining_work
                 .iter()
-                .all(|item| item.chars().count() <= 500)
+                .all(|item| item.chars().count() <= MAX_PARTIAL_DELIVERY_REMAINING_CHARS)
         );
         assert!(
             result.record.recorded_by.chars().count() <= MAX_PARTIAL_DELIVERY_RECORDED_BY_CHARS

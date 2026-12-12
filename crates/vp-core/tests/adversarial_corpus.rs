@@ -691,8 +691,8 @@ async fn script_arguments_are_checked_against_schemas() {
             Some("arguments must be an object"),
         ),
         (
-            "return tools.read_file({path: 'x'.repeat(70000)}).text;",
-            Some("64 KiB"),
+            "return tools.read_file({path: 'x'.repeat(9000000)}).text;",
+            Some("8 MiB"),
         ),
         (
             "return tools.write_file({path: 'a', content: 'b'}).text;",
@@ -819,7 +819,7 @@ async fn script_from_stdout_and_calls_are_deterministic() {
 #[tokio::test]
 async fn script_stdout_and_return_value_caps_hold() {
     let (result, _) = run_script(
-        "for (let i = 0; i < 20000; i++) print('abcdefgh');",
+        "print('x'.repeat(1001024));",
         Value::Null,
         read_bindings(),
         ScriptLimits::default(),

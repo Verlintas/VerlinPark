@@ -37,7 +37,7 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const DEFAULT_HELPER_IDLE_SECS: u64 = 600;
 const MAX_SCREENSHOT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NAVIGATION_URL_BYTES: usize = 4_096;
-const MAX_EVALUATE_BYTES: usize = 64 * 1024;
+const MAX_EVALUATE_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(75);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 

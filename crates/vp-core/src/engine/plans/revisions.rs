@@ -114,8 +114,10 @@ impl Engine {
         require_quiescent: bool,
     ) -> Result<ReviseTeamPlanResult> {
         let reason = reason.trim();
-        if reason.is_empty() || reason.chars().count() > 1_000 {
-            anyhow::bail!("revision reason must be 1-1000 chars");
+        if reason.is_empty()
+            || reason.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
+            anyhow::bail!("revision reason must be 1-1000000 chars");
         }
         let author = author.trim();
         if author.is_empty() || author.chars().count() > 80 {

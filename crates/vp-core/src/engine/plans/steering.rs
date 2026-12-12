@@ -59,7 +59,9 @@ impl Engine {
         task_id: Option<&str>,
     ) -> Result<SessionSteerResult> {
         let body = body.trim();
-        if body.is_empty() || body.chars().count() > 4_000 {
+        if body.is_empty()
+            || body.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
             anyhow::bail!("steering body must be 1-4000 chars");
         }
         let task_id = task_id.map(str::trim).filter(|task| !task.is_empty());

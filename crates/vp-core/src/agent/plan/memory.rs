@@ -74,7 +74,7 @@ pub(in crate::agent) async fn record_task_memory(
             "Orchestrator",
             "task_result",
             &title,
-            &truncate_to(summary, 8_000),
+            &truncate_to(summary, vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS),
             vec![task_id.to_string(), "task_result".to_string()],
             "task_result",
             evidence,
@@ -159,12 +159,18 @@ pub(crate) async fn record_verification_memory(
     let mut body = format!(
         "approved: {}\nverdict: {}\n",
         verdict.approved,
-        truncate_to(verdict.summary.trim(), 2_000)
+        truncate_to(
+            verdict.summary.trim(),
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+        )
     );
     if let Some(integration) = integration {
         body.push_str(&format!(
             "integration: {}\n",
-            truncate_to(integration.trim(), 4_000)
+            truncate_to(
+                integration.trim(),
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+            )
         ));
     }
     body.push_str(&format!("commit: {}", commit.trim()));
@@ -224,10 +230,19 @@ pub(crate) async fn record_integration_resolution_memory(
     let title = format!("Integration {entry_id} resolution");
     let body = format!(
         "resolved: true\nverifier: {}\ncommit: {}\nconflict: {}\noutcome: {}",
-        truncate_to(verifier_summary.trim(), 2_000),
+        truncate_to(
+            verifier_summary.trim(),
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+        ),
         commit.trim(),
-        truncate_to(conflict_detail.trim(), 2_000),
-        truncate_to(outcome_detail.trim(), 2_000)
+        truncate_to(
+            conflict_detail.trim(),
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+        ),
+        truncate_to(
+            outcome_detail.trim(),
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+        )
     );
     let mut tags = Vec::new();
     if let Some(task_id) = task_id {

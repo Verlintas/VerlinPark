@@ -643,7 +643,14 @@ impl Engine {
         }
         for message in messages {
             let _ = writeln!(out, "### {} · {}\n", message.role, message.created_at);
-            let _ = writeln!(out, "{}", clip_transcript(&message.content, 8_000));
+            let _ = writeln!(
+                out,
+                "{}",
+                clip_transcript(
+                    &message.content,
+                    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+                )
+            );
             if let Some(calls) = message.tool_calls.as_array() {
                 for call in calls {
                     let name = call["name"].as_str().unwrap_or("tool");
@@ -652,7 +659,10 @@ impl Engine {
                         out,
                         "\n- `{}` `{}`",
                         name,
-                        clip_transcript(arguments, 1_000)
+                        clip_transcript(
+                            arguments,
+                            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+                        )
                     );
                 }
             }

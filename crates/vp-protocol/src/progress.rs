@@ -14,11 +14,11 @@ pub const MAX_PROGRESS_ITEMS: usize = 8;
 /// Maximum evidence pointers per round.
 pub const MAX_PROGRESS_EVIDENCE: usize = 8;
 /// Maximum characters for one list item.
-pub const MAX_PROGRESS_ITEM_CHARS: usize = 200;
+pub const MAX_PROGRESS_ITEM_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Maximum characters for next_task/instruction.
-pub const MAX_PROGRESS_TEXT_CHARS: usize = 1_000;
+pub const MAX_PROGRESS_TEXT_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Maximum characters for an evidence reference.
-pub const MAX_PROGRESS_REFERENCE_CHARS: usize = 200;
+pub const MAX_PROGRESS_REFERENCE_CHARS: usize = crate::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Maximum characters for a round id.
 pub const MAX_PROGRESS_ROUND_ID_CHARS: usize = 80;
 /// Maximum rounds accepted in one `session.progress.report` call.

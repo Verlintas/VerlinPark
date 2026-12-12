@@ -921,8 +921,16 @@ pub(super) fn parse_delegate(
         .get("objective")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|objective| !objective.is_empty() && objective.len() <= 4000)
-        .ok_or_else(|| anyhow!("objective is required (max 4000 chars)"))?
+        .filter(|objective| {
+            !objective.is_empty()
+                && objective.chars().count() <= vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "objective is required (max {} chars)",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            )
+        })?
         .to_string();
     let name = input
         .get("name")
@@ -934,7 +942,15 @@ pub(super) fn parse_delegate(
         .get("instructions")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|instructions| !instructions.is_empty() && instructions.len() <= 4000);
+        .filter(|instructions| !instructions.is_empty());
+    if let Some(instructions) = instructions
+        && instructions.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+    {
+        anyhow::bail!(
+            "instructions exceed the pathological {} character guard",
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        );
+    }
     let objective = match instructions {
         Some(instructions) => format!("{objective}\n\nInstructions:\n{instructions}"),
         None => objective,
@@ -1048,13 +1064,29 @@ pub(super) fn parse_parallel_tasks(
             .get("objective")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|objective| !objective.is_empty() && objective.len() <= 4000)
-            .ok_or_else(|| anyhow!("each task needs an objective (max 4000 chars)"))?;
+            .filter(|objective| {
+                !objective.is_empty()
+                    && objective.chars().count() <= vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "each task needs an objective (max {} chars)",
+                    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+                )
+            })?;
         let instructions = task
             .get("instructions")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|instructions| !instructions.is_empty() && instructions.len() <= 4000);
+            .filter(|instructions| !instructions.is_empty());
+        if let Some(instructions) = instructions
+            && instructions.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
+            anyhow::bail!(
+                "task instructions exceed the pathological {} character guard",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            );
+        }
         let objective = match instructions {
             Some(instructions) => format!("{objective}\n\nInstructions:\n{instructions}"),
             None => objective.to_string(),

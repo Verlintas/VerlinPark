@@ -27,6 +27,28 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-12 Capability-first authoritative text bounds
+
+- Found and fixed the class behind the live Verifier failure: low caps on
+  authoritative text rejected or truncated legitimate output.
+- Added `AUTHORITATIVE_TEXT_MAX_CHARS` (1,000,000) and
+  `AUTHORITATIVE_TEXT_MAX_BYTES` (8 MiB). Below them, text is preserved in full;
+  above them, an explicit error names the pathological guard.
+- Verifier summaries are no longer rejected/truncated at 2,000 chars (50,000 is
+  preserved; 1,000,001 fails). Raised `write_file` 48 KiB→8 MiB, plan acceptance
+  300 chars→1M, coordination/ask_user/delegation/mailbox/memory/steer/defer/
+  timer/effect/claims/program/gate/context-checkpoint/transcript/review and
+  related caps to the same class.
+- Task Inbox now carries the complete instructions into the synthesized plan
+  acceptance and session goal instead of a first-line preview.
+- `run_project_task` now returns the spill `output_ref` in text and structured
+  output for fresh and cached results.
+- Removed pre-spill truncation in local HTTP/Git/integration paths by raising
+  the tool-output bound and body/patch caps to the pathological class.
+- Tests: **5,204 Rust passed / 0 failed / 6 ignored**; Swift unchanged 802.
+  ADR-0287.
+
+---
 ## 2026-12-12 Clean live Auto Budget completion
 
 - A clean live Auto Budget two-Worker rerun ended `idle`: 87 calls, 1,265,068

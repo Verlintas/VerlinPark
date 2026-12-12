@@ -90,6 +90,23 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   now truncated to 2,000 chars instead of rejected; the schema advertises the
   bound. The clean rerun proves the fix. Missing/empty summaries still fail.
 
+## Capability-first authoritative text bounds (2026-12-12)
+
+- Live Verifier failure: three valid `submit_verdict` summaries of 3,389/2,449/
+  2,113 chars were rejected by a 2,000-char schema bound before dispatch; the
+  retry loop failed T1. The same class existed for `write_file` (48 KiB), plan
+  acceptance (300 chars), coordination (2,000), delegation (4,000 bytes with a
+  silent instruction drop), scoped memory (2,000), mailbox (20,000 bytes),
+  structured tool output (32 KiB), and pre-spill HTTP/Git/integration output.
+- Fixed with one pathological guard: 1,000,000 chars / 8 MiB. Below it, text is
+  preserved; above it, an explicit error names the guard. Verifier summaries
+  are preserved in full (50,000 tested). Task Inbox now carries the complete
+  instructions into plan acceptance and the session goal; `run_project_task`
+  returns its spill `output_ref`.
+- Evidence: **5,204 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0287.
+- Remaining: some display/prompt digests stay short by design; structured tool
+  payloads still have a 1 MB event bound; no live 1M-character provider call.
+
 ## Guided effect recovery and blob-cap drill (2026-12-12)
 
 - Added read-only `Engine::effect_guide` / `session.effects.guide` /

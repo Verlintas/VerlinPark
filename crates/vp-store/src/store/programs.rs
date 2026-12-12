@@ -833,7 +833,13 @@ impl Store {
             return Ok(None);
         }
         milestone.status = ProgramMilestoneStatus::Completed;
-        milestone.result = Some(result.trim().chars().take(8_000).collect());
+        milestone.result = Some(
+            result
+                .trim()
+                .chars()
+                .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                .collect(),
+        );
         milestone.last_error = None;
         milestone.next_attempt_at = None;
         milestone.completed_at = Some(now.clone());
@@ -896,7 +902,13 @@ impl Store {
             return Ok(None);
         }
         milestone.status = ProgramMilestoneStatus::Failed;
-        milestone.last_error = Some(reason.trim().chars().take(4_000).collect());
+        milestone.last_error = Some(
+            reason
+                .trim()
+                .chars()
+                .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                .collect(),
+        );
         milestone.next_attempt_at = next_attempt_at.map(str::to_string);
         milestone.result = None;
         milestone.completed_at = None;

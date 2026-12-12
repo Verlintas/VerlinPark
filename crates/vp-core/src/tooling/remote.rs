@@ -26,7 +26,7 @@ const MAX_READ_LIMIT: u64 = 256 * 1024;
 const DEFAULT_LIST_LIMIT: u32 = 200;
 const DEFAULT_EXEC_CAP: u64 = 64 * 1024;
 const MAX_EXEC_CAP: u64 = 4 * 1024 * 1024;
-const MAX_WRITE_CONTENT_CHARS: usize = 200_000;
+const MAX_WRITE_CONTENT_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 
 fn access<'a>(context: &'a ToolContext, input: &Value) -> Result<&'a RemoteToolAccess> {
     let requested = input.get("project_id").and_then(Value::as_str);
@@ -362,12 +362,12 @@ impl AgentTool for RemoteExec {
         json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "maxLength": 131072},
+                "command": {"type": "string", "maxLength": 1000000},
                 "cwd": {"type": "string", "description": "Directory relative to the remote root; default root"},
                 "env": {
                     "type": "object",
                     "maxProperties": 32,
-                    "additionalProperties": {"type": "string", "maxLength": 8192},
+                    "additionalProperties": {"type": "string", "maxLength": 1000000},
                     "description": "Only helper-allowlisted names are accepted"
                 },
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Default 120"},

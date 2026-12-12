@@ -17,12 +17,15 @@ use vp_protocol::types::{ContextCheckpoint, ContextStructuredState, Event};
 
 /// A checkpoint summary is the already-bounded compaction summary. This is a
 /// defense-in-depth cap for hand-edited or third-party events.
-pub const MAX_CONTEXT_CHECKPOINT_SUMMARY_BYTES: usize = 128 * 1024;
+pub const MAX_CONTEXT_CHECKPOINT_SUMMARY_BYTES: usize =
+    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 /// Serialized structured state is authoritative task metadata, not a prompt
 /// transcript. Sixteen KiB is far above the practical plan-task fields.
-pub const MAX_CONTEXT_CHECKPOINT_STRUCTURED_BYTES: usize = 16 * 1024;
+pub const MAX_CONTEXT_CHECKPOINT_STRUCTURED_BYTES: usize =
+    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 pub const MAX_CONTEXT_CHECKPOINT_LABEL_CHARS: usize = 120;
-pub const MAX_CONTEXT_CHECKPOINT_GOAL_CHARS: usize = 1_000;
+pub const MAX_CONTEXT_CHECKPOINT_GOAL_CHARS: usize =
+    vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const MAX_CONTEXT_CHECKPOINT_ACCEPTANCE_ITEMS: usize = 20;
 pub const MAX_CONTEXT_CHECKPOINT_WRITE_SCOPE_ITEMS: usize = 50;
 pub const MAX_CONTEXT_CHECKPOINT_LIST_LIMIT: u32 = 200;

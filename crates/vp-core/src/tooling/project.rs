@@ -691,7 +691,7 @@ impl AgentTool for RunProjectTask {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let text = if ok {
+        let mut text = if ok {
             format!(
                 "{summary}\nexit 0 in {}ms{}",
                 captured.duration_ms,
@@ -715,6 +715,8 @@ impl AgentTool for RunProjectTask {
             )
         };
 
+        let mut spill_output_ref: Option<String> = None;
+        let mut spill_output_bytes = 0u64;
         if cacheable
             && let (Some(access), Some(policy), Some(key)) =
                 (access.clone(), policy.clone(), cache_key.clone())
@@ -736,6 +738,8 @@ impl AgentTool for RunProjectTask {
             if let Some(note) = spill.note.clone() {
                 warnings.push(note);
             }
+            spill_output_ref = spill.output_ref.clone();
+            spill_output_bytes = spill.bytes;
             let mut covered_paths = changed_paths.clone();
             covered_paths.extend(affected.iter().map(|test| test.path.clone()));
             if let Some(map) = &impact_map {
@@ -833,6 +837,11 @@ impl AgentTool for RunProjectTask {
             provenance.note = "cache=refresh: command executed; result was not stored".to_string();
         }
 
+        if let Some(reference) = &spill_output_ref {
+            text.push_str(&format!(
+                "\nfull output: read_tool_output output_ref={reference}"
+            ));
+        }
         let structured = json!({
             "ok": ok,
             "kind": kind,
@@ -854,6 +863,8 @@ impl AgentTool for RunProjectTask {
             "cache_hit": false,
             "cached_at": Value::Null,
             "cache": provenance,
+            "output_ref": spill_output_ref,
+            "output_bytes": spill_output_bytes,
             "next_actions": next_actions,
         });
         let output = ToolOutput::ok_structured_preserving(text, structured, false);
@@ -1016,8 +1027,14 @@ fn cached_task_output(
         "cache_result_id": result_id,
         "cache_status": status,
         "cache": provenance,
+        "output_ref": hit.entry.output_ref,
+        "output_bytes": hit.entry.output_bytes,
         "next_actions": hit.result.get("next_actions").cloned().unwrap_or_else(|| json!([])),
     });
+    let text = match &hit.entry.output_ref {
+        Some(reference) => format!("{text}\nfull output: read_tool_output output_ref={reference}"),
+        None => text,
+    };
     let output = ToolOutput::ok_structured_preserving(text, structured, false);
     if ok {
         output

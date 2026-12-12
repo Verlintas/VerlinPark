@@ -526,6 +526,17 @@ pub struct SessionContractParams {
 
 /// Stable effect event kinds. Each payload contains
 /// `{"receipt": <EffectReceipt>}`; a reconcile adds a bounded `operator`.
+/// Pathological per-call bound for authoritative operator/agent text.
+///
+/// This is not a quality or cost limit. It exists only to stop a runaway
+/// payload that would obviously break storage/transport. Legitimate reports,
+/// summaries, acceptance criteria, prompts, and messages below this bound must
+/// be preserved in full rather than rejected or silently truncated.
+pub const AUTHORITATIVE_TEXT_MAX_CHARS: usize = 1_000_000;
+/// Pathological byte bound for authoritative text/file payloads. Prefer this
+/// when the value is file content or otherwise measured in bytes.
+pub const AUTHORITATIVE_TEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 pub const EFFECT_INTENT_EVENT: &str = "effect.intent";
 pub const EFFECT_SETTLED_EVENT: &str = "effect.settled";
 pub const EFFECT_FAILED_EVENT: &str = "effect.failed";
@@ -14704,8 +14715,8 @@ pub const AGENT_INBOX_EVENT_KINDS: [&str; 4] = [
 /// Bounded structured payload. There is no prompt text, file blob, or
 /// credential store here; the core and store surfaces reject oversized or
 /// obviously sensitive key names before persisting.
-pub const AGENT_INBOX_MAX_PAYLOAD_BYTES: usize = 16_384;
-pub const AGENT_INBOX_MAX_BODY_CHARS: usize = 4_000;
+pub const AGENT_INBOX_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub const AGENT_INBOX_MAX_BODY_CHARS: usize = AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const AGENT_INBOX_MAX_LIST: u32 = 500;
 pub const AGENT_INBOX_MIN_TTL_SECS: u64 = 60;
 pub const AGENT_INBOX_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
@@ -15232,7 +15243,7 @@ pub const AGENT_WORKSPACE_MIN_LEASE_SECS: u64 = 60;
 pub const AGENT_WORKSPACE_MAX_LEASE_SECS: u64 = 86_400;
 pub const AGENT_WORKSPACE_MAX_LIST: u32 = 500;
 pub const AGENT_WORKSPACE_MAX_COMPONENT_CHARS: usize = 120;
-pub const AGENT_WORKSPACE_MAX_REASON_CHARS: usize = 500;
+pub const AGENT_WORKSPACE_MAX_REASON_CHARS: usize = AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const AGENT_WORKSPACE_MAX_PATHS: usize = 200;
 
 /// Durable component branch namespace. A branch may only be created through
@@ -15754,7 +15765,7 @@ pub const AGENT_MEMORY_EVENT_KINDS: [&str; 6] = [
 
 /// Bounded memory content. A memory is a compact claim with provenance, not a
 /// document store; full artifacts and sources stay in their own stores.
-pub const AGENT_MEMORY_MAX_CONTENT_CHARS: usize = 2_000;
+pub const AGENT_MEMORY_MAX_CONTENT_CHARS: usize = AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const AGENT_MEMORY_MAX_EVIDENCE: usize = 8;
 pub const AGENT_MEMORY_MAX_REFERENCE_CHARS: usize = 200;
 pub const AGENT_MEMORY_MAX_NOTE_CHARS: usize = 200;
@@ -16400,7 +16411,7 @@ pub const AGENT_PROMOTION_TARGETS: [&str; 2] = ["manager", "leader"];
 
 /// Bounded employment payload and evidence sizes. Nothing here carries prompt,
 /// tool output, file content, or credentials.
-pub const AGENT_EMPLOYMENT_MAX_REASON_CHARS: usize = 500;
+pub const AGENT_EMPLOYMENT_MAX_REASON_CHARS: usize = AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const AGENT_EMPLOYMENT_MAX_OPERATOR_CHARS: usize = 120;
 pub const AGENT_EMPLOYMENT_MAX_EVIDENCE: usize = 16;
 pub const AGENT_EMPLOYMENT_MAX_LIST: u32 = 500;
@@ -26373,7 +26384,7 @@ pub const TEAM_TEMPLATE_MAX_DESCRIPTION_CHARS: usize = 4_000;
 pub const TEAM_TEMPLATE_MAX_TITLE_CHARS: usize = 200;
 pub const TEAM_TEMPLATE_MAX_PROFILE_CHARS: usize = 64;
 pub const TEAM_TEMPLATE_MAX_MODEL_CHARS: usize = 200;
-pub const TEAM_TEMPLATE_MAX_TEXT_CHARS: usize = 2_000;
+pub const TEAM_TEMPLATE_MAX_TEXT_CHARS: usize = AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const TEAM_TEMPLATE_MAX_LIST_ITEMS: usize = 32;
 pub const TEAM_TEMPLATE_MAX_SKILLS: usize = 64;
 pub const TEAM_TEMPLATE_MAX_TOOL_NAMES: usize = 64;

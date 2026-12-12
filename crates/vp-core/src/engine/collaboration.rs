@@ -149,7 +149,9 @@ impl Engine {
         options: Vec<String>,
     ) -> Result<(Question, oneshot::Receiver<String>)> {
         let question = question.trim();
-        if question.is_empty() || question.chars().count() > 2_000 {
+        if question.is_empty()
+            || question.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
             anyhow::bail!("question must be 1-2000 characters");
         }
         if options.len() > 8 || options.iter().any(|option| option.chars().count() > 200) {
@@ -181,7 +183,9 @@ impl Engine {
 
     pub async fn answer_question(&self, question_id: &str, answer: &str) -> Result<bool> {
         let answer = answer.trim();
-        if answer.is_empty() || answer.chars().count() > 4_000 {
+        if answer.is_empty()
+            || answer.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
             anyhow::bail!("answer must be 1-4000 characters");
         }
         let store = self.store.clone();
