@@ -567,8 +567,11 @@ pub(in crate::agent) fn parse_todos(input: &serde_json::Value) -> Result<Vec<Tod
             .get("title")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|title| !title.is_empty() && title.len() <= 200)
-            .ok_or_else(|| anyhow!("each item needs a non-empty title (max 200 chars)"))?;
+            .filter(|title| {
+                !title.is_empty()
+                    && title.chars().count() <= vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            })
+            .ok_or_else(|| anyhow!("each item needs a non-empty title"))?;
         let status = item
             .get("status")
             .and_then(serde_json::Value::as_str)

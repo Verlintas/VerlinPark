@@ -1,5 +1,6 @@
 use tempfile::TempDir;
 use vp_core::Engine;
+use vp_core::progress_ledger::DEFAULT_MAX_TEXT_CHARS;
 use vp_protocol::progress::{
     ProgressEvidence, ProgressEvidenceKind, ProgressRound, ProgressStatus,
 };
@@ -152,7 +153,7 @@ async fn progress_evidence_and_lists_are_bounded_in_the_engine_path() {
             note: Some("x".repeat(500)),
         })
         .collect();
-    huge.next_task = Some("n".repeat(5_000));
+    huge.next_task = Some("n".repeat(DEFAULT_MAX_TEXT_CHARS + 5_000));
     let result = engine
         .record_progress_round(&session.id, huge)
         .await
@@ -167,7 +168,7 @@ async fn progress_evidence_and_lists_are_bounded_in_the_engine_path() {
             .unwrap_or_default()
             .chars()
             .count()
-            <= 1_000
+            <= DEFAULT_MAX_TEXT_CHARS
     );
     assert!(result.assessment.advisory_only);
 }

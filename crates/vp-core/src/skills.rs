@@ -7,8 +7,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 
-pub const MAX_SKILL_FILE_BYTES: u64 = 128 * 1024;
-pub const MAX_SKILL_INSTRUCTIONS_CHARS: usize = 20_000;
+pub const MAX_SKILL_FILE_BYTES: u64 = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES as u64;
+pub const MAX_SKILL_INSTRUCTIONS_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 600;
 pub const MAX_SKILL_WHEN_TO_USE_CHARS: usize = 1_000;
 pub const MAX_SKILL_TOOLS: usize = 64;

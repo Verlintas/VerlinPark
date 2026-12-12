@@ -84,7 +84,7 @@ pub const DEFAULT_MAX_ITEMS_PER_LIST: usize = 8;
 /// Default maximum number of evidence pointers per round.
 pub const DEFAULT_MAX_EVIDENCE: usize = 8;
 /// Default maximum characters for `instruction`/`next_task`.
-pub const DEFAULT_MAX_TEXT_CHARS: usize = 1_000;
+pub const DEFAULT_MAX_TEXT_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Default maximum characters for one evidence reference/identifier.
 pub const DEFAULT_MAX_REFERENCE_CHARS: usize = 200;
 /// Default repeated `in_loop` streak that triggers an in-loop assessment.
@@ -101,7 +101,7 @@ pub const MAX_ITEMS_CEILING: usize = 64;
 /// Hard ceiling for `ProgressPolicy::max_evidence`.
 pub const MAX_EVIDENCE_CEILING: usize = 64;
 /// Hard ceiling for `ProgressPolicy::max_text_chars`.
-pub const MAX_TEXT_CEILING: usize = 8_000;
+pub const MAX_TEXT_CEILING: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Hard ceiling for `ProgressPolicy::max_reference_chars`.
 pub const MAX_REFERENCE_CEILING: usize = 1_000;
 /// Hard ceiling for `ProgressPolicy::max_in_loop_streak`.
@@ -114,7 +114,7 @@ pub const PROGRESS_WINDOW_CEILING: usize = 64;
 /// Maximum characters in a round id (matches `vp-protocol`).
 pub const MAX_ROUND_ID_CHARS: usize = 80;
 /// Maximum characters in one list item (matches `vp-protocol`).
-pub const MAX_ITEM_CHARS: usize = 200;
+pub const MAX_ITEM_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Maximum characters retained in a session id.
 pub const MAX_SESSION_ID_CHARS: usize = 200;
 /// Maximum characters in an optional `created_at` string.

@@ -7,10 +7,10 @@
 
 use serde_json::json;
 use vp_core::progress_ledger::{
-    ASSESSMENT_SCHEMA, MAX_BRIEF_CHARS, MAX_ITEM_CHARS, MAX_ROUND_ID_CHARS, ProgressEvidence,
-    ProgressEvidenceKind, ProgressLedger, ProgressLedgerError, ProgressPolicy, ProgressRound,
-    ProgressRoundExt, ProgressStatus, assessment_payload, assessment_value, codes,
-    has_credential_like_content, reasons, round_sequence, validate_round,
+    ASSESSMENT_SCHEMA, DEFAULT_MAX_TEXT_CHARS, MAX_BRIEF_CHARS, MAX_ITEM_CHARS, MAX_ROUND_ID_CHARS,
+    MAX_TEXT_CEILING, ProgressEvidence, ProgressEvidenceKind, ProgressLedger, ProgressLedgerError,
+    ProgressPolicy, ProgressRound, ProgressRoundExt, ProgressStatus, assessment_payload,
+    assessment_value, codes, has_credential_like_content, reasons, round_sequence, validate_round,
 };
 
 fn policy() -> ProgressPolicy {
@@ -70,7 +70,7 @@ fn default_policy_matches_documented_bounds() {
     assert_eq!(policy.max_rounds, 32);
     assert_eq!(policy.max_items_per_list, 8);
     assert_eq!(policy.max_evidence, 8);
-    assert_eq!(policy.max_text_chars, 1_000);
+    assert_eq!(policy.max_text_chars, DEFAULT_MAX_TEXT_CHARS);
     assert_eq!(policy.max_reference_chars, 200);
     assert_eq!(policy.max_in_loop_streak, 3);
     assert_eq!(policy.stall_after_rounds, 4);
@@ -177,7 +177,7 @@ fn policy_rejects_values_above_hard_ceilings() {
             ..ProgressPolicy::default()
         },
         ProgressPolicy {
-            max_text_chars: 8_001,
+            max_text_chars: MAX_TEXT_CEILING + 1,
             ..ProgressPolicy::default()
         },
         ProgressPolicy {
@@ -528,6 +528,9 @@ fn evidence_note_is_bounded_to_item_chars() {
         reference: "note-1".to_string(),
         note: Some("n".repeat(5_000)),
     }];
+    let normalized = round.validate(&policy()).expect("valid");
+    assert_eq!(normalized.evidence[0].note.as_deref().unwrap().len(), 5_000);
+    round.evidence[0].note = Some("n".repeat(MAX_ITEM_CHARS + 10));
     let normalized = round.validate(&policy()).expect("valid");
     assert_eq!(
         normalized.evidence[0]
@@ -1175,15 +1178,16 @@ fn assessment_value_forces_advisory_true_and_bounds_text() {
         .expect("ledger")
         .assess(&policy());
     assessment.advisory_only = false;
-    assessment.reason = "r".repeat(20_000);
-    assessment.next_task = Some("n".repeat(20_000));
-    assessment.instruction = Some("i".repeat(20_000));
+    let over = DEFAULT_MAX_TEXT_CHARS + 5_000;
+    assessment.reason = "r".repeat(over);
+    assessment.next_task = Some("n".repeat(over));
+    assessment.instruction = Some("i".repeat(over));
     let value = assessment_value(&assessment);
     assert_eq!(value, assessment_payload(&assessment));
     assert_eq!(value["advisory_only"], true);
-    assert!(value["reason"].as_str().unwrap().chars().count() <= 1_000);
-    assert!(value["next_task"].as_str().unwrap().chars().count() <= 1_000);
-    assert!(value["instruction"].as_str().unwrap().chars().count() <= 1_000);
+    assert!(value["reason"].as_str().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
+    assert!(value["next_task"].as_str().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
+    assert!(value["instruction"].as_str().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,7 +1392,7 @@ fn oversized_untrusted_ledger_is_assessed_and_rendered_within_bounds() {
     assert!(assessment.advisory_only);
     assert!((assessment.satisfied_count as usize) <= 32 * 8);
     assert!((assessment.evidence_count as usize) <= 32 * 8);
-    assert!(assessment.next_task.as_deref().unwrap().chars().count() <= 1_000);
+    assert!(assessment.next_task.as_deref().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
     let brief = ledger.render_brief(&policy());
     assert!(brief.chars().count() <= MAX_BRIEF_CHARS);
     assert_eq!(ledger.assessment_payload()["advisory_only"], true);
@@ -1530,8 +1534,8 @@ fn to_result_bounds_untrusted_rows_and_preserves_metadata() {
         assert!(round.satisfied.len() <= 8);
         assert!(round.in_loop.len() <= 8);
         assert!(round.evidence.len() <= 8);
-        assert!(round.next_task.as_deref().unwrap().chars().count() <= 1_000);
-        assert!(round.instruction.as_deref().unwrap().chars().count() <= 1_000);
+        assert!(round.next_task.as_deref().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
+        assert!(round.instruction.as_deref().unwrap().chars().count() <= DEFAULT_MAX_TEXT_CHARS);
         assert!(!round.agent_name.as_deref().unwrap().contains('\u{7}'));
         assert!(!round.next_task.as_deref().unwrap().contains('\u{7}'));
         assert!(!round.instruction.as_deref().unwrap().contains('\u{7}'));
