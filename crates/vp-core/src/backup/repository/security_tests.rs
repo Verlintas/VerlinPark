@@ -218,6 +218,7 @@ fn signed_encrypted_repository_round_trip_and_verify() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: Some(&anchor),
@@ -287,6 +288,7 @@ fn tampered_signed_manifest_entry_and_totals_fail_verification() {
     let error = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: Some(&anchor),
@@ -471,6 +473,7 @@ fn rotation_verifies_old_and_new_snapshots() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: Some(&anchor),
@@ -607,6 +610,7 @@ fn verification_rejects_an_anchor_generation_above_the_repository() {
     let error = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: Some(&anchor),
@@ -623,6 +627,7 @@ fn verification_rejects_an_anchor_generation_above_the_repository() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: Some(&anchor),
@@ -661,6 +666,7 @@ fn v2_repositories_are_readable_and_explicitly_unsigned() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: None,
             anchor: None,
@@ -714,6 +720,7 @@ fn upgrading_a_v2_repository_reports_mixed_signatures() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: None,
@@ -767,6 +774,7 @@ fn prune_resigns_metadata_and_requires_the_key() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: None,
@@ -818,6 +826,7 @@ fn stale_signed_head_is_reported_as_inconsistent() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: None,
@@ -950,6 +959,7 @@ fn plaintext_signed_repository_verifies_without_a_passphrase() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: None,
             keyring: Some(&keyring),
             anchor: None,
@@ -1016,6 +1026,7 @@ fn duplicate_content_across_paths_is_valid_and_shared() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: None,
@@ -1054,6 +1065,7 @@ fn failed_verification_does_not_create_or_advance_the_anchor() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&keyring),
             anchor: Some(&anchor),
@@ -1150,6 +1162,7 @@ fn revoked_key_rejects_verify_list_and_restore_unless_explicitly_allowed() {
     let error = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: Some(&anchor),
@@ -1167,6 +1180,7 @@ fn revoked_key_rejects_verify_list_and_restore_unless_explicitly_allowed() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: Some(&anchor),
@@ -1316,6 +1330,7 @@ fn revoked_key_blocks_new_backups_until_the_repository_is_rekeyed() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -1366,6 +1381,7 @@ fn revoked_historical_snapshot_is_rejected_even_when_metadata_is_current() {
     let error = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -1383,6 +1399,7 @@ fn revoked_historical_snapshot_is_rejected_even_when_metadata_is_current() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -1454,6 +1471,7 @@ fn allow_revoked_verification_still_records_the_anchor_generation() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: Some(&anchor),

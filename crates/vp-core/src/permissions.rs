@@ -398,6 +398,14 @@ pub fn assess_tool_call_with_gui(
             RiskLevel::HostState,
             "appends bounded tasks to the running plan",
         ),
+        "effect_guide" => PermissionAssessment::new(
+            RiskLevel::ReadOnly,
+            "read-only effect reconciliation guidance",
+        ),
+        "effect_reconcile" => PermissionAssessment::new(
+            RiskLevel::HostState,
+            "records an operator reconciliation decision for an unresolved effect",
+        ),
         "read_file"
         | "list_dir"
         | "grep"

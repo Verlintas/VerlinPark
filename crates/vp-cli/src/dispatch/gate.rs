@@ -94,6 +94,17 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        Command::EffectGuide { session, task } => {
+            rpc(
+                &discovery,
+                "session.effects.guide",
+                json!({
+                    "session_id": session,
+                    "task_id": task,
+                }),
+            )
+            .await?
+        }
         Command::EffectReconcile {
             effect,
             session,

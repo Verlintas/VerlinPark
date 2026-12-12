@@ -463,6 +463,7 @@ async fn run(cli: Cli) -> Result<()> {
         allow_revoked,
         anchor_file,
         presence_only,
+        blob_limit,
     } = &cli.command
     {
         let data_dir = cli.data_dir.clone().unwrap_or_else(paths::data_dir);
@@ -478,6 +479,7 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_rollback: *allow_rollback,
                 allow_revoked: *allow_revoked,
                 verify_blobs: !*presence_only,
+                blob_verify_limit: blob_limit.unwrap_or(100_000).clamp(1, 100_000),
             },
         )?;
         let value = serde_json::to_value(report)?;

@@ -380,6 +380,21 @@ Worker/Verifier/Integrator and budget/capacity gates. Leader target 53;
 orchestrator stays 44; Manager filters the tool out. ADR-0285. Tests: 5,197 Rust
 passed / 0 failed / 6 ignored; Swift 802 (670 app + 132 helper).
 
+**Guided effect recovery and blob-cap drill (2026-12-12).** Read-only
+`session.effects.guide` / `vp effect-guide` returns bounded unresolved receipts
+with a deterministic probe, evidence and decision hints, age, and the explicit
+next action; it appends no event and never retries. Leader-only `effect_guide`
+(read-only) and `effect_reconcile` (`HostState` approval) expose the same
+surface and an audited explicit decision. `effect_reconcile` requires
+`confirm: true` plus `done`/`failed` and bounded evidence, records
+`agent:<role>`, and never retries the original action, a task, or a merge entry.
+Manager filters both tools out; Leader target 55 and orchestrator 44.
+`RepositoryVerifyOptions.blob_verify_limit` (default 100,000) and
+`vp backup-verify --blob-limit` make the cap configurable; a real two-blob
+repository drill proves `partial` is invalid with no anchor update, then a full
+verification advances the anchor. ADR-0286. Tests: 5,199 Rust passed / 0 failed
+/ 6 ignored; Swift 802 (670 app + 132 helper).
+
 ## Commands
 
 ```bash

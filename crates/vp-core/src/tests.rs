@@ -15750,6 +15750,33 @@ async fn effect_receipts_gate_merge_until_an_explicit_reconcile() {
     let (stored, inserted) = engine.begin_effect(intent).await.unwrap();
     assert!(inserted);
 
+    let events_before = engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    let guide = engine
+        .effect_guide(&session.id, Some("task-1"), 100)
+        .await
+        .unwrap();
+    assert!(guide.blocked);
+    assert_eq!(guide.unresolved, 1);
+    assert_eq!(guide.rows[0].effect_id, stored.id);
+    assert_eq!(guide.rows[0].probe, "remote_stat");
+    assert!(guide.rows[0].blocks_merge);
+    assert_eq!(guide.rows[0].state, EffectState::Intent);
+    assert!(
+        guide.rows[0]
+            .next_action
+            .contains("never retries automatically")
+    );
+    let events_after = engine
+        .list_events(session.id.clone(), 0, 200)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(events_before, events_after, "guidance must be read-only");
+
     let error = engine
         .enqueue_merge(
             &session.id,

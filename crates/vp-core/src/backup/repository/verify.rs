@@ -43,6 +43,10 @@ pub struct RepositoryVerifyOptions<'a> {
     pub allow_revoked: bool,
     /// Decrypt and hash every referenced blob. Presence is always checked.
     pub verify_blobs: bool,
+    /// Maximum referenced blobs to decrypt/hash in one verification. The
+    /// default matches the release cap; a smaller value is a deterministic
+    /// partial-verification drill.
+    pub blob_verify_limit: usize,
 }
 
 impl Default for RepositoryVerifyOptions<'_> {
@@ -54,6 +58,7 @@ impl Default for RepositoryVerifyOptions<'_> {
             allow_rollback: false,
             allow_revoked: false,
             verify_blobs: true,
+            blob_verify_limit: BLOB_VERIFY_CACHE_LIMIT,
         }
     }
 }
@@ -88,6 +93,9 @@ pub struct RepositoryVerifyReport {
     pub blobs_corrupt: usize,
     #[serde(default)]
     pub blobs_unverified: usize,
+    /// Cap applied to blob decryption/hashing in this run.
+    #[serde(default)]
+    pub blob_verify_limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<RollbackCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,12 +212,13 @@ pub fn verify_repository(
     let mut blobs_missing = 0usize;
     let mut blobs_verified = 0usize;
     let mut blobs_corrupt = 0usize;
+    let blob_verify_limit = options.blob_verify_limit.clamp(1, BLOB_VERIFY_CACHE_LIMIT);
     let mut verified_cache = BTreeSet::new();
     for (hash, (size, compression)) in &referenced {
         match on_disk.get(hash) {
             Some(_) => {
                 blobs_present += 1;
-                if options.verify_blobs && verified_cache.len() < BLOB_VERIFY_CACHE_LIMIT {
+                if options.verify_blobs && verified_cache.len() < blob_verify_limit {
                     verified_cache.insert(hash.clone());
                     let blob = blob_path(&session.root, hash)?;
                     match verify_blob_file(
@@ -246,8 +255,8 @@ pub fn verify_repository(
             &mut issues,
             format!(
                 "blob verification is partial: {blobs_unverified} referenced blob(s) were not \
-                 decrypted/hashed (the 100000-blob verification cap was reached); use a full \
-                 verification or restore drill before relying on this result"
+                 decrypted/hashed (the {blob_verify_limit}-blob verification cap was reached); \
+                 use a full verification or restore drill before relying on this result"
             ),
         );
         entries_valid = false;
@@ -380,6 +389,7 @@ pub fn verify_repository(
         blobs_verified,
         blobs_corrupt,
         blobs_unverified,
+        blob_verify_limit,
         rollback,
         anchor_update,
         revoked_signature_warnings,

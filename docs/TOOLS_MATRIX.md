@@ -51,6 +51,8 @@
 | `deliberate_team_plan` | all | — | — | — | — | — |
 | `dependency_graph` | all | all | all | all | all | all |
 | `edit_file` | all | — | coding | — | coding | — |
+| `effect_guide` | all | — | — | — | — | — |
+| `effect_reconcile` | all | — | — | — | — | — |
 | `fetch_url` | all | research | coding, research, verification | research | coding, research, verification | — |
 | `file_info` | all | all | all | all | all | all |
 | `file_manage` | all | — | coding | — | coding | — |

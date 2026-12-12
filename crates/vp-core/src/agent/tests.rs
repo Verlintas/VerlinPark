@@ -24307,7 +24307,7 @@ async fn frozen_tool_bundle_matches_the_role_matrix_and_stays_stable() {
         crate::tool_bundle::ToolBundleKind::Leader
     );
     assert!(leader_bundle.builtin_count() <= crate::tool_bundle::LEADER_TOOL_LIMIT);
-    assert_eq!(leader_bundle.builtin_count(), 53);
+    assert_eq!(leader_bundle.builtin_count(), 55);
     assert!(leader_bundle.contains("submit_team_plan"));
     assert!(leader_bundle.contains("delegate"));
     assert!(leader_bundle.contains("browser"));
@@ -24950,7 +24950,7 @@ async fn tool_bundle_now_reports_minimal_worker_and_catalog_without_a_run() {
         .iter()
         .find(|row| row.bundle == "leader")
         .unwrap();
-    assert_eq!(leader.target_limit, Some(53));
+    assert_eq!(leader.target_limit, Some(55));
     let orchestrator = result
         .catalog
         .iter()
@@ -24973,7 +24973,7 @@ async fn tool_bundle_now_reports_minimal_worker_and_catalog_without_a_run() {
         .find(|role| role.role == "leader")
         .unwrap();
     assert_eq!(default_leader.bundle, "leader");
-    assert_eq!(default_leader.builtin_count, 50);
+    assert_eq!(default_leader.builtin_count, 52);
 }
 
 #[tokio::test]
@@ -24995,7 +24995,7 @@ async fn cache_plan_reports_the_frozen_bundle_for_each_role() {
     assert_eq!(plan.roles.len(), 1);
     let leader = &plan.roles[0];
     assert_eq!(leader.tool_bundle, "leader");
-    assert_eq!(leader.tool_bundle_tool_count, 50);
+    assert_eq!(leader.tool_bundle_tool_count, 52);
     assert_eq!(leader.tool_bundle_within_target, Some(true));
     assert!(!leader.tool_bundle_fallback);
     assert_eq!(leader.tool_bundle_hash.len(), 64);
@@ -25533,7 +25533,7 @@ async fn tool_bundle_matrix_covers_standard_combinations_without_session_state()
     };
     let leader = find("leader", "generic", None);
     assert_eq!(leader.bundle, "leader");
-    assert_eq!(leader.builtin_count, 51);
+    assert_eq!(leader.builtin_count, 53);
     assert_eq!(leader.within_target, Some(true));
     assert!(!leader.fallback);
     let manager = find("manager", "coding", None);
@@ -25639,7 +25639,7 @@ async fn tool_bundle_history_is_bounded_newest_first_and_role_filtered() {
         assert_eq!(entry.bundle, "leader");
         assert_eq!(entry.bundle_hash.len(), 64);
         assert_eq!(entry.tools_hash.len(), 64);
-        assert_eq!(entry.tool_count, 50);
+        assert_eq!(entry.tool_count, 52);
         assert!(!entry.fallback);
         assert!(!entry.created_at.is_empty());
     }
@@ -25671,11 +25671,11 @@ async fn tool_bundle_diff_is_deterministic_and_bounded() {
         .unwrap();
     assert_eq!(diff.from_bundle, "leader");
     assert_eq!(diff.to_bundle, "minimal");
-    assert_eq!(diff.from_count, 51);
+    assert_eq!(diff.from_count, 53);
     assert_eq!(diff.to_count, 6);
     assert!(diff.changed);
     assert!(diff.added.is_empty());
-    assert_eq!(diff.removed.len(), 45);
+    assert_eq!(diff.removed.len(), 47);
     assert_eq!(diff.shared.len(), 6);
     let mut sorted = diff.removed.clone();
     sorted.sort();
@@ -25817,7 +25817,7 @@ for line in sys.stdin:
                 .all(|name| !name.starts_with("mcp_")),
             "MCP tools are appended once after built-ins"
         );
-        assert_eq!(first_mcp, 50);
+        assert_eq!(first_mcp, 52);
         assert_eq!(&names[first_mcp..], ["mcp_mock_alpha", "mcp_mock_zeta"]);
         assert_eq!(
             recorded[0]
@@ -25844,8 +25844,8 @@ for line in sys.stdin:
         .expect("prompt prefix");
     assert_eq!(prefix.payload["tool_bundle"], "leader");
     assert_eq!(prefix.payload["tool_bundle_mcp_count"], 2);
-    assert_eq!(prefix.payload["tool_bundle_tool_count"], 50);
-    assert_eq!(prefix.payload["tool_count"], 52);
+    assert_eq!(prefix.payload["tool_bundle_tool_count"], 52);
+    assert_eq!(prefix.payload["tool_count"], 54);
     let manifest = events
         .iter()
         .find(|event| event.kind == "context.tool_bundle")

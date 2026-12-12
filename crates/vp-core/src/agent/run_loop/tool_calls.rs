@@ -359,6 +359,8 @@ pub(super) async fn execute_tool_calls(
         let is_task_detail = call.name == "task_detail";
         let is_task_control = call.name == "task_control"
             && matches!(spec.role, AgentRole::Leader | AgentRole::Manager);
+        let is_effect_guide = call.name == "effect_guide" && spec.role == AgentRole::Leader;
+        let is_effect_reconcile = call.name == "effect_reconcile" && spec.role == AgentRole::Leader;
         let is_tool_search = call.name == "tool_search";
         let is_tool_help = call.name == "tool_help";
         let is_progress_report = call.name == "report_progress"
@@ -820,6 +822,34 @@ pub(super) async fn execute_tool_calls(
                 Ok(output) => output,
                 Err(error) => ToolOutput::error(format!("team status error: {error}")),
             }
+        } else if is_effect_guide {
+            emit(
+                engine,
+                &session.id,
+                spec,
+                "tool.started",
+                serde_json::json!({
+                    "tool_call_id": call_id,
+                    "name": call.name,
+                    "input": input,
+                }),
+            )
+            .await?;
+            run_effect_guide_tool(engine, session, &input).await
+        } else if is_effect_reconcile {
+            emit(
+                engine,
+                &session.id,
+                spec,
+                "tool.started",
+                serde_json::json!({
+                    "tool_call_id": call_id,
+                    "name": call.name,
+                    "input": input,
+                }),
+            )
+            .await?;
+            run_effect_reconcile_tool(engine, session, spec, &input).await
         } else if is_budget_status {
             emit(
                 engine,

@@ -72,8 +72,8 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
 | PLAN-REVISE | S1 | Implemented locally (2026-12-12) | Leader-only `revise_team_plan` appends 1–5 tasks in-run; active/completed tasks protected; normal scheduler/Verifier/Integrator gates. ADR-0285. |
 | BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
-| EFFECT-RECOVERY | S1 | Mitigated | `EFFECT_UNKNOWN` marks the task blocked, but reconciliation is operator-CLI only; a guided/agent surface is still missing. |
-| BACKUP-CAP | S1 (test) | Partial | 100k-blob cap/valid/list/anchor drill still needs a fixture or configurable limit. |
+| EFFECT-RECOVERY | S1 | Implemented locally (2026-12-12) | `session.effects.guide`/`vp effect-guide` gives deterministic probe and evidence guidance; Leader-only `effect_guide`/`effect_reconcile` tools, with HostState approval for the decision, record an explicit reconcile without retry. ADR-0286. |
+| BACKUP-CAP | S1 (test) | Implemented locally (2026-12-12) | `blob_verify_limit`/`--blob-limit` and a real two-blob cap drill prove `partial` is invalid and does not advance the anchor, then a full run verifies and advances it. ADR-0286. |
 | CUSTOS Observer real-machine | S1 | Open | Install/status/diagnostics/vault/notice on the owner's machine. |
 | CUSTOS Advanced L4 | V1 blocker | Missing | REC-01 daemon restart and REC-02 verified restore are `implemented: false`. |
 
@@ -209,8 +209,9 @@ the full current CUSTOS design and remote evidence remain in scope.
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
    run the live/VM acceptance that proves default-off and hardened project-add.
-3. **Live BUDGET-TEAMPLAN, EFFECT-RECOVERY, BACKUP-CAP evidence** — the
-   remaining S1 evidence gaps.
+3. **Live BUDGET-TEAMPLAN (Auto Budget multi-Worker) evidence** — the remaining
+   S1 evidence gap; EFFECT-RECOVERY and BACKUP-CAP are implemented locally
+   (ADR-0286).
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
    (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
 5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release
@@ -226,4 +227,4 @@ the full current CUSTOS design and remote evidence remain in scope.
 - `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
 - `scripts/release-preflight.sh`, `package-release.sh`,
   `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
-- Current recorded suite: 5,197 Rust / 0 failed / 6 ignored; 802 Swift.
+- Current recorded suite: 5,199 Rust / 0 failed / 6 ignored; 802 Swift.

@@ -656,6 +656,11 @@ pub(crate) enum Command {
         /// Check blob presence and sizes without decrypting every blob.
         #[arg(long = "presence-only")]
         presence_only: bool,
+        /// Maximum blobs to decrypt/hash in this run (1-100000; default
+        /// 100000). A smaller value deterministically exercises the partial
+        /// verification path.
+        #[arg(long = "blob-limit")]
+        blob_limit: Option<usize>,
     },
     /// Generate an Ed25519 backup signing key and add it to the keyring.
     BackupKeyGenerate {
@@ -3978,6 +3983,15 @@ pub(crate) enum Command {
         /// Only unresolved intent/unknown rows.
         #[arg(long)]
         unresolved: bool,
+    },
+    /// Read-only guidance for unresolved effect receipts: deterministic probe,
+    /// evidence hints, and the explicit next action. Never resolves or retries.
+    #[command(name = "effect-guide")]
+    EffectGuide {
+        session: String,
+        /// Only inspect this plan task's receipts.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Explicitly resolve an intent/unknown effect to done or failed. Marking
     /// done requires bounded evidence (hash, commit, external id, status, or a

@@ -683,3 +683,111 @@ mod redaction_tests {
         assert!(!redacted.evidence.note.unwrap().contains("super-secret"));
     }
 }
+
+/// Deterministic probe metadata for one unresolved receipt. This is guidance
+/// only; the operator (or an approved `effect_reconcile` call) still supplies
+/// the decision and evidence.
+fn guide_for_receipt(receipt: &EffectReceipt, now: time::OffsetDateTime) -> crate::EffectGuideRow {
+    let kind = receipt.target.kind.as_str();
+    let (probe, probe_hint, decision_hint) = match kind {
+        "workspace_write" | "workspace_edit" | "workspace_delete" => (
+            "workspace_sha256",
+            "Hash the target path in the session worktree and compare it with the requested content.",
+            "Choose done only if the file content/absence matches what the call would have written; choose failed if the path is unchanged or still absent when it should exist.",
+        ),
+        "commit" | "merge" => (
+            "git_rev_parse",
+            "Resolve the branch/ref in the worktree and inspect the commit and its diff.",
+            "Choose done only if the commit exists with the expected content; choose failed if the branch did not move.",
+        ),
+        "git_push" => (
+            "git_ls_remote",
+            "Query the remote ref and compare its commit hash with the local commit.",
+            "Choose done only if the remote ref points at the expected commit; choose failed if it is unchanged or points elsewhere.",
+        ),
+        "forge_pr" | "forge_change" => (
+            "forge_get_change",
+            "Read the forge change by external id (or search the head branch) and confirm its state.",
+            "Choose done only if the change exists for the expected head; choose failed if creation did not happen.",
+        ),
+        "remote_write" | "remote_exec" => (
+            "remote_stat",
+            "Read the remote path/status through the configured helper and compare hashes.",
+            "Choose done only if the remote postcondition is observed; choose failed if it is unchanged or absent.",
+        ),
+        "http_mutation" => (
+            "http_get",
+            "Fetch the resource and inspect its state; the mutation response alone does not prove a side effect.",
+            "Choose done only if the resource state matches the intended mutation; otherwise choose failed.",
+        ),
+        _ => (
+            "operator_reconcile",
+            "Inspect the target directly and record what you observed.",
+            "Choose done only with observed evidence of the effect; otherwise choose failed.",
+        ),
+    };
+    let age_secs = time::OffsetDateTime::parse(
+        receipt.created_at.trim(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .map(|created| {
+        now.unix_timestamp()
+            .saturating_sub(created.unix_timestamp())
+            .max(0) as u64
+    });
+    crate::EffectGuideRow {
+        effect_id: receipt.id.clone(),
+        tool: receipt.tool.clone(),
+        target: receipt.target.label(),
+        task_id: receipt.task_id.clone(),
+        attempt: receipt.attempt,
+        state: receipt.state,
+        blocks_merge: receipt.blocks_merge(),
+        created_at: receipt.created_at.clone(),
+        age_secs,
+        probe: probe.to_string(),
+        probe_hint: probe_hint.to_string(),
+        decision_hint: decision_hint.to_string(),
+        next_action: "Resolve with effect.reconcile (or the effect_reconcile tool) using the probe evidence, then explicitly retry the blocked task or merge entry. Reconciliation never retries automatically.".to_string(),
+    }
+}
+
+impl Engine {
+    /// Read-only reconciliation guidance for unresolved receipts. Appends no
+    /// event, changes no receipt, and never retries anything.
+    pub async fn effect_guide(
+        &self,
+        session_id: &str,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> Result<crate::EffectGuideResult> {
+        let limit = limit.clamp(1, 100);
+        let effects = self
+            .session_effects(session_id, task_id, false, limit)
+            .await?;
+        let now = time::OffsetDateTime::now_utc();
+        let rows = effects
+            .receipts
+            .iter()
+            .map(|receipt| guide_for_receipt(receipt, now))
+            .collect::<Vec<_>>();
+        Ok(crate::EffectGuideResult {
+            session_id: session_id.to_string(),
+            blocked: effects.blocked,
+            block_reason: effects.block_reason,
+            unresolved: rows.len(),
+            truncated: effects.truncated,
+            rows,
+            notes: vec![
+                "Guidance is advisory and read-only; it does not resolve receipts or retry work."
+                    .to_string(),
+                "A probe observes local/remote state; it is not proof of remote exactly-once execution."
+                    .to_string(),
+                "The decision and bounded evidence must come from the operator or an approved tool call."
+                    .to_string(),
+            ],
+            generated_at: vp_protocol::now_rfc3339(),
+        })
+    }
+}

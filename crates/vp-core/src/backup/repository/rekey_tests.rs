@@ -357,6 +357,7 @@ fn rekey_preserves_ciphertext_and_signatures_verify_with_the_new_key() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -559,6 +560,7 @@ fn rekey_resumes_after_a_partial_manifest_rewrite() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -619,6 +621,7 @@ fn rekey_preserves_unsigned_history_in_a_mixed_upgrade() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -795,6 +798,7 @@ fn rekey_preserves_prune_tombstones_and_a_stale_free_head() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -948,6 +952,7 @@ fn rekey_can_be_batched_and_resumes_across_runs() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,
@@ -1209,6 +1214,7 @@ fn rekey_repairs_a_stale_signed_head_even_without_signature_changes() {
     let verified = verify_repository(
         &repo,
         RepositoryVerifyOptions {
+            blob_verify_limit: 100_000,
             passphrase: Some(&passphrase()),
             keyring: Some(&rotated),
             anchor: None,

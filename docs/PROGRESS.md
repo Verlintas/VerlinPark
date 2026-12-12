@@ -8,6 +8,23 @@
 
 ---
 
+## 2026-12-12 Guided effect recovery and blob-cap drill
+
+- Read-only `session.effects.guide` / `vp effect-guide` returns a deterministic
+  probe, evidence hint, decision hint, age, and next action for unresolved
+  receipts. It appends no event and never retries.
+- Leader-only `effect_guide` (read-only) and `effect_reconcile` (`HostState`)
+  expose the same guidance and an audited explicit decision; reconciliation
+  requires `confirm: true` and bounded evidence and never retries a task/merge
+  entry. Leader target 55; orchestrator 44; Manager filters both.
+- `RepositoryVerifyOptions.blob_verify_limit` and `vp backup-verify --blob-limit`
+  make the 100k-blob cap configurable. A real two-blob repository drill proves
+  `partial` is invalid and does not advance the anchor, then a full verification
+  succeeds with the same anchor.
+- Tests: guidance read-only/event-count test; parser bounds; bundle counts;
+  real repository cap/anchor drill. ADR-0286.
+
+---
 ## 2026-12-12 Live two-task TeamPlan validation
 
 - Live `deepseek-v4.1-flash-1017` two-task TeamPlan: 110 calls, 1,870,560 input

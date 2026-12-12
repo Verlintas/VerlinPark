@@ -427,6 +427,7 @@ pub(crate) async fn run_command(
         | Command::ContractPolicy { .. }
         | Command::ContractPolicySet { .. }
         | Command::Effects { .. }
+        | Command::EffectGuide { .. }
         | Command::EffectReconcile { .. }
         | Command::EffectPolicy { .. }
         | Command::EffectPolicySet { .. }

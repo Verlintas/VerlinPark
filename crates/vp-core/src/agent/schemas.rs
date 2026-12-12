@@ -966,6 +966,47 @@ pub(super) fn tool_schemas_with_capabilities(
             }),
         });
     }
+    if role == AgentRole::Leader {
+        tools.push(ToolSchema {
+            name: "effect_guide".to_string(),
+            description: "Read-only guidance for unresolved effect receipts: each row has a deterministic probe, what that probe establishes, how to choose done/failed, and the explicit next action. Never resolves a receipt or retries work. Merge stays blocked until reconciliation."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Optional plan task id; omit for the whole session"}
+                },
+                "additionalProperties": false
+            }),
+        });
+        tools.push(ToolSchema {
+            name: "effect_reconcile".to_string(),
+            description: "Record an explicit reconciliation decision (done or failed) for one unresolved effect receipt after running a probe. HostState approval is required, confirm must be true, and done needs bounded evidence. This never retries the original action, a task, or a merge entry."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "effect_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "decision": {"type": "string", "enum": ["done", "failed"]},
+                    "confirm": {"type": "boolean", "description": "Must be true; records the operator-confirmed decision"},
+                    "evidence": {
+                        "type": "object",
+                        "properties": {
+                            "probe": {"type": "string", "maxLength": 80},
+                            "sha256": {"type": "string", "maxLength": 128},
+                            "commit": {"type": "string", "maxLength": 128},
+                            "external_id": {"type": "string", "maxLength": 256},
+                            "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
+                            "note": {"type": "string", "maxLength": 1000}
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["effect_id", "decision", "confirm"],
+                "additionalProperties": false
+            }),
+        });
+    }
     tools.push(ToolSchema {
         name: "tool_help".to_string(),
         description: "Return a bounded, role-filtered recipe for using tools safely (typed tools instead of shell, read many files, symbol navigation, safe edit, tests, output paging, GUI verification, remote operations, memory). Read-only; does not execute or route any tool. The response is text plus structured recipes; there is no separate format field."

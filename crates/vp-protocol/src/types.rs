@@ -996,6 +996,52 @@ pub struct EffectReconcileParams {
     pub operator: Option<String>,
 }
 
+/// Read-only guidance for one session's unresolved effect receipts. This is
+/// advisory: it never resolves a receipt, retries a task, or changes merge
+/// state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectGuideParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectGuideRow {
+    pub effect_id: String,
+    pub tool: String,
+    pub target: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub attempt: u64,
+    pub state: EffectState,
+    pub blocks_merge: bool,
+    pub created_at: String,
+    #[serde(default)]
+    pub age_secs: Option<u64>,
+    /// Deterministic probe identifier to run before deciding.
+    pub probe: String,
+    /// What the probe should establish; never proof of a remote effect by
+    /// itself.
+    pub probe_hint: String,
+    /// How to choose the decision; the operator still supplies evidence.
+    pub decision_hint: String,
+    pub next_action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectGuideResult {
+    pub session_id: String,
+    pub blocked: bool,
+    #[serde(default)]
+    pub block_reason: Option<String>,
+    pub unresolved: usize,
+    pub rows: Vec<EffectGuideRow>,
+    pub truncated: bool,
+    pub notes: Vec<String>,
+    pub generated_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectReconcileResult {
     pub receipt: EffectReceipt,

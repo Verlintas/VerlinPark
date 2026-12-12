@@ -57,6 +57,22 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Guided effect recovery and blob-cap drill (2026-12-12)
+
+- Added read-only `Engine::effect_guide` / `session.effects.guide` /
+  `vp effect-guide`: bounded unresolved receipts with a deterministic probe,
+  what it establishes, how to choose `done`/`failed`, and the explicit next
+  action. It appends no event and never retries.
+- Added Leader-only `effect_guide` (read-only) and `effect_reconcile`
+  (HostState approval). `effect_reconcile` requires `confirm: true` plus a
+  terminal decision and bounded evidence; it records `agent:<role>` and never
+  retries the original action, a task, or a merge entry.
+- `RepositoryVerifyOptions.blob_verify_limit` (default 100,000) and
+  `vp backup-verify --blob-limit` expose the cap. A new real two-blob drill
+  proves `partial` is invalid with `anchor_update = None`, and a full follow-up
+  verification with the same anchor is valid and advances it.
+- Evidence: **5,199 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0286.
+
 ## Bounded in-run plan revision (2026-12-12)
 
 - Leader-only `revise_team_plan` appends 1–5 tasks to a running plan without

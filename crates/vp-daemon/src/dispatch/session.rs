@@ -5,26 +5,10 @@ pub(super) async fn handle(
     id: Option<serde_json::Value>,
     request: RpcRequest,
 ) -> RpcResponse {
+    if let Some(response) = super::session_effects::handle(state, id.clone(), &request).await {
+        return response;
+    }
     match request.method.as_str() {
-        "session.effects" => match parse_params::<SessionEffectsParams>(request.params) {
-            Ok(params) => {
-                let include_settled = params.include_settled.unwrap_or(true);
-                match state
-                    .engine
-                    .session_effects(
-                        &params.session_id,
-                        params.task_id.as_deref(),
-                        include_settled,
-                        params.limit.unwrap_or(100),
-                    )
-                    .await
-                {
-                    Ok(result) => RpcResponse::success(id, result),
-                    Err(error) => effect_error(id, error),
-                }
-            }
-            Err(response) => response_with_id(id, response),
-        },
         "session.create" => match parse_params::<CreateSessionParams>(request.params) {
             Ok(params) => {
                 // Unattended is the only approval mode that represents

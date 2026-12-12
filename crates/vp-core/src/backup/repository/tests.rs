@@ -1517,3 +1517,57 @@ fn repository_backups_preserve_the_v1_allowlist_and_exclusions() {
         assert!(!contains_subslice(&bytes, b"OPENAI_API_KEY"));
     }
 }
+
+#[test]
+fn blob_verification_cap_reports_partial_and_does_not_advance_the_anchor() {
+    use crate::backup::anchor::AnchorStore;
+
+    let data = TempDir::new().unwrap();
+    let output = TempDir::new().unwrap();
+    let (store, _session_id) = seed_data_dir(data.path());
+    let repo = output.path().join("repository");
+    create_repository_backup(data.path(), &repo, plain_options(false, false)).unwrap();
+    drop(store);
+
+    let anchor_dir = output.path().join("anchor-data");
+    fs::create_dir_all(&anchor_dir).unwrap();
+    let anchor = AnchorStore::new(&anchor_dir);
+
+    let partial = verify_repository(
+        &repo,
+        RepositoryVerifyOptions {
+            anchor: Some(&anchor),
+            blob_verify_limit: 1,
+            ..RepositoryVerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(partial.blob_verification, "partial");
+    assert_eq!(partial.blob_verify_limit, 1);
+    assert!(!partial.valid);
+    assert!(partial.blobs_unverified > 0, "{partial:?}");
+    assert!(partial.anchor_update.is_none());
+    assert!(
+        partial
+            .issues
+            .iter()
+            .any(|issue| issue.contains("1-blob verification cap")),
+        "{:?}",
+        partial.issues
+    );
+
+    // The same anchor must still accept the full verification: the partial
+    // run recorded no high-water mark.
+    let full = verify_repository(
+        &repo,
+        RepositoryVerifyOptions {
+            anchor: Some(&anchor),
+            ..RepositoryVerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(full.blob_verification, "full");
+    assert_eq!(full.blobs_unverified, 0);
+    assert!(full.valid, "{:?}", full.issues);
+    assert!(full.anchor_update.is_some());
+}

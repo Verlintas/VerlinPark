@@ -67,28 +67,29 @@ use vp_protocol::types::{
     ContractPolicyParams, ContractPolicyResult, CreateAgentIdentityParams, CreateAgentMemoryParams,
     CreateModelPresetParams, CreateSessionParams, CriticalPathMode, CriticalPathPolicyParams,
     CriticalPathPolicyResult, DaemonMetricsResult, DashboardParams, DeleteModelPresetParams,
-    DiscardSessionParams, DoctorCheck, DoctorReport, EffectPolicyParams, EffectPolicyResult,
-    EffectReconcileParams, EffectReconcileResult, EventListResult, ForgePreflightParams,
-    ForgeStatusParams, ForgetAgentMemoryParams, ForkAuditParams, ForkRepairParams,
-    GateCancelParams, GateListParams, GateOpenParams, GatePolicyParams, GatePolicyResult,
-    GateResolveParams, GateStatusParams, GateSweepParams, GitLogParams, GitShowParams,
-    GovernorPreviewParams, GovernorStatusParams, IntakeCreateParams, IntakeDeleteResult,
-    IntakeListParams, IntakeTaskParams, IntakeUpdateParams, IntegrationPolicyParams,
-    IntegrationPolicyResult, LandSessionParams, ListApprovalsParams, ListEventsParams,
-    ListSessionsParams, MailboxGcParams, MailboxListParams, MailboxListResult, MailboxPolicyParams,
-    MailboxPolicyResult, MarkMessageReadParams, McpCallParams, McpGetPromptParams,
-    McpPinApproveParams, McpPinRejectParams, McpProbeParams, McpReadResourceParams,
-    McpServerIdParams, MediaInfoParams, MediaTranscodeParams, MemoryBriefParams,
-    MemoryConflictResolveParams, MemoryConflictScanParams, MemoryConflictsParams,
-    MemoryCreateParams, MemoryCreateResult, MemoryDeleteParams, MemoryEmbeddingsIndexRebuildParams,
-    MemoryEmbeddingsIndexStatusParams, MemoryEmbeddingsRebuildParams, MemoryEmbeddingsStatusParams,
-    MemoryEmbeddingsTestParams, MemoryHealthParams, MemoryListParams, MemoryPolicyParams,
-    MemoryPruneParams, MemorySearchParams, MemoryStatsParams, MemorySweepParams,
-    MemoryUpdateParams, MemoryVerifyParams, MergeQueueListParams, MergeQueueListResult,
-    OpenPullRequestParams, PauseAgentIdentityParams, PingResult, PreemptionOverviewParams,
-    PreemptionPolicyParams, PreemptionPolicyResult, ProcessListParams, ProcessLogsParams,
-    ProcessPolicyParams, ProcessPolicyResult, ProcessRestartParams, ProcessStopParams,
-    ProjectBudgetParams, ProjectCacheEpochParams, ProjectCacheEpochPruneParams, ProjectCacheParams,
+    DiscardSessionParams, DoctorCheck, DoctorReport, EffectGuideParams, EffectPolicyParams,
+    EffectPolicyResult, EffectReconcileParams, EffectReconcileResult, EventListResult,
+    ForgePreflightParams, ForgeStatusParams, ForgetAgentMemoryParams, ForkAuditParams,
+    ForkRepairParams, GateCancelParams, GateListParams, GateOpenParams, GatePolicyParams,
+    GatePolicyResult, GateResolveParams, GateStatusParams, GateSweepParams, GitLogParams,
+    GitShowParams, GovernorPreviewParams, GovernorStatusParams, IntakeCreateParams,
+    IntakeDeleteResult, IntakeListParams, IntakeTaskParams, IntakeUpdateParams,
+    IntegrationPolicyParams, IntegrationPolicyResult, LandSessionParams, ListApprovalsParams,
+    ListEventsParams, ListSessionsParams, MailboxGcParams, MailboxListParams, MailboxListResult,
+    MailboxPolicyParams, MailboxPolicyResult, MarkMessageReadParams, McpCallParams,
+    McpGetPromptParams, McpPinApproveParams, McpPinRejectParams, McpProbeParams,
+    McpReadResourceParams, McpServerIdParams, MediaInfoParams, MediaTranscodeParams,
+    MemoryBriefParams, MemoryConflictResolveParams, MemoryConflictScanParams,
+    MemoryConflictsParams, MemoryCreateParams, MemoryCreateResult, MemoryDeleteParams,
+    MemoryEmbeddingsIndexRebuildParams, MemoryEmbeddingsIndexStatusParams,
+    MemoryEmbeddingsRebuildParams, MemoryEmbeddingsStatusParams, MemoryEmbeddingsTestParams,
+    MemoryHealthParams, MemoryListParams, MemoryPolicyParams, MemoryPruneParams,
+    MemorySearchParams, MemoryStatsParams, MemorySweepParams, MemoryUpdateParams,
+    MemoryVerifyParams, MergeQueueListParams, MergeQueueListResult, OpenPullRequestParams,
+    PauseAgentIdentityParams, PingResult, PreemptionOverviewParams, PreemptionPolicyParams,
+    PreemptionPolicyResult, ProcessListParams, ProcessLogsParams, ProcessPolicyParams,
+    ProcessPolicyResult, ProcessRestartParams, ProcessStopParams, ProjectBudgetParams,
+    ProjectCacheEpochParams, ProjectCacheEpochPruneParams, ProjectCacheParams,
     ProjectForkForestParams, ProjectListResult, ProjectMcpPinsParams, ProjectRunPolicyParams,
     ProjectUsageParams, PromptParams, PromptResult, QuestionListParams, RehydrateSessionParams,
     ReplaySessionParams, ResolveApprovalParams, ResolveApprovalResult, ResolveMergeParams,
@@ -194,6 +195,7 @@ mod memory_source;
 mod policy;
 mod project;
 mod session;
+mod session_effects;
 mod team;
 
 #[derive(Clone, Copy)]
@@ -404,6 +406,7 @@ pub(crate) fn daemon_safe_mode_rpc_allowed(method: &str) -> bool {
             | "session.cache"
             | "session.usage"
             | "session.effects"
+            | "session.effects.guide"
             | "session.diagnosis"
             | "session.attributions"
             | "session.transcript"
