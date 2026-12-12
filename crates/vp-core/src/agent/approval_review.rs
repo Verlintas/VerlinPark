@@ -16,7 +16,7 @@ use vp_protocol::types::{AgentRecord, Approval};
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20);
 const REVIEW_MAX_TOKENS: u32 = 768;
 const REVIEW_INPUT_PREVIEW_CHARS: usize = 1_600;
-const REVIEW_REASON_CHARS: usize = 240;
+const REVIEW_REASON_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 const SUPERVISOR_MAX_DEPTH: usize = 4;
 
 pub(in crate::agent) const APPROVAL_REVIEW_STARTED_EVENT: &str = "approval.review.started";
@@ -278,7 +278,7 @@ fn review_system_prompt() -> String {
      security, and failure modes; state the strongest counterargument to approval \
      before deciding. If the evidence is incomplete or the action could be replaced by \
      a narrower one, deny.\n\
-     Call the review_approval tool exactly once with decision approve or deny and a reason under 200 characters. Do not answer with prose; call the tool."
+     Call the review_approval tool exactly once with decision approve or deny and a concrete reason. Do not answer with prose; call the tool."
         .to_string()
 }
 
@@ -291,7 +291,7 @@ fn review_tool_schema() -> ToolSchema {
             "type": "object",
             "properties": {
                 "decision": {"type": "string", "enum": ["approve", "deny"]},
-                "reason": {"type": "string", "maxLength": 240}
+                "reason": {"type": "string", "maxLength": 1000000}
             },
             "required": ["decision", "reason"],
             "additionalProperties": false
@@ -803,6 +803,10 @@ mod tests {
 
     #[test]
     fn parses_a_bounded_review_reply() {
+        let long = "r".repeat(50_000);
+        let parsed =
+            parse_review_reply(&format!(r#"{{"decision":"approve","reason":"{long}"}}"#)).unwrap();
+        assert_eq!(parsed.1.chars().count(), 50_000);
         assert_eq!(
             parse_review_reply(r#"{"decision":"approve","reason":"within scope"}"#),
             Some((true, "within scope".into()))
