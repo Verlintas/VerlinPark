@@ -656,34 +656,6 @@ impl Engine {
     // ---------------------------------------------------------------------
 }
 
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-
-    #[test]
-    fn effect_prose_is_redacted_but_target_and_hash_are_kept() {
-        let receipt = EffectReceipt {
-            id: "effect-1".into(),
-            session_id: "ses-1".into(),
-            tool: "local_http".into(),
-            target: crate::effect::EffectTarget::new("workspace", "src/lib.rs"),
-            request_hash: "abc".into(),
-            state: crate::effect::EffectState::Unknown,
-            external_id: Some("Bearer sk_live_1234567890abcdef".into()),
-            evidence: vp_protocol::types::EffectEvidence {
-                note: Some("API_KEY=super-secret".into()),
-                ..Default::default()
-            },
-            ..EffectReceipt::default()
-        };
-        let redacted = redact_effect_receipt(receipt);
-        assert_eq!(redacted.request_hash, "abc");
-        assert!(redacted.target.label().contains("src/lib.rs"));
-        assert!(!redacted.external_id.unwrap().contains("sk_live"));
-        assert!(!redacted.evidence.note.unwrap().contains("super-secret"));
-    }
-}
-
 /// Deterministic probe metadata for one unresolved receipt. This is guidance
 /// only; the operator (or an approved `effect_reconcile` call) still supplies
 /// the decision and evidence.
@@ -791,3 +763,32 @@ impl Engine {
         })
     }
 }
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn effect_prose_is_redacted_but_target_and_hash_are_kept() {
+        let receipt = EffectReceipt {
+            id: "effect-1".into(),
+            session_id: "ses-1".into(),
+            tool: "local_http".into(),
+            target: crate::effect::EffectTarget::new("workspace", "src/lib.rs"),
+            request_hash: "abc".into(),
+            state: crate::effect::EffectState::Unknown,
+            external_id: Some("Bearer sk_live_1234567890abcdef".into()),
+            evidence: vp_protocol::types::EffectEvidence {
+                note: Some("API_KEY=super-secret".into()),
+                ..Default::default()
+            },
+            ..EffectReceipt::default()
+        };
+        let redacted = redact_effect_receipt(receipt);
+        assert_eq!(redacted.request_hash, "abc");
+        assert!(redacted.target.label().contains("src/lib.rs"));
+        assert!(!redacted.external_id.unwrap().contains("sk_live"));
+        assert!(!redacted.evidence.note.unwrap().contains("super-secret"));
+    }
+}
+
