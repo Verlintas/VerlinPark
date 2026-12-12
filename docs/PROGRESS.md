@@ -19,6 +19,10 @@
   gap, not a successful idle finish.
 - Pause now marks the acting agent `paused`; a successful resume returns it to
   `running`, and final completion reaches `idle`. Tests assert both.
+- A completed stored plan (all tasks `completed`/`skipped`) gets a bounded
+  3-turn finish window for a top-level Leader before the normal no-progress
+  pause; a scripted 4-read + final run now ends idle with no pause. A live
+  rerun is still pending.
 - The live smoke script supports Auto Budget and 3 tasks and stops on `paused`
   so plan/task assertions still run. Key stays environment-only.
 

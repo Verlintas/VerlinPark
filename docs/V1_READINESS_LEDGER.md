@@ -73,6 +73,10 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   resume returns it to `running`; tests assert the Leader row is `paused` at a
   no-progress pause and `idle` after operator top-up/resume. The live run
   predates this projection fix.
+- A completed stored plan (all tasks `completed`/`skipped`) now gives a
+  top-level Leader a bounded 3-turn finish window before the normal
+  no-progress pause. The live run predates this grace, so a clean live
+  idle/summary rerun is still required.
 - `scripts/live-team-smoke.sh` now supports `SMOKE_AUTO=1`, `SMOKE_TASKS=3`,
   and treats `paused` as a stop state so the task/queue assertions still run.
 
@@ -90,7 +94,7 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   `vp backup-verify --blob-limit` expose the cap. A new real two-blob drill
   proves `partial` is invalid with `anchor_update = None`, and a full follow-up
   verification with the same anchor is valid and advances it.
-- Evidence: **5,199 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0286.
+- Evidence: **5,201 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0286.
 
 ## Bounded in-run plan revision (2026-12-12)
 

@@ -3311,9 +3311,29 @@ impl AutoBudgetRuntime {
         }
 
         let decision = self.tracker.decide(&policy);
+        // After every planned task is completed/skipped, the top-level Leader
+        // may still need a few read-only turns to produce its final summary.
+        // That finish window is bounded; the normal no-progress pause resumes
+        // after it, and budget/turn/time caps are unchanged.
+        const PLAN_COMPLETE_GRACE_TURNS: u32 = 3;
+        let plan_complete_grace = spec.task_id.is_none()
+            && spec.role == AgentRole::Leader
+            && matches!(
+                decision,
+                crate::auto_progress::NoProgressDecision::Pause
+                    | crate::auto_progress::NoProgressDecision::Escalate
+            )
+            && engine.plan_is_complete(&session.id).await.unwrap_or(false);
+        let within_plan_complete_grace = plan_complete_grace
+            && count
+                <= policy
+                    .no_progress_turns
+                    .saturating_add(PLAN_COMPLETE_GRACE_TURNS);
 
         match decision {
-            crate::auto_progress::NoProgressDecision::Pause if allow_pause => {
+            crate::auto_progress::NoProgressDecision::Pause
+                if allow_pause && !within_plan_complete_grace =>
+            {
                 let mut evidence = self.tracker.event_payload(&policy);
                 if let Some(object) = evidence.as_object_mut() {
                     object.insert("scan_truncated".into(), json!(truncated));
@@ -3337,7 +3357,7 @@ impl AutoBudgetRuntime {
                 }
             }
             crate::auto_progress::NoProgressDecision::Escalate
-                if count == policy.no_progress_turns =>
+                if count == policy.no_progress_turns && !within_plan_complete_grace =>
             {
                 let summary = self.tracker.summary(&policy);
                 let message = format!(

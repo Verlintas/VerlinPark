@@ -163,3 +163,32 @@ impl Engine {
         tokio::task::spawn_blocking(move || store.list_todos(&id)).await?
     }
 }
+
+impl Engine {
+    /// True when the session has a stored plan and every planned task reached a
+    /// successful terminal status (`completed` or `skipped`). Used only to let
+    /// a top-level Leader finish its summary after all work is done; it never
+    /// changes task, budget, merge, or approval state.
+    pub async fn plan_is_complete(&self, session_id: &str) -> Result<bool> {
+        let Some(plan) = self.get_team_plan(session_id).await? else {
+            return Ok(false);
+        };
+        if plan.tasks.is_empty() {
+            return Ok(false);
+        }
+        let queue = self.task_queue(None, Some(session_id.to_string())).await?;
+        let mut complete = 0usize;
+        for task in &plan.tasks {
+            let status = queue
+                .tasks
+                .iter()
+                .find(|row| row.task_id == task.id)
+                .map(|row| row.status.as_str());
+            match status {
+                Some("completed" | "skipped") => complete += 1,
+                _ => return Ok(false),
+            }
+        }
+        Ok(complete == plan.tasks.len())
+    }
+}

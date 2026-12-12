@@ -740,6 +740,18 @@ mod in_run_revision_tests {
     }
 
     #[tokio::test]
+    async fn plan_completion_requires_every_task_to_be_successful_or_skipped() {
+        let (_data, engine, session) = fixture().await;
+        assert!(!engine.plan_is_complete(&session.id).await.unwrap());
+        engine
+            .update_session_status(&session.id, "idle")
+            .await
+            .unwrap();
+        engine.skip_plan_task(&session.id, "T1").await.unwrap();
+        assert!(engine.plan_is_complete(&session.id).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn rejects_stale_revision_scope_overlap_and_existing_ids() {
         let (_data, engine, session) = fixture().await;
         assert!(

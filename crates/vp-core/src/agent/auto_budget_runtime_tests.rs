@@ -898,6 +898,119 @@ async fn no_progress_read_only_turns_pause_with_bounded_evidence() {
 }
 
 #[tokio::test]
+async fn completed_plan_gets_bounded_finish_turns_before_a_no_progress_pause() {
+    use vp_protocol::types::{PlanDepartment, PlanTask, TeamPlan};
+
+    let policy = AutoBudgetPolicy {
+        enabled: true,
+        initial_token_budget: Some(1_000_000),
+        hard_token_cap: Some(1_000_000),
+        min_runway_turns: 1,
+        max_turns_per_run: 5,
+        no_progress_turns: 2,
+        no_progress_action: vp_protocol::types::NoProgressAction::Pause,
+        warn_at_ratio: 0.0,
+        pause_at_ratio: 0.0,
+        ..AutoBudgetPolicy::default()
+    };
+    let harness = harness(
+        vec![
+            read_turn("call-read-1", 10, 1),
+            read_turn("call-read-2", 10, 1),
+            read_turn("call-read-3", 10, 1),
+            read_turn("call-read-4", 10, 1),
+            final_turn("finished", 10, 1),
+        ],
+        10,
+    )
+    .await;
+    let session = harness.create_auto(policy).await;
+    let plan = TeamPlan {
+        goal: "finish summary".into(),
+        departments: vec![PlanDepartment {
+            name: "Core".into(),
+            manager_title: "Core Manager".into(),
+            profile: "coding".into(),
+            objective: "implement".into(),
+            token_budget: None,
+            cost_budget_usd: None,
+        }],
+        tasks: vec![PlanTask {
+            id: "T1".into(),
+            department: "Core".into(),
+            title: "Done".into(),
+            kind: "coding".into(),
+            priority: 0,
+            profile: None,
+            deps: Vec::new(),
+            write_scope: vec!["src/done.rs".into()],
+            acceptance: vec!["tests pass".into()],
+            token_budget: None,
+            cost_budget_usd: None,
+            parent_task_id: None,
+            fanout_key: None,
+            fanout_join_for: None,
+        }],
+    };
+    harness
+        .engine
+        .set_team_plan(&session.id, &plan)
+        .await
+        .unwrap();
+    harness
+        .engine
+        .skip_plan_task(&session.id, "T1")
+        .await
+        .unwrap();
+    harness
+        .service
+        .start(&session.id, "summarize the finished plan")
+        .await
+        .unwrap();
+    for _ in 0..2_000 {
+        if harness
+            .engine
+            .store()
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap()
+            .status
+            == "idle"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let all_events = harness
+        .engine
+        .list_events(session.id.clone(), 0, 500)
+        .await
+        .unwrap();
+    let status = harness
+        .engine
+        .store()
+        .get_session(&session.id)
+        .unwrap()
+        .unwrap()
+        .status;
+    assert_eq!(
+        status,
+        "idle",
+        "{:?}",
+        all_events
+            .iter()
+            .filter(|event| event.kind != "context.cache" && event.kind != "context.usage")
+            .map(|event| (&event.kind, &event.payload))
+            .collect::<Vec<_>>()
+    );
+    let pauses = all_events
+        .into_iter()
+        .filter(|event| event.kind == "session.auto_paused")
+        .count();
+    assert_eq!(pauses, 0, "a completed plan gets finish turns, not a pause");
+}
+
+#[tokio::test]
 async fn durable_progress_evidence_resets_the_no_progress_counter() {
     let policy = AutoBudgetPolicy {
         enabled: true,
