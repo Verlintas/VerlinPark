@@ -791,4 +791,3 @@ mod redaction_tests {
         assert!(!redacted.evidence.note.unwrap().contains("super-secret"));
     }
 }
-
