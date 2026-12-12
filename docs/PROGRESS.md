@@ -50,6 +50,9 @@
   erasure reasons, program reasons, preemption reasons, run-journal result 1M.
 - Large goals/objectives are clamped only in the prompt section with a visible
   `full value remains stored` marker; the session/plan authority is unchanged.
+- Progress ledger items/text, skill instructions/files, todo titles, Scout
+  summaries, coordination ack/list notes, and supervisor review reasons now
+  preserve up to the 1M guard instead of 200/1k/6k/240-char cuts.
 - Tests: **5,205 Rust passed / 0 failed / 6 ignored**; Swift unchanged 802.
   ADR-0287.
 

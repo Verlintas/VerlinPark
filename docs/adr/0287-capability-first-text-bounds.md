@@ -43,7 +43,10 @@ decide whether legitimate work can be expressed.
    log.
 8. Agent scoped memory, recall, plan/verification/integration memory, progress
    rounds, partial delivery, review packet, transcript export, claims, program
-   text, and context checkpoints follow the same rule.
+   text, and context checkpoints follow the same rule. Progress items/text,
+   skill instructions/files, todo titles, Scout summaries, coordination
+   ack/list text, and supervisor review reasons are preserved to the same
+   guard rather than cut to 200/1k/6k/240-character previews.
 9. Downstream layers are aligned with the guard: inline artifacts 8 MiB, Task
    Inbox instructions 1M, legacy project memory 1M, project inbox `body` 1M,
    gate resolve/cancel notes 1M, memory-conflict notes 1M, erasure reasons 1M,
