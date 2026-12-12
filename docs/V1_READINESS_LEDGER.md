@@ -57,6 +57,20 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live priced one-task TeamPlan + land (2026-12-13)
+
+- Configured test role prices through `agent.configure`
+  ($0.50/M input, $1.50/M output, $0.05/M cache read, $0.50/M cache write)
+  and ran a live one-task TeamPlan on a temp repo.
+- Result: 61 provider calls; 1,014,593 input / 31,285 output / 903,936 cache
+  read; `cost_spent_usd = 0.1474528`; T1 completed and merged 1/1; 5 `done`
+  effects, 0 `unknown`; 6 unittest cases pass.
+- `vp land` advanced the temp repo `main` to `6732830`; the session is `landed`
+  and the repo is clean with `app/math_utils.py` and
+  `tests/test_math_utils.py`.
+- This closes acceptance scenario 1's live priced-cost + land evidence.
+  The prices are configured test prices, not a provider invoice.
+
 ## Live session.land after the clean Auto run (2026-12-13)
 
 - Restarted the daemon on the retained clean two-Worker data directory, removed

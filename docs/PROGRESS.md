@@ -27,6 +27,16 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-13 Live priced one-task TeamPlan + land
+
+- Configured test role prices and ran a live one-task plan: 61 calls,
+  1,014,593 input / 31,285 output / 903,936 cache read, cost $0.14745,
+  1/1 completed and merged, 5 done / 0 unknown effects, 6 tests.
+- `vp land` advanced the temp repo `main` to `6732830`; session `landed`.
+- Acceptance scenario 1 now has live priced-cost + land evidence; prices are
+  configured test prices, not a vendor invoice.
+
+---
 ## 2026-12-13 Live session.land evidence
 
 - Restarted the daemon on the retained clean Auto two-Worker data directory and

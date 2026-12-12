@@ -85,7 +85,7 @@ closed.
 
 | # | Scenario | Status | Missing proof |
 |---|---|---|---|
-| 1 | Small bug fix + land | Pass (land); priced cost pending | Live clean Auto two-Worker session landed into a real temp repo `main` at `408e3aa`; 6 tests pass and the session is `landed`. Priced cost still needs configured role prices. |
+| 1 | Small bug fix + land | Pass (live, configured prices) | A live one-task TeamPlan with configured test role prices cost $0.14745 (61 calls; 1,014,593 input / 31,285 output / 903,936 cache read), completed and merged 1/1 with 5 done effects, then `vp land` advanced a real temp repo `main` to `6732830`; 6 unittest cases pass and the session is `landed`. Prices are configured test prices, not a vendor invoice. |
 | 2 | Cross-module feature | Partial | Multiple live Managers; live Verifier rejection → fix; live land |
 | 3 | Large plan | Partial | Live 50–100 tasks, real conflict, retry |
 | 4 | Long session | Partial | Live 50+ turns, compaction, Auto Budget, pause/resume, stream failure |
