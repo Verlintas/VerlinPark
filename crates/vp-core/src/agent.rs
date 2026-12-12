@@ -1815,7 +1815,7 @@ const SCOUT_CAP: usize = 3;
 
 /// Hard bound on the final Scout brief returned to the parent. The full
 /// transcript stays in the event stream; the parent receives this slice.
-const SCOUT_SUMMARY_MAX_CHARS: usize = 6_000;
+const SCOUT_SUMMARY_MAX_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 
 struct SessionBudget {
     limits: Mutex<BudgetLimits>,

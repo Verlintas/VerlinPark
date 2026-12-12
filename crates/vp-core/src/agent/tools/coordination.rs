@@ -117,7 +117,7 @@ pub(in crate::agent) async fn run_coordination_tool(
     Ok(ToolOutput::ok(format!(
         "recorded {} coordination{scope}: {}",
         action,
-        truncate_to(message, 240)
+        truncate_to(message, vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,)
     )))
 }
 
@@ -152,7 +152,10 @@ pub(in crate::agent) fn format_coordination_note(
         status,
         note.agent_name,
         task,
-        truncate_to(&note.message, 300)
+        truncate_to(
+            &note.message,
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS,
+        )
     )
 }
 
