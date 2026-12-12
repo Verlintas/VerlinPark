@@ -27,6 +27,16 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-13 Live session.land evidence
+
+- Restarted the daemon on the retained clean Auto two-Worker data directory and
+  landed the idle session into the temp repo's `main`.
+- Target `main` is at `408e3aa`, the four app/test files are present, the worktree
+  is clean, and 6 unittest cases pass; session status is `landed`.
+- Only generated `__pycache__` was removed before landing. No provider calls
+  were made. Priced cost remains open for scenario 1.
+
+---
 ## 2026-12-13 Full release preflight after the cap sweep
 
 - `./scripts/release-preflight.sh full` passed on `3ae82cca`: fmt, clippy,

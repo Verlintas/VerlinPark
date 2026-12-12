@@ -57,6 +57,18 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live session.land after the clean Auto run (2026-12-13)
+
+- Restarted the daemon on the retained clean two-Worker data directory, removed
+  only generated `__pycache__` from the session worktree, and ran
+  `vp land` on the idle session.
+- Result: `landed into the project default branch`; target `main` advanced to
+  `408e3aa` (`land verlinpark/...`), the temp repo has `app/calc.py`,
+  `app/greet.py`, `tests/test_calc.py`, `tests/test_greet.py`, `git status` is
+  clean, and `python3 -m unittest discover -s tests -v` passes 6/6.
+- Session status is `landed`. This is live `session.land` evidence for
+  acceptance scenario 1; priced cost still requires configured role prices.
+
 ## Live Auto Budget three-Worker run (2026-12-12)
 
 - Live `deepseek-v4.1-flash-1017` three-task TeamPlan under Auto Budget:

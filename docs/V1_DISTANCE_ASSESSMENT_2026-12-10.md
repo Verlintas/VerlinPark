@@ -85,7 +85,7 @@ closed.
 
 | # | Scenario | Status | Missing proof |
 |---|---|---|---|
-| 1 | Small bug fix + land | Partial | Live `session.land` into a real target branch; priced cost |
+| 1 | Small bug fix + land | Pass (land); priced cost pending | Live clean Auto two-Worker session landed into a real temp repo `main` at `408e3aa`; 6 tests pass and the session is `landed`. Priced cost still needs configured role prices. |
 | 2 | Cross-module feature | Partial | Multiple live Managers; live Verifier rejection → fix; live land |
 | 3 | Large plan | Partial | Live 50–100 tasks, real conflict, retry |
 | 4 | Long session | Partial | Live 50+ turns, compaction, Auto Budget, pause/resume, stream failure |
