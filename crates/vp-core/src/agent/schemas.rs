@@ -662,7 +662,7 @@ pub(super) fn tool_schemas_with_capabilities(
                 },
                 "reason": {
                     "type": "string",
-                    "maxLength": 1000,
+                    "maxLength": 1000000,
                     "description": "Required when revising an existing plan; record why the team is changing course."
                 },
                 "required": ["goal", "departments", "tasks"]
