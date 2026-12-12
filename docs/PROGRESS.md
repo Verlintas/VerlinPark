@@ -45,7 +45,12 @@
   output for fresh and cached results.
 - Removed pre-spill truncation in local HTTP/Git/integration paths by raising
   the tool-output bound and body/patch caps to the pathological class.
-- Tests: **5,204 Rust passed / 0 failed / 6 ignored**; Swift unchanged 802.
+- Aligned downstream stores: artifacts 8 MiB, Task Inbox instructions 1M,
+  legacy/project memory 1M, inbox body 1M, gate notes 1M, memory-conflict and
+  erasure reasons, program reasons, preemption reasons, run-journal result 1M.
+- Large goals/objectives are clamped only in the prompt section with a visible
+  `full value remains stored` marker; the session/plan authority is unchanged.
+- Tests: **5,205 Rust passed / 0 failed / 6 ignored**; Swift unchanged 802.
   ADR-0287.
 
 ---

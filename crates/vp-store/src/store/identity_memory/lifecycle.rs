@@ -347,7 +347,12 @@ pub fn erase_agent_memory(
         .as_deref()
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
-        .map(|reason| reason.chars().take(500).collect::<String>());
+        .map(|reason| {
+            reason
+                .chars()
+                .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                .collect::<String>()
+        });
     if let Some(reason) = &reason
         && reason.chars().any(char::is_control)
     {

@@ -1552,6 +1552,18 @@ pub fn reconcile_evidence(
     if !matches!(decision, EffectState::Done | EffectState::Failed) {
         return Err(anyhow!("effect.reconcile decision must be done or failed"));
     }
+    if let Some(note) = input
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        && note.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+    {
+        return Err(anyhow!(
+            "effect reconcile note exceeds the pathological {} character guard",
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        ));
+    }
     let evidence = EffectEvidence {
         probe: input
             .probe

@@ -474,7 +474,7 @@ pub(super) fn validate_gate_record(record: &GateRecord) -> Result<()> {
         return Err(anyhow!("external gate payload is too large"));
     }
     if let Some(note) = &record.gate.resolution_note
-        && note.chars().count() > 2_000
+        && note.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
     {
         return Err(anyhow!("external gate resolution note is too long"));
     }
@@ -555,8 +555,11 @@ fn bounded_note(note: Option<&str>) -> Result<Option<String>> {
     if note.is_empty() {
         return Ok(None);
     }
-    if note.chars().count() > 2_000 {
-        return Err(anyhow!("gate resolution note must be at most 2000 chars"));
+    if note.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS {
+        return Err(anyhow!(
+            "gate resolution note exceeds the pathological {} character guard",
+            vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        ));
     }
     Ok(Some(note.to_string()))
 }

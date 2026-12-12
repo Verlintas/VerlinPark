@@ -87,7 +87,7 @@ pub const MAX_INSTRUCTION_BLOB_BYTES: usize = 256 * 1024;
 /// Hard ceiling for one event payload accepted from an imported bundle. Local
 /// producers already bound structured tool results; this prevents an operator
 /// archive from persisting an unbounded value row.
-pub const MAX_IMPORTED_EVENT_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IMPORTED_EVENT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bounded outcome of a `gui.action` retention prune. The core layer maps this
 /// to the protocol result; no event payload or screen content is included.

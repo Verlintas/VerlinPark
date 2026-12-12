@@ -113,12 +113,11 @@ impl Store {
             .map(str::trim)
             .filter(|note| !note.is_empty())
             .map(str::to_string);
-        if note
-            .as_deref()
-            .is_some_and(|note| note.chars().count() > 2_000)
-        {
+        if note.as_deref().is_some_and(|note| {
+            note.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        }) {
             return Err(anyhow!(
-                "memory conflict note is limited to 2000 characters"
+                "memory conflict note exceeds the pathological character guard"
             ));
         }
         let resolved_at = now_rfc3339();

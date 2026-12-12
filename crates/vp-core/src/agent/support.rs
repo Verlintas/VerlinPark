@@ -155,7 +155,11 @@ pub(super) fn string_list(input: &Value, key: &str) -> Vec<String> {
                 .iter()
                 .filter_map(Value::as_str)
                 .take(8)
-                .map(|item| item.chars().take(200).collect())
+                .map(|item| {
+                    item.chars()
+                        .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                        .collect()
+                })
                 .collect()
         })
         .unwrap_or_default()

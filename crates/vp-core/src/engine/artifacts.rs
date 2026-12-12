@@ -17,8 +17,11 @@ impl Engine {
         if name.is_empty() || name.len() > 200 {
             anyhow::bail!("artifact name must be 1-200 characters");
         }
-        if content.len() > 100_000 {
-            anyhow::bail!("artifact content exceeds 100000 bytes");
+        if content.len() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES {
+            anyhow::bail!(
+                "artifact content exceeds the pathological {} byte guard",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES
+            );
         }
         let store = self.store.clone();
         let session_id = session_id.to_string();

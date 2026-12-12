@@ -415,7 +415,7 @@ goal/prompt 8 MiB, script/remote/browser/workspace input and HTTP/Git/tool
 output use the same class. Task Inbox dispatch carries the full instructions
 into plan acceptance and the session goal; `run_project_task` returns its spill
 `output_ref`. Display briefs and provider-context shaping may stay short, but
-the full value stays retrievable. ADR-0287. Tests: 5,204 Rust passed / 0 failed
+the full value stays retrievable. ADR-0287. Tests: 5,205 Rust passed / 0 failed
 / 6 ignored; Swift 802 (670 app + 132 helper).
 
 ## Commands

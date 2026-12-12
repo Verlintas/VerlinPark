@@ -2670,8 +2670,13 @@ impl AutoBudgetRuntime {
         {
             engine.update_agent_status(&spec.id, "paused").await?;
         }
-        self.pause(engine, session, control, budget, reason, status, details)
-            .await?;
+        if let Err(error) = self
+            .pause(engine, session, control, budget, reason, status, details)
+            .await
+        {
+            let _ = engine.update_agent_status(&spec.id, "failed").await;
+            return Err(error);
+        }
         // Stop the active wall clock before the wait. The guard keeps repeated
         // pause transitions idempotent; `resume_clock` shifts the run clock
         // forward by exactly the paused interval.

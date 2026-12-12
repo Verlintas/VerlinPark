@@ -214,11 +214,33 @@ pub struct InstructionCandidate {
 
 impl InstructionCandidate {
     pub fn new(key: InstructionSectionKey, text: impl Into<String>) -> Self {
-        Self {
+        let mut text = text.into();
+        // Session goal and run/task objective are authoritative but also
+        // prompt material. If an operator stores a very large goal or task
+        // brief, keep the run startable with a bounded excerpt + marker instead
+        // of failing every provider call. The full value remains in the store.
+        if matches!(
             key,
-            text: text.into(),
+            InstructionSectionKey::SessionContext | InstructionSectionKey::RunTask
+        ) && text.len() > key.max_bytes()
+        {
+            text = clamp_prompt_section(text, key.max_bytes());
         }
+        Self { key, text }
     }
+}
+
+/// Keep a prompt section under its byte budget without splitting UTF-8.
+fn clamp_prompt_section(mut text: String, max_bytes: usize) -> String {
+    const MARKER: &str = "\n… [prompt section truncated for context; full value remains stored]";
+    let budget = max_bytes.saturating_sub(MARKER.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(MARKER);
+    text
 }
 
 /// One materialized section. `text` is internal prompt material; protocol and
@@ -2158,5 +2180,24 @@ mod identity_edge_tests {
                 .iter()
                 .all(|section| section.key != "agent/identity")
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_bound_tests {
+    use super::*;
+
+    #[test]
+    fn large_goal_and_task_sections_are_clamped_with_a_visible_marker() {
+        let text = "x".repeat(MAX_INSTRUCTION_SECTION_BYTES + 5_000);
+        for key in [
+            InstructionSectionKey::SessionContext,
+            InstructionSectionKey::RunTask,
+        ] {
+            let candidate = InstructionCandidate::new(key, text.clone());
+            assert!(candidate.text.len() <= key.max_bytes());
+            assert!(candidate.text.ends_with("full value remains stored]"));
+            validate_candidates(&[candidate]).unwrap();
+        }
     }
 }

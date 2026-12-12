@@ -271,7 +271,7 @@ fn validate_intake_dependencies(
 
 fn build_intake_draft(params: &IntakeCreateParams) -> Result<NewIntakeTask> {
     const MAX_TITLE_CHARS: usize = 200;
-    const MAX_INSTRUCTIONS_CHARS: usize = 20_000;
+    const MAX_INSTRUCTIONS_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
     const MAX_SCOPES: usize = 32;
     const MAX_SCOPE_CHARS: usize = 500;
     const MAX_ACCEPTANCE: usize = 12;

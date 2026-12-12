@@ -227,4 +227,4 @@ the full current CUSTOS design and remote evidence remain in scope.
 - `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
 - `scripts/release-preflight.sh`, `package-release.sh`,
   `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
-- Current recorded suite: 5,204 Rust / 0 failed / 6 ignored; 802 Swift.
+- Current recorded suite: 5,205 Rust / 0 failed / 6 ignored; 802 Swift.

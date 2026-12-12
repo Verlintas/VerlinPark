@@ -1006,7 +1006,13 @@ impl Store {
             return Ok(None);
         }
         milestone.status = status;
-        milestone.last_error = Some(reason.trim().chars().take(4_000).collect());
+        milestone.last_error = Some(
+            reason
+                .trim()
+                .chars()
+                .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                .collect(),
+        );
         milestone.next_attempt_at = None;
         milestone.completed_at = Some(now.clone());
         milestone.updated_at = now.clone();

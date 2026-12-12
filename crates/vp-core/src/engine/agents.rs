@@ -1236,10 +1236,12 @@ impl Engine {
                 (Some(payload), None) => payload.clone(),
                 (None, Some(body)) => {
                     let body = body.trim();
-                    if body.is_empty() || body.chars().count() > 4_000 {
+                    if body.is_empty()
+                        || body.chars().count() > vp_protocol::types::AGENT_INBOX_MAX_BODY_CHARS
+                    {
                         return Err(vp_protocol::types::AgentCoordinationError::new(
                             vp_protocol::types::agent_coordination_codes::INBOX_PAYLOAD_INVALID,
-                            "body must be 1-4000 characters",
+                            "body exceeds the pathological inbox body guard",
                         )
                         .into());
                     }

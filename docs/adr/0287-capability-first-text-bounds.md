@@ -44,6 +44,15 @@ decide whether legitimate work can be expressed.
 8. Agent scoped memory, recall, plan/verification/integration memory, progress
    rounds, partial delivery, review packet, transcript export, claims, program
    text, and context checkpoints follow the same rule.
+9. Downstream layers are aligned with the guard: inline artifacts 8 MiB, Task
+   Inbox instructions 1M, legacy project memory 1M, project inbox `body` 1M,
+   gate resolve/cancel notes 1M, memory-conflict notes 1M, erasure reasons 1M,
+   program cancellation/milestone reasons 1M, preemption reasons 1M, and the
+   durable run-journal result 1M.
+10. Prompt sections remain context-shaped: a session goal or task objective
+    above the 64 KiB prompt-section budget is clamped with a visible
+    `full value remains stored` marker instead of failing every provider call.
+    The full stored value is unchanged and remains the authority.
 
 `submit_verdict` now accepts up to 1,000,000 characters and preserves the full
 summary. Missing/empty summaries still fail. `effect_reconcile` evidence notes
@@ -71,4 +80,4 @@ are stored in full up to the guard.
 - Task Inbox plan acceptance and session goal contain instructions after line 1.
 - Existing caps are raised through shared constants; tests that asserted low
   caps were updated to the pathological bounds.
-- Full workspace tests are recorded in the round's preflight.
+- Full workspace: 5,205 Rust passed / 0 failed / 6 ignored; Swift 802.

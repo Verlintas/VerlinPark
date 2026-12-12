@@ -45,7 +45,12 @@ impl AgentService {
         let reason = reason
             .map(str::trim)
             .filter(|reason| !reason.is_empty())
-            .map(|reason| reason.chars().take(500).collect::<String>())
+            .map(|reason| {
+                reason
+                    .chars()
+                    .take(vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS)
+                    .collect::<String>()
+            })
             .unwrap_or_else(|| "operator requested preemption".to_string());
         let control = self
             .runs

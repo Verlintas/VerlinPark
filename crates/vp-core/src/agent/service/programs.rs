@@ -44,7 +44,9 @@ impl AgentService {
     /// marks partial work as completed.
     pub async fn cancel_program(&self, program_id: &str, reason: &str) -> Result<Program> {
         let reason = reason.trim();
-        if reason.is_empty() || reason.chars().count() > 1_000 {
+        if reason.is_empty()
+            || reason.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
             anyhow::bail!("program cancellation reason must be 1-1000 characters");
         }
         let store = self.engine.store().clone();

@@ -103,7 +103,12 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   are preserved in full (50,000 tested). Task Inbox now carries the complete
   instructions into plan acceptance and the session goal; `run_project_task`
   returns its spill `output_ref`.
-- Evidence: **5,204 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0287.
+- Downstream alignment: artifacts 8 MiB, Task Inbox instructions 1M, legacy
+  memory 1M, inbox body 1M, gate notes 1M, memory-conflict/erasure/program/
+  preemption reasons 1M, run-journal result 1M. Oversized goals/objectives are
+  clamped only in the prompt section with a visible marker; the stored value is
+  unchanged.
+- Evidence: **5,205 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0287.
 - Remaining: some display/prompt digests stay short by design; structured tool
   payloads still have a 1 MB event bound; no live 1M-character provider call.
 

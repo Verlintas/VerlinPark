@@ -53,8 +53,13 @@ impl Engine {
         if title.is_empty() || title.chars().count() > 200 {
             anyhow::bail!("memory title must be 1-200 characters");
         }
-        if body.trim().is_empty() || body.chars().count() > 20_000 {
-            anyhow::bail!("memory body must be 1-20000 characters");
+        if body.trim().is_empty()
+            || body.chars().count() > vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+        {
+            anyhow::bail!(
+                "memory body must be 1-{} characters",
+                vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS
+            );
         }
         if tags.len() > 10 || tags.iter().any(|tag| tag.chars().count() > 40) {
             anyhow::bail!("at most 10 tags of 40 characters are allowed");

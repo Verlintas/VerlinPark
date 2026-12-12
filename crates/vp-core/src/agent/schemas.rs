@@ -498,7 +498,7 @@ pub(super) fn tool_schemas_with_capabilities(
                     },
                     "note": {
                         "type": "string",
-                        "maxLength": 1000,
+                        "maxLength": 1000000,
                         "description": "For set: reminder text shown when the timer wakes."
                     },
                     "label": {
@@ -698,7 +698,7 @@ pub(super) fn tool_schemas_with_capabilities(
                     "join_task_id": {"type": "string", "maxLength": 40},
                     "join_title": {"type": "string", "maxLength": 200},
                     "join_acceptance": {"type": "array", "items": {"type": "string"}},
-                    "reason": {"type": "string", "maxLength": 1000},
+                    "reason": {"type": "string", "maxLength": 1000000},
                     "expected_revision": {"type": "integer", "minimum": 0, "description": "Optional optimistic plan revision guard"}
                 },
                 "required": ["template_task_id"]
@@ -868,7 +868,7 @@ pub(super) fn tool_schemas_with_capabilities(
                     "y": {"type": "number", "minimum": 0, "maximum": 1, "description": "click: normalized y within the target window"},
                     "button": {"type": "string", "enum": ["left", "right"]},
                     "click_count": {"type": "integer", "minimum": 1, "maximum": 2},
-                    "text": {"type": "string", "description": "type: text to enter (max 10 KiB)"},
+                    "text": {"type": "string", "description": "type: text to enter (pathological 8 MiB guard)"},
                     "key": {"type": "string", "description": "key: whitelisted key such as Return, Tab, Escape, ArrowDown, q"},
                     "modifiers": {
                         "type": "array",
