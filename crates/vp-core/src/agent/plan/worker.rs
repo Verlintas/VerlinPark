@@ -533,12 +533,42 @@ pub(in crate::agent) fn parse_verdict(input: &serde_json::Value) -> Result<Verif
         .get("approved")
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| anyhow!("approved is required"))?;
-    let summary = input
+    let raw = input
         .get("summary")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|summary| !summary.is_empty() && summary.len() <= 2000)
-        .ok_or_else(|| anyhow!("summary is required (max 2000 chars)"))?
-        .to_string();
+        .filter(|summary| !summary.is_empty())
+        .ok_or_else(|| anyhow!("summary is required (max 2000 chars)"))?;
+    // A long evidence report is truncated rather than rejected: the verdict
+    // decision is the authoritative field, and failing the task because the
+    // explanation exceeded a display bound wastes the verification run.
+    let summary = if raw.chars().count() > 2000 {
+        raw.chars().take(2000).collect::<String>()
+    } else {
+        raw.to_string()
+    };
     Ok(VerifierVerdict { approved, summary })
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::parse_verdict;
+
+    #[test]
+    fn long_verdict_summaries_are_truncated_not_rejected() {
+        let long = "x".repeat(5_000);
+        let verdict = parse_verdict(&serde_json::json!({
+            "approved": true,
+            "summary": long,
+        }))
+        .unwrap();
+        assert!(verdict.approved);
+        assert_eq!(verdict.summary.chars().count(), 2_000);
+    }
+
+    #[test]
+    fn empty_or_missing_verdict_summary_still_fails() {
+        assert!(parse_verdict(&serde_json::json!({"approved": true})).is_err());
+        assert!(parse_verdict(&serde_json::json!({"approved": true, "summary": "   "})).is_err());
+    }
 }

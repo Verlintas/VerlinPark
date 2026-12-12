@@ -775,7 +775,7 @@ pub(super) fn tool_schemas_with_capabilities(
                 "type": "object",
                 "properties": {
                     "approved": {"type": "boolean"},
-                    "summary": {"type": "string", "description": "Evidence and decision, max 2000 chars"}
+                    "summary": {"type": "string", "maxLength": 2000, "description": "Evidence and decision; keep it under 2000 chars (longer text is truncated)"}
                 },
                 "required": ["approved", "summary"]
             }),

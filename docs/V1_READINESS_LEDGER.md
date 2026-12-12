@@ -79,6 +79,16 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   idle/summary rerun is still required.
 - `scripts/live-team-smoke.sh` now supports `SMOKE_AUTO=1`, `SMOKE_TASKS=3`,
   and treats `paused` as a stop state so the task/queue assertions still run.
+- Clean Auto Budget rerun (2026-12-12): 2 Workers, 87 calls, 1,265,068 input /
+  31,260 output / 1,128,960 cache read (89.24% hit), 2/2 completed, 2/2 merged,
+  9 `done` effects / 0 `unknown`, 6 unittest cases, all agents `idle`, session
+  `idle`, no `session.auto_paused`. This closes BUDGET-TEAMPLAN's clean-finish
+  evidence.
+- Live defect found in the first Auto rerun: a Verifier produced valid-looking
+  `submit_verdict` summaries of 3,389/2,449/2,113 chars and the 2,000-char bound
+  rejected all three, failing T1 after a retry loop. A non-empty long summary is
+  now truncated to 2,000 chars instead of rejected; the schema advertises the
+  bound. The clean rerun proves the fix. Missing/empty summaries still fail.
 
 ## Guided effect recovery and blob-cap drill (2026-12-12)
 
@@ -94,7 +104,7 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   `vp backup-verify --blob-limit` expose the cap. A new real two-blob drill
   proves `partial` is invalid with `anchor_update = None`, and a full follow-up
   verification with the same anchor is valid and advances it.
-- Evidence: **5,201 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0286.
+- Evidence: **5,203 Rust passed / 0 failed / 6 ignored**; Swift 802. ADR-0286.
 
 ## Bounded in-run plan revision (2026-12-12)
 

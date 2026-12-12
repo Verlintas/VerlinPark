@@ -396,7 +396,9 @@ verification advances the anchor. A live Auto Budget three-Worker run used two
 extensions and merged 3/3 tasks but then paused on `no_progress` before the
 Leader summary; pause/resume now marks the acting agent `paused`/`running`, and
 a completed plan gets a bounded 3-turn Leader finish window before that pause.
-ADR-0286. Tests: 5,201 Rust passed / 0 failed / 6 ignored; Swift 802
+A clean live Auto Budget two-Worker rerun then ended `idle` with 2/2 merged and
+0 unknown effects; Verifier summaries over 2,000 chars are truncated instead of
+rejected. ADR-0286. Tests: 5,203 Rust passed / 0 failed / 6 ignored; Swift 802
 (670 app + 132 helper).
 
 ## Commands

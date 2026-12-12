@@ -69,7 +69,7 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | SEC-PERSIST | **S0** | **Closed for V1 scope (2026-12-10)** | Duplicate journal/effect copies redacted; read-only `session.secret_exposure`; project `acknowledge_execution_inputs`. A-class execution inputs and artifact/source bytes remain raw by explicit non-goal; no encryption/historical scrub/bundle sanitization. ADR-0283/0284. |
 | COMPUTER-CODE | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `ProjectRunPolicy.experimental_tools` defaults off and gates `computer`/`run_script`; helper/probe is not consent. ADR-0282. |
 | SHELL-TRUST | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `project.add` records hardened (default) or standard trust; invalid values fail closed. ADR-0282. |
-| BUDGET-TEAMPLAN | S1 | Live evidence (2026-12-12) | One live Auto Budget run with 3 concurrent Workers: 2 auto extensions, 181 calls, 3/3 completed and merged, 0 unknown effects, then a `no_progress` pause after the plan finished. Pause/resume now marks the acting agent `paused`/`running`, and a completed plan gets a bounded 3-turn finish window instead of an immediate pause. A clean live idle/summary rerun and operator-resume evidence remain. |
+| BUDGET-TEAMPLAN | S1 | Closed (live, 2026-12-12) | A clean live Auto Budget two-Worker rerun ended `idle`: 87 calls, 1,265,068 input / 31,260 output / 1,128,960 cache read (89.24% hit), 2/2 completed and merged, 9 done / 0 unknown effects, 6 tests, all agents idle, no pause. The earlier 3-Worker run completed 3/3 under two extensions but paused before its summary; the plan-complete finish window and verdict-summary truncation fixed both observed causes. |
 | PLAN-REVISE | S1 | Implemented locally (2026-12-12) | Leader-only `revise_team_plan` appends 1–5 tasks in-run; active/completed tasks protected; normal scheduler/Verifier/Integrator gates. ADR-0285. |
 | BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
 | EFFECT-RECOVERY | S1 | Implemented locally (2026-12-12) | `session.effects.guide`/`vp effect-guide` gives deterministic probe and evidence guidance; Leader-only `effect_guide`/`effect_reconcile` tools, with HostState approval for the decision, record an explicit reconcile without retry. ADR-0286. |
@@ -209,11 +209,9 @@ the full current CUSTOS design and remote evidence remain in scope.
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
    run the live/VM acceptance that proves default-off and hardened project-add.
-3. **Auto Budget completion/resume live proof** — the live 3-Worker run paused
-   before the Leader summary; a bounded 3-turn plan-complete finish window and
-   truthful paused/running agent rows are implemented and unit-tested, but the
-   live idle/summary rerun and operator-resume evidence remain. EFFECT-RECOVERY
-   and BACKUP-CAP are implemented locally (ADR-0286).
+3. **Operator-resume proof for a paused Auto Budget session** — the clean live
+   run finished idle; the paused-path resume is unit-tested but not live-run.
+   EFFECT-RECOVERY and BACKUP-CAP are implemented locally (ADR-0286).
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
    (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
 5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release
@@ -229,4 +227,4 @@ the full current CUSTOS design and remote evidence remain in scope.
 - `crates/vp-custos/src/charter.rs` (REC-01/02 `implemented: false`)
 - `scripts/release-preflight.sh`, `package-release.sh`,
   `backup-restore-drill.sh`; `dist/` artifacts dated 2026-11-30
-- Current recorded suite: 5,201 Rust / 0 failed / 6 ignored; 802 Swift.
+- Current recorded suite: 5,203 Rust / 0 failed / 6 ignored; 802 Swift.

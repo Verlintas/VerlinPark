@@ -27,6 +27,21 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-12 Clean live Auto Budget completion
+
+- A clean live Auto Budget two-Worker rerun ended `idle`: 87 calls, 1,265,068
+  input / 31,260 output / 1,128,960 cache read (89.24% hit), 2/2 tasks
+  completed and merged, 9 done effects / 0 unknown, 6 unittest cases, all
+  agents idle, no `session.auto_paused`.
+- The first rerun exposed a real Verifier failure: three `submit_verdict`
+  summaries of 3,389/2,449/2,113 chars were rejected by the 2,000-char bound,
+  so T1 failed after the retry loop. A non-empty long summary is now truncated
+  to 2,000 chars; the schema advertises the bound; empty/missing summaries still
+  fail. Tests cover both.
+- This closes the clean Auto Budget completion evidence for BUDGET-TEAMPLAN;
+  operator-resume of a paused Auto session remains unit-tested only.
+
+---
 ## 2026-12-12 Guided effect recovery and blob-cap drill
 
 - Read-only `session.effects.guide` / `vp effect-guide` returns a deterministic
