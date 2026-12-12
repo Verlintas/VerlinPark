@@ -27,6 +27,17 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-13 Full release preflight after the cap sweep
+
+- `./scripts/release-preflight.sh full` passed on `3ae82cca`: fmt, clippy,
+  v1 ZIP and signed/encrypted repository restore drill, `vp bench scale`
+  (100 tasks/10 workers, 17/17 checks), `vp bench fault` (5/5 cases, 27/27
+  checks), prompt audit, Xcode tests, and release binaries.
+- It also caught and fixed an `items_after_test_module` lint in
+  `engine/effects.rs`; no behavior change.
+- Rust full suite remains 5,205 passed / 0 failed / 6 ignored; Swift 802.
+
+---
 ## 2026-12-12 Capability-first authoritative text bounds
 
 - Found and fixed the class behind the live Verifier failure: low caps on

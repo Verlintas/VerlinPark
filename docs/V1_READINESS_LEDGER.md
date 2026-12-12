@@ -90,6 +90,13 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   now truncated to 2,000 chars instead of rejected; the schema advertises the
   bound. The clean rerun proves the fix. Missing/empty summaries still fail.
 
+## Full release preflight after the cap sweep (2026-12-13)
+
+- `./scripts/release-preflight.sh full` passed on `3ae82cca`: fmt, clippy,
+  backup drill, scale/fault/prompt bench, Xcode tests, release binaries.
+- Caught and fixed an `items_after_test_module` clippy failure in
+  `engine/effects.rs`; behavior unchanged.
+
 ## Capability-first authoritative text bounds (2026-12-12)
 
 - Live Verifier failure: three valid `submit_verdict` summaries of 3,389/2,449/
