@@ -19,6 +19,10 @@ API_KEY=${DEEPSEEK_API_KEY:-${VERLINPARK_LIVE_API_KEY:-}}
 BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
 TOKEN_BUDGET=${SMOKE_TOKEN_BUDGET:-1500000}
 TIMEOUT_SECS=${SMOKE_TIMEOUT_SECS:-1800}
+AUTO=${SMOKE_AUTO:-0}
+TASKS=${SMOKE_TASKS:-2}
+AUTO_INITIAL=${SMOKE_AUTO_INITIAL:-500000}
+AUTO_HARD=${SMOKE_AUTO_HARD:-4000000}
 
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/vp-team-data.XXXXXX")
 REPO=$(mktemp -d "${TMPDIR:-/tmp}/vp-team-repo.XXXXXX")
@@ -63,8 +67,29 @@ PROJECT_JSON=$("$VP" --data-dir "$DATA" --json project-add "$REPO" --name live-t
 PROJECT=$(printf '%s' "$PROJECT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 "$VP" --data-dir "$DATA" --json custos-policy-set "$PROJECT" --acknowledge-observer >/dev/null
 
-PROMPT='Create a two-task TeamPlan in one department named Core, then submit and run it. T1: create app/calc.py with add(a,b) and subtract(a,b), plus tests/test_calc.py using unittest. T2: create app/greet.py with greet(name) returning "Hello, <name>!", plus tests/test_greet.py using unittest. Write scopes must be disjoint: T1 = app/calc.py, tests/test_calc.py; T2 = app/greet.py, tests/test_greet.py. Both tasks must run their tests and commit. Do not modify README.md. After both tasks merge, report the plan result.'
-SESSION_JSON=$("$VP" --data-dir "$DATA" --json session-new "$PROJECT" "$PROMPT" --token-budget "$TOKEN_BUDGET" --time-budget-secs "$TIMEOUT_SECS")
+case "$TASKS" in
+    2)
+        PROMPT='Create a two-task TeamPlan in one department named Core, then submit and run it. T1: create app/calc.py with add(a,b) and subtract(a,b), plus tests/test_calc.py using unittest. T2: create app/greet.py with greet(name) returning "Hello, <name>!", plus tests/test_greet.py using unittest. Write scopes must be disjoint: T1 = app/calc.py, tests/test_calc.py; T2 = app/greet.py, tests/test_greet.py. Both tasks must run their tests and commit. Do not modify README.md. After both tasks merge, report the plan result.'
+        ;;
+    3)
+        PROMPT='Create a three-task TeamPlan in one department named Core, then submit and run it. T1: create app/calc.py with add(a,b) and subtract(a,b), plus tests/test_calc.py using unittest. T2: create app/greet.py with greet(name) returning "Hello, <name>!", plus tests/test_greet.py using unittest. T3: create app/stats.py with mean(values) and median(values), plus tests/test_stats.py using unittest. Write scopes must be disjoint: T1 = app/calc.py, tests/test_calc.py; T2 = app/greet.py, tests/test_greet.py; T3 = app/stats.py, tests/test_stats.py. All tasks must run their tests and commit. Do not modify README.md. After all tasks merge, report the plan result.'
+        ;;
+    *) echo "error: SMOKE_TASKS must be 2 or 3" >&2; exit 2 ;;
+esac
+
+if [[ "$AUTO" == "1" ]]; then
+    "$VP" --data-dir "$DATA" --json project-auto-budget-set "$PROJECT" \
+        --enabled true \
+        --initial-token-budget "$AUTO_INITIAL" \
+        --hard-token-cap "$AUTO_HARD" \
+        --hard-wall-clock-secs "$TIMEOUT_SECS" \
+        --extend-ratio 0.25 \
+        --max-multiplier 8 \
+        --max-turns-per-run 40 >/dev/null
+    SESSION_JSON=$("$VP" --data-dir "$DATA" --json session-new "$PROJECT" "$PROMPT" --auto --max-token "$AUTO_HARD" --max-hours "$(python3 -c "print($TIMEOUT_SECS/3600)")")
+else
+    SESSION_JSON=$("$VP" --data-dir "$DATA" --json session-new "$PROJECT" "$PROMPT" --token-budget "$TOKEN_BUDGET" --time-budget-secs "$TIMEOUT_SECS")
+fi
 SESSION=$(printf '%s' "$SESSION_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 echo "session=$SESSION"
 
@@ -72,7 +97,7 @@ STATUS=unknown
 for _ in $(seq 1 700); do
     SESSIONS=$("$VP" --data-dir "$DATA" --json sessions --project "$PROJECT" 2>/dev/null || true)
     STATUS=$(printf '%s' "$SESSIONS" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((r["status"] for r in d["sessions"] if r["id"]==sys.argv[1]), "missing"))' "$SESSION" 2>/dev/null || echo missing)
-    case "$STATUS" in idle|failed|cancelled|landed|missing) break ;; esac
+    case "$STATUS" in idle|paused|failed|cancelled|landed|missing) break ;; esac
     sleep 3
 done
 echo "status=$STATUS"
@@ -97,6 +122,10 @@ test -f "$WORKTREE/app/calc.py"
 test -f "$WORKTREE/tests/test_calc.py"
 test -f "$WORKTREE/app/greet.py"
 test -f "$WORKTREE/tests/test_greet.py"
+if [[ "$TASKS" == "3" ]]; then
+    test -f "$WORKTREE/app/stats.py"
+    test -f "$WORKTREE/tests/test_stats.py"
+fi
 (cd "$WORKTREE" && python3 -m unittest discover -s tests -v > "$DATA/tests.log" 2>&1) || { cat "$DATA/tests.log" >&2; exit 1; }
 grep -Eq "Ran [0-9]+ tests" "$DATA/tests.log" || { cat "$DATA/tests.log" >&2; exit 1; }
 grep -q "^OK" "$DATA/tests.log" || { cat "$DATA/tests.log" >&2; exit 1; }
@@ -105,11 +134,12 @@ python3 - "$DATA/tasks.json" "$DATA/queue.json" <<'PY'
 import json, sys
 tasks=json.load(open(sys.argv[1]))["tasks"]
 queue=json.load(open(sys.argv[2]))["entries"]
-assert len(tasks) >= 2, tasks
-assert all(t["status"]=="completed" for t in tasks[:2]), tasks
+expected = int(__import__("os").environ.get("SMOKE_TASKS", "2"))
+assert len(tasks) >= expected, tasks
+assert all(t["status"]=="completed" for t in tasks[:expected]), tasks
 merged=[e for e in queue if e["status"]=="merged"]
-assert len(merged) >= 2, queue
-print("tasks=2 completed; queue merged=%d; both modules and 4 tests present" % len(merged))
+assert len(merged) >= expected, queue
+print("tasks=%d completed; queue merged=%d; all modules and tests present" % (expected, len(merged)))
 PY
 
-echo "live two-task TeamPlan smoke passed; key was never written to disk"
+echo "live TeamPlan smoke passed ($TASKS task(s), auto=$AUTO, status=$STATUS); key was never written to disk"

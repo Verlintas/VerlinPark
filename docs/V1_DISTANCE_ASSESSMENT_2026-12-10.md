@@ -69,7 +69,7 @@ V1 requires S0/S1 empty and S2 items affecting VerlinPark empty
 | SEC-PERSIST | **S0** | **Closed for V1 scope (2026-12-10)** | Duplicate journal/effect copies redacted; read-only `session.secret_exposure`; project `acknowledge_execution_inputs`. A-class execution inputs and artifact/source bytes remain raw by explicit non-goal; no encryption/historical scrub/bundle sanitization. ADR-0283/0284. |
 | COMPUTER-CODE | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `ProjectRunPolicy.experimental_tools` defaults off and gates `computer`/`run_script`; helper/probe is not consent. ADR-0282. |
 | SHELL-TRUST | S1 | Implemented locally (2026-12-10); live/VM acceptance pending | `project.add` records hardened (default) or standard trust; invalid values fail closed. ADR-0282. |
-| BUDGET-TEAMPLAN | S1 | Open | Live plans used fixed 8M budgets. One live Auto Budget multi-Worker run is required. |
+| BUDGET-TEAMPLAN | S1 | Live evidence (2026-12-12) | One live Auto Budget run with 3 concurrent Workers: 2 auto extensions, 181 calls, 3/3 completed and merged, 0 unknown effects, then a `no_progress` pause after the plan finished. Leader/agent pause status is now truthful. Auto Budget as a *user-facing completion flow* still needs a clean idle/summary pass and operator-resume evidence. |
 | PLAN-REVISE | S1 | Implemented locally (2026-12-12) | Leader-only `revise_team_plan` appends 1–5 tasks in-run; active/completed tasks protected; normal scheduler/Verifier/Integrator gates. ADR-0285. |
 | BUDGET-PARTIAL | S1 | Partial | V1-D11 stale relative to R3b/R4a but not closed; cost-weighted settlement/live proof remains. |
 | EFFECT-RECOVERY | S1 | Implemented locally (2026-12-12) | `session.effects.guide`/`vp effect-guide` gives deterministic probe and evidence guidance; Leader-only `effect_guide`/`effect_reconcile` tools, with HostState approval for the decision, record an explicit reconcile without retry. ADR-0286. |
@@ -183,8 +183,8 @@ target-only banner. Remaining:
    test/duration; run 3 baseline tasks on it; freeze scope and choose `v1.0.0`
    vs `v0.1.0`.
 2. **Close S1**: run the COMPUTER-CODE/SHELL-TRUST live/VM acceptance, then
-   BACKUP-CAP; get live BUDGET-TEAMPLAN/EFFECT-RECOVERY evidence. SEC-PERSIST
-   is closed for V1 scope by ADR-0283/0284; PLAN-REVISE landed 2026-12-12.
+   BACKUP-CAP and live Auto Budget evidence already landed 2026-12-12; SEC-PERSIST
+   is closed for V1 scope by ADR-0283/0284.
 3. **CUSTOS**: primary-machine Observer acceptance; implement/VM-drill L4
    REC-01/02; drill the remaining L2b–L3d/REC-03/04; decide whether the
    deterministic diagnosis engine/`custos bench` are V1 or explicitly
@@ -209,9 +209,10 @@ the full current CUSTOS design and remote evidence remain in scope.
 1. **Phase 0 VerlinPark baseline** — gates every acceptance scenario.
 2. **COMPUTER-CODE + SHELL-TRUST (S1)** — implementation landed 2026-12-10;
    run the live/VM acceptance that proves default-off and hardened project-add.
-3. **Live BUDGET-TEAMPLAN (Auto Budget multi-Worker) evidence** — the remaining
-   S1 evidence gap; EFFECT-RECOVERY and BACKUP-CAP are implemented locally
-   (ADR-0286).
+3. **Auto Budget completion/resume UX** — the live 3-Worker run completed and
+   merged all tasks but paused on `no_progress` before the Leader summary;
+   prove operator resume and a clean idle finish. EFFECT-RECOVERY and
+   BACKUP-CAP are implemented locally (ADR-0286).
 4. **CUSTOS Observer primary-machine acceptance + CUSTOS Advanced L4
    (REC-01/02)** — Observer never installed; L4 absent; only three VM drills.
 5. **Live acceptance scenarios + 72h soak + Auto Budget multi-Worker + release

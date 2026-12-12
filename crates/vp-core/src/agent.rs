@@ -2660,6 +2660,18 @@ impl AutoBudgetRuntime {
     ) -> Result<bool> {
         self.pause(engine, session, control, budget, reason, status, details)
             .await?;
+        // The session is paused and the run is waiting; the acting agent must
+        // not keep advertising `running` while no provider/tool call can run.
+        // Data-path sessions always have a Leader row; a bare test/service
+        // session may not, so only update an existing row.
+        if engine
+            .list_agents(&session.id)
+            .await?
+            .iter()
+            .any(|agent| agent.id == spec.id)
+        {
+            engine.update_agent_status(&spec.id, "paused").await?;
+        }
         // Stop the active wall clock before the wait. The guard keeps repeated
         // pause transitions idempotent; `resume_clock` shifts the run clock
         // forward by exactly the paused interval.
@@ -2674,6 +2686,14 @@ impl AutoBudgetRuntime {
         control.arm_preemption_deadline(budget.wall_clock_deadline(), control.preemption_policy());
         if !resumed {
             return Ok(false);
+        }
+        if engine
+            .list_agents(&session.id)
+            .await?
+            .iter()
+            .any(|agent| agent.id == spec.id)
+        {
+            engine.update_agent_status(&spec.id, "running").await?;
         }
         if self.owns_turns {
             self.clear_paused_after_operator_resume(engine, &session.id)

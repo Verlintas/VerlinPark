@@ -8,6 +8,21 @@
 
 ---
 
+## 2026-12-12 Live Auto Budget three-Worker run
+
+- Live Auto Budget three-task TeamPlan: 3 concurrent Workers, 2 automatic
+  extensions, effective budget 3,814,699, 181 calls, 2,985,324 input / 86,570
+  output / 2,758,784 cache read (92.41% hit); 3/3 tasks completed and merged,
+  13 done effects / 0 unknown, 16 unittest cases pass.
+- The no-progress guard paused the Leader after the plan finished, before its
+  summary, so the session ended `paused`. This is recorded as a completion-flow
+  gap, not a successful idle finish.
+- Pause now marks the acting agent `paused`; a successful resume returns it to
+  `running`, and final completion reaches `idle`. Tests assert both.
+- The live smoke script supports Auto Budget and 3 tasks and stops on `paused`
+  so plan/task assertions still run. Key stays environment-only.
+
+---
 ## 2026-12-12 Guided effect recovery and blob-cap drill
 
 - Read-only `session.effects.guide` / `vp effect-guide` returns a deterministic

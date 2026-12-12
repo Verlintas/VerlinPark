@@ -392,8 +392,11 @@ Manager filters both tools out; Leader target 55 and orchestrator 44.
 `RepositoryVerifyOptions.blob_verify_limit` (default 100,000) and
 `vp backup-verify --blob-limit` make the cap configurable; a real two-blob
 repository drill proves `partial` is invalid with no anchor update, then a full
-verification advances the anchor. ADR-0286. Tests: 5,199 Rust passed / 0 failed
-/ 6 ignored; Swift 802 (670 app + 132 helper).
+verification advances the anchor. A live Auto Budget three-Worker run used two
+extensions and merged 3/3 tasks but then paused on `no_progress` before the
+Leader summary; pause/resume now marks the acting agent `paused`/`running`.
+ADR-0286. Tests: 5,199 Rust passed / 0 failed / 6 ignored; Swift 802
+(670 app + 132 helper).
 
 ## Commands
 

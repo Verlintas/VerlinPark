@@ -57,6 +57,25 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live Auto Budget three-Worker run (2026-12-12)
+
+- Live `deepseek-v4.1-flash-1017` three-task TeamPlan under Auto Budget:
+  3 Workers started concurrently, 2 automatic budget extensions, effective
+  token budget 3,814,699, 181 provider calls, 2,985,324 input / 86,570 output /
+  2,758,784 cache read (92.41% hit).
+- 3/3 plan tasks completed, 3/3 merge entries `merged`, 13 `done` effects and
+  0 `unknown`, 16 unittest cases pass. No hard-cap or completion-reserve stop.
+- After all tasks merged, the no-progress policy paused the Leader at turn 11
+  (`turns_without_progress = 6`) before its final summary, so the session ended
+  `paused`, not `idle`. This is the intended read-only no-progress guard, not a
+  task failure, but it is not a clean Auto Budget completion flow.
+- A plan Worker pause now marks the acting agent row `paused`, and a successful
+  resume returns it to `running`; tests assert the Leader row is `paused` at a
+  no-progress pause and `idle` after operator top-up/resume. The live run
+  predates this projection fix.
+- `scripts/live-team-smoke.sh` now supports `SMOKE_AUTO=1`, `SMOKE_TASKS=3`,
+  and treats `paused` as a stop state so the task/queue assertions still run.
+
 ## Guided effect recovery and blob-cap drill (2026-12-12)
 
 - Added read-only `Engine::effect_guide` / `session.effects.guide` /

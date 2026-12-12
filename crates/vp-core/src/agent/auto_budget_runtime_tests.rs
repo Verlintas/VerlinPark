@@ -160,7 +160,8 @@ async fn harness_with_delay(
 
 impl Harness {
     async fn create_auto(&self, policy: AutoBudgetPolicy) -> Session {
-        self.engine
+        let session = self
+            .engine
             .create_session_with_budget_options(
                 self.project.id.clone(),
                 "auto budget runtime".into(),
@@ -173,7 +174,14 @@ impl Harness {
                 false,
             )
             .await
-            .unwrap()
+            .unwrap();
+        // The daemon creates the Leader row at session creation; mirror that
+        // here so pause/resume status assertions exercise the real projection.
+        self.engine
+            .create_leader_agent(&session.id, "test")
+            .await
+            .unwrap();
+        session
     }
 
     async fn create_fixed(&self, token_budget: Option<u64>) -> Session {
@@ -802,6 +810,13 @@ async fn operator_top_up_applies_at_the_next_turn_and_reaches_idle() {
     assert_eq!(raised.budget.effective_token_budget, Some(2_000_000));
     assert!(harness.service.resume(&session.id).await.unwrap());
     wait_for_status(&harness.engine, &session.id, &["idle"]).await;
+    let agents = harness.engine.list_agents(&session.id).await.unwrap();
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent.role == "leader" && agent.status == "idle"),
+        "{agents:?}"
+    );
 
     assert_eq!(harness.provider.calls(), 2);
     let resumed =
@@ -859,6 +874,13 @@ async fn no_progress_read_only_turns_pause_with_bounded_evidence() {
     let pauses = wait_for_event_count(&harness.engine, &session.id, "session.auto_paused", 1).await;
     assert_eq!(pauses[0].payload["reason"], "no_progress");
     assert_eq!(harness.provider.calls(), 2);
+    let agents = harness.engine.list_agents(&session.id).await.unwrap();
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent.role == "leader" && agent.status == "paused"),
+        "{agents:?}"
+    );
     let evidence = &pauses[0].payload["details"];
     assert_eq!(evidence["schema"], "verlinpark.no_progress/v1");
     assert!(evidence["recent_evidence"].is_array());
