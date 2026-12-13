@@ -27,6 +27,17 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-13 GUI real-machine acceptance pass
+
+- Launched the Debug app on an isolated data dir (owner instance untouched) and
+  created a live one-task TeamPlan from the GUI composer.
+- Verified the live team graph, running state, resource-governor
+  `completion_reserve_tokens` pause banner, `Resume requested`, blocked→
+  completed transition, Verifier APPROVED, merged 1/1, and idle.
+- Remaining Scenario 6/8 GUI proof: diff selection, commit/discard, land,
+  daemon restart, backup/restore, direct Worker/inbox messaging, redaction.
+
+---
 ## 2026-12-13 Live priced one-task TeamPlan + land
 
 - Configured test role prices and ran a live one-task plan: 61 calls,

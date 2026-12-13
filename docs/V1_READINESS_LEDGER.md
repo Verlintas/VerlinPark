@@ -57,6 +57,23 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## GUI real-machine acceptance pass (2026-12-13)
+
+- Launched the built Debug app against an isolated `VERLINPARK_DATA_DIR` and
+  pre-created project; the existing owner app instance was left untouched.
+- Used the GUI composer to start a live one-task TeamPlan. The Stage showed the
+  live team graph (Leader/Manager/Worker/Labour/Verifier), running status, task
+  progress, token/context cards, and the Verifier's `APPROVED` result.
+- The run hit the resource governor's `completion_reserve_tokens` pause; the
+  GUI displayed `PAUSED BY RESOURCE GOVERNOR`, the completion-reserve reason,
+  and accepted `Resume requested`. After an operator top-up/retry/resume, the
+  task completed and merged 1/1 (5 done effects, no unknown).
+- This is partial Scenario 6/8 evidence: GUI session creation, live run, team
+  graph, pause banner/resume request, blocked→completed transition, Verifier
+  approval, and merged state. GUI diff selection, commit/discard dialogs, land,
+  daemon restart, backup/restore, and direct Worker/inbox messaging remain
+  unverified.
+
 ## Live priced one-task TeamPlan + land (2026-12-13)
 
 - Configured test role prices through `agent.configure`
