@@ -73,7 +73,14 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   temp repo `main` advanced to `a414b54`; session is `landed`.
 - Killing the daemon caused the app to spawn a new daemon (new pid/discovery)
   without operator action; this is partial GUI restart evidence.
-- Consequence: Scenario 6 still needs GUI commit/discard and backup/restore.
+- GUI commit/discard also pass: with an uncommitted fixture, Changes showed
+  Commit (`提交`) and Discard (`删除`); Commit opened `Commit worktree`, applied
+  `29d0b9c`, and left the worktree clean. A second untracked fixture plus the
+  Discard confirmation removed it and left the worktree clean again.
+- Note: macOS AX `AXPress` may return `-25205` after the action already fired;
+  verify by the resulting repo/session state, not only the press return code.
+- Consequence: Scenario 6 still needs GUI backup/restore and a visible reconnect
+  UI proof.
 
 ## GUI real-machine acceptance pass (2026-12-13)
 

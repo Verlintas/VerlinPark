@@ -36,8 +36,10 @@
   the 2-file/32-insertion diff, pressed 落地, confirmed `Land into main`, and
   landed `main` at `a414b54` (4 tests pass, session `landed`).
 - Killed the daemon; the app spawned a new daemon and rewrote discovery without
-  operator action (partial restart evidence). GUI commit/discard and
-  backup/restore remain.
+  operator action (partial restart evidence).
+- GUI commit: Commit dialog applied `29d0b9c`; worktree clean. GUI discard:
+  Discard confirmation removed a second untracked fixture; worktree clean.
+- Remaining Scenario 6: GUI backup/restore and visible reconnect UI proof.
 
 ---
 ## 2026-12-13 GUI real-machine acceptance pass
