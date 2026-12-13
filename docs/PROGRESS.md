@@ -27,6 +27,15 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-13 GUI segmented-control accessibility
+
+- Added accessibility labels/identifiers to `VPSegment` buttons (Collab,
+  Preview, Showcase, Changes, Files, Sources, Plan) and rebuilt the Debug app.
+- The AX tree still hides the labels for the custom control, so GUI
+  diff/commit/discard/land automation remains blocked; recorded as an
+  accessibility/automation gap rather than a functional failure.
+
+---
 ## 2026-12-13 GUI real-machine acceptance pass
 
 - Launched the Debug app on an isolated data dir (owner instance untouched) and

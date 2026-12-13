@@ -491,6 +491,8 @@ struct VPSegmentedControl<Value: Hashable>: View {
                         hovered = nil
                     }
                 }
+                .accessibilityLabel(segment.title)
+                .accessibilityIdentifier("vp-segment-\(segment.title)")
                 .accessibilityAddTraits(selection == segment.value ? .isSelected : [])
             }
         }

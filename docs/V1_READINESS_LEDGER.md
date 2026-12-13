@@ -57,6 +57,18 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## GUI segmented-control accessibility gap (2026-12-13)
+
+- The Studio `Collab/Preview` and `PreviewMode` custom segmented controls render
+  icon/title buttons without an accessibility label in the AX tree. Automation
+  can see the buttons but not which one is `Changes`, `Files`, or `Preview`, so
+  GUI diff/land automation cannot target them reliably.
+- Added `accessibilityLabel`/`accessibilityIdentifier` to every `VPSegment`
+  button and rebuilt the Debug app. The identifiers are present in code, but
+  the current AX tree still does not surface the labels; this remains an
+  automation/accessibility gap, not a functional GUI failure.
+- Consequence: Scenario 6 GUI diff/commit/discard/land remains partial.
+
 ## GUI real-machine acceptance pass (2026-12-13)
 
 - Launched the built Debug app against an isolated `VERLINPARK_DATA_DIR` and
