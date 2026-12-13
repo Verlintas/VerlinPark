@@ -64,10 +64,16 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   can see the buttons but not which one is `Changes`, `Files`, or `Preview`, so
   GUI diff/land automation cannot target them reliably.
 - Added `accessibilityLabel`/`accessibilityIdentifier` to every `VPSegment`
-  button and rebuilt the Debug app. The identifiers are present in code, but
-  the current AX tree still does not surface the labels; this remains an
-  automation/accessibility gap, not a functional GUI failure.
-- Consequence: Scenario 6 GUI diff/commit/discard/land remains partial.
+  button and rebuilt the Debug app. The native AX API exposes the labels and ids
+  (`vp-segment-Collab/Preview/Showcase/变更/文件/Sources/计划`), but the Orca
+  `treeText` renderer omits them; automation must query AX descriptions/ids
+  directly.
+- Using AX identifiers, the GUI switched to Preview → Changes, showed the
+  2-file/32-insertion diff, pressed `落地`, confirmed `Land into main`, and the
+  temp repo `main` advanced to `a414b54`; session is `landed`.
+- Killing the daemon caused the app to spawn a new daemon (new pid/discovery)
+  without operator action; this is partial GUI restart evidence.
+- Consequence: Scenario 6 still needs GUI commit/discard and backup/restore.
 
 ## GUI real-machine acceptance pass (2026-12-13)
 

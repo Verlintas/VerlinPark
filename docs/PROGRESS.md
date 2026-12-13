@@ -30,10 +30,14 @@
 ## 2026-12-13 GUI segmented-control accessibility
 
 - Added accessibility labels/identifiers to `VPSegment` buttons (Collab,
-  Preview, Showcase, Changes, Files, Sources, Plan) and rebuilt the Debug app.
-- The AX tree still hides the labels for the custom control, so GUI
-  diff/commit/discard/land automation remains blocked; recorded as an
-  accessibility/automation gap rather than a functional failure.
+  Preview, Showcase, 变更, 文件, Sources, 计划) and rebuilt the Debug app. The
+  native AX API exposes them; the Orca treeText renderer omits them.
+- Using AX descriptions/ids, the GUI switched to Preview → Changes, displayed
+  the 2-file/32-insertion diff, pressed 落地, confirmed `Land into main`, and
+  landed `main` at `a414b54` (4 tests pass, session `landed`).
+- Killed the daemon; the app spawned a new daemon and rewrote discovery without
+  operator action (partial restart evidence). GUI commit/discard and
+  backup/restore remain.
 
 ---
 ## 2026-12-13 GUI real-machine acceptance pass
