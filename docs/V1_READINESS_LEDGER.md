@@ -57,6 +57,22 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live two-Manager cross-module Scenario 2 (2026-12-14)
+
+- Two live Managers (Core and Integration) ran four tasks: T1
+  `app/core_math.py`, T2 `app/core_strings.py`, T3 composed `app/service.py`,
+  and T4 `tests/test_service.py`.
+- T1-T3 merged. T4's Worker committed only the tests but left an out-of-scope
+  debug edit (`app/service.py` appending `"X"`) and `out.txt` uncommitted; the
+  integration scope guard correctly rejected it. No merge or gate was bypassed.
+- Operator plan revision 1 replaced failed T4 with tests-only T5; T5 passed,
+  verified, and merged. 4/4 tasks merged, 15 `done` effects / 0 `unknown`,
+  11 unittest cases pass.
+- 228 provider calls; 4,357,104 input / 112,929 output / 3,886,208 cache read
+  (89.19% hit). `vp land` advanced `main` to `602f2fc`; session `landed`.
+- This closes acceptance Scenario 2's multi-Manager cross-module + live land
+  path, with the scope-violation/revision behavior recorded rather than hidden.
+
 ## GUI idle identity inbox and bounds (2026-12-14)
 
 - Created a Leader identity plus an approved Manager under it and a Worker

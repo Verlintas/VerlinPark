@@ -27,6 +27,17 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-14 Live two-Manager cross-module Scenario 2
+
+- Two live Managers and four tasks: Core math + strings leaves, composed
+  service, and service tests.
+- T4 left out-of-scope `app/service.py` + `out.txt` changes uncommitted and was
+  correctly blocked by the integration scope guard. Plan revision 1 replaced it
+  with tests-only T5, which merged.
+- 4/4 tasks merged, 15 done / 0 unknown effects, 11 tests pass; 228 calls,
+  89.19% cache hit; land `602f2fc`, session `landed`. Scenario 2 passes.
+
+---
 ## 2026-12-14 GUI idle identity inbox and bounds
 
 - Created Leader/Manager/Worker identities and sent one inbox message to each;

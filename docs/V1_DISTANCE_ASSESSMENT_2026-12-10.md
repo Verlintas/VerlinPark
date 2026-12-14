@@ -86,7 +86,7 @@ closed.
 | # | Scenario | Status | Missing proof |
 |---|---|---|---|
 | 1 | Small bug fix + land | Pass (live, configured prices) | A live one-task TeamPlan with configured test role prices cost $0.14745 (61 calls; 1,014,593 input / 31,285 output / 903,936 cache read), completed and merged 1/1 with 5 done effects, then `vp land` advanced a real temp repo `main` to `6732830`; 6 unittest cases pass and the session is `landed`. Prices are configured test prices, not a vendor invoice. |
-| 2 | Cross-module feature | Partial | Multiple live Managers; live Verifier rejection → fix; live land |
+| 2 | Cross-module feature | Pass (live, 2026-12-14) | Two live Managers (Core + Integration); T1/T2 leaf modules, T3 composed service, 4/4 merged after replacing a scope-violating T4 with tests-only T5; 228 calls, 4,357,104 input / 112,929 output / 3,886,208 cache read (89.19% hit), 15 done / 0 unknown effects, 11 tests, land `602f2fc`, session `landed`. T4’s out-of-scope `app/service.py` debug edit + `out.txt` were correctly blocked; no gate was bypassed. |
 | 3 | Large plan | Partial | Live 50–100 tasks, real conflict, retry |
 | 4 | Long session | Partial | Live 50+ turns, compaction, Auto Budget, pause/resume, stream failure |
 | 5 | Crash/restart | Pass (narrow) | Top-level journal resume; mid-merge kill; disk/network faults |
