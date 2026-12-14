@@ -356,6 +356,16 @@ struct CollabGraphContent: View {
                 .onTapGesture {
                     onSelect(node.id)
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(node.kind.rawValue) \(node.name)")
+                .accessibilityIdentifier("collab-node-\(node.id)")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    onSelect(node.id)
+                }
+                .accessibilityAction(named: Text("Inspect")) {
+                    onSelect(node.id)
+                }
             }
         }
         .frame(width: layout.size.width, height: layout.size.height)

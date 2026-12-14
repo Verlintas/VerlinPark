@@ -57,6 +57,19 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## GUI Collab direct-channel accessibility (2026-12-14)
+
+- Collab graph nodes are now accessibility elements with stable ids
+  (`collab-node-<agent>`), labels (`worker Core · ...`), and an Inspect action.
+  Selecting a running Worker via AX opened the Agent inspector.
+- The inspector showed `DIRECT CHANNEL`, `Active run · this is queued as
+  steering and delivered before the Agent's next provider request`,
+  `0/4000`, and a `发送` button; an idle Worker correctly showed `no live run`
+  and refused the message.
+- The message editor itself is not exposed as an AX text field/area, so a GUI
+  send could not be completed by automation. Scenario 8 remains partial:
+  successful GUI send, idle identity inbox, and redaction/bounds proof.
+
 ## GUI segmented-control accessibility gap (2026-12-13)
 
 - The Studio `Collab/Preview` and `PreviewMode` custom segmented controls render

@@ -27,6 +27,15 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-14 GUI Collab direct-channel accessibility
+
+- Collab nodes now expose AX ids/labels/actions; selecting a running Worker
+  opened the inspector with DIRECT CHANNEL, active-run steering text,
+  0/4000, and Send. Idle Workers correctly refuse with "no live run".
+- The editor is not exposed to AX, so a GUI send is still unverified; Scenario 8
+  remains partial.
+
+---
 ## 2026-12-13 GUI segmented-control accessibility
 
 - Added accessibility labels/identifiers to `VPSegment` buttons (Collab,
