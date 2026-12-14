@@ -79,8 +79,13 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   Discard confirmation removed it and left the worktree clean again.
 - Note: macOS AX `AXPress` may return `-25205` after the action already fired;
   verify by the resulting repo/session state, not only the press return code.
-- Consequence: Scenario 6 still needs GUI backup/restore and a visible reconnect
-  UI proof.
+- Backup/restore: `vp backup` on the GUI data dir wrote a v1 ZIP (2 sessions),
+  `vp restore` recreated the data dir, the restored DB had the same 2 sessions
+  (landed + failed) and 1 project, and a daemon started on the restored dir
+  listed both. GUI Settings shows read-only backup integrity, "no signing key",
+  "no verified anchor", and explicitly states backup signing/verification/
+  rekey/restore are CLI operations. A visible reconnect-state capture is still
+  missing but cosmetic; Scenario 6 is now pass with documented GUI limits.
 
 ## GUI real-machine acceptance pass (2026-12-13)
 

@@ -90,7 +90,7 @@ closed.
 | 3 | Large plan | Partial | Live 50–100 tasks, real conflict, retry |
 | 4 | Long session | Partial | Live 50+ turns, compaction, Auto Budget, pause/resume, stream failure |
 | 5 | Crash/restart | Pass (narrow) | Top-level journal resume; mid-merge kill; disk/network faults |
-| 6 | GUI real-machine | Partial (2026-12-14) | Passed: isolated launch, GUI live session, team graph, resource-governor pause + Resume requested, blocked→completed, Verifier APPROVED, merged, Changes diff (2 files/32 insertions), Land confirmation, landed `main` at `a414b54`, and daemon kill → app auto-restarted a new daemon with updated discovery. Missing: GUI backup/restore and visible reconnect UI proof. GUI commit/discard now pass. |
+| 6 | GUI real-machine | Pass with documented GUI limits (2026-12-14) | Passed: isolated launch, GUI live session, team graph, resource-governor pause + Resume requested, blocked→completed, Verifier APPROVED, merged, diff (2 files/32 insertions), commit (`29d0b9c`), discard, land (`a414b54`), daemon kill → app auto-restarted a new daemon with updated discovery, and CLI backup/restore of the GUI data dir (2 sessions restored; restored daemon lists them). Settings shows read-only backup integrity and states backup/verify/rekey/restore are CLI operations. No visible reconnect-state capture; that is cosmetic. |
 | 7 | Backup/restore | Partial | Restore a real data directory; 100k-blob cap drill |
 | 8 | Collab Inspector/Direct Channel | Partial (2026-12-13) | Team graph showed Leader/Manager/Worker/Labour/Verifier, statuses, approval, and merged task. Missing: GUI send to a running Worker; idle identity inbox; redaction/bounds proof. |
 

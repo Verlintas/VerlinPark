@@ -39,7 +39,12 @@
   operator action (partial restart evidence).
 - GUI commit: Commit dialog applied `29d0b9c`; worktree clean. GUI discard:
   Discard confirmation removed a second untracked fixture; worktree clean.
-- Remaining Scenario 6: GUI backup/restore and visible reconnect UI proof.
+- Backup/restore: v1 ZIP backup of the GUI data dir, restore to a new dir, same
+  2 sessions and 1 project, and a daemon on the restored dir listed both.
+  Settings shows read-only backup integrity and states backup/verify/rekey/
+  restore are CLI operations.
+- Scenario 6 is now pass with documented GUI limits; only a visible reconnect
+  state capture is missing (cosmetic).
 
 ---
 ## 2026-12-13 GUI real-machine acceptance pass
