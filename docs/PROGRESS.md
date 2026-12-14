@@ -32,8 +32,10 @@
 - Collab nodes now expose AX ids/labels/actions; selecting a running Worker
   opened the inspector with DIRECT CHANNEL, active-run steering text,
   0/4000, and Send. Idle Workers correctly refuse with "no live run".
-- The editor is not exposed to AX, so a GUI send is still unverified; Scenario 8
-  remains partial.
+- The Direct Channel editor and Send button now have AX ids. A GUI send to a
+  live Worker queued steering (PENDING) and `steering.delivered` fired at the
+  next provider boundary with the exact text. Idle agents refuse with
+  "no live run". Idle identity inbox and redaction/bounds proof remain.
 
 ---
 ## 2026-12-13 GUI segmented-control accessibility

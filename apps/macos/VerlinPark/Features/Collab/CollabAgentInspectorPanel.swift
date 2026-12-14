@@ -1262,6 +1262,8 @@ struct CollabAgentInspectorPanel: View {
                     .focused($composerFocused)
                     .disabled(!canCompose)
                     .opacity(canCompose ? 1 : 0.55)
+                    .accessibilityLabel(L10n.t("Direct message"))
+                    .accessibilityIdentifier("collab-direct-message")
 
                 if composerText.isEmpty {
                     Text(composerPlaceholder)
@@ -1330,6 +1332,8 @@ struct CollabAgentInspectorPanel: View {
                 .buttonStyle(VPPrimaryButtonStyle(tint: VPTheme.accentDeep))
                 .controlSize(.small)
                 .disabled(!canSend)
+                .accessibilityLabel(L10n.t("Send message"))
+                .accessibilityIdentifier("collab-direct-send")
                 .keyboardShortcut(.return, modifiers: [.command])
                 .help(L10n.t("Send the message to this Agent"))
             }

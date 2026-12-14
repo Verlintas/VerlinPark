@@ -66,9 +66,14 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   steering and delivered before the Agent's next provider request`,
   `0/4000`, and a `发送` button; an idle Worker correctly showed `no live run`
   and refused the message.
-- The message editor itself is not exposed as an AX text field/area, so a GUI
-  send could not be completed by automation. Scenario 8 remains partial:
-  successful GUI send, idle identity inbox, and redaction/bounds proof.
+- Added `accessibilityLabel`/`accessibilityIdentifier` to the Direct Channel
+  editor and Send button (`collab-direct-message` / `collab-direct-send`).
+  A GUI send to a live Worker set 54 characters, queued `PENDING`, and the
+  daemon emitted `steering.created` then `steering.delivered` at the Worker's
+  next provider boundary with the exact body. Idle agents still refuse with
+  `no live run`.
+- Scenario 8 remains partial: idle identity inbox (requires an assigned project
+  identity) and redaction/bounds proof.
 
 ## GUI segmented-control accessibility gap (2026-12-13)
 
