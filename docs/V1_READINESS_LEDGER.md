@@ -57,6 +57,20 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## GUI idle identity inbox and bounds (2026-12-14)
+
+- Created a Leader identity plus an approved Manager under it and a Worker
+  under the Manager through the CLI, sent one inbox message to each, and
+  refreshed the GUI Project Org.
+- The chart showed `Acceptance Leader`, `Core Manager`, and `Core Worker`, each
+  with `1 unread inbox`, and the Project inbox listed the exact `[message]`,
+  `[handoff]`, and `[task]` bodies.
+- Bounds: an inbox payload with `api_key` was rejected with
+  `INBOX_PAYLOAD_INVALID` and "use Keychain for secrets"; the guard is key-name
+  based, not a secret classifier. A-class steering/inbox text remains raw by
+  design (no redaction).
+- Scenario 8 is pass with documented limits.
+
 ## GUI Collab direct-channel accessibility (2026-12-14)
 
 - Collab graph nodes are now accessibility elements with stable ids

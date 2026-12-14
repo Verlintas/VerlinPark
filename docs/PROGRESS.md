@@ -27,6 +27,17 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-14 GUI idle identity inbox and bounds
+
+- Created Leader/Manager/Worker identities and sent one inbox message to each;
+  Project Org showed all three with `1 unread inbox` and the exact message
+  bodies.
+- A credential-like inbox payload key was rejected with
+  `INBOX_PAYLOAD_INVALID`; the guard is key-name based, not a secret classifier.
+  A-class steering/inbox text is not redacted by design.
+- Scenario 8 is pass with documented limits.
+
+---
 ## 2026-12-14 GUI Collab direct-channel accessibility
 
 - Collab nodes now expose AX ids/labels/actions; selecting a running Worker
