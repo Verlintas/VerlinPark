@@ -57,6 +57,22 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live long-session Scenario 4 (2026-12-15)
+
+- 3-task live plan with a 24k context window and Auto Budget: 134 provider
+  calls, 2,141,198 input / 57,090 output / 1,749,120 cache read (81.69% hit).
+- Compaction ran 5 times (`context.compacted`; 3 `compact_failed` fell back to
+  rolling trim, 6 prepare failures). The summarizer stream hit
+  `finish_reason=length`; partial output was kept and the run did not crash.
+- Two resource-governor pauses: budget cap and context `hard_limit` (24k minus
+  output reserve). Raising the session/window and resuming completed all 3
+  tasks; 3/3 merged, 12 done / 0 unknown effects, 6 tests, land `a5d7803`,
+  session `landed`.
+- A daemon restart during the run emitted `session.run.interrupted` and marked
+  the run failed after the plan was complete; the completed plan was still
+  landable. This adds narrow Scenario 5 crash/restart evidence but is not a
+  clean resume of the in-flight provider turn.
+
 ## Live two-Manager cross-module Scenario 2 (2026-12-14)
 
 - Two live Managers (Core and Integration) ran four tasks: T1

@@ -27,6 +27,18 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 Live long-session Scenario 4
+
+- 3-task live plan: 134 calls, 2.14M input / 57k output / 1.75M cache read
+  (81.69% hit), 5 compactions, 2 resource-governor pauses, 3/3 merged,
+  12 done / 0 unknown effects, 6 tests, land `a5d7803`, session `landed`.
+- Compaction fallback handled provider `finish_reason=length` without crashing;
+  daemon restart marked the run interrupted/failed after plan completion, and
+  the completed plan was still landable.
+- Scenario 4 passes with documented limits; Scenario 5 gains narrow restart
+  evidence.
+
+---
 ## 2026-12-14 Live two-Manager cross-module Scenario 2
 
 - Two live Managers and four tasks: Core math + strings leaves, composed
