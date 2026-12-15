@@ -27,6 +27,15 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 1M-context live run
+
+- Test context window is now 1,000,000. A 3-task run completed 3/3 with
+  107 calls, 1.69M input / 49.8k output / 1.41M cache read (83.36% hit),
+  no compaction or pauses, land `a92aa75`, 9 tests.
+- Provider cache misses dominate: 24k/5 compactions 81.69%, 32k 88.05%,
+  1M 83.36%; no monotonic context→hit claim.
+
+---
 ## 2026-12-15 Cache-hit analysis
 
 - Long-session 81.69% hit breaks down as verifier 90.86, labour 81.74, worker

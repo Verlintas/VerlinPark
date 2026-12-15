@@ -57,6 +57,17 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## 1M-context live run (2026-12-15)
+
+- Per operator instruction, the test context window is now 1,000,000. A 3-task
+  live run completed 3/3 with 107 calls, 1,694,390 input / 49,767 output /
+  1,412,480 cache read (83.36% hit), no compactions and no pauses; 3/3 merged,
+  land `a92aa75`, 9 tests.
+- Per-role hits: Leader 89.95%, Labour 85.97%, Verifier 81.66%, Worker 77.28%.
+  Provider cache misses, not compaction alone, dominate: 24k/5-compaction was
+  81.69%, 32k/0-compaction 88.05%, and 1M/0-compaction 83.36%. Do not infer a
+  monotonic context→hit relationship or a universal high-hit guarantee.
+
 ## Cache-hit analysis for the long session (2026-12-15)
 
 - 81.69% overall (`1,749,120 / 2,141,198` input tokens) is not a single
