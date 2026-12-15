@@ -47,7 +47,7 @@ pub fn read(data_dir: &Path) -> Option<PresenceState> {
     )
     .ok()?;
     let age = OffsetDateTime::now_utc().unix_timestamp() - updated.unix_timestamp();
-    if age > MAX_AGE_SECS || age < -5 {
+    if !(-5..=MAX_AGE_SECS).contains(&age) {
         return None;
     }
     Some(state)

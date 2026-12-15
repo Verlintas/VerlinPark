@@ -4138,6 +4138,120 @@ done
         first.release().await;
         assert!(engine.list_computer_leases().await.unwrap().is_empty());
     }
+
+    fn write_presence(data: &Path, locked: bool) {
+        let run = data.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let payload = serde_json::json!({
+            "schema": "verlinpark.custos_presence/v1",
+            "locked": locked,
+            "updated_at": vp_protocol::now_rfc3339(),
+            "generation": 4,
+        });
+        std::fs::write(
+            run.join("presence.json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_snapshot_helper(path: &Path) {
+        std::fs::write(
+            path,
+            r#"#!/bin/sh
+printf '{"event":"ready","version":"1","pid":%s}\n' "$$"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"action":"snapshot"'*)
+      printf '{"id":"%s","ok":true,"result":{"app":"Fake","bundle_id":"com.example.Fake","pid":1,"window_title":"Main","window_id":9,"tree":{"ref":"ax-0123456789abcdef","role":"AXWindow","title":"Main","children":[]},"truncated":false}}\n' "$id"
+      ;;
+    *'"action":"close"'*)
+      printf '{"id":"%s","ok":true,"result":{"closed":true}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn presence_lock_denies_non_window_scoped_actions_before_spawning_the_helper() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("presence gate".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "presence".into(), None)
+            .await
+            .unwrap();
+        let worktree = PathBuf::from(session.worktree.clone().unwrap());
+        let helper_path = data.path().join("snapshot-helper.sh");
+        write_snapshot_helper(&helper_path);
+        write_presence(data.path(), true);
+
+        let manager = ComputerManager::with_helper(data.path().to_path_buf(), helper_path.clone());
+        let target = target(&session.id, &worktree);
+
+        for input in [
+            serde_json::json!({"action": "screenshot", "target": "screen"}),
+            serde_json::json!({"action": "focus"}),
+            serde_json::json!({"action": "apps"}),
+            serde_json::json!({"action": "windows"}),
+            serde_json::json!({"action": "click", "x": 0.5, "y": 0.5}),
+        ] {
+            let output = manager
+                .action(&engine, &target, input.clone())
+                .await
+                .unwrap();
+            assert!(
+                output.is_error,
+                "{input} should be denied: {}",
+                output.content
+            );
+            assert_eq!(
+                output.structured.as_ref().unwrap()["code"],
+                "PRESENCE_LOCKED",
+                "{input}"
+            );
+        }
+
+        let scoped = manager
+            .action(
+                &engine,
+                &target,
+                serde_json::json!({"action": "snapshot", "window_id": 9}),
+            )
+            .await
+            .unwrap();
+        assert!(!scoped.is_error, "{}", scoped.content);
+
+        write_presence(data.path(), false);
+        let unlocked = manager
+            .action(&engine, &target, serde_json::json!({"action": "focus"}))
+            .await
+            .unwrap();
+        if let Some(structured) = unlocked.structured.as_ref() {
+            assert_ne!(
+                structured["code"], "PRESENCE_LOCKED",
+                "unlocked focus must not be Presence-denied"
+            );
+        }
+        let _ = manager.close(&helper_key(&target)).await;
+    }
 }
 
 #[cfg(test)]

@@ -72,7 +72,8 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   tool enforces `PRESENCE_LOCKED` for non-window-scoped actions: window
   snapshots/screenshots/input with `window_id`/`ref` are allowed, while
   full-screen shots, global points, focus/launch/quit, and desktop enumeration
-  are denied.
+  are denied. An end-to-end unit test exercises the denial before helper spawn
+  and the allowed locked window snapshot.
 - Manual macOS smoke is pending for camera TCC, owner enrollment, real
   authorized/unknown faces, lock coverage, unlock, and camera contention.
   CUSTOS Advanced L4 REC-01/REC-02 remains separate and unimplemented; this
