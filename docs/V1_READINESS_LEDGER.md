@@ -57,6 +57,19 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Live 50-task Scenario 3 (2026-12-15)
+
+- Five departments (Core1–Core5), five Managers, ten-Worker batches, 50
+  independent file+test tasks. The first Leader plan had only 10 tasks; an
+  operator revision replaced it with the 50-task plan.
+- The run was time-capped at 31/50 merged, top-up/resumed to 34, then
+  interrupted at 42/50; retrying the last 8 tasks reached 50/50 merged.
+- Final: 50/50 merged, 223 `done` effects / 0 `unknown`, 60 unittest cases,
+  land `a432049`, session `landed`; 1,647 calls, 28,700,018 input / 580,858
+  output / 23,608,704 cache read (82.26% hit), 3 pauses, 0 auto-extensions.
+- This closes Scenario 3 scale/retry with a limit: retries were
+  interruption/time-cap retries, not a forced Git merge conflict.
+
 ## 1M-context live run (2026-12-15)
 
 - Per operator instruction, the test context window is now 1,000,000. A 3-task

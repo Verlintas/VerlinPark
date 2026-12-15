@@ -27,6 +27,17 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 Live 50-task Scenario 3
+
+- Five departments, five Managers, ten-Worker batches, 50 independent tasks:
+  50/50 merged, 223 done / 0 unknown effects, 60 tests, land `a432049`,
+  session `landed`; 1,647 calls, 28.7M input / 581k output / 23.6M cache read
+  (82.26% hit), 3 pauses.
+- Time-cap pause at 31/50, resume to 34, interruption at 42/50, retry of the
+  last 8 to 50/50. No forced Git merge conflict; Scenario 3 passes with that
+  documented limit.
+
+---
 ## 2026-12-15 1M-context live run
 
 - Test context window is now 1,000,000. A 3-task run completed 3/3 with
