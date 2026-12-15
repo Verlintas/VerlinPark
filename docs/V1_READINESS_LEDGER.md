@@ -57,6 +57,20 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Real-data v2 repository restore (2026-12-15)
+
+- Backed up the Scenario 3 data dir to an encrypted v2 repository
+  (`151,387,916` bytes, 3 blobs, 1 session). `vp backup-verify` reported
+  `valid=true`, `blob_verification=full`, 3/3 blobs verified, generation 1;
+  authenticity was `unsigned` (encrypted, not signed).
+- Restored snapshot `01a27872-5751-7170-9154-3f093506000e` to a new data dir;
+  the restored DB had the same 1 session, 50 completed tasks, 50 merged queue
+  entries, and 1 project. A daemon started on the restored dir listed the
+  `landed` session.
+- Scenario 7 is pass with documented limits: this real restore is unsigned v2;
+  signed/encrypted v3 evidence remains the preflight fixture, and the
+  100k-blob partial/anchor drill is ADR-0286.
+
 ## Live 50-task Scenario 3 (2026-12-15)
 
 - Five departments (Core1–Core5), five Managers, ten-Worker batches, 50

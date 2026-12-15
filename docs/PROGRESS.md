@@ -27,6 +27,15 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 Real-data v2 repository restore
+
+- Encrypted v2 repository backup of the 50-task data dir (151 MB, 3 blobs):
+  verify full 3/3, valid; restore to a new dir preserved 1 session, 50 tasks,
+  50 merges, and 1 project; restored daemon listed the landed session.
+- Scenario 7 passes with documented limits: real restore is unsigned v2;
+  signed v3 is the preflight fixture.
+
+---
 ## 2026-12-15 Live 50-task Scenario 3
 
 - Five departments, five Managers, ten-Worker batches, 50 independent tasks:
