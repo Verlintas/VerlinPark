@@ -29,7 +29,10 @@ surface, not part of the observe-only `custosd` core.
 - **Any unknown face** for about one second locks the display. An authorized
   face does not suppress an unknown face; owner + unknown still locks.
 - A menu-bar Custos menu exposes enable, pause 15 minutes, pause 1 hour,
-  disable, enroll owner, and a lock-screen preview.
+  disable, enroll owner, and a lock-screen preview. A separate **CUSTOS
+  Presence** setup window (opened from the Custos menu) shows camera
+  authorization, owner enrollment, protection state, the same controls, and the
+  privacy boundaries. It is never part of the sealed CUSTOS instrument window.
 - Pause/disable/enroll require Touch ID or password (`LAContext`
   `deviceOwnerAuthentication`). The camera indicator remains visible while the
   camera runs.

@@ -196,7 +196,7 @@ private struct CustosMiniRow: View {
     }
 }
 
-private struct CustosGridOverlay: View {
+struct CustosGridOverlay: View {
     var body: some View {
         Canvas { context, size in
             let step: CGFloat = 28
@@ -678,7 +678,7 @@ private struct CustosSectionHeader: View {
     }
 }
 
-private struct CustosRule: View {
+struct CustosRule: View {
     var body: some View {
         Rectangle()
             .fill(CustosTheme.rule)

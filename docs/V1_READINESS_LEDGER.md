@@ -63,7 +63,8 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   detection, owner feature print in Keychain, lock on any unknown face after
   ~1 second, no face unlock, black/red per-screen overlay, memory-only
   pixelated incident crop, Touch ID/password pause/disable/unlock, and a
-  Custos menu-bar surface.
+  Custos menu-bar surface and a separate CUSTOS Presence setup window (opened
+  from the Custos menu; not part of the sealed instrument).
 - The Custos window was redesigned as a hard console (pure-black grid, sharp
   panels, red hazard bands, bracket HUD, read-only telemetry); only the
   wordmark is ASCII.

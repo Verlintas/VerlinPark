@@ -423,8 +423,10 @@ CUSTOS Advanced Presence privacy guard: local front-camera face detection,
 owner feature print in the Keychain only, any-unknown-face lock after ~1s, no
 face unlock, per-screen black/red lock overlay, memory-only pixelated incident
 crop deleted on unlock, Touch ID/password pause/disable/unlock, and a Custos
-menu-bar section. Authorized faces never suppress an unknown face; running apps
-are not paused. The lock is a privacy guard, not a hardened boundary. The
+menu-bar section, plus a separate CUSTOS Presence setup window (opened from the
+Custos menu, not the sealed instrument). Authorized faces never suppress an
+unknown face; running apps are not paused. The lock is a privacy guard, not a
+hardened boundary. The
 Custos window is a hard console now: pure-black grid, sharp panels, red hazard
 bands, bracket HUD, read-only telemetry; only the wordmark is ASCII. Manual
 macOS smoke for camera TCC, enrollment, real faces, multi-screen lock, unlock,

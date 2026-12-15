@@ -412,6 +412,31 @@ final class CustosPresenceModel {
         state.word
     }
 
+    var cameraAuthorization: AVAuthorizationStatus {
+        PresenceCamera.authorizationStatus
+    }
+
+    var cameraAuthorizationLabel: String {
+        switch cameraAuthorization {
+        case .authorized: "AUTHORIZED"
+        case .denied: "DENIED"
+        case .restricted: "RESTRICTED"
+        case .notDetermined: "NOT DETERMINED"
+        @unknown default: "UNKNOWN"
+        }
+    }
+
+    /// The setup window reads the system TCC status directly; no prompt or
+    /// polling is triggered here.
+    func refreshCameraAuthorization() {}
+
+    func openCameraSettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func start() {
         if hasEnrollment {
             statusLine = "Enrolled. Enable Presence from the Custos menu."

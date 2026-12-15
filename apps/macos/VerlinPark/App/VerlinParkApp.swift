@@ -125,6 +125,12 @@ struct VerlinParkApp: App {
         }
         .defaultSize(width: 920, height: 840)
 
+        Window("CUSTOS Presence", id: "custos-presence") {
+            CustosPresenceSetupView()
+                .environment(presence)
+        }
+        .defaultSize(width: 620, height: 720)
+
         MenuBarExtra {
             CustosMenuBarMenu()
                 .environment(custosModel)

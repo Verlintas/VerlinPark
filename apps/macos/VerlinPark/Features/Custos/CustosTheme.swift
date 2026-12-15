@@ -67,6 +67,19 @@ enum CustosTheme {
         }
     }
 
+    static func presenceColor(_ state: CustosPresenceModel.State) -> Color {
+        switch state {
+        case .off, .paused:
+            unknown
+        case .active:
+            phosphor
+        case .locked:
+            critical
+        case .permissionDenied, .unavailable:
+            hazard
+        }
+    }
+
     static func dimensionColor(_ state: CustosDimensionState) -> Color {
         switch state {
         case .ok:

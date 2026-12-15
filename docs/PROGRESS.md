@@ -47,6 +47,11 @@
   rectangular panels, red hazard bands, corner brackets, sealed/read-only
   telemetry, ASCII wordmark only. The Swift suite is 805 (527 app + 132 helper
   + 3 Presence math tests + 143 other app tests as reported by xcodebuild).
+- Added a separate **CUSTOS Presence** setup window (opened from the Custos
+  menu, not part of the sealed instrument): camera authorization, owner
+  enrollment, protection state, the same controls, and the privacy boundaries.
+  Verified via Accessibility (620×720, all controls present) and a window
+  screenshot (black grid, red/amber accents); no face/camera lock smoke yet.
 
 ---
 ## 2026-12-15 Real-data v2 repository restore

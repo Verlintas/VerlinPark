@@ -50,6 +50,10 @@ struct CustosMenuBarMenu: View {
                 Task { await presence.disable() }
             }
         }
+        Button("Presence Setup…") {
+            openWindow(id: "custos-presence")
+            NSApp.activate()
+        }
         Button("Enroll Owner Face…") {
             NSApp.activate(ignoringOtherApps: true)
             Task { await presence.enroll() }
