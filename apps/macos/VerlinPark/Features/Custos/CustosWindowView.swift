@@ -10,40 +10,40 @@ struct CustosWindowView: View {
     var body: some View {
         ZStack {
             CustosBackdrop(state: model.state)
-
+            CustosGridOverlay()
             VStack(spacing: 0) {
+                CustosCommandBar(model: model) {
+                    showDiagnostics = true
+                }
+                CustosRule()
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        CustosHeaderBar(model: model) {
-                            showDiagnostics = true
+                    HStack(alignment: .top, spacing: 0) {
+                        CustosStateColumn(model: model)
+                            .frame(width: 300)
+                        Rectangle()
+                            .fill(CustosTheme.rule)
+                            .frame(width: 1)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(spacing: 14) {
+                                CustosWordmarkView(state: model.state)
+                                    .frame(height: 172)
+                                    .frame(maxWidth: .infinity)
+
+                                CustosDimensionsPanel(rows: model.dimensionRows)
+
+                                CustosCountsPanel(items: model.countItems)
+
+                                CustosRingPanel(line: model.ringLine)
+                            }
+                            .padding(18)
                         }
-                        .padding(.horizontal, 34)
-                        .padding(.top, 20)
-                        .padding(.bottom, 16)
-
-                        CustosRule()
-
-                        VStack(spacing: 20) {
-                            CustosWordmarkView(state: model.state)
-                                .padding(.top, 18)
-
-                            CustosHeroView(model: model)
-
-                            CustosDimensionsPanel(rows: model.dimensionRows)
-
-                            CustosCountsPanel(items: model.countItems)
-
-                            CustosRingPanel(line: model.ringLine)
-                        }
-                        .padding(.horizontal, 34)
-                        .padding(.bottom, 20)
                     }
                 }
-
                 CustosStatusLine(model: model)
             }
+            CustosHudOverlay(state: model.state)
         }
-        .frame(minWidth: 860, minHeight: 760)
+        .frame(minWidth: 920, minHeight: 760)
         .preferredColorScheme(.dark)
         .task { model.start() }
         .sheet(isPresented: $showDiagnostics) {
@@ -54,41 +54,270 @@ struct CustosWindowView: View {
     }
 }
 
-// MARK: - Header
+// MARK: - Console chrome
 
-private struct CustosHeaderBar: View {
+private struct CustosCommandBar: View {
     let model: CustosModel
     let onDiagnostics: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("SEALED GUARDIAN")
-                    .font(CustosTheme.mono(9, weight: .semibold))
-                    .tracking(2.1)
-                    .foregroundStyle(CustosTheme.iceDim)
-                Text("INTEGRITY INSTRUMENT")
-                    .font(CustosTheme.mono(8))
-                    .tracking(1.2)
+                HStack(spacing: 8) {
+                    Text("CUSTOS")
+                        .font(CustosTheme.mono(13, weight: .black))
+                        .tracking(3.4)
+                        .foregroundStyle(CustosTheme.ice)
+                    Text("//")
+                        .font(CustosTheme.mono(12, weight: .bold))
+                        .foregroundStyle(CustosTheme.hazard)
+                    Text("SEALED GUARDIAN")
+                        .font(CustosTheme.mono(9, weight: .semibold))
+                        .tracking(2.0)
+                        .foregroundStyle(CustosTheme.iceDim)
+                }
+                Text("INTEGRITY INSTRUMENT  /  OBSERVE-ONLY  /  NO CONTROL PATH")
+                    .font(CustosTheme.mono(7.5, weight: .medium))
+                    .tracking(1.0)
                     .foregroundStyle(CustosTheme.textTertiary)
             }
 
-            Spacer(minLength: 20)
+            Spacer(minLength: 16)
 
-            HStack(spacing: 14) {
+            HStack(spacing: 18) {
                 CustosHeaderDatum(label: "TIER", value: model.tierLabel)
                 CustosHeaderDatum(label: "MODE", value: model.observeOnlyLabel)
                 CustosHeaderDatum(label: "ROLE", value: model.roleLabel)
                 Button("DIAGNOSTICS", action: onDiagnostics)
                     .buttonStyle(.plain)
-                    .font(CustosTheme.mono(8, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(CustosTheme.iceDim)
-                    .padding(.leading, 4)
+                    .font(CustosTheme.mono(8, weight: .bold))
+                    .tracking(1.0)
+                    .foregroundStyle(CustosTheme.ice)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .overlay(Rectangle().strokeBorder(CustosTheme.ruleStrong, lineWidth: 1))
             }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+        .background(CustosTheme.void.opacity(0.92))
+    }
+}
+
+private struct CustosStateColumn: View {
+    let model: CustosModel
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var tint: Color {
+        CustosTheme.stateColor(model.state)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("SYS.STATE")
+                .font(CustosTheme.mono(8, weight: .semibold))
+                .tracking(1.8)
+                .foregroundStyle(CustosTheme.textTertiary)
+
+            Text(model.stateWord)
+                .font(.system(size: 36, weight: .black, design: .monospaced))
+                .tracking(1.5)
+                .minimumScaleFactor(0.55)
+                .lineLimit(1)
+                .foregroundStyle(tint)
+                .accessibilityLabel("Custos state \(model.stateWord)")
+
+            CustosDiamondView(state: model.state)
+                .frame(width: 118, height: 118)
+
+            Text(model.stateSentence)
+                .font(CustosTheme.body(10.5))
+                .foregroundStyle(CustosTheme.textSecondary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                CustosBadge(text: "SEALED", tint: CustosTheme.ice)
+                CustosBadge(text: "NO INPUT", tint: CustosTheme.hazard)
+            }
+
+            Rectangle()
+                .fill(CustosTheme.rule)
+                .frame(height: 1)
+                .padding(.vertical, 2)
+
+            VStack(spacing: 8) {
+                CustosMiniRow(label: "CHARTER", value: model.charterLabel)
+                CustosMiniRow(label: "GENERATED", value: model.generatedLabel)
+                CustosMiniRow(label: "TIER", value: model.tierLabel)
+                CustosMiniRow(label: "ROLE", value: model.roleLabel)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(22)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct CustosBadge: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(CustosTheme.mono(7, weight: .bold))
+            .tracking(0.8)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .overlay(Rectangle().strokeBorder(tint.opacity(0.6), lineWidth: 1))
+    }
+}
+
+private struct CustosMiniRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(CustosTheme.mono(7.5, weight: .medium))
+                .tracking(0.8)
+                .foregroundStyle(CustosTheme.textTertiary)
+                .frame(width: 64, alignment: .leading)
+            Text(value)
+                .font(CustosTheme.mono(8))
+                .foregroundStyle(CustosTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
         }
     }
 }
+
+private struct CustosGridOverlay: View {
+    var body: some View {
+        Canvas { context, size in
+            let step: CGFloat = 28
+            var path = Path()
+            var x: CGFloat = 0
+            while x <= size.width {
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                x += step
+            }
+            var y: CGFloat = 0
+            while y <= size.height {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            context.stroke(path, with: .color(CustosTheme.grid.opacity(0.55)), lineWidth: 0.5)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct CustosHudOverlay: View {
+    let state: CustosState
+
+    private var tint: Color {
+        CustosTheme.stateColor(state)
+    }
+
+    var body: some View {
+        GeometryReader { _ in
+            ZStack {
+                CornerBrackets()
+                    .stroke(CustosTheme.ruleStrong, lineWidth: 1)
+                    .padding(8)
+                if state == .critical || state == .signalLost {
+                    VStack(spacing: 0) {
+                        HazardBand()
+                            .frame(height: 4)
+                        Spacer()
+                        HazardBand()
+                            .frame(height: 4)
+                    }
+                    .padding(.vertical, 2)
+                }
+                HStack {
+                    Text("READ-ONLY  //  TAMPER-EVIDENT UI")
+                        .font(CustosTheme.mono(6.5, weight: .medium))
+                        .tracking(1.4)
+                        .foregroundStyle(CustosTheme.textTertiary)
+                        .rotationEffect(.degrees(-90))
+                        .fixedSize()
+                    Spacer()
+                    Text(tint == CustosTheme.critical ? "ALERT" : "SEALED")
+                        .font(CustosTheme.mono(6.5, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundStyle(tint)
+                        .rotationEffect(.degrees(90))
+                        .fixedSize()
+                }
+                .padding(.horizontal, 3)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct CornerBrackets: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let length: CGFloat = 14
+        let corners = [
+            (
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.minX + length, y: rect.minY),
+                CGPoint(x: rect.minX, y: rect.minY + length)
+            ),
+            (
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX - length, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY + length)
+            ),
+            (
+                CGPoint(x: rect.minX, y: rect.maxY),
+                CGPoint(x: rect.minX + length, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY - length)
+            ),
+            (
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.maxX - length, y: rect.maxY),
+                CGPoint(x: rect.maxX, y: rect.maxY - length)
+            ),
+        ]
+        for (corner, horizontal, vertical) in corners {
+            path.move(to: corner)
+            path.addLine(to: horizontal)
+            path.move(to: corner)
+            path.addLine(to: vertical)
+        }
+        return path
+    }
+}
+
+private struct HazardBand: View {
+    var body: some View {
+        Canvas { context, size in
+            var path = Path()
+            var x: CGFloat = -size.height
+            while x < size.width {
+                path.move(to: CGPoint(x: x, y: size.height))
+                path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                x += 14
+            }
+            context.stroke(path, with: .color(CustosTheme.hazard.opacity(0.55)), lineWidth: 2)
+        }
+    }
+}
+
+// MARK: - Header
 
 private struct CustosHeaderDatum: View {
     let label: String
@@ -223,43 +452,6 @@ private struct CustosWordmarkView: View {
 }
 
 // MARK: - Hero
-
-private struct CustosHeroView: View {
-    let model: CustosModel
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    private var tint: Color {
-        CustosTheme.stateColor(model.state)
-    }
-
-    var body: some View {
-        VStack(spacing: 14) {
-            CustosDiamondView(state: model.state)
-                .frame(width: 175, height: 175)
-
-            Text(model.stateWord)
-                .font(.system(size: 34, weight: .light))
-                .tracking(5)
-                .foregroundStyle(tint)
-                .shadow(
-                    color: reduceTransparency || CustosTheme.glowPeriod(model.state) == nil
-                        ? .clear
-                        : tint.opacity(0.22),
-                    radius: 12
-                )
-                .accessibilityLabel("Custos state \(model.stateWord)")
-
-            Text(model.stateSentence)
-                .font(CustosTheme.body(13))
-                .foregroundStyle(CustosTheme.textSecondary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .frame(maxWidth: 580)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
 
 // MARK: - Dimensions
 

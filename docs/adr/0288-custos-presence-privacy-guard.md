@@ -1,0 +1,90 @@
+# ADR-0288: CUSTOS Presence privacy guard
+
+- Status: Accepted
+- Date: 2026-12-15
+
+## Context
+
+The owner wants a local anti-shoulder-surfing guard: while working in public or
+shared spaces, an unauthorized face looking at the screen should cover the
+display, while the Agent continues working behind the screen. System lock is a
+poor fit: its API is not a stable public contract, it can suspend or disturb
+running apps, and its unlock path adds 1–3 seconds of friction.
+
+The guard is a privacy screen, not a hardened security boundary. It must fail
+honestly: it cannot stop a determined local attacker from killing the helper,
+covering the camera, or using a photo. It must not use face recognition to
+unlock, and an authorized face must never authorize an unknown face.
+
+## Decision
+
+Add **CUSTOS Presence** as a CUSTOS Advanced module. It is a menu-bar helper
+surface, not part of the observe-only `custosd` core.
+
+### Detection and lock
+
+- Front camera at low resolution/frame rate; local Vision face detection plus a
+  local feature embedding for the enrolled owner. No cloud call, no raw image
+  upload.
+- **Any unknown face** for about one second locks the display. An authorized
+  face does not suppress an unknown face; owner + unknown still locks.
+- A menu-bar Custos menu exposes enable, pause 15 minutes, pause 1 hour,
+  disable, enroll owner, and a lock-screen preview.
+- Pause/disable/enroll require Touch ID or password (`LAContext`
+  `deviceOwnerAuthentication`). The camera indicator remains visible while the
+  camera runs.
+
+### Lock surface
+
+- One borderless black window per screen at `.screenSaver` level, joining all
+  Spaces and full-screen apps. The underlying screen is not shown.
+- Pure red on pure black: `UNAUTHORIZED`, `未授权访问`, lock time, and an
+  optional low-resolution red/black pixelated crop of the largest unknown face.
+- The crop is kept in memory only, never written to disk, and is dropped on
+  unlock. No continuous recording. No network.
+- Unlock uses Touch ID/password only. Face detection never unlocks.
+- Running apps, builds, downloads, and background audio are not paused.
+
+### Agent behind the lock
+
+- The lock covers the physical display and captures physical input; it does not
+  stop Agent work.
+- In the locked state, `computer`/`browser` may continue only in
+  **window-scoped** mode: capture a specific window (ScreenCaptureKit
+  `desktopIndependentWindow`), use AX snapshots/actions, and post synthetic
+  input to the target PID (`CGEventPostToPid`).
+- Full-screen/desktop screenshots, global-coordinate clicks, app activation,
+  menu bar/Dock/Mission Control, unlock, and pause are refused while locked.
+  Unsupported actions return typed errors rather than clicking through the
+  overlay.
+- Window capture and synthetic input are best-effort: minimized windows,
+  full-screen games, DRM/Secure Input, and apps that reject synthetic events
+  may fail; the helper reports that instead of pretending success.
+
+### Persistence
+
+- Only the owner's feature embedding is persisted, in the login Keychain. No
+  raw enrollment images. No long-term incident images.
+
+## Non-goals
+
+- Not a system lock, kiosk mode, or defense against a determined local
+  attacker; the helper can be killed and the camera covered.
+- Not liveness-proof against photos/video without depth or a challenge.
+- Not a replacement for FileVault, screen locking on walk-away, or device
+  management.
+- No face unlock, no remote/cloud face service, no continuous video retention.
+- No guarantee that every app accepts synthetic input while its window is
+  occluded.
+- CUSTOS Advanced L4 (REC-01/REC-02) is separate and still requires the
+  disposable-VM decision.
+
+## Consequences
+
+- Presence is a V1 Advanced feature with explicit privacy boundaries.
+- The `gui` lease learns a `presence_locked` state and a window-scoped mode;
+  this is an additive protocol change, not a bypass of approvals/contracts.
+- Tests must cover: owner-only no lock, unknown after ~1s, owner+unknown still
+  locks, no face unlock, Touch ID/password fallback, multi-screen coverage,
+  memory-only incident image deleted on unlock, camera-busy/permission-denied
+  states, and window-scoped Agent actions with the overlay present.

@@ -57,6 +57,22 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## CUSTOS Presence MVP (2026-12-15)
+
+- ADR-0288 adds a CUSTOS Advanced Presence module: local front-camera face
+  detection, owner feature print in Keychain, lock on any unknown face after
+  ~1 second, no face unlock, black/red per-screen overlay, memory-only
+  pixelated incident crop, Touch ID/password pause/disable/unlock, and a
+  Custos menu-bar surface.
+- The Custos window was redesigned as a hard console (pure-black grid, sharp
+  panels, red hazard bands, bracket HUD, read-only telemetry); only the
+  wordmark is ASCII.
+- Manual macOS smoke is pending for camera TCC, owner enrollment, real
+  authorized/unknown faces, lock coverage, unlock, and camera contention.
+  CUSTOS Advanced L4 REC-01/REC-02 remains separate and unimplemented; this
+  MVP does not de-scope it.
+- Swift tests: 805 passed. Rust remains 5,205 passed.
+
 ## Real-data v2 repository restore (2026-12-15)
 
 - Backed up the Scenario 3 data dir to an encrypted v2 repository

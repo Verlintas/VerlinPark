@@ -677,6 +677,9 @@ Decisions to confirm before Phase 0:
 
 - **CUSTOS Observer** — default, no-admin, read-only CUSTOS tier; V1.
 - **CUSTOS Advanced** — opt-in root guardian tier in CUSTOS; V1. It includes
+  the **CUSTOS Presence** privacy module (ADR-0288: local face-presence lock,
+  no face unlock, memory-only incident crop, window-scoped Agent operation
+  behind the lock) and
   the current designed L2–L4/safe-mode/vault/anchor/quorum work and must not
   be deferred as "future Advanced".
 - **VP Advanced** — the future private product/fork with higher-level

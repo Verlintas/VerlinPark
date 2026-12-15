@@ -26,9 +26,12 @@ enum CustosTheme {
     // MARK: State
 
     static let healthy = Color(hex: "A9E4EE")
-    static let watch = Color(hex: "D8B36C")
-    static let degraded = Color(hex: "DF9A5B")
-    static let critical = Color(hex: "FF6F6F")
+    static let watch = Color(hex: "FFB020")
+    static let degraded = Color(hex: "FF8A3D")
+    static let critical = Color(hex: "FF3B30")
+    static let phosphor = Color(hex: "9CFFB0")
+    static let hazard = Color(hex: "FF3B30")
+    static let grid = Color(hex: "0D171A")
     static let quarantined = Color(hex: "5A6266")
     static let lost = Color(hex: "9A7C7C")
     static let unknown = Color(hex: "5D696E")
@@ -67,7 +70,7 @@ enum CustosTheme {
     static func dimensionColor(_ state: CustosDimensionState) -> Color {
         switch state {
         case .ok:
-            healthy
+            phosphor
         case .watch:
             watch
         case .degraded:

@@ -15,12 +15,49 @@ struct CustosMenuBarLabel: View {
 
 struct CustosMenuBarMenu: View {
     @Environment(CustosModel.self) private var model
+    @Environment(CustosPresenceModel.self) private var presence
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         Text("CUSTOS  /  \(model.stateWord)")
         Text(model.protectionLabel)
+        Divider()
+        Text("PRESENCE  /  \(presence.stateWord)")
+        Text(presence.statusLine)
+        if let error = presence.lastError, presence.state != .active {
+            Text(error)
+        }
+        if presence.state != .active {
+            Button("Enable Presence") {
+                NSApp.activate(ignoringOtherApps: true)
+                Task { await presence.enable() }
+            }
+        }
+        if presence.state == .active || presence.state == .paused {
+            Button("Pause 15 Minutes") {
+                NSApp.activate(ignoringOtherApps: true)
+                Task { await presence.pause(minutes: 15) }
+            }
+            Button("Pause 1 Hour") {
+                NSApp.activate(ignoringOtherApps: true)
+                Task { await presence.pause(minutes: 60) }
+            }
+        }
+        if presence.state != .off {
+            Button("Disable Presence") {
+                NSApp.activate(ignoringOtherApps: true)
+                Task { await presence.disable() }
+            }
+        }
+        Button("Enroll Owner Face…") {
+            NSApp.activate(ignoringOtherApps: true)
+            Task { await presence.enroll() }
+        }
+        Button("Test Lock Screen") {
+            NSApp.activate(ignoringOtherApps: true)
+            Task { await presence.testLock() }
+        }
         Divider()
         Button("Open CUSTOS") {
             openWindow(id: "custos")

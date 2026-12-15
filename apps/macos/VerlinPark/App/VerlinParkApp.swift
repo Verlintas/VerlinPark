@@ -11,6 +11,7 @@ struct VerlinParkApp: App {
     @State private var pinnedStore = PinnedItemsStore()
     @State private var commandRouter = WorkspaceCommandRouter()
     @State private var custosModel = CustosModel()
+    @State private var presence = CustosPresenceModel()
 
     var body: some Scene {
         WindowGroup {
@@ -27,6 +28,7 @@ struct VerlinParkApp: App {
                 .task {
                     memory.start()
                     custosModel.start()
+                    presence.start()
                     await model.start()
                 }
         }
@@ -119,12 +121,14 @@ struct VerlinParkApp: App {
         Window("CUSTOS", id: "custos") {
             CustosWindowView()
                 .environment(custosModel)
+                .environment(presence)
         }
         .defaultSize(width: 920, height: 840)
 
         MenuBarExtra {
             CustosMenuBarMenu()
                 .environment(custosModel)
+                .environment(presence)
         } label: {
             CustosMenuBarLabel()
                 .environment(custosModel)

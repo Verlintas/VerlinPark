@@ -418,6 +418,19 @@ into plan acceptance and the session goal; `run_project_task` returns its spill
 the full value stays retrievable. ADR-0287. Tests: 5,205 Rust passed / 0 failed
 / 6 ignored; Swift 802 (670 app + 132 helper).
 
+**CUSTOS Presence MVP and console redesign (2026-12-15).** ADR-0288 adds the
+CUSTOS Advanced Presence privacy guard: local front-camera face detection,
+owner feature print in the Keychain only, any-unknown-face lock after ~1s, no
+face unlock, per-screen black/red lock overlay, memory-only pixelated incident
+crop deleted on unlock, Touch ID/password pause/disable/unlock, and a Custos
+menu-bar section. Authorized faces never suppress an unknown face; running apps
+are not paused. The lock is a privacy guard, not a hardened boundary. The
+Custos window is a hard console now: pure-black grid, sharp panels, red hazard
+bands, bracket HUD, read-only telemetry; only the wordmark is ASCII. Manual
+macOS smoke for camera TCC, enrollment, real faces, multi-screen lock, unlock,
+and camera contention is still pending. CUSTOS Advanced L4 REC-01/REC-02
+remains separate and unimplemented. Tests: Swift 805; Rust 5,205.
+
 ## Commands
 
 ```bash

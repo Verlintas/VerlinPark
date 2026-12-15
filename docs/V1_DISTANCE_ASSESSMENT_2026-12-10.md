@@ -46,7 +46,7 @@ evidence.
 | 72h soak | Not run | **Not done** | Soak with logs/cost/recovery |
 | Dogfood | Intermittent smokes | **Not done** | Continuous owner use on the target |
 | CUSTOS Observer | Implemented/tested; isolated socket smoke | Partial / blocker | Primary-machine LaunchAgent install and acceptance |
-| CUSTOS Advanced | L2/L3/REC-03/04 implemented and unit-tested | Partial / blocker | L4 REC-01/02 absent; only 3 actions VM-drilled; intelligence/bench/charter gaps |
+| CUSTOS Advanced | L2/L3/REC-03/04 implemented and unit-tested; Presence MVP implemented (ADR-0288) | Partial / blocker | L4 REC-01/02 absent; Presence camera/TCC/lock manual smoke pending; only 3 actions VM-drilled; intelligence/bench/charter gaps |
 | Docs / release | Tests green, clean tree | **Not done** | No tag; stale DMG/source archive; docs contradictory |
 
 ## What changed since 2026-11-30

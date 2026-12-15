@@ -27,6 +27,24 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 CUSTOS Presence MVP and console redesign
+
+- Added the ADR-0288 CUSTOS Presence prototype: front-camera face detection,
+  owner feature-print enrollment (Keychain only), any-unknown-face lock after
+  ~1s, black/red multi-screen lock overlay, memory-only pixelated incident
+  image, Touch ID/password unlock/pause/disable, and a Custos menu bar section.
+- No face unlock; authorized faces do not suppress an unknown face; running
+  apps are not paused. The lock overlay is explicitly a privacy guard, not a
+  hardened security boundary.
+- Camera/TCC, real owner enrollment, lock overlay, multi-screen, and unlock are
+  not yet manual-smoke tested. CUSTOS Advanced L4 REC-01/REC-02 remains
+  separate and unimplemented.
+- Redesigned the Custos window into a hard console: pure-black grid, sharp
+  rectangular panels, red hazard bands, corner brackets, sealed/read-only
+  telemetry, ASCII wordmark only. The Swift suite is 805 (527 app + 132 helper
+  + 3 Presence math tests + 143 other app tests as reported by xcodebuild).
+
+---
 ## 2026-12-15 Real-data v2 repository restore
 
 - Encrypted v2 repository backup of the 50-task data dir (151 MB, 3 blobs):

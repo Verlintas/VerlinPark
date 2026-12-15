@@ -291,6 +291,7 @@
 | [0285](adr/0285-in-run-plan-revision.md) | Leader-only `revise_team_plan` appends 1–5 bounded tasks to a running plan without rewriting active/completed tasks; HostState approval, normal scheduler/Verifier/Integrator gates, Leader target 53 | Accepted (2026-12-12) | Orchestration/Tooling |
 | [0286](adr/0286-guided-effect-recovery-and-blob-cap.md) | Read-only effect guidance, Leader-only HostState `effect_reconcile` recording an explicit decision without retry, and a configurable 1–100000 blob-verification cap with a partial/anchor drill | Accepted (2026-12-12) | Effects/Backup |
 | [0287](adr/0287-capability-first-text-bounds.md) | Authoritative text uses a 1M-char/8 MiB pathological guard; below it the full verdict, plan, memory, mailbox, delegation, prompt, delivery, and evidence text is preserved without silent truncation | Accepted (2026-12-12) | Reliability/Output |
+| [0288](adr/0288-custos-presence-privacy-guard.md) | CUSTOS Presence locks the physical display on any unknown face after ~1s, keeps apps running, stores no raw/long-term images, forbids face unlock, and lets the Agent continue only in window-scoped mode behind the lock | Accepted (2026-12-15) | CUSTOS/Presence |
 
 ---
 
