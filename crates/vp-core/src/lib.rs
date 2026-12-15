@@ -178,6 +178,7 @@ pub mod org;
 pub mod otel;
 pub mod permissions;
 pub mod preemption;
+pub mod presence;
 pub mod process_supervisor;
 pub mod program;
 pub mod progress_ledger;

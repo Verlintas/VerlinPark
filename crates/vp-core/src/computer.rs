@@ -368,6 +368,14 @@ impl ComputerManager {
             engine.gui_end_session(target.session_id, "close").await;
             return Ok(output);
         }
+        if let Some(message) = crate::presence::locked_action_error(&self.data_dir, &action, &input)
+        {
+            return Ok(ToolOutput::error_coded(
+                "computer",
+                crate::tooling::errors::ToolErrorCode::PRESENCE_LOCKED,
+                message,
+            ));
+        }
         let policy = engine
             .gui_policy_for_session(target.session_id)
             .await

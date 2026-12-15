@@ -39,6 +39,10 @@
 - Camera/TCC, real owner enrollment, lock overlay, multi-screen, and unlock are
   not yet manual-smoke tested. CUSTOS Advanced L4 REC-01/REC-02 remains
   separate and unimplemented.
+- Presence publishes `run/presence.json` with a 5s heartbeat; the `computer`
+  tool now returns `PRESENCE_LOCKED` while locked unless the action is
+  window-scoped (`window_id`/`ref`/bundle-scoped window list). Full-screen,
+  global-point, focus/launch/quit, and desktop enumeration actions are denied.
 - Redesigned the Custos window into a hard console: pure-black grid, sharp
   rectangular panels, red hazard bands, corner brackets, sealed/read-only
   telemetry, ASCII wordmark only. The Swift suite is 805 (527 app + 132 helper

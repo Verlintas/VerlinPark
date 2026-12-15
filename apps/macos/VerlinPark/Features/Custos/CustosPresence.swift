@@ -389,6 +389,8 @@ final class CustosPresenceModel {
     @ObservationIgnored private var pauseTask: Task<Void, Never>?
     @ObservationIgnored private var lockDate: Date?
     @ObservationIgnored private var lockImage: CGImage?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
     /// Feature-print cosine threshold for the owner. This is deliberately
     /// conservative: unknown faces lock; a false negative is a lock, not a
@@ -414,6 +416,7 @@ final class CustosPresenceModel {
         if hasEnrollment {
             statusLine = "Enrolled. Enable Presence from the Custos menu."
         }
+        publishState()
     }
 
     func enable() async {
@@ -430,6 +433,8 @@ final class CustosPresenceModel {
         statusLine = hasEnrollment
             ? "Active. Watching for unauthorized faces."
             : "Active, but no owner face is enrolled. Enroll to enable locking."
+        publishState()
+        startHeartbeat()
     }
 
     func pause(minutes: Int) async {
@@ -439,6 +444,8 @@ final class CustosPresenceModel {
         lock.hide()
         state = .paused
         statusLine = "Paused for \(minutes) minute\(minutes == 1 ? "" : "s")."
+        stopHeartbeat()
+        publishState()
         let seconds = UInt64(max(1, minutes) * 60)
         pauseTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
@@ -455,6 +462,8 @@ final class CustosPresenceModel {
         lock.hide()
         state = .off
         statusLine = "Presence is off."
+        stopHeartbeat()
+        publishState()
         unknownSince = nil
         lockImage = nil
         lockDate = nil
@@ -488,6 +497,8 @@ final class CustosPresenceModel {
         unknownSince = nil
         state = .active
         statusLine = "Unlocked. Watching for unauthorized faces."
+        publishState()
+        startHeartbeat()
     }
 
     private func handle(_ frame: PresenceFrame) {
@@ -545,6 +556,8 @@ final class CustosPresenceModel {
         hasEnrollment = true
         enrollSamples = []
         statusLine = "Owner enrolled. Presence is active."
+        publishState()
+        startHeartbeat()
     }
 
     private func showLock(image: CGImage?) {
@@ -553,6 +566,8 @@ final class CustosPresenceModel {
         lockDate = Date()
         lockImage = image.flatMap { pixelated($0) }
         statusLine = "Unauthorized face detected. Screen covered."
+        publishState()
+        startHeartbeat()
         unknownSince = nil
         lock.show(image: lockImage, at: lockDate ?? Date()) { [weak self] in
             Task { @MainActor in await self?.unlock() }
@@ -565,6 +580,60 @@ final class CustosPresenceModel {
         if state == .active {
             state = .unavailable
         }
+    }
+
+    private var presenceDataDirectory: URL {
+        if let path = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"] {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSHomeDirectory())
+        return base.appendingPathComponent("VerlinPark", isDirectory: true)
+    }
+
+    private var presenceStateURL: URL {
+        presenceDataDirectory.appendingPathComponent("run/presence.json")
+    }
+
+    private func startHeartbeat() {
+        stopHeartbeat()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.publishState()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+    }
+
+    private func publishState() {
+        generation &+= 1
+        let payload: [String: Any] = [
+            "schema": "verlinpark.custos_presence/v1",
+            "locked": state == .locked,
+            "state": state.rawValue,
+            "generation": generation,
+            "updated_at": ISO8601DateFormatter().string(from: Date()),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let url = presenceStateURL
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: url.path
+        )
     }
 
     private func authenticate(_ reason: String) async -> Bool {

@@ -430,6 +430,7 @@ tool_error_codes! {
     COMPUTER_BUSY => "COMPUTER_BUSY", true, "computer", "Wait for the GUI lease holder to finish, then retry with a fresh snapshot.";
     GUI_BUSY => "GUI_BUSY", true, "computer", "Read the holder and retry_after_ms hint, wait for the bounded GUI queue, then retry with a fresh snapshot.";
     GUI_LEASE_FAILED => "GUI_LEASE_FAILED", false, "computer", "Inspect the GUI lease error and runtime state; do not loop on a failed acquisition.";
+    PRESENCE_LOCKED => "PRESENCE_LOCKED", false, "computer", "CUSTOS Presence covers the physical screen. Use only window_id-scoped snapshots/screenshots/input; do not unlock, pause, activate apps, or capture the desktop.";
     SENSITIVE_TARGET => "SENSITIVE_TARGET", false, "computer", "The target app/window is protected by policy; ask the operator instead of automating it.";
     COMPUTER_RENDER_FAILED => "COMPUTER_RENDER_FAILED", false, "computer", "Retry the capture after the screen settles, or use a DOM snapshot for localhost pages.";
     BROWSER_RENDER_FAILED => "BROWSER_RENDER_FAILED", false, "browser", "Retry the screenshot after the page settles, or use a DOM snapshot instead of a viewport capture.";

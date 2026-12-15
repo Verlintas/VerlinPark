@@ -67,6 +67,11 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
 - The Custos window was redesigned as a hard console (pure-black grid, sharp
   panels, red hazard bands, bracket HUD, read-only telemetry); only the
   wordmark is ASCII.
+- Presence writes a 0600 `run/presence.json` heartbeat (5s) and the `computer`
+  tool enforces `PRESENCE_LOCKED` for non-window-scoped actions: window
+  snapshots/screenshots/input with `window_id`/`ref` are allowed, while
+  full-screen shots, global points, focus/launch/quit, and desktop enumeration
+  are denied.
 - Manual macOS smoke is pending for camera TCC, owner enrollment, real
   authorized/unknown faces, lock coverage, unlock, and camera contention.
   CUSTOS Advanced L4 REC-01/REC-02 remains separate and unimplemented; this

@@ -429,7 +429,7 @@ Custos window is a hard console now: pure-black grid, sharp panels, red hazard
 bands, bracket HUD, read-only telemetry; only the wordmark is ASCII. Manual
 macOS smoke for camera TCC, enrollment, real faces, multi-screen lock, unlock,
 and camera contention is still pending. CUSTOS Advanced L4 REC-01/REC-02
-remains separate and unimplemented. Tests: Swift 805; Rust 5,205.
+remains separate and unimplemented. Tests: Swift 805; Rust 5,207.
 
 ## Commands
 

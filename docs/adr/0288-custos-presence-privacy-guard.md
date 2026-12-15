@@ -45,7 +45,15 @@ surface, not part of the observe-only `custosd` core.
 - Unlock uses Touch ID/password only. Face detection never unlocks.
 - Running apps, builds, downloads, and background audio are not paused.
 
-### Agent behind the lock
+### Agent behind the lock (implemented gate)
+
+Presence publishes a heartbeat state file at `run/presence.json` (0600, schema
+`verlinpark.custos_presence/v1`). The `computer` tool reads it and, while
+locked, returns `PRESENCE_LOCKED` unless the action is window-scoped: a window
+snapshot/screenshot with `window_id`, window/ref input, or a bundle/pid-scoped
+window list. Full-screen screenshots, global points without a window, focus,
+launch, quit, and desktop/app enumeration are refused. The gate never unlocks or
+pauses Presence.
 
 - The lock covers the physical display and captures physical input; it does not
   stop Agent work.
