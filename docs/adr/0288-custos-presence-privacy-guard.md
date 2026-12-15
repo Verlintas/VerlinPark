@@ -99,3 +99,36 @@ pauses Presence.
   locks, no face unlock, Touch ID/password fallback, multi-screen coverage,
   memory-only incident image deleted on unlock, camera-busy/permission-denied
   states, and window-scoped Agent actions with the overlay present.
+
+## Implementation update (2026-12-16)
+
+Live validation changed several implementation choices:
+
+- The lock surface is now **pure AppKit** (`NSPanel`-style borderless
+  `NSWindow` + `NSStackView`), not a SwiftUI `NSHostingView`. The earlier
+  SwiftUI overlay crashed the main window's view graph (a `swift_getObjectType`
+  use-after-free in `RootView.inspectorBinding`) on lock; moving the overlay out
+  of the SwiftUI graph removed the crash.
+- `NSApplication.presentationOptions` (kiosk mode) is **not** used: setting it
+  crashed the app on this macOS. It would also not block Mission Control/Space
+  swipes anyway.
+- Escape inputs are swallowed by a `CGEventTap` at `.cgSessionEventTap` while
+  locked: the private DockSwipe gesture events (type 29/30, field 110 == 23,
+  axis 1/2/3) for Spaces / Mission Control / pinch, `Cmd+Tab`/`Cmd+`` /`Cmd+Q/H`/
+  `Cmd+Space`/`Cmd+M`/`Cmd+Option+Esc`, `F3`, `Ctrl+arrow`, and continuous
+  horizontal scroll. This needs the Accessibility TCC grant; the tap can only
+  stop the person at the keyboard, not a determined local attacker.
+- The camera preset is `.high` (the earlier `.low`/192x144 made face detection
+  and feature prints unreliable, which looked like "never triggers").
+- Unlock uses the public `LocalAuthenticationEmbeddedUI`
+  `LAAuthenticationView` embedded in the overlay with
+  `.deviceOwnerAuthenticationWithBiometrics`; a match no longer raises the
+  system Touch ID/password alert. `localizedFallbackTitle = ""` hides the
+  password button on the remaining dialog paths (enroll/pause/disable/preview).
+- The overlay no longer has a bottom `UNLOCK` button: it arms Touch ID
+  automatically on lock, and a click anywhere on the overlay re-arms it after a
+  cancel. `canJoinAllSpaces` windows are re-asserted on
+  `activeSpaceDidChangeNotification` as defense in depth.
+- Because the lock overlay covers the screen, the operator cannot read the
+  CHAT/other apps while it is up; unlocking still requires Touch ID (the
+  fingerprint sensor is not an input event, so the tap does not block it).

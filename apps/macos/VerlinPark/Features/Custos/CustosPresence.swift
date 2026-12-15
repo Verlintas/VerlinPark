@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreImage
 import LocalAuthentication
+import LocalAuthenticationEmbeddedUI
 import Observation
 import Security
 import SwiftUI
@@ -95,7 +96,7 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         output.setSampleBufferDelegate(self, queue: queue)
 
         session.beginConfiguration()
-        session.sessionPreset = .low
+        session.sessionPreset = .high
         guard session.canAddInput(input), session.canAddOutput(output) else {
             session.commitConfiguration()
             throw NSError(
@@ -191,20 +192,19 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 @MainActor
 private final class PresenceLockController {
     private var windows: [NSWindow] = []
-    private var previousOptions: NSApplication.PresentationOptions?
-    private var screenObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
 
-    func show(image: CGImage?, at date: Date, onUnlock: @escaping () -> Void) {
+    func show(
+        image: CGImage?,
+        at date: Date,
+        context: LAContext?,
+        onUnlock: @escaping () -> Void
+    ) {
         hide()
-        previousOptions = NSApp.presentationOptions
-        NSApp.presentationOptions = [
-            .disableAppleMenu,
-            .disableProcessSwitching,
-            .disableForceQuit,
-            .disableSessionTermination,
-            .disableHideApplication,
-        ]
-        for screen in NSScreen.screens {
+        let screens = NSScreen.screens.isEmpty
+            ? [NSScreen.main].compactMap(\.self)
+            : NSScreen.screens
+        for screen in screens {
             let window = PresenceLockWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
@@ -219,39 +219,45 @@ private final class PresenceLockController {
             window.hasShadow = false
             window.sharingType = .none
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: PresenceLockView(
+            window.contentView = PresenceLockOverlayView(
                 image: image,
                 lockDate: date,
+                context: context,
                 onUnlock: onUnlock
-            ))
+            )
             window.orderFrontRegardless()
             windows.append(window)
         }
         NSApp.activate(ignoringOtherApps: true)
         windows.first?.makeKey()
-        screenObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
+        // A window joined to all spaces still has to be re-asserted when the
+        // active space changes (Mission Control / full-screen apps), otherwise
+        // the new space can reveal the app underneath.
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, let first = windows.first else { return }
-            _ = first
+            Task { @MainActor in self?.reassert() }
         }
     }
 
+    func reassert() {
+        for window in windows {
+            window.orderFrontRegardless()
+        }
+        windows.first?.makeKey()
+    }
+
     func hide() {
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-            self.screenObserver = nil
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
         }
         for window in windows {
             window.close()
         }
         windows.removeAll()
-        if let previousOptions {
-            NSApp.presentationOptions = previousOptions
-            self.previousOptions = nil
-        }
     }
 }
 
@@ -265,49 +271,272 @@ private final class PresenceLockWindow: NSWindow {
     }
 }
 
-private struct PresenceLockView: View {
-    let image: CGImage?
-    let lockDate: Date
-    let onUnlock: () -> Void
+/// Fully AppKit lock surface. Keeping the overlay out of the SwiftUI graph
+/// avoids re-entrancy with the app's live view graph while the screen is
+/// covered. The chrome is drawn with Core Graphics; only labels, one image,
+/// and one button are subviews.
+private final class PresenceLockOverlayView: NSView {
+    private let onUnlock: () -> Void
 
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 22) {
-                Text("UNAUTHORIZED")
-                    .font(.system(size: 44, weight: .black, design: .monospaced))
-                    .tracking(2)
-                    .foregroundStyle(.red)
-                Text("未授权访问")
-                    .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.red.opacity(0.92))
-                if let image {
-                    Image(decorative: image, scale: 1)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 180, height: 180)
-                        .overlay(Rectangle().stroke(.red, lineWidth: 2))
-                        .padding(.vertical, 4)
-                }
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    Text(lockDate.formatted(date: .abbreviated, time: .standard))
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.red.opacity(0.85))
-                        .monospacedDigit()
-                }
-                Text("Touch ID or password required")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.red.opacity(0.75))
-                Button("Unlock") { onUnlock() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.large)
-            }
-            .padding(40)
+    init(
+        image: CGImage?,
+        lockDate: Date,
+        context: LAContext?,
+        onUnlock: @escaping () -> Void
+    ) {
+        self.onUnlock = onUnlock
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("CUSTOS Presence locked. Unauthorized access.")
+        build(image: image, lockDate: lockDate, context: context)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        nil
+    }
+
+    override var isOpaque: Bool {
+        true
+    }
+
+    private lazy var accent: NSColor = .init(srgbRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
+
+    private func build(image: CGImage?, lockDate: Date, context: LAContext?) {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 13
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        stack.addArrangedSubview(Self.label(
+            "CUSTOS // PRESENCE LOCKDOWN",
+            size: 12,
+            weight: .heavy,
+            color: accent.withAlphaComponent(0.8),
+            kern: 4
+        ))
+        stack.addArrangedSubview(Self.label(
+            "UNAUTHORIZED",
+            size: 58,
+            weight: .black,
+            color: accent,
+            kern: 4
+        ))
+        stack.addArrangedSubview(Self.label(
+            "未授权访问 · BIOMETRIC HOLD REQUIRED",
+            size: 18,
+            weight: .semibold,
+            color: accent.withAlphaComponent(0.92),
+            kern: 1
+        ))
+
+        if let image {
+            let imageView = NSImageView()
+            imageView.image = NSImage(cgImage: image, size: NSSize(width: 200, height: 200))
+            imageView.imageScaling = .scaleAxesIndependently
+            imageView.wantsLayer = true
+            imageView.layer?.magnificationFilter = .nearest
+            imageView.layer?.borderColor = accent.cgColor
+            imageView.layer?.borderWidth = 2
+            imageView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                imageView.widthAnchor.constraint(equalToConstant: 200),
+                imageView.heightAnchor.constraint(equalToConstant: 200),
+            ])
+            stack.addArrangedSubview(imageView)
+            stack.addArrangedSubview(Self.label(
+                "INCIDENT CAPTURE // MEMORY-ONLY // DELETED ON RELEASE",
+                size: 9,
+                weight: .medium,
+                color: accent.withAlphaComponent(0.7),
+                kern: 1
+            ))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("CUSTOS Presence locked. Unauthorized access.")
+
+        stack.addArrangedSubview(Self.label(
+            "LOCKED  " + lockDate.formatted(date: .abbreviated, time: .standard),
+            size: 13,
+            weight: .medium,
+            color: accent.withAlphaComponent(0.85),
+            kern: 0
+        ))
+        stack.addArrangedSubview(Self.label(
+            "CAMERA ACTIVE · LOCAL ONLY · NO NETWORK · NO UPLOAD",
+            size: 10,
+            weight: .medium,
+            color: accent.withAlphaComponent(0.6),
+            kern: 1
+        ))
+
+        if let context {
+            let biometric = LAAuthenticationView(context: context, controlSize: .large)
+            biometric.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                biometric.widthAnchor.constraint(equalToConstant: 64),
+                biometric.heightAnchor.constraint(equalToConstant: 64),
+            ])
+            stack.addArrangedSubview(biometric)
+        }
+
+        stack.addArrangedSubview(Self.label(
+            "TOUCH ID TO RELEASE",
+            size: 12,
+            weight: .bold,
+            color: accent.withAlphaComponent(0.92),
+            kern: 2
+        ))
+
+        stack.addArrangedSubview(Self.label(
+            "CUSTOS PRESENCE // PRIVACY GUARD, NOT A HARD LOCK",
+            size: 9,
+            weight: .medium,
+            color: accent.withAlphaComponent(0.5),
+            kern: 1
+        ))
+
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 60),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -60),
+        ])
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let b = bounds
+        let inset: CGFloat = 22
+
+        ctx.saveGState()
+
+        // Faint grid.
+        ctx.setStrokeColor(accent.withAlphaComponent(0.06).cgColor)
+        ctx.setLineWidth(0.5)
+        let step: CGFloat = 32
+        var gx: CGFloat = 0
+        while gx <= b.width {
+            ctx.move(to: CGPoint(x: gx, y: 0))
+            ctx.addLine(to: CGPoint(x: gx, y: b.height))
+            gx += step
+        }
+        var gy: CGFloat = 0
+        while gy <= b.height {
+            ctx.move(to: CGPoint(x: 0, y: gy))
+            ctx.addLine(to: CGPoint(x: b.width, y: gy))
+            gy += step
+        }
+        ctx.strokePath()
+
+        // Outer frame.
+        ctx.setStrokeColor(accent.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(2)
+        ctx.stroke(b.insetBy(dx: inset, dy: inset))
+
+        // Corner brackets.
+        let len: CGFloat = 52
+        ctx.setStrokeColor(accent.cgColor)
+        ctx.setLineWidth(5)
+        let inner = b.insetBy(dx: inset, dy: inset)
+        let corners = [
+            (
+                CGPoint(x: inner.minX, y: inner.minY),
+                CGPoint(x: inner.minX + len, y: inner.minY),
+                CGPoint(x: inner.minX, y: inner.minY + len)
+            ),
+            (
+                CGPoint(x: inner.maxX, y: inner.minY),
+                CGPoint(x: inner.maxX - len, y: inner.minY),
+                CGPoint(x: inner.maxX, y: inner.minY + len)
+            ),
+            (
+                CGPoint(x: inner.minX, y: inner.maxY),
+                CGPoint(x: inner.minX + len, y: inner.maxY),
+                CGPoint(x: inner.minX, y: inner.maxY - len)
+            ),
+            (
+                CGPoint(x: inner.maxX, y: inner.maxY),
+                CGPoint(x: inner.maxX - len, y: inner.maxY),
+                CGPoint(x: inner.maxX, y: inner.maxY - len)
+            ),
+        ]
+        for (corner, horizontal, vertical) in corners {
+            ctx.move(to: corner)
+            ctx.addLine(to: horizontal)
+            ctx.move(to: corner)
+            ctx.addLine(to: vertical)
+        }
+        ctx.strokePath()
+
+        // Hazard bands.
+        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.maxY - 8, width: inner.width, height: 8))
+        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: 8))
+
+        // Scanlines.
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.025).cgColor)
+        ctx.setLineWidth(1)
+        var sy: CGFloat = 0
+        while sy < b.height {
+            ctx.move(to: CGPoint(x: 0, y: sy))
+            ctx.addLine(to: CGPoint(x: b.width, y: sy))
+            sy += 3
+        }
+        ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    private func drawHazard(_ ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.55).cgColor)
+        ctx.setLineWidth(3)
+        var x: CGFloat = rect.minX - rect.height
+        while x < rect.maxX {
+            ctx.move(to: CGPoint(x: x, y: rect.minY))
+            ctx.addLine(to: CGPoint(x: x + rect.height, y: rect.maxY))
+            x += 14
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Any click re-arms the embedded Touch ID prompt (retry after a cancel).
+        onUnlock()
+        super.mouseDown(with: event)
+    }
+
+    override func acceptsFirstMouse(for _: NSEvent?) -> Bool {
+        true
+    }
+
+    private static func label(
+        _ text: String,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        color: NSColor,
+        kern: CGFloat
+    ) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.alignment = .center
+        field.textColor = color
+        field.font = .monospacedSystemFont(ofSize: size, weight: weight)
+        if kern != 0 {
+            field.attributedStringValue = NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: size, weight: weight),
+                    .foregroundColor: color,
+                    .kern: kern,
+                ]
+            )
+        }
+        return field
     }
 }
 
@@ -381,6 +610,8 @@ final class CustosPresenceModel {
 
     @ObservationIgnored private let camera = PresenceCamera()
     @ObservationIgnored private let lock = PresenceLockController()
+    @ObservationIgnored private let inputShield = PresenceInputShield()
+    @ObservationIgnored private var unlockContext: LAContext?
     @ObservationIgnored private let keychainService = "com.verlintas.VerlinPark.CustosPresence"
     @ObservationIgnored private let keychainAccount = "owner-embedding"
     @ObservationIgnored private var ownerEmbedding: [Float]?
@@ -410,6 +641,18 @@ final class CustosPresenceModel {
 
     var stateWord: String {
         state.word
+    }
+
+    var inputShieldActive: Bool {
+        inputShield.active
+    }
+
+    var accessibilityTrusted: Bool {
+        PresenceInputShield.hasAccessibility
+    }
+
+    func grantAccessibility() {
+        PresenceInputShield.requestAccessibility()
     }
 
     var cameraAuthorization: AVAuthorizationStatus {
@@ -466,6 +709,7 @@ final class CustosPresenceModel {
         guard await authenticate("Pause CUSTOS Presence") else { return }
         pauseTask?.cancel()
         camera.stop()
+        inputShield.stop()
         lock.hide()
         state = .paused
         statusLine = "Paused for \(minutes) minute\(minutes == 1 ? "" : "s")."
@@ -484,6 +728,7 @@ final class CustosPresenceModel {
         pauseTask?.cancel()
         pauseTask = nil
         camera.stop()
+        inputShield.stop()
         lock.hide()
         state = .off
         statusLine = "Presence is off."
@@ -515,15 +760,7 @@ final class CustosPresenceModel {
     }
 
     func unlock() async {
-        guard state == .locked, await authenticate("Unlock CUSTOS Presence") else { return }
-        lock.hide()
-        lockImage = nil
-        lockDate = nil
-        unknownSince = nil
-        state = .active
-        statusLine = "Unlocked. Watching for unauthorized faces."
-        publishState()
-        startHeartbeat()
+        await attemptUnlock()
     }
 
     private func handle(_ frame: PresenceFrame) {
@@ -594,9 +831,69 @@ final class CustosPresenceModel {
         publishState()
         startHeartbeat()
         unknownSince = nil
-        lock.show(image: lockImage, at: lockDate ?? Date()) { [weak self] in
-            Task { @MainActor in await self?.unlock() }
+        let context = makeUnlockContext()
+        unlockContext = context
+        lock.show(image: lockImage, at: lockDate ?? Date(), context: context) { [weak self] in
+            Task { @MainActor in await self?.attemptUnlock() }
         }
+        inputShield.start()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            await self?.attemptUnlock()
+        }
+    }
+
+    private func makeUnlockContext() -> LAContext {
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        context.localizedCancelTitle = "Cancel"
+        return context
+    }
+
+    /// Arms the embedded biometric view. The Touch ID icon lives in our own
+    /// overlay, so a successful match does not raise the system alert sheet.
+    func attemptUnlock() async {
+        guard state == .locked else { return }
+        guard let context = unlockContext,
+              context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        else {
+            await unlockViaDialog()
+            return
+        }
+        do {
+            try await context.evaluatePolicy(
+                .deviceOwnerAuthenticationWithBiometrics,
+                localizedReason: "unlock CUSTOS Presence"
+            )
+            completeUnlock()
+        } catch let error as LAError {
+            switch error.code {
+            case .userCancel, .appCancel, .systemCancel, .notInteractive:
+                statusLine = "Locked. Touch ID to release."
+            default:
+                lastError = error.localizedDescription
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func unlockViaDialog() async {
+        guard await authenticate("Unlock CUSTOS Presence") else { return }
+        completeUnlock()
+    }
+
+    private func completeUnlock() {
+        inputShield.stop()
+        lock.hide()
+        lockImage = nil
+        lockDate = nil
+        unknownSince = nil
+        unlockContext = nil
+        state = .active
+        statusLine = "Unlocked. Watching for unauthorized faces."
+        publishState()
+        startHeartbeat()
     }
 
     private func handleCameraError(_ message: String) {
@@ -663,16 +960,22 @@ final class CustosPresenceModel {
 
     private func authenticate(_ reason: String) async -> Bool {
         let context = LAContext()
+        context.localizedFallbackTitle = ""
+        context.localizedCancelTitle = "Cancel"
         var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+        let biometricsAvailable = context.canEvaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            error: &error
+        )
+        let policy: LAPolicy = biometricsAvailable
+            ? .deviceOwnerAuthenticationWithBiometrics
+            : .deviceOwnerAuthentication
+        guard context.canEvaluatePolicy(policy, error: &error) else {
             lastError = error?.localizedDescription ?? "Touch ID or password is unavailable."
             return false
         }
         do {
-            return try await context.evaluatePolicy(
-                .deviceOwnerAuthentication,
-                localizedReason: reason
-            )
+            return try await context.evaluatePolicy(policy, localizedReason: reason)
         } catch {
             lastError = error.localizedDescription
             return false

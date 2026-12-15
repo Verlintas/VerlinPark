@@ -61,6 +61,13 @@ struct CustosPresenceSetupView: View {
                 presence.hasEnrollment ? "ENROLLED" : "NOT ENROLLED",
                 tint: presence.hasEnrollment ? CustosTheme.phosphor : CustosTheme.watch
             )
+            row(
+                "INPUT SHIELD",
+                presence.accessibilityTrusted
+                    ? (presence.inputShieldActive ? "ACTIVE" : "READY")
+                    : "ACCESSIBILITY REQUIRED",
+                tint: presence.accessibilityTrusted ? CustosTheme.phosphor : CustosTheme.hazard
+            )
             Text(presence.statusLine)
                 .font(CustosTheme.mono(8))
                 .foregroundStyle(CustosTheme.textSecondary)
@@ -105,6 +112,11 @@ struct CustosPresenceSetupView: View {
                     presence.openCameraSettings()
                 }
             }
+            if !presence.accessibilityTrusted {
+                actionButton("GRANT ACCESSIBILITY", tint: CustosTheme.hazard) {
+                    presence.grantAccessibility()
+                }
+            }
             if presence.isEnrolling {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -125,6 +137,10 @@ struct CustosPresenceSetupView: View {
             boundary("The lock covers the physical screen; running apps keep working.")
             boundary("No face unlock. Touch ID/password unlock only.")
             boundary("An owner face never authorizes an unknown face; any unknown face locks.")
+            boundary(
+                "While locked, app-switch/Mission Control hotkeys and horizontal swipes are swallowed (needs Accessibility)."
+            )
+            boundary("Clicks, typing, and Touch ID are not swallowed, so unlock still works.")
             boundary("Incident crop is 64×64 red/black, memory-only, deleted on unlock.")
             boundary("The Agent may continue only with window-scoped snapshots/input.")
             boundary("The helper can be killed and the camera covered; this is not a hardened boundary.")

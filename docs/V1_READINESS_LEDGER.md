@@ -1,5 +1,20 @@
 # VerlinPark V1 readiness ledger
 
+## CUSTOS Presence hardening (2026-12-16)
+
+- The lock overlay is now pure AppKit (no SwiftUI `NSHostingView`); the SwiftUI
+  overlay crashed the main view graph on lock.
+- `PresenceInputShield` swallows the private DockSwipe gesture events (29/30,
+  field 110 == 23) plus app-switch/Mission Control chords and horizontal
+  scroll while locked, with a watchdog re-enable. Requires Accessibility.
+- Unlock uses the embedded `LAAuthenticationView`
+  (`.deviceOwnerAuthenticationWithBiometrics`), so no system Touch ID/password
+  alert is raised. The bottom UNLOCK button is gone; click re-arms.
+- Camera preset raised to `.high`. Verified: swipe blocked and embedded Touch ID
+  unlock works on this machine (owner-confirmed).
+- Not a security boundary; system lock/power button/privileged attacker remain.
+
+
 - Status: Active
 - Date: 2026-12-10
 - Owner: Verlintas
