@@ -57,6 +57,22 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   (670 app + 132 helper)**. This closes the implementation gap, not a
   live/VM acceptance run; VR-03/REC-03 continue to apply. ADR-0282.
 
+## Cache-hit analysis for the long session (2026-12-15)
+
+- 81.69% overall (`1,749,120 / 2,141,198` input tokens) is not a single
+  regression. Per role: verifier 90.86%, labour 81.74%, worker 75.53%, Leader
+  54.07%, compaction summarizer 22.84%.
+- Miss reasons: `provider_cache_miss` 294,846 tokens (85 calls),
+  `compaction_reset` 71,400 (5 resets), `tail_delta` 23,237, first call 10,546.
+  Four role epochs; tool schemas were stable.
+- The Leader is idle while Workers verify, so its 5m cache TTL expires between
+  calls. A 1h TTL A/B on a shorter 2-task run raised Leader from 54.07% to
+  82.92%, but the overall run was 77.55% because first-call/compaction resets
+  are amortized over fewer calls (61 vs 134). TTL 1h is recommended for long
+  sessions but is not a universal guarantee.
+- Compaction resets remain a real cache cost; no claim that 99% is reachable on
+  a 24k-window run with five compactions.
+
 ## Live long-session Scenario 4 (2026-12-15)
 
 - 3-task live plan with a 24k context window and Auto Budget: 134 provider

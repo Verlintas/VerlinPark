@@ -27,6 +27,15 @@
   so plan/task assertions still run. Key stays environment-only.
 
 ---
+## 2026-12-15 Cache-hit analysis
+
+- Long-session 81.69% hit breaks down as verifier 90.86, labour 81.74, worker
+  75.53, Leader 54.07, compaction 22.84; 5 compaction resets and 85 provider
+  misses dominate.
+- 1h TTL A/B raised Leader to 82.92% on a shorter 2-task run (77.55% overall),
+  so 1h is recommended for long sessions but is not a universal guarantee.
+
+---
 ## 2026-12-15 Live long-session Scenario 4
 
 - 3-task live plan: 134 calls, 2.14M input / 57k output / 1.75M cache read
