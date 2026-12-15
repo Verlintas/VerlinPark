@@ -10,10 +10,11 @@ import Vision
 
 // MARK: - Frame types
 
-struct PresenceFace: Sendable {
+struct PresenceFace: @unchecked Sendable {
     let boundingBox: CGRect
     let embedding: [Float]
     let area: CGFloat
+    let image: CGImage?
 }
 
 struct PresenceFrame: @unchecked Sendable {
@@ -28,8 +29,7 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "com.verlintas.custos.presence.camera")
     private let context = CIContext(options: nil)
-    private let faceRequest = VNDetectFaceRectanglesRequest()
-    private let featureRequest = VNGenerateImageFeaturePrintRequest()
+    private let faceRequest = VNDetectFaceLandmarksRequest()
     private var configured = false
     private var frameIndex = 0
     private var running = false
@@ -39,6 +39,10 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     static var authorizationStatus: AVAuthorizationStatus {
         AVCaptureDevice.authorizationStatus(for: .video)
+    }
+
+    var modelAvailable: Bool {
+        CustosFaceEmbedder.shared.isAvailable
     }
 
     func start() async -> Bool {
@@ -125,6 +129,10 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func analyze(_ pixelBuffer: CVPixelBuffer) {
+        guard CustosFaceEmbedder.shared.isAvailable else {
+            onFrame?(PresenceFrame(faces: [], largestFace: nil, capturedAt: Date()))
+            return
+        }
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
             try handler.perform([faceRequest])
@@ -140,50 +148,57 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             return
         }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let width = ciImage.extent.width
-        let height = ciImage.extent.height
         var faces: [PresenceFace] = []
         var largestFace: CGImage?
         for observation in observations.prefix(4) {
             let box = observation.boundingBox
-            let rect = CGRect(
-                x: box.minX * width,
-                y: box.minY * height,
-                width: max(1, box.width * width),
-                height: max(1, box.height * height)
-            ).insetBy(dx: -0.18 * box.width * width, dy: -0.18 * box.height * height)
-                .intersection(ciImage.extent)
-            guard rect.width >= 24, rect.height >= 24 else { continue }
-            let cropped = ciImage.cropped(to: rect)
-            guard let cgImage = context.createCGImage(cropped, from: rect) else { continue }
+            let area = box.width * box.height
+            guard box.width * ciImage.extent.width >= 60, let aligned = Self.alignedFace(
+                ciImage: ciImage,
+                observation: observation,
+                context: context
+            ) else { continue }
             if largestFace == nil {
-                largestFace = cgImage
+                largestFace = aligned
             }
-            let embedding = featurePrint(cgImage)
-            faces.append(PresenceFace(
-                boundingBox: box,
-                embedding: embedding,
-                area: box.width * box.height
-            ))
+            guard let embedding = CustosFaceEmbedder.shared.embed(alignedFace: aligned) else { continue }
+            faces.append(PresenceFace(boundingBox: box, embedding: embedding, area: area, image: aligned))
         }
         onFrame?(PresenceFrame(faces: faces, largestFace: largestFace, capturedAt: Date()))
     }
 
-    private func featurePrint(_ image: CGImage) -> [Float] {
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([featureRequest])
-        } catch {
-            return []
-        }
-        guard let observation = featureRequest.results?.first as? VNFeaturePrintObservation,
-              observation.elementType == .float
-        else {
-            return []
-        }
-        return observation.data.withUnsafeBytes { raw in
-            Array(raw.bindMemory(to: Float.self))
-        }
+    private static func alignedFace(
+        ciImage: CIImage,
+        observation: VNFaceObservation,
+        context: CIContext
+    ) -> CGImage? {
+        let size = ciImage.extent.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let box = observation.boundingBox
+        var rect = CGRect(
+            x: box.minX * size.width,
+            y: box.minY * size.height,
+            width: box.width * size.width,
+            height: box.height * size.height
+        )
+        let padding: CGFloat = 0.2
+        rect = rect.insetBy(dx: -rect.width * padding, dy: -rect.height * padding)
+        guard rect.width > 8, rect.height > 8 else { return nil }
+        let side = max(rect.width, rect.height)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let square = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        let rolled = CGFloat(observation.roll?.doubleValue ?? 0)
+        let half = CGPoint(x: square.width / 2, y: square.height / 2)
+        let outputSide = CGFloat(CustosFaceEmbedder.inputSize)
+        let scale = outputSide / max(square.width, square.height)
+        var image = ciImage.transformed(by: CGAffineTransform(translationX: -square.minX, y: -square.minY))
+        image = image
+            .transformed(by: CGAffineTransform(translationX: -half.x, y: -half.y))
+            .transformed(by: CGAffineTransform(rotationAngle: -rolled))
+            .transformed(by: CGAffineTransform(translationX: half.x, y: half.y))
+        image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let output = CGRect(x: 0, y: 0, width: outputSide, height: outputSide)
+        return context.createCGImage(image, from: output)
     }
 }
 
@@ -195,7 +210,7 @@ private final class PresenceLockController {
     private var spaceObserver: NSObjectProtocol?
 
     func show(
-        image: CGImage?,
+        images: [CGImage],
         at date: Date,
         context: LAContext?,
         onUnlock: @escaping () -> Void
@@ -220,7 +235,7 @@ private final class PresenceLockController {
             window.sharingType = .none
             window.isReleasedWhenClosed = false
             window.contentView = PresenceLockOverlayView(
-                image: image,
+                images: images,
                 lockDate: date,
                 context: context,
                 onUnlock: onUnlock
@@ -279,7 +294,7 @@ private final class PresenceLockOverlayView: NSView {
     private let onUnlock: () -> Void
 
     init(
-        image: CGImage?,
+        images: [CGImage],
         lockDate: Date,
         context: LAContext?,
         onUnlock: @escaping () -> Void
@@ -290,7 +305,7 @@ private final class PresenceLockOverlayView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         setAccessibilityRole(.group)
         setAccessibilityLabel("CUSTOS Presence locked. Unauthorized access.")
-        build(image: image, lockDate: lockDate, context: context)
+        build(images: images, lockDate: lockDate, context: context)
     }
 
     @available(*, unavailable)
@@ -304,106 +319,194 @@ private final class PresenceLockOverlayView: NSView {
 
     private lazy var accent: NSColor = .init(srgbRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
 
-    private func build(image: CGImage?, lockDate: Date, context: LAContext?) {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 13
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+    private func build(images: [CGImage], lockDate: Date, context: LAContext?) {
+        let panel = NSStackView()
+        panel.orientation = .vertical
+        panel.alignment = .leading
+        panel.spacing = 8
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(panel)
 
-        stack.addArrangedSubview(Self.label(
-            "CUSTOS // PRESENCE LOCKDOWN",
-            size: 12,
+        let markStack = NSStackView()
+        markStack.orientation = .vertical
+        markStack.alignment = .leading
+        markStack.spacing = 0
+        for row in CustosASCII.wordmark {
+            markStack.addArrangedSubview(Self.label(
+                row,
+                size: 11,
+                weight: .bold,
+                color: accent,
+                kern: 0,
+                align: .left
+            ))
+        }
+        panel.addArrangedSubview(markStack)
+
+        panel.addArrangedSubview(Self.label(
+            "// PRESENCE LOCKDOWN :: UNAUTHORIZED SUBJECT",
+            size: 10,
             weight: .heavy,
-            color: accent.withAlphaComponent(0.8),
-            kern: 4
+            color: accent.withAlphaComponent(0.85),
+            kern: 1.5,
+            align: .left
         ))
-        stack.addArrangedSubview(Self.label(
+        panel.addArrangedSubview(Self.dashedRule(color: accent))
+
+        panel.addArrangedSubview(Self.label(
             "UNAUTHORIZED",
-            size: 58,
+            size: 34,
             weight: .black,
             color: accent,
-            kern: 4
+            kern: 5,
+            align: .left
         ))
-        stack.addArrangedSubview(Self.label(
-            "未授权访问 · BIOMETRIC HOLD REQUIRED",
-            size: 18,
+        panel.addArrangedSubview(Self.label(
+            "未授权访问",
+            size: 15,
             weight: .semibold,
-            color: accent.withAlphaComponent(0.92),
-            kern: 1
+            color: accent.withAlphaComponent(0.95),
+            kern: 3,
+            align: .left
         ))
 
-        if let image {
-            let imageView = NSImageView()
-            imageView.image = NSImage(cgImage: image, size: NSSize(width: 200, height: 200))
-            imageView.imageScaling = .scaleAxesIndependently
-            imageView.wantsLayer = true
-            imageView.layer?.magnificationFilter = .nearest
-            imageView.layer?.borderColor = accent.cgColor
-            imageView.layer?.borderWidth = 2
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                imageView.widthAnchor.constraint(equalToConstant: 200),
-                imageView.heightAnchor.constraint(equalToConstant: 200),
-            ])
-            stack.addArrangedSubview(imageView)
-            stack.addArrangedSubview(Self.label(
-                "INCIDENT CAPTURE // MEMORY-ONLY // DELETED ON RELEASE",
-                size: 9,
+        panel.addArrangedSubview(Self.telemetryRow("SUBJECT", "UNKNOWN / UNAUTHORIZED", accent: accent))
+        panel.addArrangedSubview(Self.telemetryRow("STATUS", "LOCKED", accent: accent))
+        panel.addArrangedSubview(Self.telemetryRow(
+            "LOCKED AT",
+            lockDate.formatted(date: .abbreviated, time: .standard),
+            accent: accent
+        ))
+        panel.addArrangedSubview(Self.telemetryRow("CAMERA", "LIVE / LOCAL / NO UPLOAD", accent: accent))
+        panel.addArrangedSubview(Self.telemetryRow("AUTH", "TOUCH ID ONLY / NO FACE UNLOCK", accent: accent))
+
+        if !images.isEmpty {
+            panel.addArrangedSubview(Self.dashedRule(color: accent))
+            panel.addArrangedSubview(Self.label(
+                "TARGET // INCIDENT CAPTURE // \(images.count) UNAUTHORIZED",
+                size: 8.5,
+                weight: .bold,
+                color: accent.withAlphaComponent(0.8),
+                kern: 1.5,
+                align: .left
+            ))
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .top
+            row.spacing = 10
+            for (index, image) in images.enumerated() {
+                let cell = NSStackView()
+                cell.orientation = .vertical
+                cell.alignment = .leading
+                cell.spacing = 3
+                cell.addArrangedSubview(Self.label(
+                    String(format: "SUBJECT %02d", index + 1),
+                    size: 8,
+                    weight: .bold,
+                    color: accent.withAlphaComponent(0.75),
+                    kern: 1,
+                    align: .left
+                ))
+                let imageView = NSImageView()
+                imageView.image = NSImage(cgImage: image, size: NSSize(width: 148, height: 148))
+                imageView.imageScaling = .scaleAxesIndependently
+                imageView.wantsLayer = true
+                imageView.layer?.magnificationFilter = .nearest
+                imageView.layer?.borderColor = accent.cgColor
+                imageView.layer?.borderWidth = 1
+                imageView.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    imageView.widthAnchor.constraint(equalToConstant: 148),
+                    imageView.heightAnchor.constraint(equalToConstant: 148),
+                ])
+                cell.addArrangedSubview(imageView)
+                row.addArrangedSubview(cell)
+            }
+            panel.addArrangedSubview(row)
+            panel.addArrangedSubview(Self.label(
+                "MEMORY-ONLY // DELETED ON RELEASE",
+                size: 8,
                 weight: .medium,
-                color: accent.withAlphaComponent(0.7),
-                kern: 1
+                color: accent.withAlphaComponent(0.6),
+                kern: 1,
+                align: .left
             ))
         }
 
-        stack.addArrangedSubview(Self.label(
-            "LOCKED  " + lockDate.formatted(date: .abbreviated, time: .standard),
-            size: 13,
-            weight: .medium,
-            color: accent.withAlphaComponent(0.85),
-            kern: 0
-        ))
-        stack.addArrangedSubview(Self.label(
-            "CAMERA ACTIVE · LOCAL ONLY · NO NETWORK · NO UPLOAD",
-            size: 10,
-            weight: .medium,
-            color: accent.withAlphaComponent(0.6),
-            kern: 1
-        ))
+        panel.addArrangedSubview(Self.dashedRule(color: accent))
 
         if let context {
-            let biometric = LAAuthenticationView(context: context, controlSize: .large)
+            let biometric = LAAuthenticationView(context: context, controlSize: .regular)
             biometric.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                biometric.widthAnchor.constraint(equalToConstant: 64),
-                biometric.heightAnchor.constraint(equalToConstant: 64),
+                biometric.widthAnchor.constraint(equalToConstant: 52),
+                biometric.heightAnchor.constraint(equalToConstant: 52),
             ])
-            stack.addArrangedSubview(biometric)
+            panel.addArrangedSubview(biometric)
         }
-
-        stack.addArrangedSubview(Self.label(
+        panel.addArrangedSubview(Self.label(
             "TOUCH ID TO RELEASE",
-            size: 12,
-            weight: .bold,
-            color: accent.withAlphaComponent(0.92),
-            kern: 2
+            size: 11,
+            weight: .heavy,
+            color: accent,
+            kern: 3,
+            align: .left
         ))
 
-        stack.addArrangedSubview(Self.label(
-            "CUSTOS PRESENCE // PRIVACY GUARD, NOT A HARD LOCK",
-            size: 9,
+        panel.addArrangedSubview(Self.label(
+            "CUSTOS PRESENCE // PRIVACY GUARD // NOT A HARD LOCK",
+            size: 8,
             weight: .medium,
-            color: accent.withAlphaComponent(0.5),
-            kern: 1
+            color: accent.withAlphaComponent(0.45),
+            kern: 1,
+            align: .left
         ))
 
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 60),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -60),
+            panel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            panel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            panel.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            panel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 70),
+            panel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -70),
         ])
+    }
+
+    private static func dashedRule(color: NSColor) -> NSView {
+        let line = NSView()
+        line.wantsLayer = true
+        line.layer?.backgroundColor = color.withAlphaComponent(0.35).cgColor
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        line.widthAnchor.constraint(equalToConstant: 430).isActive = true
+        return line
+    }
+
+    private static func telemetryRow(_ key: String, _ value: String, accent: NSColor) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.spacing = 12
+        let keyLabel = label(
+            key,
+            size: 10,
+            weight: .medium,
+            color: accent.withAlphaComponent(0.55),
+            kern: 1.5,
+            align: .left
+        )
+        keyLabel.translatesAutoresizingMaskIntoConstraints = false
+        keyLabel.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        let valueLabel = label(
+            value,
+            size: 10.5,
+            weight: .semibold,
+            color: accent.withAlphaComponent(0.95),
+            kern: 0.5,
+            align: .left
+        )
+        row.addArrangedSubview(keyLabel)
+        row.addArrangedSubview(valueLabel)
+        return row
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -414,8 +517,7 @@ private final class PresenceLockOverlayView: NSView {
 
         ctx.saveGState()
 
-        // Faint grid.
-        ctx.setStrokeColor(accent.withAlphaComponent(0.06).cgColor)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.05).cgColor)
         ctx.setLineWidth(0.5)
         let step: CGFloat = 32
         var gx: CGFloat = 0
@@ -432,15 +534,13 @@ private final class PresenceLockOverlayView: NSView {
         }
         ctx.strokePath()
 
-        // Outer frame.
         ctx.setStrokeColor(accent.withAlphaComponent(0.9).cgColor)
-        ctx.setLineWidth(2)
+        ctx.setLineWidth(1.5)
         ctx.stroke(b.insetBy(dx: inset, dy: inset))
 
-        // Corner brackets.
-        let len: CGFloat = 52
+        let len: CGFloat = 46
         ctx.setStrokeColor(accent.cgColor)
-        ctx.setLineWidth(5)
+        ctx.setLineWidth(4)
         let inner = b.insetBy(dx: inset, dy: inset)
         let corners = [
             (
@@ -472,12 +572,10 @@ private final class PresenceLockOverlayView: NSView {
         }
         ctx.strokePath()
 
-        // Hazard bands.
-        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.maxY - 8, width: inner.width, height: 8))
-        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: 8))
+        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.maxY - 6, width: inner.width, height: 6))
+        drawHazard(ctx, rect: CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: 6))
 
-        // Scanlines.
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.025).cgColor)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.02).cgColor)
         ctx.setLineWidth(1)
         var sy: CGFloat = 0
         while sy < b.height {
@@ -493,7 +591,7 @@ private final class PresenceLockOverlayView: NSView {
     private func drawHazard(_ ctx: CGContext, rect: CGRect) {
         ctx.saveGState()
         ctx.clip(to: rect)
-        ctx.setStrokeColor(accent.withAlphaComponent(0.55).cgColor)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.5).cgColor)
         ctx.setLineWidth(3)
         var x: CGFloat = rect.minX - rect.height
         while x < rect.maxX {
@@ -506,7 +604,6 @@ private final class PresenceLockOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Any click re-arms the embedded Touch ID prompt (retry after a cancel).
         onUnlock()
         super.mouseDown(with: event)
     }
@@ -520,10 +617,11 @@ private final class PresenceLockOverlayView: NSView {
         size: CGFloat,
         weight: NSFont.Weight,
         color: NSColor,
-        kern: CGFloat
+        kern: CGFloat,
+        align: NSTextAlignment
     ) -> NSTextField {
         let field = NSTextField(labelWithString: text)
-        field.alignment = .center
+        field.alignment = align
         field.textColor = color
         field.font = .monospacedSystemFont(ofSize: size, weight: weight)
         if kern != 0 {
@@ -607,26 +705,30 @@ final class CustosPresenceModel {
     private(set) var hasEnrollment = false
     private(set) var isEnrolling = false
     private(set) var lastError: String?
+    private(set) var liveFaceCount = 0
+    private(set) var liveUnknownCount = 0
+    private(set) var liveClosestMatch: Float = 0
 
     @ObservationIgnored private let camera = PresenceCamera()
     @ObservationIgnored private let lock = PresenceLockController()
     @ObservationIgnored private let inputShield = PresenceInputShield()
     @ObservationIgnored private var unlockContext: LAContext?
     @ObservationIgnored private let keychainService = "com.verlintas.VerlinPark.CustosPresence"
-    @ObservationIgnored private let keychainAccount = "owner-embedding"
+    @ObservationIgnored private let keychainAccount = "owner-embedding-v2"
     @ObservationIgnored private var ownerEmbedding: [Float]?
     @ObservationIgnored private var unknownSince: Date?
     @ObservationIgnored private var enrollSamples: [[Float]] = []
     @ObservationIgnored private var pauseTask: Task<Void, Never>?
     @ObservationIgnored private var lockDate: Date?
-    @ObservationIgnored private var lockImage: CGImage?
+    @ObservationIgnored private var lockImages: [CGImage] = []
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
-    /// Feature-print cosine threshold for the owner. This is deliberately
-    /// conservative: unknown faces lock; a false negative is a lock, not a
-    /// silent bypass.
-    private let ownerThreshold: Float = 0.55
+    /// ArcFace-family cosine threshold for the owner. The real face-embedding
+    /// model separates identities far better than a generic image descriptor:
+    /// same person is usually ~0.5–0.9, a different person ~0.0–0.3. This value
+    /// is a starting point and is calibrated locally from the MATCH diagnostic.
+    private let ownerThreshold: Float = 0.40
 
     init() {
         ownerEmbedding = loadEmbedding()
@@ -698,11 +800,20 @@ final class CustosPresenceModel {
         }
         state = .active
         unknownSince = nil
-        statusLine = hasEnrollment
-            ? "Active. Watching for unauthorized faces."
-            : "Active, but no owner face is enrolled. Enroll to enable locking."
+        if !camera.modelAvailable {
+            lastError = "Face-embedding model not installed. Presence cannot recognize faces; put FaceEmbedding.mlmodelc under Application Support/VerlinPark/models."
+            statusLine = "Active, but the face-embedding model is missing. Face locking is unavailable."
+        } else {
+            statusLine = hasEnrollment
+                ? "Active. Watching for unauthorized faces."
+                : "Active, but no owner face is enrolled. Enroll to enable locking."
+        }
         publishState()
         startHeartbeat()
+    }
+
+    var faceModelAvailable: Bool {
+        CustosFaceEmbedder.shared.isAvailable
     }
 
     func pause(minutes: Int) async {
@@ -735,7 +846,7 @@ final class CustosPresenceModel {
         stopHeartbeat()
         publishState()
         unknownSince = nil
-        lockImage = nil
+        lockImages = []
         lockDate = nil
     }
 
@@ -756,7 +867,7 @@ final class CustosPresenceModel {
 
     func testLock() async {
         guard await authenticate("Preview the CUSTOS Presence lock") else { return }
-        showLock(image: nil)
+        showLock(images: [])
     }
 
     func unlock() async {
@@ -766,6 +877,7 @@ final class CustosPresenceModel {
     private func handle(_ frame: PresenceFrame) {
         guard state == .active else { return }
         if isEnrolling {
+            setLive(faceCount: frame.faces.count, unknown: 0, closest: liveClosestMatch)
             for face in frame.faces where !face.embedding.isEmpty {
                 enrollSamples.append(face.embedding)
                 if enrollSamples.count >= 20 {
@@ -776,22 +888,50 @@ final class CustosPresenceModel {
             return
         }
         guard let owner = ownerEmbedding else {
+            setLive(faceCount: frame.faces.count, unknown: 0, closest: 0)
             statusLine = "No owner face enrolled. Enroll to enable locking."
             return
         }
-        let unknown = frame.faces.contains { face in
-            PresenceMath.isUnknown(face.embedding, owner: owner, threshold: ownerThreshold)
+        var closest: Float = 0
+        var unknownFaces: [PresenceFace] = []
+        for face in frame.faces {
+            let similarity = PresenceMath.cosine(face.embedding, owner)
+            closest = max(closest, similarity)
+            if similarity < ownerThreshold {
+                unknownFaces.append(face)
+            }
         }
+        setLive(faceCount: frame.faces.count, unknown: unknownFaces.count, closest: closest)
+        let unknown = !unknownFaces.isEmpty
         if unknown {
             if unknownSince == nil {
                 unknownSince = frame.capturedAt
             } else if let since = unknownSince,
                       frame.capturedAt.timeIntervalSince(since) >= 1.0
             {
-                showLock(image: frame.largestFace)
+                // Capture every unknown face (largest first), not the owner:
+                // the owner is often closest and would otherwise be the incident
+                // image even when a stranger triggered the lock.
+                let images = unknownFaces
+                    .sorted { $0.area > $1.area }
+                    .compactMap(\.image)
+                showLock(images: images)
             }
         } else {
             unknownSince = nil
+        }
+    }
+
+    private func setLive(faceCount: Int, unknown: Int, closest: Float) {
+        if liveFaceCount != faceCount {
+            liveFaceCount = faceCount
+        }
+        if liveUnknownCount != unknown {
+            liveUnknownCount = unknown
+        }
+        let rounded = (closest * 100).rounded() / 100
+        if liveClosestMatch != rounded {
+            liveClosestMatch = rounded
         }
     }
 
@@ -822,18 +962,18 @@ final class CustosPresenceModel {
         startHeartbeat()
     }
 
-    private func showLock(image: CGImage?) {
+    private func showLock(images: [CGImage]) {
         guard state != .locked else { return }
         state = .locked
         lockDate = Date()
-        lockImage = image.flatMap { pixelated($0) }
+        lockImages = images.prefix(4).compactMap { pixelated($0) }
         statusLine = "Unauthorized face detected. Screen covered."
         publishState()
         startHeartbeat()
         unknownSince = nil
         let context = makeUnlockContext()
         unlockContext = context
-        lock.show(image: lockImage, at: lockDate ?? Date(), context: context) { [weak self] in
+        lock.show(images: lockImages, at: lockDate ?? Date(), context: context) { [weak self] in
             Task { @MainActor in await self?.attemptUnlock() }
         }
         inputShield.start()
@@ -886,7 +1026,7 @@ final class CustosPresenceModel {
     private func completeUnlock() {
         inputShield.stop()
         lock.hide()
-        lockImage = nil
+        lockImages = []
         lockDate = nil
         unknownSince = nil
         unlockContext = nil
@@ -983,7 +1123,7 @@ final class CustosPresenceModel {
     }
 
     private func pixelated(_ image: CGImage) -> CGImage? {
-        let size = 64
+        let size = 128
         let byteCount = size * size * 4
         var pixels = [UInt8](repeating: 0, count: byteCount)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -1001,10 +1141,37 @@ final class CustosPresenceModel {
             else { return nil }
             context.interpolationQuality = .none
             context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+            // Per-face auto-contrast: stretch this face's luminance range before
+            // mapping to a high-contrast red palette, so dim frames are readable.
+            var minLuminance = 255
+            var maxLuminance = 0
             for index in stride(from: 0, to: byteCount, by: 4) {
                 let luminance = (Int(base[index]) + Int(base[index + 1]) + Int(base[index + 2])) / 3
-                let on = luminance > 70
-                base[index] = on ? 255 : 0
+                if luminance < minLuminance {
+                    minLuminance = luminance
+                }
+                if luminance > maxLuminance {
+                    maxLuminance = luminance
+                }
+            }
+            let range = max(24, maxLuminance - minLuminance)
+            let levels: [(threshold: Int, red: UInt8)] = [
+                (52, 0),
+                (122, 132),
+                (196, 210),
+                (256, 255),
+            ]
+            for index in stride(from: 0, to: byteCount, by: 4) {
+                let luminance = (Int(base[index]) + Int(base[index + 1]) + Int(base[index + 2])) / 3
+                let normalized = Double(luminance - minLuminance) / Double(range) * 255.0
+                let contrasted = min(255.0, max(0.0, (normalized - 127.5) * 1.35 + 127.5))
+                let value = Int(contrasted)
+                var red: UInt8 = 0
+                for level in levels where value < level.threshold {
+                    red = level.red
+                    break
+                }
+                base[index] = red
                 base[index + 1] = 0
                 base[index + 2] = 0
                 base[index + 3] = 255

@@ -62,11 +62,31 @@ struct CustosPresenceSetupView: View {
                 tint: presence.hasEnrollment ? CustosTheme.phosphor : CustosTheme.watch
             )
             row(
+                "MODEL",
+                presence.faceModelAvailable ? "EMBEDDING LOADED" : "MISSING",
+                tint: presence.faceModelAvailable ? CustosTheme.phosphor : CustosTheme.hazard
+            )
+            row(
                 "INPUT SHIELD",
                 presence.accessibilityTrusted
                     ? (presence.inputShieldActive ? "ACTIVE" : "READY")
                     : "ACCESSIBILITY REQUIRED",
                 tint: presence.accessibilityTrusted ? CustosTheme.phosphor : CustosTheme.hazard
+            )
+            row(
+                "FACES",
+                "\(presence.liveFaceCount)",
+                tint: presence.liveFaceCount > 0 ? CustosTheme.ice : CustosTheme.textSecondary
+            )
+            row(
+                "UNKNOWN",
+                "\(presence.liveUnknownCount)",
+                tint: presence.liveUnknownCount > 0 ? CustosTheme.hazard : CustosTheme.phosphor
+            )
+            row(
+                "MATCH",
+                String(format: "%.2f", presence.liveClosestMatch),
+                tint: presence.liveClosestMatch >= 0.40 ? CustosTheme.phosphor : CustosTheme.watch
             )
             Text(presence.statusLine)
                 .font(CustosTheme.mono(8))

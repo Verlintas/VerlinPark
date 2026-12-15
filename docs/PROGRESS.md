@@ -1,5 +1,22 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS Presence: real ArcFace CoreML face embedding + multi-face incident
+
+- Replaced the non-identity `VNGenerateImageFeaturePrint` descriptor with a real
+  ArcFace-R100 CoreML face embedding (Apache-2.0, 512-D) run via `VNCoreMLRequest`
+  on a roll-corrected 112x112 face crop. Loaded from the bundle, `<data_dir>/models`,
+  or `~/Library/Application Support/VerlinPark/models`; `scripts/fetch-face-model.sh`
+  downloads it from the hf-mirror mirror. Missing model => face recognition
+  unavailable (Touch ID unlock still works).
+- Owner embedding moved to `owner-embedding-v2` (512-D average); default cosine
+  threshold 0.40, calibrated from the live MATCH diagnostic.
+- Incident capture now collects every unknown face (largest first, up to four),
+  applies per-face auto-contrast and a four-level red/black palette at 128x128,
+  and shows them side by side as `SUBJECT 01..04`. The owner is no longer
+  captured when a stranger triggers the lock.
+- Swift tests: 805 passed. No Rust change this round.
+
+
 ## 2026-12-16 CUSTOS Presence: AppKit lock surface, input shield, embedded Touch ID
 
 - Replaced the SwiftUI `NSHostingView` lock overlay with a pure AppKit

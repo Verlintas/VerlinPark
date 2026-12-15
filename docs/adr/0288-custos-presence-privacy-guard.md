@@ -132,3 +132,31 @@ Live validation changed several implementation choices:
 - Because the lock overlay covers the screen, the operator cannot read the
   CHAT/other apps while it is up; unlocking still requires Touch ID (the
   fingerprint sensor is not an input event, so the tap does not block it).
+
+### Real face-embedding replacement (2026-12-16)
+
+The generic `VNGenerateImageFeaturePrint` descriptor was replaced with a real
+ArcFace-family face embedding: Apple exposes no public face-identity API, and
+the generic descriptor is not identity-capable (owner 0.92–0.98 vs another
+person 0.66–0.91 overlapped, so tuning could not separate them).
+
+- Detection: `VNDetectFaceLandmarksRequest` (revision 3).
+- Alignment: roll-corrected square face crop (20% padding) scaled to 112x112.
+- Embedding: a local CoreML ArcFace-R100 model (Apache-2.0, ~48 MB int8 / ~110 MB
+  fp16) run via `VNCoreMLRequest`; 512-D output, L2-normalised. Loaded from the
+  app bundle, `<data_dir>/models`, or
+  `~/Library/Application Support/VerlinPark/models`.
+  `scripts/fetch-face-model.sh` downloads it from the hf-mirror mirror and
+  compiles it. If missing, Presence reports the model unavailable and face
+  recognition is disabled (Touch ID still unlocks).
+- Matching: cosine vs a 512-D average of enrolled frames; default threshold
+  0.40, calibrated locally from the live MATCH diagnostic. The owner embedding
+  moved to an `owner-embedding-v2` Keychain account, so the old descriptor
+  enrollment is ignored and the owner re-enrolls once.
+- Incident capture: every face classified unknown is captured (largest first,
+  up to four) as a 128x128, per-face auto-contrast, four-level red/black image
+  and shown side by side as `SUBJECT 01..04`. The owner is no longer captured
+  when a stranger triggers the lock.
+
+This is still a privacy guard: RGB-only liveness cannot stop a video/deepfake, so
+Touch ID remains the security gate and the face lock is a convenience.

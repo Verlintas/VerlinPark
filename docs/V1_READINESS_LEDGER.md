@@ -1,5 +1,18 @@
 # VerlinPark V1 readiness ledger
 
+## CUSTOS Presence real face embedding (2026-12-16)
+
+- Replaced the generic image descriptor with a real local ArcFace-R100 CoreML
+  embedding (512-D) via `VNCoreMLRequest`; model fetched by
+  `scripts/fetch-face-model.sh` (hf-mirror). Missing model disables face
+  recognition; Touch ID still unlocks.
+- Incident capture takes every unknown face (up to four), per-face auto-contrast,
+  four-level red/black at 128x128, shown side by side; the owner is not captured
+  when a stranger triggers the lock.
+- Still RGB-only: a video/deepfake can defeat liveness; Touch ID is the security
+  gate.
+
+
 ## CUSTOS Presence hardening (2026-12-16)
 
 - The lock overlay is now pure AppKit (no SwiftUI `NSHostingView`); the SwiftUI
