@@ -58,7 +58,7 @@ struct CustosPresenceSetupView: View {
             row("CAMERA", presence.cameraAuthorizationLabel, tint: cameraTint)
             row(
                 "OWNER",
-                presence.hasEnrollment ? "ENROLLED" : "NOT ENROLLED",
+                presence.hasEnrollment ? "\(presence.authorizedFaceCount) ENROLLED" : "NOT ENROLLED",
                 tint: presence.hasEnrollment ? CustosTheme.phosphor : CustosTheme.watch
             )
             row(
@@ -86,7 +86,7 @@ struct CustosPresenceSetupView: View {
             row(
                 "MATCH",
                 String(format: "%.2f", presence.liveClosestMatch),
-                tint: presence.liveClosestMatch >= 0.40 ? CustosTheme.phosphor : CustosTheme.watch
+                tint: presence.liveClosestMatch >= 0.38 ? CustosTheme.phosphor : CustosTheme.watch
             )
             Text(presence.statusLine)
                 .font(CustosTheme.mono(8))
@@ -122,7 +122,7 @@ struct CustosPresenceSetupView: View {
                 }
             }
             HStack(spacing: 8) {
-                actionButton("ENROLL OWNER FACE", tint: CustosTheme.ice) {
+                actionButton("ENROLL FACE", tint: CustosTheme.ice) {
                     Task { await presence.enroll() }
                 }
                 actionButton("TEST LOCK SCREEN", tint: CustosTheme.iceDim) {
@@ -130,6 +130,9 @@ struct CustosPresenceSetupView: View {
                 }
                 actionButton("CAMERA SETTINGS", tint: CustosTheme.textSecondary) {
                     presence.openCameraSettings()
+                }
+                actionButton("CLEAR ENROLLED FACES", tint: CustosTheme.hazard) {
+                    Task { await presence.clearAuthorizedFaces() }
                 }
             }
             if !presence.accessibilityTrusted {
@@ -140,7 +143,7 @@ struct CustosPresenceSetupView: View {
             if presence.isEnrolling {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("CAPTURING OWNER SAMPLES…")
+                    Text("CAPTURING FACE SAMPLES…")
                         .font(CustosTheme.mono(8, weight: .semibold))
                         .foregroundStyle(CustosTheme.ice)
                 }
@@ -156,7 +159,9 @@ struct CustosPresenceSetupView: View {
             section("BOUNDARIES", "PRIVACY GUARD, NOT A HARD LOCK")
             boundary("The lock covers the physical screen; running apps keep working.")
             boundary("No face unlock. Touch ID/password unlock only.")
-            boundary("An owner face never authorizes an unknown face; any unknown face locks.")
+            boundary(
+                "Up to 10 enrolled faces are recognized. Any face matching none of them locks the screen; an enrolled face never covers for an unknown face."
+            )
             boundary(
                 "While locked, app-switch/Mission Control hotkeys and horizontal swipes are swallowed (needs Accessibility)."
             )

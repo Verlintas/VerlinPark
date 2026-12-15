@@ -3667,6 +3667,11 @@ pub struct ResourceSnapshot {
     pub dimensions: Vec<ResourceDimension>,
     #[serde(default)]
     pub bottleneck: Option<String>,
+    /// Unresolved effect receipts block integration. It is exposed so the
+    /// governor can pause a recovery run under budget pressure instead of
+    /// spending the remaining allowance without being able to merge.
+    #[serde(default)]
+    pub effects_blocked: bool,
     #[serde(default)]
     pub attention: ResourceAttention,
     #[serde(default)]

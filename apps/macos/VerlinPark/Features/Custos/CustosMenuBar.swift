@@ -54,9 +54,13 @@ struct CustosMenuBarMenu: View {
             openWindow(id: "custos-presence")
             NSApp.activate()
         }
-        Button("Enroll Owner Face…") {
+        Button("Enroll Face…") {
             NSApp.activate(ignoringOtherApps: true)
             Task { await presence.enroll() }
+        }
+        Button("Clear Enrolled Faces…") {
+            NSApp.activate(ignoringOtherApps: true)
+            Task { await presence.clearAuthorizedFaces() }
         }
         Button("Test Lock Screen") {
             NSApp.activate(ignoringOtherApps: true)

@@ -673,6 +673,17 @@ enum PresenceMath {
         guard !embedding.isEmpty else { return true }
         return cosine(embedding, owner) < threshold
     }
+
+    /// Highest cosine similarity between one live face and any authorized face.
+    /// An empty enrollment returns 0, which is below any positive threshold, so
+    /// callers must treat "no enrollment" as its own branch.
+    static func bestMatch(_ embedding: [Float], among enrolled: [[Float]]) -> Float {
+        var best: Float = 0
+        for candidate in enrolled where !candidate.isEmpty {
+            best = max(best, cosine(embedding, candidate))
+        }
+        return best
+    }
 }
 
 // MARK: - Model
@@ -703,6 +714,7 @@ final class CustosPresenceModel {
     private(set) var state: State = .off
     private(set) var statusLine = "Presence is off."
     private(set) var hasEnrollment = false
+    private(set) var authorizedFaceCount = 0
     private(set) var isEnrolling = false
     private(set) var lastError: String?
     private(set) var liveFaceCount = 0
@@ -714,8 +726,11 @@ final class CustosPresenceModel {
     @ObservationIgnored private let inputShield = PresenceInputShield()
     @ObservationIgnored private var unlockContext: LAContext?
     @ObservationIgnored private let keychainService = "com.verlintas.VerlinPark.CustosPresence"
-    @ObservationIgnored private let keychainAccount = "owner-embedding-v2"
-    @ObservationIgnored private var ownerEmbedding: [Float]?
+    /// Legacy single-owner account; read once for migration, never written again.
+    @ObservationIgnored private let legacyOwnerAccount = "owner-embedding-v2"
+    /// Current multi-face account: JSON-encoded `[[Float]]`.
+    @ObservationIgnored private let authorizedFacesAccount = "authorized-faces-v1"
+    @ObservationIgnored private var authorizedEmbeddings: [[Float]] = []
     @ObservationIgnored private var unknownSince: Date?
     @ObservationIgnored private var enrollSamples: [[Float]] = []
     @ObservationIgnored private var pauseTask: Task<Void, Never>?
@@ -724,15 +739,21 @@ final class CustosPresenceModel {
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
-    /// ArcFace-family cosine threshold for the owner. The real face-embedding
-    /// model separates identities far better than a generic image descriptor:
-    /// same person is usually ~0.5–0.9, a different person ~0.0–0.3. This value
-    /// is a starting point and is calibrated locally from the MATCH diagnostic.
-    private let ownerThreshold: Float = 0.40
+    /// ArcFace-family cosine threshold for every authorized face. The real
+    /// face-embedding model separates identities far better than a generic image
+    /// descriptor: same person is usually ~0.5–0.9, a different person
+    /// ~0.0–0.3. This value is a starting point and is calibrated locally from
+    /// the MATCH diagnostic.
+    private let ownerThreshold: Float = 0.38
+
+    /// Upper bound on enrolled people. Each entry is one averaged 512-D
+    /// embedding, so the Keychain item stays small.
+    private let maxAuthorizedFaces = 10
 
     init() {
-        ownerEmbedding = loadEmbedding()
-        hasEnrollment = ownerEmbedding != nil
+        authorizedEmbeddings = loadAuthorizedFaces()
+        authorizedFaceCount = authorizedEmbeddings.count
+        hasEnrollment = !authorizedEmbeddings.isEmpty
         camera.onFrame = { [weak self] frame in
             Task { @MainActor in self?.handle(frame) }
         }
@@ -806,7 +827,7 @@ final class CustosPresenceModel {
         } else {
             statusLine = hasEnrollment
                 ? "Active. Watching for unauthorized faces."
-                : "Active, but no owner face is enrolled. Enroll to enable locking."
+                : "Active, but no authorized face is enrolled. Enroll to enable locking."
         }
         publishState()
         startHeartbeat()
@@ -851,17 +872,23 @@ final class CustosPresenceModel {
     }
 
     func enroll() async {
-        guard await authenticate("Enroll the CUSTOS Presence owner") else { return }
+        guard await authenticate("Enroll an authorized CUSTOS Presence face") else { return }
+        guard authorizedEmbeddings.count < maxAuthorizedFaces else {
+            lastError = "The limit of \(maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
+            statusLine = lastError ?? "Enrollment failed."
+            return
+        }
         if state != .active {
             await enable()
         }
         guard state == .active else { return }
         enrollSamples = []
+        lastError = nil
         isEnrolling = true
-        statusLine = "Hold still: capturing owner face samples…"
+        statusLine = "Hold still: capturing face samples…"
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            await self?.finishEnrollment()
+            self?.finishEnrollment()
         }
     }
 
@@ -887,15 +914,16 @@ final class CustosPresenceModel {
             }
             return
         }
-        guard let owner = ownerEmbedding else {
+        guard !authorizedEmbeddings.isEmpty else {
             setLive(faceCount: frame.faces.count, unknown: 0, closest: 0)
-            statusLine = "No owner face enrolled. Enroll to enable locking."
+            statusLine = "No authorized face enrolled. Enroll to enable locking."
             return
         }
+        let enrolled = authorizedEmbeddings
         var closest: Float = 0
         var unknownFaces: [PresenceFace] = []
         for face in frame.faces {
-            let similarity = PresenceMath.cosine(face.embedding, owner)
+            let similarity = PresenceMath.bestMatch(face.embedding, among: enrolled)
             closest = max(closest, similarity)
             if similarity < ownerThreshold {
                 unknownFaces.append(face)
@@ -909,9 +937,9 @@ final class CustosPresenceModel {
             } else if let since = unknownSince,
                       frame.capturedAt.timeIntervalSince(since) >= 1.0
             {
-                // Capture every unknown face (largest first), not the owner:
-                // the owner is often closest and would otherwise be the incident
-                // image even when a stranger triggered the lock.
+                // Capture every unknown face (largest first), not an enrolled
+                // face: an enrolled person is often closest and would otherwise
+                // be the incident image even when a stranger triggered the lock.
                 let images = unknownFaces
                     .sorted { $0.area > $1.area }
                     .compactMap(\.image)
@@ -939,27 +967,66 @@ final class CustosPresenceModel {
         guard isEnrolling else { return }
         isEnrolling = false
         guard enrollSamples.count >= 5 else {
+            enrollSamples = []
             lastError = "Not enough face samples. Face the camera in good light and try again."
             statusLine = lastError ?? "Enrollment failed."
             return
         }
         let average = PresenceMath.average(enrollSamples)
+        enrollSamples = []
         guard !average.isEmpty else {
             lastError = "The face embedding was empty."
             statusLine = lastError ?? "Enrollment failed."
             return
         }
-        guard saveEmbedding(average) else {
-            lastError = "The owner embedding could not be stored in the Keychain."
+        // A face that already matches an enrolled person would only add noise and
+        // one more slot; refuse instead of silently double-enrolling the owner.
+        let bestMatch = PresenceMath.bestMatch(average, among: authorizedEmbeddings)
+        if bestMatch >= ownerThreshold {
+            lastError = "This face is already enrolled (match \(String(format: "%.2f", bestMatch))). No new face was added."
+            statusLine = lastError ?? "Enrollment skipped."
+            return
+        }
+        guard authorizedEmbeddings.count < maxAuthorizedFaces else {
+            lastError = "The limit of \(maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
             statusLine = lastError ?? "Enrollment failed."
             return
         }
-        ownerEmbedding = average
+        var updated = authorizedEmbeddings
+        updated.append(average)
+        // Fail closed: never accept a face that could not be persisted, otherwise
+        // it would silently disappear on the next launch.
+        guard saveAuthorizedFaces(updated) else {
+            lastError = "The authorized faces could not be stored in the Keychain."
+            statusLine = lastError ?? "Enrollment failed."
+            return
+        }
+        authorizedEmbeddings = updated
+        authorizedFaceCount = updated.count
         hasEnrollment = true
-        enrollSamples = []
-        statusLine = "Owner enrolled. Presence is active."
+        lastError = nil
+        statusLine = "Face \(updated.count) enrolled. Presence is active."
         publishState()
         startHeartbeat()
+    }
+
+    /// Removes every enrolled face after an explicit operator authorization.
+    /// The in-memory list is cleared even if the Keychain delete fails, so a
+    /// stale item can only re-appear after a restart, never during this run.
+    func clearAuthorizedFaces() async {
+        guard await authenticate("Clear enrolled CUSTOS Presence faces") else { return }
+        let deleted = deleteAuthorizedFaces()
+        authorizedEmbeddings = []
+        authorizedFaceCount = 0
+        hasEnrollment = false
+        enrollSamples = []
+        if deleted {
+            lastError = nil
+            statusLine = "All enrolled faces cleared. Enroll a face to enable locking."
+        } else {
+            lastError = "The enrolled faces were cleared in memory but the Keychain item could not be removed."
+            statusLine = lastError ?? "Enrolled faces cleared."
+        }
     }
 
     private func showLock(images: [CGImage]) {
@@ -1180,11 +1247,59 @@ final class CustosPresenceModel {
         }
     }
 
-    private func loadEmbedding() -> [Float]? {
+    /// Reads the multi-face Keychain item. When it is absent (first launch after
+    /// the single-owner build), the legacy raw-Float owner embedding is migrated
+    /// into the new JSON account as the first authorized face.
+    private func loadAuthorizedFaces() -> [[Float]] {
+        if let data = keychainData(account: authorizedFacesAccount),
+           let decoded = try? JSONDecoder().decode([[Float]].self, from: data)
+        {
+            return Array(decoded.filter { !$0.isEmpty }.prefix(maxAuthorizedFaces))
+        }
+        guard let legacy = loadLegacyOwnerEmbedding(), !legacy.isEmpty else { return [] }
+        let migrated = [legacy]
+        // Best effort: if the migration write fails the in-memory owner still
+        // protects this run and the legacy item remains readable next launch.
+        _ = saveAuthorizedFaces(migrated)
+        return migrated
+    }
+
+    private func saveAuthorizedFaces(_ faces: [[Float]]) -> Bool {
+        guard let data = try? JSONEncoder().encode(faces) else { return false }
+        _ = deleteKeychainItem(account: authorizedFacesAccount)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: authorizedFacesAccount,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Deletes both the current and the legacy account. `errSecItemNotFound` is
+    /// treated as success so a cleared store stays clear.
+    private func deleteAuthorizedFaces() -> Bool {
+        let current = deleteKeychainItem(account: authorizedFacesAccount)
+        let legacy = deleteKeychainItem(account: legacyOwnerAccount)
+        return current && legacy
+    }
+
+    private func deleteKeychainItem(account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private func keychainData(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -1192,26 +1307,15 @@ final class CustosPresenceModel {
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data
         else { return nil }
-        return data.withUnsafeBytes { raw in
-            Array(raw.bindMemory(to: Float.self))
-        }
+        return data
     }
 
-    private func saveEmbedding(_ values: [Float]) -> Bool {
-        let data = values.withUnsafeBytes { Data($0) }
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    /// Legacy single-owner format: raw little-endian `Float` bytes.
+    private func loadLegacyOwnerEmbedding() -> [Float]? {
+        guard let data = keychainData(account: legacyOwnerAccount), data.count >= 4 else { return nil }
+        let values = data.withUnsafeBytes { raw in
+            Array(raw.bindMemory(to: Float.self))
+        }
+        return values.isEmpty ? nil : values
     }
 }

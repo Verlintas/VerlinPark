@@ -436,10 +436,13 @@ SwiftUI overlay crashed the main view graph); a `.cgSessionEventTap` swallows
 the private DockSwipe gesture events (29/30) plus app-switch/Mission Control
 chords while locked (needs Accessibility; not a security boundary), and unlock
 uses the embedded `LAAuthenticationView` so no system Touch ID/password alert is
-raised. Face detection now uses a real local ArcFace-R100 CoreML embedding
+raised. Face detection uses a real local ArcFace-R100 CoreML embedding
 (model fetched by `scripts/fetch-face-model.sh`; missing model disables face
-recognition and leaves Touch ID), with multi-face incident capture and per-face
-auto-contrast. Tests: Swift 805; Rust 5,208.
+recognition and leaves Touch ID), with multi-face incident capture and
+per-face auto-contrast. Multiple authorized faces (up to 10) are stored in the
+`authorized-faces-v1` Keychain item and matched by best cosine. V1-D05 pauses
+an effect-blocked session under budget pressure (`recovery_blocked_effect_unknown`,
+ADR-0289). Tests: Swift 805; Rust 5,212.
 
 ## Commands
 

@@ -12,8 +12,8 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 | 项 | 当前值 |
 |---|---:|
 | Rust crates | 12（含 `vp-custos`、`vp-custos-root`） |
-| ADR | 0288 |
-| 最近全量 Rust 测试 | 5,208 passed / 0 failed / 6 ignored |
+| ADR | 0289 |
+| 最近全量 Rust 测试 | 5,212 passed / 0 failed / 6 ignored |
 | 最近 release preflight | full passed（2026-12-13，3ae82cca） |
 | Swift | 805 passed（673 app + 132 helper），`xcodebuild test` 通过 |
 | Live provider | DeepSeek `deepseek-flash` 流式/provider-test/完整 Leader 写文件通过；小前缀 cache 97.1–97.4% |

@@ -1,5 +1,21 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS Presence multi-face + V1-D05 recovery pause
+
+- Multi-person authorized faces: Keychain `authorized-faces-v1` stores JSON
+  `[[Float]]` (up to 10 people); the legacy single-owner item migrates
+  automatically; matching uses the best cosine over any enrolled face;
+  enrollment appends, rejects duplicates, and `Clear Enrolled Faces` resets.
+  Threshold stays 0.38.
+- V1-D05: the resource governor now pauses an effect-blocked session under
+  money/token/time soft/hard pressure (`defer`/`recovery_blocked_effect_unknown`)
+  instead of spending to the hard cap; healthy budgets may still reconcile
+  (`effect_reconcile`). ADR-0289.
+- Split `engine/resources.rs` tests into `engine/resources/tests.rs` to stay
+  under the 3k module cap.
+- Rust: 5,212 passed / 0 failed / 6 ignored. Swift: 805 passed.
+
+
 ## 2026-12-16 CUSTOS Presence: real ArcFace CoreML face embedding + multi-face incident
 
 - Replaced the non-identity `VNGenerateImageFeaturePrint` descriptor with a real
@@ -9,7 +25,7 @@
   downloads it from the hf-mirror mirror. Missing model => face recognition
   unavailable (Touch ID unlock still works).
 - Owner embedding moved to `owner-embedding-v2` (512-D average); default cosine
-  threshold 0.40, calibrated from the live MATCH diagnostic.
+  threshold 0.38, calibrated from the live MATCH diagnostic.
 - Incident capture now collects every unknown face (largest first, up to four),
   applies per-face auto-contrast and a four-level red/black palette at 128x128,
   and shows them side by side as `SUBJECT 01..04`. The owner is no longer

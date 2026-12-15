@@ -150,7 +150,7 @@ person 0.66–0.91 overlapped, so tuning could not separate them).
   compiles it. If missing, Presence reports the model unavailable and face
   recognition is disabled (Touch ID still unlocks).
 - Matching: cosine vs a 512-D average of enrolled frames; default threshold
-  0.40, calibrated locally from the live MATCH diagnostic. The owner embedding
+  0.45, calibrated locally from the live MATCH diagnostic. The owner embedding
   moved to an `owner-embedding-v2` Keychain account, so the old descriptor
   enrollment is ignored and the owner re-enrolls once.
 - Incident capture: every face classified unknown is captured (largest first,
