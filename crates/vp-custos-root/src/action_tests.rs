@@ -22,12 +22,13 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
     CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
     CustosActionReceipt, CustosActionTarget, CustosService, DAEMON_POSTCONDITION_RESTART_REQUESTED,
-    DAEMON_POSTCONDITION_SAFE_MODE, DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, DaemonTarget,
-    GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
-    MergeEntryQuarantineTarget, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
-    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
-    PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget,
-    PlanTaskRetryTarget, ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
+    DAEMON_POSTCONDITION_RESTORE_SWAPPED, DAEMON_POSTCONDITION_SAFE_MODE,
+    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, DaemonTarget, GUI_POSTCONDITION_RELEASED,
+    GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
+    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
+    PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
+    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
+    ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
     SCRATCH_POSTCONDITION_CLEANED, SERVICE_POSTCONDITION_RESTART_REQUESTED, ServiceTarget,
     SessionRunTarget, SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
     TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget,
@@ -37,15 +38,15 @@ use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
 
 use crate::action::{
-    apply_action, apply_local_daemon_restart, apply_local_service_restart, parse_target_json,
-    target_helper, verify_action_intent,
+    RestoreRequest, apply_action, apply_local_daemon_restart, apply_local_service_restart,
+    apply_local_verified_restore, parse_target_json, target_helper, verify_action_intent,
 };
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
-    CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, REC_01, REC_03, REC_04, RPR_01, RPR_02, RPR_03, RPR_04,
-    RPR_05, RPR_06, RPR_07, RootAction, SELF_04, SELFTEST_01,
+    CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, REC_01, REC_02, REC_03, REC_04, RPR_01, RPR_02, RPR_03,
+    RPR_04, RPR_05, RPR_06, RPR_07, RootAction, SELF_04, SELFTEST_01,
 };
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
@@ -53,7 +54,7 @@ use crate::installer::{
 use crate::intent::{Ed25519Signer, IntentPayload, Role, SignedIntent};
 use crate::layout::RootLayout;
 use crate::marker::MarkerKey;
-use crate::runner::FakeRunner;
+use crate::runner::{FakeResponse, FakeRunner};
 
 const NOW: i64 = 1_800_000_000;
 const EPOCH: u64 = 7;
@@ -1468,6 +1469,75 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
     assert_eq!(
         parse_target_json(&serde_json::to_string(&target).unwrap()).unwrap(),
         target
+    );
+}
+
+#[test]
+fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
+    let fixture = Fixture::new();
+    let target = fixture.daemon_safe_mode();
+    let signed = fixture.signed_intent_with(&target, REC_02, NOW - 10, NOW + 60);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).expect("data");
+    fs::write(data.join("verlinpark.db"), "corrupt").expect("corrupt db");
+    let fresh = temp.path().join(format!("data.restore-{NOW}"));
+    let fresh_for_handler = fresh.clone();
+    let runner = FakeRunner::with_handler(move |request| {
+        if request.args.iter().any(|arg| arg == "restore") {
+            let _ = fs::create_dir_all(&fresh_for_handler);
+            let _ = fs::write(fresh_for_handler.join("verlinpark.db"), "restored");
+        }
+        FakeResponse::ok(Vec::new())
+    });
+    let backup = temp.path().join("backup.zip");
+    fs::write(&backup, "zip").expect("zip");
+    let vp = temp.path().join("vp");
+    fs::write(&vp, "#!/bin/sh\n").expect("vp");
+    let plist = temp.path().join("daemon.plist");
+    fs::write(&plist, "<plist/>").expect("plist");
+    let request = RestoreRequest {
+        data_dir: data.clone(),
+        backup_zip: backup,
+        vp_binary: vp,
+        plist,
+    };
+    let owner_uid: u32 = 501;
+    let outcome = apply_local_verified_restore(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &request,
+        NOW,
+        &runner,
+    )
+    .expect("verified restore");
+    assert_eq!(outcome.receipt.action_id, REC_02);
+    assert_eq!(outcome.receipt.status, "applied");
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(DAEMON_POSTCONDITION_RESTORE_SWAPPED)
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("verlinpark.db")).expect("db"),
+        "restored"
+    );
+    assert!(temp.path().join(format!("data.corrupt-{NOW}")).is_dir());
+    let domain = format!("gui/{owner_uid}/com.verlinpark.daemon");
+    let calls = runner.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.args == vec!["bootout".to_string(), domain.clone()])
+    );
+    assert!(calls.iter().any(|c| c.args.iter().any(|a| a == "restore")));
+    assert!(
+        calls
+            .iter()
+            .any(|c| { c.args == vec!["kickstart".to_string(), "-k".to_string(), domain.clone()] })
     );
 }
 

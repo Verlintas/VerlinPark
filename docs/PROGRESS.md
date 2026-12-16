@@ -1,5 +1,22 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS L4 REC-02 verified restore
+
+- Implemented `REC-02` as a root-local 2-of-3 action over `vp restore`: bootout,
+  preserve the corrupt data dir as `<data>.corrupt-<ts>`, restore a v1 ZIP into a
+  fresh sibling dir, verify `verlinpark.db`, `chown -R` to the daemon owner,
+  create `logs/`, atomically rename into place, and bootstrap/kickstart the
+  daemon. Failure restores the corrupt original. ADR-0291.
+- VM drill (disposable tart Sequoia): SELFTEST-01 82 checks; `demo` project v1
+  backup; `applied`/`restore_swapped` (audit seq 4); corrupt original preserved;
+  daemon pid 1591 -> 1645; `vp ping`/`vp projects` show the restored `demo`.
+  Fixed two drill-only defects: root-owned restored tree (`asuser` keeps uid) and
+  a missing `logs/` dir (launchd `EX_CONFIG`).
+- Limit: v1 ZIP only in this slice; v2 signed/encrypted repository + anchor
+  passphrase plumbing through the L4 wrapper is still open.
+- Rust workspace: 5,214 passed / 0 failed / 6 ignored.
+
+
 ## 2026-12-16 CUSTOS L4 REC-01 daemon restart
 
 - Implemented `REC-01` as a root-local action: `launchctl asuser <uid> kickstart

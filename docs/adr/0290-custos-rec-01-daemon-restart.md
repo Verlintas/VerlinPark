@@ -26,10 +26,9 @@ Implement `REC-01` as a closed root-local action, mirroring `SELF-04`:
   `custos-role sign --action REC-01` accept it. Arbitrary launchd labels are not
   targetable; the label is the fixed `com.verlinpark.daemon`.
 
-`REC-02` remains **unimplemented**. It needs backup-repository and anchor
-verification, an atomic data-directory swap that preserves the corrupt original,
-and a VM drill. It stays an explicit V1 blocker rather than a rushed, untested
-data-destructive path.
+`REC-02` is implemented for a **v1 ZIP** in ADR-0291 (atomic fresh-dir swap,
+corrupt-original preservation, VM-drilled). A v2 signed/encrypted repository
+restore with anchor/passphrase plumbing through the L4 wrapper remains open.
 
 ## Consequences and limits
 

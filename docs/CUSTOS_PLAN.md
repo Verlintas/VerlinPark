@@ -41,7 +41,7 @@ and `revoke-install-key` provide inspection and explicit local revocation
 (ADR-0268). Receipts can be listed and logically deleted from SQLite under an
 explicit retention window; secure erase remains open. `SELF-04` requests a restart of one
 fixed CUSTOS peer service, and `peer-auto-restart --enable` lets the monitor
-restart stale roles. The remaining L4 action (verified restore) is open; REC-01 daemon restart is implemented. The admission gate
+restart stale roles. The remaining L4 action (v2 repository/anchor verified restore) is open; REC-01 and v1-ZIP REC-02 are implemented. The admission gate
 is enforced in the daemon; Manage Dash → Policies has a project setup card;
 `vp-custos-root` has an executable SELFTEST-01 installer, the L2 actions
 RPR-01–RPR-07, cooperative L3a CTN-01/CTN-02, L3b CTN-03 process stop +
@@ -54,7 +54,7 @@ then `replayed: true`), live-paused one session and preempted another
 (requested receipts), and uninstalled it; no primary-machine install. The
 L2b–L3d/REC-03/REC-04 actions are test-covered but not yet VM-drilled; the
 key-history, receipt, SELF-04, and peer-restart batches are also test-covered
-without a VM drill. The remaining L4 REC-02 verified-restore action, automatic repair
+without a VM drill. The remaining L4 REC-02 v2 repository/anchor restore, automatic repair
 outside the CUSTOS baseline, signed/anchored receipt evidence and true
 cryptographic erasure, remote revocation/transparency and history-generation
 anti-rollback, running-image/start-time-confirmed peer recovery, and release
@@ -790,7 +790,7 @@ The overwrite is limited to Custos-owned files. It never overwrites VerlinPark
 source, project policy, user documents, worktrees, or database rows. Audit-chain
 tamper is recorded as an explicit gap; missing entries are not fabricated.
 
-### 16.3 Verified restore is authorized (design; not implemented); daemon restart is implemented
+### 16.3 Daemon restart and v1-ZIP verified restore are implemented; v2 repository/anchor restore is open
 
 - `REC-01` daemon restart is planned to be automatic with 2-of-3 quorum and the
   Article 7 preconditions; crash loops stop after the cap and enter safe mode.

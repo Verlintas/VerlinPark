@@ -294,6 +294,7 @@ fn validate_action(action: &str) -> Result<(), String> {
             | RootAction::Rec03
             | RootAction::Rec04
             | RootAction::Rec01
+            | RootAction::Rec02
             | RootAction::Self04,
         ) => Ok(()),
         _ => Err(
@@ -383,6 +384,7 @@ mod tests {
         assert!(validate_action("CTN-06").is_ok());
         assert!(validate_action("CTN-07").is_ok());
         assert!(validate_action("REC-01").is_ok());
+        assert!(validate_action("REC-02").is_ok());
         assert!(validate_action("REC-03").is_ok());
         assert!(validate_action("REC-04").is_ok());
         assert!(validate_action("SELF-04").is_ok());

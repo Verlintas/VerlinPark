@@ -17,8 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use vp_custos_root::action::{
-    apply_action, apply_local_daemon_restart, apply_local_service_restart, parse_target_json,
-    target_helper, verify_action_intent,
+    apply_action, apply_local_daemon_restart, apply_local_service_restart,
+    apply_local_verified_restore, parse_target_json, target_helper, verify_action_intent,
 };
 use vp_custos_root::audit::verify_audit_chain;
 use vp_custos_root::daemon_client::{DEFAULT_ACTION_TIMEOUT, TcpDaemonTransport};
@@ -155,6 +155,7 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Rec03
         | RootAction::Rec04
         | RootAction::Rec01
+        | RootAction::Rec02
         | RootAction::Self04 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
@@ -198,6 +199,10 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         return Err("--timeout-secs must be between 1 and 60".to_string());
     }
     let yes = take_switch(&mut args, "--yes");
+    let backup_zip = take_optional(&mut args, "--backup-zip").map(PathBuf::from);
+    let vp_binary = take_optional(&mut args, "--vp-binary").map(PathBuf::from);
+    let plist = take_optional(&mut args, "--plist").map(PathBuf::from);
+    let confirm_restore = take_switch(&mut args, "--confirm-restore");
     let daemon_uid = take_optional(&mut args, "--daemon-uid")
         .map(|value| {
             value
@@ -248,6 +253,49 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         println!(
             "receipt: {}",
             serde_json::to_string(&outcome.receipt).map_err(|error| error.to_string())?
+        );
+        return Ok(());
+    }
+    if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_REC_02 {
+        let (Some(backup_zip), Some(vp_binary), Some(plist)) = (backup_zip, vp_binary, plist)
+        else {
+            return Err("REC-02 requires --backup-zip, --vp-binary, and --plist".to_string());
+        };
+        if !confirm_restore {
+            return Err("REC-02 requires --confirm-restore".to_string());
+        }
+        let request = vp_custos_root::action::RestoreRequest {
+            data_dir,
+            backup_zip,
+            vp_binary,
+            plist,
+        };
+        let outcome = apply_local_verified_restore(
+            &layout,
+            0,
+            daemon_uid,
+            &record,
+            &signed,
+            &target,
+            &request,
+            unix_now(),
+            &RealRunner,
+        )
+        .map_err(|error| error.to_string())?;
+        println!("applied: true");
+        println!("status: {}", outcome.receipt.status);
+        println!("action: {}", outcome.receipt.action_id);
+        println!("intent: {}", outcome.receipt.intent_id);
+        println!(
+            "postcondition: {}",
+            outcome.receipt.postcondition.as_deref().unwrap_or("")
+        );
+        println!("receipt-sha256: {}", outcome.receipt_sha256);
+        println!("audit-seq: {}", outcome.audit.entry.seq);
+        println!("audit-hash: {}", outcome.audit.hash);
+        println!(
+            "receipt: {}",
+            serde_json::to_string(&outcome.receipt).map_err(|e| e.to_string())?
         );
         return Ok(());
     }
@@ -434,9 +482,9 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             }
             CustosActionTarget::Daemon(DaemonTarget {})
         }
-        RootAction::Rec01 => {
+        RootAction::Rec01 | RootAction::Rec02 => {
             if !take_switch(&mut args, "--daemon") {
-                return Err("REC-01 requires --daemon".to_string());
+                return Err(format!("{action} requires --daemon"));
             }
             CustosActionTarget::Daemon(DaemonTarget {})
         }

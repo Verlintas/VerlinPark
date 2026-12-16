@@ -29,20 +29,20 @@ use thiserror::Error;
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
     CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07,
-    CUSTOS_ACTION_REC_01, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01,
-    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
-    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_SELF_04, CustosActionApplyParams,
-    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
-    DAEMON_POSTCONDITION_RESTART_REQUESTED, DAEMON_POSTCONDITION_SAFE_MODE,
-    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
-    MAX_ACTION_TARGET_JSON_BYTES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
-    PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
-    PROJECTION_POSTCONDITION_CONSISTENT, PROJECTION_POSTCONDITION_REPAIRED,
-    RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT, SCRATCH_POSTCONDITION_CLEANED,
-    SERVICE_POSTCONDITION_RESTART_REQUESTED, SESSION_POSTCONDITION_PAUSE_REQUESTED,
-    SESSION_POSTCONDITION_PREEMPT_REQUESTED, SESSION_POSTCONDITION_PREEMPTED,
-    TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
+    CUSTOS_ACTION_REC_01, CUSTOS_ACTION_REC_02, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04,
+    CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04,
+    CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_SELF_04,
+    CustosActionApplyParams, CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    DAEMON_POSTCONDITION_RESTART_REQUESTED, DAEMON_POSTCONDITION_RESTORE_SWAPPED,
+    DAEMON_POSTCONDITION_SAFE_MODE, DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED,
+    GUI_POSTCONDITION_RELEASED, MAX_ACTION_TARGET_JSON_BYTES,
+    MERGE_ENTRY_POSTCONDITION_QUARANTINED, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+    PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_CONSISTENT,
+    PROJECTION_POSTCONDITION_REPAIRED, RUN_POSTCONDITION_RESUMED, SCRATCH_POSTCONDITION_ABSENT,
+    SCRATCH_POSTCONDITION_CLEANED, SERVICE_POSTCONDITION_RESTART_REQUESTED,
+    SESSION_POSTCONDITION_PAUSE_REQUESTED, SESSION_POSTCONDITION_PREEMPT_REQUESTED,
+    SESSION_POSTCONDITION_PREEMPTED, TASK_POSTCONDITION_PENDING, TASK_POSTCONDITION_RETRY_QUEUED,
     WORKTREE_POSTCONDITION_QUARANTINED,
 };
 use vp_protocol::discovery::Discovery;
@@ -121,6 +121,7 @@ pub fn verify_action_intent(
                 RootAction::Rec03 => "project dispatch or daemon",
                 RootAction::Rec04 => "daemon",
                 RootAction::Rec01 => "daemon",
+                RootAction::Rec02 => "daemon",
                 RootAction::Self04 => "CUSTOS service",
                 RootAction::Ctn07 => "GUI lease",
                 RootAction::Selftest01 => "self-test",
@@ -460,6 +461,181 @@ pub fn apply_local_daemon_restart(
     })
 }
 
+/// Inputs for the L4 REC-02 verified restore. The backup must already exist and
+/// `vp restore` performs the checksum/chain validation; this function only adds
+/// the root-gated orchestration: stop the daemon, preserve the current data dir
+/// as a corrupt original, restore into a fresh sibling directory, verify the
+/// database exists, then atomically rename the fresh directory into place.
+#[derive(Clone, Debug)]
+pub struct RestoreRequest {
+    pub data_dir: std::path::PathBuf,
+    pub backup_zip: std::path::PathBuf,
+    pub vp_binary: std::path::PathBuf,
+    pub plist: std::path::PathBuf,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_local_verified_restore(
+    layout: &RootLayout,
+    expected_uid: u32,
+    owner_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    request: &RestoreRequest,
+    now_unix: i64,
+    runner: &dyn CommandRunner,
+) -> Result<LocalActionOutcome, ActionError> {
+    let (target_hash, verified) =
+        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
+    let CustosActionTarget::Daemon(_) = target else {
+        return Err(ActionError::Target(
+            "REC-02 requires a daemon target".into(),
+        ));
+    };
+    if !request.data_dir.is_dir() {
+        return Err(ActionError::Target("REC-02 data dir is missing".into()));
+    }
+    if !request.backup_zip.is_file() {
+        return Err(ActionError::Target("REC-02 backup zip is missing".into()));
+    }
+    if !request.vp_binary.is_file() {
+        return Err(ActionError::Target("REC-02 vp binary is missing".into()));
+    }
+    if !request.plist.is_file() {
+        return Err(ActionError::Target("REC-02 daemon plist is missing".into()));
+    }
+    let fresh =
+        std::path::PathBuf::from(format!("{}.restore-{now_unix}", request.data_dir.display()));
+    let original =
+        std::path::PathBuf::from(format!("{}.corrupt-{now_unix}", request.data_dir.display()));
+    if fresh.exists() || original.exists() {
+        return Err(ActionError::Target(
+            "REC-02 restore/corrupt path already exists".into(),
+        ));
+    }
+    const LABEL: &str = "com.verlinpark.daemon";
+    let domain = format!("gui/{owner_uid}/{LABEL}");
+    let gui_domain = format!("gui/{owner_uid}");
+    let restart = |runner: &dyn CommandRunner| {
+        let _ = runner.run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec![
+                "bootstrap".to_string(),
+                gui_domain.clone(),
+                request.plist.display().to_string(),
+            ],
+        ));
+        let _ = runner.run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
+        ));
+    };
+
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec!["bootout".to_string(), domain.clone()],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    std::fs::rename(&request.data_dir, &original).map_err(|error| {
+        restart(runner);
+        ActionError::Runner(format!("preserve corrupt data dir failed: {error}"))
+    })?;
+    let restore = runner.run(&CommandRequest::new(
+        request.vp_binary.display().to_string(),
+        vec![
+            "restore".to_string(),
+            "--input".to_string(),
+            request.backup_zip.display().to_string(),
+            "--data-dir".to_string(),
+            fresh.display().to_string(),
+            "--force".to_string(),
+        ],
+    ));
+    if let Err(error) = restore {
+        let _ = std::fs::rename(&original, &request.data_dir);
+        restart(runner);
+        return Err(ActionError::Runner(error.to_string()));
+    }
+    if !fresh.join("verlinpark.db").is_file() {
+        let _ = std::fs::rename(&original, &request.data_dir);
+        restart(runner);
+        return Err(ActionError::Runner(
+            "restore did not produce verlinpark.db".into(),
+        ));
+    }
+    // `vp restore` runs as root here, so hand the restored tree to the daemon
+    // owner and ensure the plist's log directory exists before launchd starts it.
+    let _ = std::fs::create_dir_all(fresh.join("logs"));
+    if let Err(error) = runner.run(&CommandRequest::new(
+        "/usr/sbin/chown",
+        vec![
+            "-R".to_string(),
+            owner_uid.to_string(),
+            fresh.display().to_string(),
+        ],
+    )) {
+        let _ = std::fs::rename(&original, &request.data_dir);
+        restart(runner);
+        return Err(ActionError::Runner(error.to_string()));
+    }
+    if let Err(error) = std::fs::rename(&fresh, &request.data_dir) {
+        let _ = std::fs::rename(&original, &request.data_dir);
+        restart(runner);
+        return Err(ActionError::Runner(format!("atomic swap failed: {error}")));
+    }
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec![
+                "bootstrap".to_string(),
+                gui_domain.clone(),
+                request.plist.display().to_string(),
+            ],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let receipt = CustosActionReceipt::new_scoped(
+        "",
+        "daemon",
+        Some("verlinpark"),
+        CUSTOS_ACTION_REC_02,
+        &target_hash,
+        &signed.payload.intent_id,
+        "applied",
+        DAEMON_POSTCONDITION_RESTORE_SWAPPED,
+        now_unix,
+    );
+    let receipt_bytes = canonical_json(&receipt)?;
+    let receipt_sha256 = sha256_hex(&receipt_bytes);
+    let audit = append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: "action.applied".to_string(),
+            action_id: CUSTOS_ACTION_REC_02.to_string(),
+            intent_id: signed.payload.intent_id.clone(),
+            epoch: record.epoch,
+            target_hash: target_hash.clone(),
+            signer_roles: verified.signer_roles,
+            receipt_file: format!("local-restore:{LABEL}"),
+            receipt_sha256: receipt_sha256.clone(),
+        },
+    )?;
+    Ok(LocalActionOutcome {
+        receipt,
+        audit,
+        receipt_sha256,
+    })
+}
+
 /// Full root action. The injectable transport keeps tests offline and makes the
 /// exact request/attestation observable.
 #[allow(clippy::too_many_arguments)]
@@ -482,6 +658,11 @@ pub fn apply_action(
     if signed.payload.action_id == CUSTOS_ACTION_REC_01 {
         return Err(ActionError::UnsupportedAction(
             "REC-01 is a local action; use apply_local_daemon_restart".to_string(),
+        ));
+    }
+    if signed.payload.action_id == CUSTOS_ACTION_REC_02 {
+        return Err(ActionError::UnsupportedAction(
+            "REC-02 is a local action; use apply_local_verified_restore".to_string(),
         ));
     }
     let (target_hash, verified) =
