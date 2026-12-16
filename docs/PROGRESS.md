@@ -1,5 +1,16 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS L4 REC-01 daemon restart
+
+- Implemented `REC-01` as a root-local action: `launchctl asuser <uid> kickstart
+  -k gui/<uid>/com.verlinpark.daemon` then `print`, with a
+  `daemon_restart_requested` receipt and hash-chained audit. `Daemon` target,
+  `RootAction::Rec01`, executor/role CLI, and a fake-runner test. ADR-0290.
+- `REC-02` verified restore remains unimplemented and VM-gated; it is a
+  destructive data-directory swap and is not claimed.
+- Rust workspace: 5,213 passed / 0 failed / 6 ignored.
+
+
 ## 2026-12-16 Release preflight (full) passed
 
 - `scripts/release-preflight.sh full` on a clean tree: fmt/clippy clean, Rust

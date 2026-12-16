@@ -17,8 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use vp_custos_root::action::{
-    apply_action, apply_local_service_restart, parse_target_json, target_helper,
-    verify_action_intent,
+    apply_action, apply_local_daemon_restart, apply_local_service_restart, parse_target_json,
+    target_helper, verify_action_intent,
 };
 use vp_custos_root::audit::verify_audit_chain;
 use vp_custos_root::daemon_client::{DEFAULT_ACTION_TIMEOUT, TcpDaemonTransport};
@@ -154,6 +154,7 @@ fn verify(mut args: Vec<String>) -> Result<(), String> {
         | RootAction::Ctn07
         | RootAction::Rec03
         | RootAction::Rec04
+        | RootAction::Rec01
         | RootAction::Self04 => {
             let target_json = take_required(&mut args, "--target")?;
             reject_leftovers(&args)?;
@@ -211,6 +212,39 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
     let target = parse_target_json(&target_json).map_err(|error| error.to_string())?;
     if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_SELF_04 {
         let outcome = apply_local_service_restart(
+            &layout,
+            0,
+            &record,
+            &signed,
+            &target,
+            unix_now(),
+            &RealRunner,
+        )
+        .map_err(|error| error.to_string())?;
+        println!("applied: true");
+        println!("status: {}", outcome.receipt.status);
+        println!("action: {}", outcome.receipt.action_id);
+        println!("intent: {}", outcome.receipt.intent_id);
+        if let Some(kind) = &outcome.receipt.target_kind {
+            println!("target-kind: {kind}");
+        }
+        if let Some(reference) = &outcome.receipt.target_ref {
+            println!("target-ref: {reference}");
+        }
+        if let Some(postcondition) = &outcome.receipt.postcondition {
+            println!("postcondition: {postcondition}");
+        }
+        println!("receipt-sha256: {}", outcome.receipt_sha256);
+        println!("audit-seq: {}", outcome.audit.entry.seq);
+        println!("audit-hash: {}", outcome.audit.hash);
+        println!(
+            "receipt: {}",
+            serde_json::to_string(&outcome.receipt).map_err(|error| error.to_string())?
+        );
+        return Ok(());
+    }
+    if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_REC_01 {
+        let outcome = apply_local_daemon_restart(
             &layout,
             0,
             &record,
@@ -388,6 +422,12 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
         RootAction::Rec04 => {
             if !take_switch(&mut args, "--daemon") {
                 return Err("REC-04 requires --daemon".to_string());
+            }
+            CustosActionTarget::Daemon(DaemonTarget {})
+        }
+        RootAction::Rec01 => {
+            if !take_switch(&mut args, "--daemon") {
+                return Err("REC-01 requires --daemon".to_string());
             }
             CustosActionTarget::Daemon(DaemonTarget {})
         }

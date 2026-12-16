@@ -29,10 +29,11 @@ use thiserror::Error;
 use vp_protocol::custos::{
     ACTION_ATTESTATION_SCHEMA, CUSTOS_ACTION_CTN_01, CUSTOS_ACTION_CTN_02, CUSTOS_ACTION_CTN_03,
     CUSTOS_ACTION_CTN_04, CUSTOS_ACTION_CTN_05, CUSTOS_ACTION_CTN_06, CUSTOS_ACTION_CTN_07,
-    CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01, CUSTOS_ACTION_RPR_02,
-    CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05, CUSTOS_ACTION_RPR_06,
-    CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_SELF_04, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, DAEMON_POSTCONDITION_SAFE_MODE,
+    CUSTOS_ACTION_REC_01, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01,
+    CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
+    CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CUSTOS_ACTION_SELF_04, CustosActionApplyParams,
+    CustosActionAttestation, CustosActionReceipt, CustosActionTarget,
+    DAEMON_POSTCONDITION_RESTART_REQUESTED, DAEMON_POSTCONDITION_SAFE_MODE,
     DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, GUI_POSTCONDITION_RELEASED,
     MAX_ACTION_TARGET_JSON_BYTES, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
     PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
@@ -119,6 +120,7 @@ pub fn verify_action_intent(
                 RootAction::Ctn06 => "project dispatch",
                 RootAction::Rec03 => "project dispatch or daemon",
                 RootAction::Rec04 => "daemon",
+                RootAction::Rec01 => "daemon",
                 RootAction::Self04 => "CUSTOS service",
                 RootAction::Ctn07 => "GUI lease",
                 RootAction::Selftest01 => "self-test",
@@ -385,6 +387,88 @@ pub fn apply_local_service_restart(
     })
 }
 
+/// Restart the VerlinPark daemon's user LaunchAgent (`com.verlinpark.daemon`)
+/// without contacting the daemon RPC. This is the L4 REC-01 recovery action: it
+/// is only meaningful when the daemon was installed as a user LaunchAgent, and
+/// it asks launchd for a fresh process (`kickstart -k`) rather than signaling a
+/// pid. The postcondition is `daemon_restart_requested`; health/new-pid checking
+/// remains an operator/VM postcondition, matching SELF-04.
+pub fn apply_local_daemon_restart(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    now_unix: i64,
+    runner: &dyn CommandRunner,
+) -> Result<LocalActionOutcome, ActionError> {
+    let (target_hash, verified) =
+        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
+    let CustosActionTarget::Daemon(_) = target else {
+        return Err(ActionError::Target(
+            "REC-01 requires a daemon target".into(),
+        ));
+    };
+    const LABEL: &str = "com.verlinpark.daemon";
+    let domain = format!("gui/{expected_uid}/{LABEL}");
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec![
+                "asuser".to_string(),
+                expected_uid.to_string(),
+                "kickstart".to_string(),
+                "-k".to_string(),
+                domain.clone(),
+            ],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    runner
+        .run(&CommandRequest::new(
+            "/bin/launchctl",
+            vec![
+                "asuser".to_string(),
+                expected_uid.to_string(),
+                "print".to_string(),
+                domain.clone(),
+            ],
+        ))
+        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let receipt = CustosActionReceipt::new_scoped(
+        "",
+        "daemon",
+        Some("verlinpark"),
+        CUSTOS_ACTION_REC_01,
+        &target_hash,
+        &signed.payload.intent_id,
+        "requested",
+        DAEMON_POSTCONDITION_RESTART_REQUESTED,
+        now_unix,
+    );
+    let receipt_bytes = canonical_json(&receipt)?;
+    let receipt_sha256 = sha256_hex(&receipt_bytes);
+    let audit = append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: "action.requested".to_string(),
+            action_id: CUSTOS_ACTION_REC_01.to_string(),
+            intent_id: signed.payload.intent_id.clone(),
+            epoch: record.epoch,
+            target_hash: target_hash.clone(),
+            signer_roles: verified.signer_roles,
+            receipt_file: format!("local-daemon:{LABEL}"),
+            receipt_sha256: receipt_sha256.clone(),
+        },
+    )?;
+    Ok(LocalActionOutcome {
+        receipt,
+        audit,
+        receipt_sha256,
+    })
+}
+
 /// Full root action. The injectable transport keeps tests offline and makes the
 /// exact request/attestation observable.
 #[allow(clippy::too_many_arguments)]
@@ -402,6 +486,11 @@ pub fn apply_action(
     if signed.payload.action_id == CUSTOS_ACTION_SELF_04 {
         return Err(ActionError::UnsupportedAction(
             "SELF-04 is a local action; use apply_local_service_restart".to_string(),
+        ));
+    }
+    if signed.payload.action_id == CUSTOS_ACTION_REC_01 {
+        return Err(ActionError::UnsupportedAction(
+            "REC-01 is a local action; use apply_local_daemon_restart".to_string(),
         ));
     }
     let (target_hash, verified) =

@@ -293,10 +293,11 @@ fn validate_action(action: &str) -> Result<(), String> {
             | RootAction::Ctn07
             | RootAction::Rec03
             | RootAction::Rec04
+            | RootAction::Rec01
             | RootAction::Self04,
         ) => Ok(()),
         _ => Err(
-            "only SELFTEST-01, RPR-01–RPR-07, CTN-01–CTN-07, REC-03/REC-04, or SELF-04 may be signed by this slice"
+            "only SELFTEST-01, RPR-01–RPR-07, CTN-01–CTN-07, REC-01/REC-03/REC-04, or SELF-04 may be signed by this slice"
                 .to_string(),
         ),
     }
@@ -353,7 +354,7 @@ fn print_help() {
            pubkey --role R [--key SEED] [--role-state-root DIR]\n\
            daemon --role R [--root DIR] [--role-state-root DIR]\n\
          \n\
-         RPR-01–RPR-07, CTN-01–CTN-07, REC-03/REC-04, and SELF-04 targets are produced by\n\
+         RPR-01–RPR-07, CTN-01–CTN-07, REC-01/REC-03/REC-04, and SELF-04 targets are produced by\n\
          `custos-executor target`. No network, no actions, no model. SIGTERM ends the daemon via\n\
          the normal launchd/process default; a clean stop file also exits the\n\
          heartbeat loop."
@@ -381,6 +382,7 @@ mod tests {
         assert!(validate_action("CTN-05").is_ok());
         assert!(validate_action("CTN-06").is_ok());
         assert!(validate_action("CTN-07").is_ok());
+        assert!(validate_action("REC-01").is_ok());
         assert!(validate_action("REC-03").is_ok());
         assert!(validate_action("REC-04").is_ok());
         assert!(validate_action("SELF-04").is_ok());

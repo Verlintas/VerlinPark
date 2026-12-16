@@ -21,13 +21,13 @@ use vp_protocol::custos::{
     CUSTOS_ACTION_CTN_07, CUSTOS_ACTION_REC_03, CUSTOS_ACTION_REC_04, CUSTOS_ACTION_RPR_01,
     CUSTOS_ACTION_RPR_02, CUSTOS_ACTION_RPR_03, CUSTOS_ACTION_RPR_04, CUSTOS_ACTION_RPR_05,
     CUSTOS_ACTION_RPR_06, CUSTOS_ACTION_RPR_07, CustosActionApplyParams, CustosActionAttestation,
-    CustosActionReceipt, CustosActionTarget, CustosService, DAEMON_POSTCONDITION_SAFE_MODE,
-    DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, DaemonTarget, GUI_POSTCONDITION_RELEASED,
-    GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED, MergeEntryQuarantineTarget,
-    PROCESS_POSTCONDITION_RESTART_SCHEDULED, PROCESS_POSTCONDITION_STOPPED,
-    PROJECT_POSTCONDITION_DISPATCH_FROZEN, PROJECT_POSTCONDITION_SAFE_MODE,
-    PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget, PlanTaskRetryTarget,
-    ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
+    CustosActionReceipt, CustosActionTarget, CustosService, DAEMON_POSTCONDITION_RESTART_REQUESTED,
+    DAEMON_POSTCONDITION_SAFE_MODE, DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED, DaemonTarget,
+    GUI_POSTCONDITION_RELEASED, GuiLeaseTarget, MERGE_ENTRY_POSTCONDITION_QUARANTINED,
+    MergeEntryQuarantineTarget, PROCESS_POSTCONDITION_RESTART_SCHEDULED,
+    PROCESS_POSTCONDITION_STOPPED, PROJECT_POSTCONDITION_DISPATCH_FROZEN,
+    PROJECT_POSTCONDITION_SAFE_MODE, PROJECTION_POSTCONDITION_REPAIRED, PlanTaskClaimTarget,
+    PlanTaskRetryTarget, ProjectDispatchTarget, RUN_POSTCONDITION_RESUMED, RuntimeLeaseTarget,
     SCRATCH_POSTCONDITION_CLEANED, SERVICE_POSTCONDITION_RESTART_REQUESTED, ServiceTarget,
     SessionRunTarget, SessionTarget, SupervisedProcessTarget, TASK_POSTCONDITION_PENDING,
     TASK_POSTCONDITION_RETRY_QUEUED, WORKTREE_POSTCONDITION_QUARANTINED, WorktreeQuarantineTarget,
@@ -37,15 +37,15 @@ use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
 
 use crate::action::{
-    apply_action, apply_local_service_restart, parse_target_json, target_helper,
-    verify_action_intent,
+    apply_action, apply_local_daemon_restart, apply_local_service_restart, parse_target_json,
+    target_helper, verify_action_intent,
 };
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
 use crate::daemon_client::{DaemonTransport, HttpRequest, HttpResponse, TransportError};
 use crate::executor::{
-    CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, REC_03, REC_04, RPR_01, RPR_02, RPR_03, RPR_04, RPR_05,
-    RPR_06, RPR_07, RootAction, SELF_04, SELFTEST_01,
+    CTN_03, CTN_04, CTN_05, CTN_06, CTN_07, REC_01, REC_03, REC_04, RPR_01, RPR_02, RPR_03, RPR_04,
+    RPR_05, RPR_06, RPR_07, RootAction, SELF_04, SELFTEST_01,
 };
 use crate::installer::{
     INSTALL_RECORD_SCHEMA, InstallRecord, InstalledLayout, InstalledRole, LAUNCH_DAEMONS_DIR,
@@ -1469,6 +1469,56 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
         parse_target_json(&serde_json::to_string(&target).unwrap()).unwrap(),
         target
     );
+}
+
+#[test]
+fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
+    let fixture = Fixture::new();
+    let target = fixture.daemon_safe_mode();
+    let signed = fixture.signed_intent_with(&target, REC_01, NOW - 10, NOW + 60);
+    let runner = FakeRunner::new();
+    let outcome = apply_local_daemon_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect("restart daemon");
+    assert_eq!(outcome.receipt.action_id, REC_01);
+    assert_eq!(outcome.receipt.status, "requested");
+    assert_eq!(outcome.receipt.target_kind.as_deref(), Some("daemon"));
+    assert_eq!(
+        outcome.receipt.postcondition.as_deref(),
+        Some(DAEMON_POSTCONDITION_RESTART_REQUESTED)
+    );
+    let domain = format!("gui/{}/com.verlinpark.daemon", fixture.uid);
+    let calls = runner.calls();
+    assert!(calls.iter().any(|call| {
+        call.program == "/bin/launchctl"
+            && call.args
+                == vec![
+                    "asuser".to_string(),
+                    fixture.uid.to_string(),
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    domain.clone(),
+                ]
+    }));
+    assert!(calls.iter().any(|call| {
+        call.program == "/bin/launchctl"
+            && call.args
+                == vec![
+                    "asuser".to_string(),
+                    fixture.uid.to_string(),
+                    "print".to_string(),
+                    domain.clone(),
+                ]
+    }));
+    let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+    assert_eq!(chain.entries, 1);
 }
 
 #[test]

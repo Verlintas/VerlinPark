@@ -121,7 +121,7 @@ Budget, 50–100-task, conflict/retry, 72h soak, or acceptance-scenario evidence
   and the allowed locked window snapshot.
 - Manual macOS smoke is pending for camera TCC, owner enrollment, real
   authorized/unknown faces, lock coverage, unlock, and camera contention.
-  CUSTOS Advanced L4 REC-01/REC-02 remains separate and unimplemented; this
+  CUSTOS Advanced L4 REC-02 remains separate and unimplemented (REC-01 daemon restart is implemented); this
   MVP does not de-scope it.
 - Swift tests: 805 passed. Rust remains 5,205 passed.
 
@@ -858,7 +858,7 @@ arm64 VM installed the ring (97 checks), kept it installed
 for the L2a/L3a drills (82 checks), live-applied RPR-01 (`applied` then
 `replayed: true`, lease released, receipt/events/root audit), live-paused one
 running session and preempted another, and uninstalled it. No primary-machine
-install was performed; the remaining L4 daemon restart / verified-restore
+install was performed; the remaining L4 REC-02 verified restore (REC-01 is implemented)
 actions, automatic repair outside the CUSTOS baseline, remote
 revocation/transparency remain open.
 Explicit role/install-key rotation, bounded local grace overlap, and explicit
@@ -1110,7 +1110,7 @@ Phase 1 backend slice implemented now:
   the daemon's expired-lease sweep, with the events/receipt as evidence. No
   primary-machine install was performed.
 
-Still open: the remaining L4 daemon restart / verified-restore actions,
+Still open: the remaining L4 REC-02 verified restore (REC-01 is implemented) actions,
 automatic repair outside the CUSTOS baseline and remote anchoring, a
 primary-machine install (not recommended), remote revocation/transparency and
 signed/anchored receipt evidence and true

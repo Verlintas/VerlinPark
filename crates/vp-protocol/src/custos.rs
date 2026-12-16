@@ -619,6 +619,7 @@ pub const CUSTOS_ACTION_CTN_07: &str = "CTN-07";
 pub const CUSTOS_ACTION_REC_03: &str = "REC-03";
 /// Request cooperative preemption of every locally live session.
 pub const CUSTOS_ACTION_REC_04: &str = "REC-04";
+pub const CUSTOS_ACTION_REC_01: &str = "REC-01";
 /// Restart one fixed CUSTOS peer service.
 pub const CUSTOS_ACTION_SELF_04: &str = "SELF-04";
 /// Signed install-key attestation schema.
@@ -716,6 +717,7 @@ pub const DAEMON_POSTCONDITION_SAFE_MODE: &str = "daemon_safe_mode";
 pub const DAEMON_POSTCONDITION_SESSIONS_STOP_REQUESTED: &str = "sessions_stop_requested";
 /// One fixed CUSTOS peer service restart was requested.
 pub const SERVICE_POSTCONDITION_RESTART_REQUESTED: &str = "service_restart_requested";
+pub const DAEMON_POSTCONDITION_RESTART_REQUESTED: &str = "daemon_restart_requested";
 pub const PROJECT_CONTAINMENT_MODE_DISPATCH_FREEZE: &str = "dispatch_freeze";
 pub const PROJECT_CONTAINMENT_MODE_SAFE_MODE: &str = "safe_mode";
 
@@ -1781,7 +1783,10 @@ impl CustosActionTarget {
                     Self::ProjectDispatch(_),
                     CUSTOS_ACTION_CTN_06 | CUSTOS_ACTION_REC_03
                 )
-                | (Self::Daemon(_), CUSTOS_ACTION_REC_03 | CUSTOS_ACTION_REC_04)
+                | (
+                    Self::Daemon(_),
+                    CUSTOS_ACTION_REC_01 | CUSTOS_ACTION_REC_03 | CUSTOS_ACTION_REC_04
+                )
                 | (Self::Service(_), CUSTOS_ACTION_SELF_04)
         )
     }

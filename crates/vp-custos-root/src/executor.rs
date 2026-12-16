@@ -69,6 +69,7 @@ pub const CTN_06: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_06;
 pub const CTN_07: &str = vp_protocol::custos::CUSTOS_ACTION_CTN_07;
 /// Recovery action: enter project safe mode (no dispatch/merge, read-only tools).
 pub const REC_03: &str = vp_protocol::custos::CUSTOS_ACTION_REC_03;
+pub const REC_01: &str = vp_protocol::custos::CUSTOS_ACTION_REC_01;
 /// Recovery action: request cooperative preemption of all locally live sessions.
 pub const REC_04: &str = vp_protocol::custos::CUSTOS_ACTION_REC_04;
 /// Self-heal action: restart one fixed CUSTOS peer service.
@@ -94,6 +95,7 @@ pub enum RootAction {
     Ctn07,
     Rec03,
     Rec04,
+    Rec01,
     Self04,
 }
 
@@ -117,6 +119,7 @@ impl RootAction {
             CTN_07 => Some(Self::Ctn07),
             REC_03 => Some(Self::Rec03),
             REC_04 => Some(Self::Rec04),
+            REC_01 => Some(Self::Rec01),
             SELF_04 => Some(Self::Self04),
             _ => None,
         }
@@ -141,6 +144,7 @@ impl RootAction {
             Self::Ctn07 => CTN_07,
             Self::Rec03 => REC_03,
             Self::Rec04 => REC_04,
+            Self::Rec01 => REC_01,
             Self::Self04 => SELF_04,
         }
     }
@@ -171,7 +175,7 @@ impl RootAction {
     /// Whether this action is executed locally by the root executor (no daemon
     /// RPC).
     pub fn is_local_action(self) -> bool {
-        matches!(self, Self::Self04)
+        matches!(self, Self::Self04 | Self::Rec01)
     }
 
     /// Closed target pairing. A lease target is only valid for RPR-01, a plan
