@@ -1,5 +1,27 @@
 # VerlinPark V1 readiness ledger
 
+## CUSTOS L2/L3 daemon-bridge VM drill (2026-12-16)
+
+Disposable `tart` macOS Sequoia VM: SELFTEST-01 82 checks, Advanced daemon, a
+local stub OpenAI-compatible provider, and a real idle session/project. Root
+2-of-3 (core+warden) intents were applied through the install-key attestation to
+`custos.action.apply`, with these receipts:
+
+- `RPR-04` applied / `projections_consistent`
+- `RPR-06` applied / `scratch_cleaned`
+- `CTN-04` applied / `worktree_quarantined`
+- `CTN-06` applied / `project_dispatch_frozen`
+- `REC-03` (project) applied / `project_safe_mode`
+- `REC-03` (daemon) applied / `daemon_safe_mode`
+- `REC-04` requested / `sessions_stop_requested`
+
+This validates the root→daemon bridge and daemon-side verification for L2/L3 and
+recovery classes with real state. Not VM-drilled in this round: `RPR-01/02/03/05/07`
+and `CTN-01/02/03/05/07`, which need seeded expired leases, plan-task claims,
+interrupted runs, supervised processes, merge entries, or GUI leases; those remain
+engine-tested.
+
+
 ## CUSTOS REC-01 VM drill (2026-12-16)
 
 - Disposable `tart` macOS Sequoia VM; ring installed via

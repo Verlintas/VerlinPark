@@ -1,5 +1,17 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS L2/L3 daemon-bridge VM drill
+
+- Disposable tart Sequoia VM with SELFTEST-01 (82 checks), an Advanced daemon, a
+  local stub provider, and a real idle session. Root 2-of-3 (core+warden)
+  intents applied through `custos.action.apply`: RPR-04 `projections_consistent`,
+  RPR-06 `scratch_cleaned`, CTN-04 `worktree_quarantined`, CTN-06
+  `project_dispatch_frozen`, REC-03 project `project_safe_mode`, REC-03 daemon
+  `daemon_safe_mode`, REC-04 `sessions_stop_requested`.
+- Remaining L2/L3 actions still need seeded leases/claims/runs/processes/merge
+  entries/GUI leases and stay engine-tested.
+
+
 ## 2026-12-16 CUSTOS REC-02 v2 repository + anchor
 
 - REC-02 now supports a v2 encrypted repository restore (`--repository`,
