@@ -430,8 +430,7 @@ hardened boundary. The
 Custos window is a hard console now: pure-black grid, sharp panels, red hazard
 bands, bracket HUD, read-only telemetry; only the wordmark is ASCII. Manual
 macOS smoke for camera TCC, enrollment, real faces, multi-screen lock, unlock,
-and camera contention is still pending. CUSTOS Advanced L4 REC-01/REC-02 are implemented and VM-drilled
-remains separate and unimplemented. The lock overlay is now pure AppKit (the
+and camera contention is still pending. CUSTOS Advanced L4 REC-01/REC-02 are implemented and VM-drilled. The lock overlay is now pure AppKit (the
 SwiftUI overlay crashed the main view graph); a `.cgSessionEventTap` swallows
 the private DockSwipe gesture events (29/30) plus app-switch/Mission Control
 chords while locked (needs Accessibility; not a security boundary), and unlock
