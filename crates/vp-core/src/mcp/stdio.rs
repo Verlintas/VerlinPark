@@ -10,13 +10,62 @@ use vp_protocol::types::McpServer;
 
 use super::{McpSessionInfo, timeout, transport};
 
+const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read one newline-terminated JSON-RPC message while enforcing a hard byte
+/// cap incrementally via `fill_buf`/`consume`. Unlike `Lines::next_line`, an
+/// unterminated line stops growing as soon as the cap is crossed (RM-1),
+/// and the caller closes the session because the stream is then
+/// desynchronized.
+async fn read_bounded_line(
+    reader: &mut BufReader<ChildStdout>,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let (consume_len, found_newline) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(line));
+            }
+            if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+                if line.len().saturating_add(position + 1) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("MCP response line exceeds {} bytes", max_bytes),
+                    ));
+                }
+                line.extend_from_slice(&available[..=position]);
+                (position + 1, true)
+            } else {
+                let length = available.len();
+                if line.len().saturating_add(length) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("MCP response line exceeds {} bytes", max_bytes),
+                    ));
+                }
+                line.extend_from_slice(available);
+                (length, false)
+            }
+        };
+        reader.consume(consume_len);
+        if found_newline {
+            return Ok(Some(line));
+        }
+    }
+}
+
 /// One long-lived MCP server process speaking newline-delimited JSON-RPC.
 pub(super) struct StdioSession {
     name: String,
     child: Child,
     pid: Option<u32>,
     stdin: ChildStdin,
-    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    reader: BufReader<ChildStdout>,
     next_id: u64,
     info: McpSessionInfo,
 }
@@ -42,7 +91,25 @@ impl StdioSession {
             }
         }
         for (key, value) in &server.env {
-            command.env(key, value);
+            // RM-5: credential-like values must be `${ENV_VAR}` references and
+            // are expanded only at spawn from the daemon environment. Legacy
+            // literal secrets fail closed instead of being inherited silently.
+            if super::is_sensitive_env_key(key) && !super::is_env_reference_only(value) {
+                bail!(
+                    "MCP environment variable {key} looks credential-like; configure a ${{ENV_VAR}} reference instead of a literal secret"
+                );
+            }
+            if value.contains("${") && !super::is_env_reference_only(value) {
+                // Allow non-sensitive templates that reference env vars; a
+                // sensitive value must be exactly one reference.
+                super::validate_env_template(value).with_context(|| {
+                    format!("MCP environment variable {key} has an invalid reference")
+                })?;
+            }
+            let expanded =
+                super::expand_env_template_with(value, |variable| std::env::var(variable).ok())
+                    .with_context(|| format!("expanding MCP environment variable {key}"))?;
+            command.env(key, &expanded);
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -63,7 +130,7 @@ impl StdioSession {
             child,
             pid,
             stdin,
-            lines: BufReader::new(stdout).lines(),
+            reader: BufReader::new(stdout),
             next_id: 1,
             info: McpSessionInfo::default(),
         };
@@ -133,10 +200,16 @@ impl StdioSession {
                 bail!("MCP {method} was preempted");
             }
             let read = timeout("response", async {
-                self.lines
-                    .next_line()
-                    .await
-                    .map_err(|error| transport(format!("MCP {method} read failed: {error}")))
+                match read_bounded_line(&mut self.reader, MAX_STDIO_LINE_BYTES).await {
+                    Ok(line) => Ok(line),
+                    Err(error) => {
+                        // An over-limit line leaves the stream desynchronized;
+                        // close the session/child so a partial line cannot be
+                        // consumed by the next request (RM-1).
+                        self.close().await;
+                        Err(transport(format!("MCP {method} read failed: {error}")))
+                    }
+                }
             });
             let line = match token {
                 Some(token) => {
@@ -151,13 +224,10 @@ impl StdioSession {
                 None => read.await?,
             }
             .ok_or_else(|| transport(format!("MCP server {} closed stdout", self.name)))?;
-            if line.len() > 2 * 1024 * 1024 {
-                bail!("MCP response line exceeds 2 MiB");
-            }
-            if line.trim().is_empty() {
+            if line.iter().all(|byte| byte.is_ascii_whitespace()) {
                 continue;
             }
-            let value: Value = serde_json::from_str(&line)
+            let value: Value = serde_json::from_slice(&line)
                 .with_context(|| format!("parsing MCP {method} response"))?;
             if let Some(server_method) = value.get("method").and_then(Value::as_str) {
                 if let Some(request_id) = value.get("id").cloned() {

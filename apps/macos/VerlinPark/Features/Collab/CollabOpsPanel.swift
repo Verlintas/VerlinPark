@@ -1727,8 +1727,14 @@ struct PlanDraftDiff {
             changed = []
             return
         }
-        let oldTasks = Dictionary(uniqueKeysWithValues: (old?.tasks ?? []).map { ($0.id, $0) })
-        let newTasks = Dictionary(uniqueKeysWithValues: new.tasks.map { ($0.id, $0) })
+        let oldTasks = Dictionary(
+            (old?.tasks ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let newTasks = Dictionary(
+            new.tasks.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         added = new.tasks.filter { oldTasks[$0.id] == nil }.map(\.id).sorted()
         removed = (old?.tasks ?? []).filter { newTasks[$0.id] == nil }.map(\.id).sorted()
         changed = new.tasks.filter { task in

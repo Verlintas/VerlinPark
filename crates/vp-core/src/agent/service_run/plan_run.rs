@@ -270,10 +270,17 @@ impl AgentService {
             if let Ok(mut runs) = self.runs.lock() {
                 runs.remove(session_id);
             }
-            let _ = self
+            if let Err(status_error) = self
                 .engine
                 .update_session_status(session_id, "failed")
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %status_error,
+                    session_id,
+                    "failed to mark the session failed after a plan-dispatch preparation error"
+                );
+            }
             lease.release().await;
             return Err(error);
         }
@@ -294,7 +301,7 @@ impl AgentService {
             };
             let Some(_permit) = permit else {
                 if let Some(snapshot) = control.preempt_report() {
-                    let _ = engine
+                    if let Err(error) = engine
                         .append_event(
                             &session_id,
                             "agent.cancelled",
@@ -304,22 +311,34 @@ impl AgentService {
                                 "phase": snapshot.phase.as_str(),
                             }),
                         )
-                        .await;
-                    let _ = record_queued_preemption(
+                        .await
+                    {
+                        tracing::warn!(%error, session_id, "failed to record queued plan preemption cancellation");
+                    }
+                    if let Err(error) = record_queued_preemption(
                         &engine,
                         &session_id,
                         &project_id,
                         &control,
                         &snapshot,
                     )
-                    .await;
+                    .await
+                    {
+                        tracing::warn!(%error, session_id, "failed to record queued plan preemption evidence");
+                    }
                 } else {
-                    let _ = engine
+                    if let Err(error) = engine
                         .append_event(&session_id, "agent.cancelled", serde_json::json!({}))
-                        .await;
-                    let _ = control
+                        .await
+                    {
+                        tracing::warn!(%error, session_id, "failed to record plan agent.cancelled");
+                    }
+                    if let Err(error) = control
                         .finalize_session(&engine, &session_id, "cancelled")
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(%error, session_id, "failed to finalize a cancelled plan session");
+                    }
                 }
                 if let Ok(mut runs) = runs.lock() {
                     runs.remove(&session_id);
@@ -328,12 +347,18 @@ impl AgentService {
                 return;
             };
             if control.is_cancelled() {
-                let _ = engine
+                if let Err(error) = engine
                     .append_event(&session_id, "agent.cancelled", serde_json::json!({}))
-                    .await;
-                let _ = control
+                    .await
+                {
+                    tracing::warn!(%error, session_id, "failed to record plan agent.cancelled");
+                }
+                if let Err(error) = control
                     .finalize_session(&engine, &session_id, "cancelled")
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%error, session_id, "failed to finalize a cancelled plan session");
+                }
                 if let Ok(mut runs) = runs.lock() {
                     runs.remove(&session_id);
                 }
@@ -345,7 +370,9 @@ impl AgentService {
             } else {
                 "running"
             };
-            let _ = engine.update_session_status(&session_id, status).await;
+            if let Err(error) = engine.update_session_status(&session_id, status).await {
+                tracing::warn!(%error, session_id, status, "failed to update session status before plan resume");
+            }
             let result = run_plan_resume(
                 engine.clone(),
                 config,
@@ -355,16 +382,22 @@ impl AgentService {
             )
             .await;
             if let Err(error) = &result {
-                let _ = engine
+                if let Err(event_error) = engine
                     .append_event(
                         &session_id,
                         "agent.failed",
                         serde_json::json!({"error": format!("{error:#}")}),
                     )
-                    .await;
-                let _ = control
+                    .await
+                {
+                    tracing::warn!(%event_error, session_id, "failed to record plan agent.failed");
+                }
+                if let Err(finalize_error) = control
                     .finalize_session(&engine, &session_id, "failed")
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%finalize_error, session_id, "failed to finalize a failed plan session");
+                }
             }
             if let Ok(mut runs) = runs.lock() {
                 runs.remove(&session_id);

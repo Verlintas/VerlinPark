@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
-use vp_protocol::types::{Event, Session};
-use vp_store::Store;
+use vp_protocol::types::{AgentMemoryEvent, Event, Session};
+use vp_store::store::identity_memory::{MemoryErasureTombstone, load_memory_erasure_tombstones};
+use vp_store::{ProjectManifestSnapshot, Store};
 
 use crate::Engine;
 
@@ -24,21 +26,54 @@ pub struct RebuildReport {
 /// event mirrors. Worktrees, branches, and artifact blobs are intentionally
 /// left on disk; sessions can be reattached with `rehydrate`/`ensure_worktree`.
 pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildReport> {
-    let snapshots = vp_store::read_project_manifest(data_dir)?;
+    let mut snapshots = vp_store::read_project_manifest(data_dir)?;
     if snapshots.is_empty() {
         anyhow::bail!(
             "project manifest is empty or missing; start the daemon once to write projects.jsonl"
         );
     }
+    // ST-2: apply the content-free erasure ledger to the manifest snapshot so
+    // a stale manifest (or one written before erasure) cannot resurrect erased
+    // memory rows/events.
+    let has_erasures = apply_memory_erasure_tombstones(data_dir, &mut snapshots)?;
     let projects = snapshots
         .iter()
         .map(|snapshot| snapshot.project.id.clone())
         .collect::<std::collections::HashSet<_>>();
-    let mirrors = read_mirrors(data_dir)?;
+    let sessions_dir = data_dir.join("sessions");
+    let mut directory_ids = Vec::new();
+    if sessions_dir.is_dir() {
+        for entry in std::fs::read_dir(&sessions_dir)
+            .with_context(|| format!("reading {}", sessions_dir.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            directory_ids.push(entry.file_name().to_string_lossy().to_string());
+        }
+        directory_ids.sort();
+    }
+    // ST-10: read and validate one session mirror at a time. Only the parsed
+    // session metadata is retained between passes; a malformed line quarantines
+    // that session (with path/line context in `skipped`) instead of aborting
+    // recovery for every other session.
     let mut prepared = Vec::new();
     let mut skipped = Vec::new();
     let mut events = 0usize;
-    for (directory_id, mirror) in mirrors {
+    for directory_id in directory_ids {
+        let mirror_path = sessions_dir.join(&directory_id).join("events.jsonl");
+        if !mirror_path.is_file() {
+            skipped.push(format!("{directory_id}: no session.created event"));
+            continue;
+        }
+        let mirror = match read_mirror_events(&mirror_path, &directory_id) {
+            Ok(events) => events,
+            Err(error) => {
+                skipped.push(format!("{directory_id}: {error:#}"));
+                continue;
+            }
+        };
         let Some(created) = mirror.iter().find(|event| event.kind == "session.created") else {
             skipped.push(format!("{directory_id}: no session.created event"));
             continue;
@@ -62,7 +97,10 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
             continue;
         }
         events += mirror.len();
-        prepared.push((session, mirror));
+        prepared.push(PreparedSession {
+            session,
+            mirror_path,
+        });
     }
 
     let report = RebuildReport {
@@ -79,10 +117,13 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         return Ok(report);
     }
 
-    // Backfill/verify receipt evidence before moving the database. If the old
-    // database cannot be opened, the mirror is still replayed after the
-    // rebuild; a missing mirror simply yields no receipt evidence.
-    if let Ok(receipt_store) = Store::open(data_dir) {
+    // Backfill/verify receipt evidence before moving the database. An existing
+    // database that cannot be opened must fail closed rather than silently
+    // skipping receipt-mirror verification (ST-20).
+    {
+        let receipt_store = Store::open(data_dir).context(
+            "opening the existing database to verify the CUSTOS receipt mirror before rebuild",
+        )?;
         let status = receipt_store.reconcile_custos_receipt_mirror()?;
         if !status.mirror_valid {
             anyhow::bail!(
@@ -555,11 +596,27 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         }
         let mut sessions = 0usize;
         let mut skipped = skipped.clone();
-        for (session, _) in prepared {
-            engine.store().insert_session_snapshot(&session)?;
+        for prepared in &prepared {
+            let session = &prepared.session;
+            // Re-validate this one mirror just before inserting so a corrupt or
+            // concurrently changed mirror cannot create a ghost session row.
+            if let Err(error) = read_mirror_events(&prepared.mirror_path, &session.id) {
+                skipped.push(format!("{}: rebuild skipped: {error:#}", session.id));
+                continue;
+            }
+            engine.store().insert_session_snapshot(session)?;
             match engine.restore_session_log(&session.id).await {
                 Ok(_) => sessions += 1,
-                Err(error) => skipped.push(format!("{}: rebuild failed: {error}", session.id)),
+                Err(error) => {
+                    skipped.push(format!("{}: rebuild failed: {error:#}", session.id));
+                    if let Err(cleanup_error) = engine.store().delete_session_snapshot(&session.id)
+                    {
+                        skipped.push(format!(
+                            "{}: failed to remove incomplete session snapshot: {cleanup_error:#}",
+                            session.id
+                        ));
+                    }
+                }
             }
         }
         // The performance ledger is derived from restored task/usage/Verifier/
@@ -575,7 +632,18 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
         }
         let receipts = engine.store().replay_custos_receipt_mirror()?;
         let imported_bundles = engine.store().restore_imported_custos_receipt_bundles()?;
-        engine.record_project_manifest().await?;
+        if has_erasures {
+            // The manifest that was on disk may still have been a stale
+            // pre-erasure snapshot; rewrite it without preserving `.prev` so
+            // erased content cannot survive in the backup copy either.
+            let manifest_store = engine.store().clone();
+            tokio::task::spawn_blocking(move || {
+                manifest_store.record_project_manifest_after_erasure()
+            })
+            .await??;
+        } else {
+            engine.record_project_manifest().await?;
+        }
         Ok((sessions, receipts, imported_bundles, skipped))
     }
     .await;
@@ -586,6 +654,10 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
                 && let Err(restore) = restore_backup(data_dir, backup)
             {
                 tracing::error!(%restore, "failed to restore the pre-rebuild database");
+                return Err(error).context(format!(
+                    "database rebuild failed and restoring the previous database from {} also failed: {restore:#}",
+                    backup.display()
+                ));
             }
             return Err(error.context("database rebuild failed; restored the previous database"));
         }
@@ -653,39 +725,136 @@ fn session_from_created(event: &Event) -> Option<Session> {
     })
 }
 
-fn read_mirrors(data_dir: &Path) -> Result<Vec<(String, Vec<Event>)>> {
-    let sessions_dir = data_dir.join("sessions");
-    if !sessions_dir.is_dir() {
-        return Ok(Vec::new());
+struct PreparedSession {
+    session: Session,
+    mirror_path: PathBuf,
+}
+
+fn read_mirror_events(path: &Path, directory_id: &str) -> Result<Vec<Event>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening event mirror {}", path.display()))?;
+    let mut events = Vec::new();
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let line_number = index + 1;
+        let line = line.with_context(|| {
+            format!("reading event mirror {} line {line_number}", path.display())
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: Event = serde_json::from_str(&line).with_context(|| {
+            format!(
+                "parsing event mirror {} line {line_number}; the mirror may be truncated or corrupt",
+                path.display()
+            )
+        })?;
+        if event.session_id != directory_id {
+            anyhow::bail!(
+                "event mirror {} line {line_number} belongs to session {}, not {directory_id}",
+                path.display(),
+                event.session_id
+            );
+        }
+        events.push(event);
     }
-    let mut mirrors = Vec::new();
-    for entry in std::fs::read_dir(&sessions_dir)
-        .with_context(|| format!("reading {}", sessions_dir.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
+    // Concurrent writers can order mirror lines differently from SQLite seq;
+    // normalize and reject duplicate/zero sequence corruption with context.
+    events.sort_by_key(|event| event.seq);
+    let mut previous_seq = 0u64;
+    for event in &events {
+        if event.seq == 0 || event.seq <= previous_seq {
+            anyhow::bail!(
+                "event mirror {} has invalid sequence {} after {} (duplicate or zero seq); the mirror is corrupt",
+                path.display(),
+                event.seq,
+                previous_seq
+            );
         }
-        let id = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path().join("events.jsonl");
-        if !path.is_file() {
-            mirrors.push((id, Vec::new()));
+        previous_seq = event.seq;
+    }
+    Ok(events)
+}
+
+fn memory_event_memory_id(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("memory_id")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("memory")
+                .and_then(|memory| memory.get("id"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+fn apply_memory_erasure_tombstones(
+    data_dir: &Path,
+    snapshots: &mut [ProjectManifestSnapshot],
+) -> Result<bool> {
+    let tombstones = load_memory_erasure_tombstones(data_dir)?;
+    if tombstones.is_empty() {
+        return Ok(false);
+    }
+    let mut by_project: HashMap<String, Vec<MemoryErasureTombstone>> = HashMap::new();
+    for tombstone in tombstones {
+        by_project
+            .entry(tombstone.project_id.clone())
+            .or_default()
+            .push(tombstone);
+    }
+    for snapshot in snapshots.iter_mut() {
+        let Some(rows) = by_project.get(&snapshot.project.id) else {
             continue;
-        }
-        let file = std::fs::File::open(&path)
-            .with_context(|| format!("opening event mirror {}", path.display()))?;
-        let mut events = Vec::new();
-        for line in std::io::BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
+        };
+        let erased: HashSet<&str> = rows.iter().map(|row| row.memory_id.as_str()).collect();
+        snapshot
+            .agent_memories
+            .retain(|memory| !erased.contains(memory.id.as_str()));
+        snapshot.agent_memory_events.retain(|event| {
+            if event.kind == vp_protocol::types::AGENT_MEMORY_ERASED_EVENT {
+                // Content-free tombstones are always safe to keep.
+                return true;
+            }
+            memory_event_memory_id(&event.payload)
+                .is_none_or(|memory_id| !erased.contains(memory_id))
+        });
+        let mut next_seq = snapshot
+            .agent_memory_events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for row in rows {
+            let has_tombstone = snapshot.agent_memory_events.iter().any(|event| {
+                event.kind == vp_protocol::types::AGENT_MEMORY_ERASED_EVENT
+                    && event
+                        .payload
+                        .get("memory_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(row.memory_id.as_str())
+            });
+            if has_tombstone {
                 continue;
             }
-            let event: Event = serde_json::from_str(&line).context("parsing event mirror line")?;
-            events.push(event);
+            snapshot.agent_memory_events.push(AgentMemoryEvent {
+                id: format!("mev-erased-{}", uuid::Uuid::new_v4().simple()),
+                project_id: snapshot.project.id.clone(),
+                seq: next_seq,
+                kind: vp_protocol::types::AGENT_MEMORY_ERASED_EVENT.to_string(),
+                payload: serde_json::json!({
+                    "memory_id": row.memory_id,
+                    "content_hash": row.content_hash,
+                    "erased_at": row.erased_at,
+                    "reason": "erasure ledger replay",
+                }),
+                created_at: row.erased_at.clone(),
+            });
+            next_seq += 1;
         }
-        mirrors.push((id, events));
+        snapshot.agent_memory_events.sort_by_key(|event| event.seq);
     }
-    Ok(mirrors)
+    Ok(true)
 }
 
 fn backup_database(data_dir: &Path) -> Result<Option<PathBuf>> {
@@ -712,10 +881,15 @@ fn backup_database(data_dir: &Path) -> Result<Option<PathBuf>> {
             let target = PathBuf::from(format!("{}{suffix}", backup.display()));
             if let Err(error) = std::fs::rename(&source, &target) {
                 // A database without its WAL/SHM sidecars is not a complete
-                // backup. Roll back whatever was already moved.
-                let _ = restore_backup(data_dir, &backup);
-                return Err(error)
-                    .with_context(|| format!("moving SQLite sidecar {}", source.display()));
+                // backup. Roll back whatever was already moved and surface a
+                // rollback failure instead of swallowing it (QC-1).
+                let context = format!("moving SQLite sidecar {}", source.display());
+                if let Err(rollback_error) = restore_backup(data_dir, &backup) {
+                    return Err(error).context(format!(
+                        "{context}; rolling back the moved database also failed: {rollback_error:#}"
+                    ));
+                }
+                return Err(error).context(context);
             }
         }
     }

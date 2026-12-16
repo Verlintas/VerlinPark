@@ -138,18 +138,19 @@ pub fn decide(
                 ApprovalDecision::Allow { risk, reason }
             }
         }
-        ApprovalMode::Unattended => {
-            if risk.requires_human() {
-                ApprovalDecision::Deny {
-                    risk,
-                    reason: format!(
-                        "{reason}; unattended sessions cannot request a human decision"
-                    ),
-                }
-            } else {
+        ApprovalMode::Unattended => match risk {
+            RiskLevel::ReadOnly | RiskLevel::WorkspaceWrite => {
                 ApprovalDecision::Allow { risk, reason }
             }
-        }
+            // External actions are candidates for the bounded supervisor
+            // review path in unattended mode; the dispatcher never waits for a
+            // human and denies immediately when no supervisor can review.
+            RiskLevel::External => ApprovalDecision::Ask { risk, reason },
+            RiskLevel::HostState | RiskLevel::Destructive => ApprovalDecision::Deny {
+                risk,
+                reason: format!("{reason}; unattended sessions cannot request a human decision"),
+            },
+        },
     }
 }
 
@@ -172,7 +173,22 @@ pub fn assess_tool_call_with_gui(
     worktree: &Path,
     gui_policy: &vp_protocol::types::GuiPolicy,
 ) -> PermissionAssessment {
-    match name {
+    assess_explicit_tool_call_with_gui(name, input, worktree, gui_policy).unwrap_or_else(|| {
+        PermissionAssessment::new(RiskLevel::External, "externally supplied tool")
+    })
+}
+
+/// Explicit classification for every built-in/catalog tool. `None` means the
+/// name is not a known built-in and the caller may treat it as an externally
+/// supplied tool (for example a dynamic `mcp_<server>_<tool>` binding, which
+/// the dispatcher separately forces to `HostState`).
+pub(crate) fn assess_explicit_tool_call_with_gui(
+    name: &str,
+    input: &Value,
+    worktree: &Path,
+    gui_policy: &vp_protocol::types::GuiPolicy,
+) -> Option<PermissionAssessment> {
+    Some(match name {
         "write_file" | "edit_file" | "apply_patch" | "file_manage" => {
             let path = input
                 .get("path")
@@ -188,13 +204,29 @@ pub fn assess_tool_call_with_gui(
             assess_shell_command(command, worktree)
         }
         "mcp" => {
-            if input.get("action").and_then(Value::as_str) == Some("call") {
-                PermissionAssessment::new(
+            let action = input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match action {
+                "call" => PermissionAssessment::new(
                     RiskLevel::HostState,
                     "MCP tool execution can change host or remote state",
-                )
-            } else {
-                PermissionAssessment::new(RiskLevel::ReadOnly, "MCP inspection")
+                ),
+                // Cancelling a remote async task is a mutating operation even
+                // though it does not execute a server tool.
+                "task_cancel" => PermissionAssessment::new(
+                    RiskLevel::HostState,
+                    "cancelling an MCP task changes remote task state",
+                ),
+                "list" | "task_list" | "task_get" | "task_result" | "resources"
+                | "read_resource" | "prompts" | "get_prompt" => {
+                    PermissionAssessment::new(RiskLevel::ReadOnly, "MCP inspection")
+                }
+                _ => PermissionAssessment::new(
+                    RiskLevel::HostState,
+                    "unknown MCP action fails closed",
+                ),
             }
         }
         // MCP tools are projected into the agent schema under names chosen by
@@ -249,23 +281,26 @@ pub fn assess_tool_call_with_gui(
             let sensitive = crate::gui::input_names_sensitive_target(gui_policy, input);
             if sensitive {
                 if gui_policy.sensitive_mode == vp_protocol::types::GuiSensitiveMode::Deny {
-                    return PermissionAssessment::blocked(
+                    return Some(PermissionAssessment::blocked(
                         "the target is a sensitive GUI surface (security settings or a password manager) and the project policy denies it",
-                    );
+                    ));
                 }
-                return PermissionAssessment::new(
+                return Some(PermissionAssessment::new(
                     RiskLevel::Destructive,
                     "the target is a sensitive GUI surface; explicit operator approval is required",
-                );
+                ));
             }
             match action.as_str() {
                 "close" => {
                     PermissionAssessment::new(RiskLevel::ReadOnly, "closes the computer helper")
                 }
+                // Native computer access is operator-owned (ADR-0244). Reads of
+                // host applications, Accessibility state, and screen captures
+                // are HostState rather than silently auto-allowed External.
                 "permissions" | "apps" | "windows" | "displays" | "snapshot" | "wait" => {
                     PermissionAssessment::new(
-                        RiskLevel::External,
-                        "reads host application, Accessibility, or screen state",
+                        RiskLevel::HostState,
+                        "reads host application, Accessibility, or screen state; native computer use stays with the operator",
                     )
                 }
                 "screenshot" if input.get("target").and_then(Value::as_str) == Some("screen") => {
@@ -275,8 +310,8 @@ pub fn assess_tool_call_with_gui(
                     )
                 }
                 "screenshot" => PermissionAssessment::new(
-                    RiskLevel::External,
-                    "captures a single host window into a daemon artifact",
+                    RiskLevel::HostState,
+                    "captures a single host window into a daemon artifact; native computer use stays with the operator",
                 ),
                 "key" if crate::computer::destructive_key_input(input) => {
                     PermissionAssessment::new(
@@ -324,8 +359,8 @@ pub fn assess_tool_call_with_gui(
             PermissionAssessment::new(RiskLevel::ReadOnly, "read-only remote workspace inspection")
         }
         "remote_write" => PermissionAssessment::new(
-            RiskLevel::External,
-            "remote write changes a configured external workspace",
+            RiskLevel::HostState,
+            "remote write changes a configured SSH workspace; remote tools stay with the operator",
         ),
         "remote_exec" => PermissionAssessment::new(
             RiskLevel::HostState,
@@ -429,6 +464,7 @@ pub fn assess_tool_call_with_gui(
         | "read_tool_output"
         | "budget_status"
         | "task_detail"
+        | "tool_help"
         | "tool_search"
         | "report_progress"
         | "timer"
@@ -472,8 +508,8 @@ pub fn assess_tool_call_with_gui(
             RiskLevel::HostState,
             "runs a host ffmpeg process and writes daemon-owned scratch/artifact output",
         ),
-        _ => PermissionAssessment::new(RiskLevel::External, "externally supplied tool"),
-    }
+        _ => return None,
+    })
 }
 
 /// Assess delegating a task to a configured ACP agent.
@@ -2017,6 +2053,54 @@ mod tests {
     }
 
     #[test]
+    fn unattended_allows_workspace_writes_and_routes_external_to_supervisor_ask() {
+        let write = assess("write_file", json!({"path": "src/lib.rs"}));
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &write, false),
+            ApprovalDecision::Allow { .. }
+        ));
+        let read = assess("tool_help", json!({}));
+        assert_eq!(read.risk, RiskLevel::ReadOnly);
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &read, false),
+            ApprovalDecision::Allow { .. }
+        ));
+        let external = shell("curl -s https://example.com");
+        assert_eq!(external.risk, RiskLevel::External);
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &external, false),
+            ApprovalDecision::Ask { .. }
+        ));
+        let host = shell("osascript -e 'tell application \"Finder\" to quit'");
+        assert_eq!(host.risk, RiskLevel::HostState);
+        let decision = decide(ApprovalMode::Unattended, &host, false);
+        assert!(matches!(decision, ApprovalDecision::Deny { .. }));
+        assert!(decision.reason().contains("unattended"));
+    }
+
+    #[test]
+    fn every_catalog_tool_has_an_explicit_risk_classification() {
+        let worktree = worktree();
+        let gui = vp_protocol::types::GuiPolicy::default();
+        for spec in crate::tool_bundle::BUNDLE_TOOL_CATALOG {
+            let input = match spec.name {
+                "mcp" => json!({"action": "list"}),
+                "computer" => json!({"action": "snapshot"}),
+                "browser" => json!({"action": "snapshot"}),
+                "process" => json!({"action": "status"}),
+                _ => json!({}),
+            };
+            let assessment =
+                super::assess_explicit_tool_call_with_gui(spec.name, &input, &worktree, &gui);
+            assert!(
+                assessment.is_some(),
+                "catalog tool '{}' fell through to the External fallback",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
     fn internal_auto_approve_still_refuses_host_changes() {
         let host = shell("osascript -e 'tell application \"Finder\" to quit'");
         assert_eq!(host.risk, RiskLevel::HostState);
@@ -2363,13 +2447,36 @@ done"#;
             RiskLevel::HostState
         );
         assert_eq!(
+            assess("mcp", json!({"action": "task_cancel"})).risk,
+            RiskLevel::HostState
+        );
+        assert_eq!(
             assess("mcp", json!({"action": "list"})).risk,
             RiskLevel::ReadOnly
+        );
+        assert_eq!(
+            assess("mcp", json!({"action": "task_get"})).risk,
+            RiskLevel::ReadOnly
+        );
+        assert_eq!(
+            assess("mcp", json!({})).risk,
+            RiskLevel::HostState,
+            "unknown or missing MCP action fails closed"
         );
         assert_eq!(
             assess("mcp_mock_echo", json!({"text": "hi"})).risk,
             RiskLevel::External
         );
+    }
+
+    #[test]
+    fn tool_help_is_read_only() {
+        let assessment = assess("tool_help", json!({}));
+        assert_eq!(assessment.risk, RiskLevel::ReadOnly);
+        assert!(matches!(
+            decide(ApprovalMode::Strict, &assessment, false),
+            ApprovalDecision::Allow { .. }
+        ));
     }
 
     #[test]
@@ -2526,7 +2633,7 @@ done"#;
             &serde_json::json!({"path": "src/main.rs"}),
             &worktree,
         );
-        assert_eq!(write.risk, RiskLevel::External);
+        assert_eq!(write.risk, RiskLevel::HostState);
         let exec = assess_tool_call(
             "remote_exec",
             &serde_json::json!({"command": "make test"}),
@@ -2559,11 +2666,15 @@ done"#;
         );
         assert!(matches!(
             decide(ApprovalMode::Smart, &write, false),
-            ApprovalDecision::Allow { .. }
+            ApprovalDecision::Ask { .. }
         ));
         assert!(matches!(
             decide(ApprovalMode::Strict, &write, false),
             ApprovalDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &write, false),
+            ApprovalDecision::Deny { .. }
         ));
         let exec = assess_tool_call(
             "remote_exec",
@@ -2617,19 +2728,27 @@ done"#;
             &serde_json::json!({"action": "snapshot"}),
             &worktree,
         );
-        assert_eq!(snapshot.risk, RiskLevel::External);
+        assert_eq!(snapshot.risk, RiskLevel::HostState);
+        assert!(matches!(
+            decide(ApprovalMode::Smart, &snapshot, false),
+            ApprovalDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &snapshot, false),
+            ApprovalDecision::Deny { .. }
+        ));
         let permissions = assess_tool_call(
             "computer",
             &serde_json::json!({"action": "permissions"}),
             &worktree,
         );
-        assert_eq!(permissions.risk, RiskLevel::External);
+        assert_eq!(permissions.risk, RiskLevel::HostState);
         let screenshot = assess_tool_call(
             "computer",
             &serde_json::json!({"action": "screenshot"}),
             &worktree,
         );
-        assert_eq!(screenshot.risk, RiskLevel::External);
+        assert_eq!(screenshot.risk, RiskLevel::HostState);
         let click = assess_tool_call(
             "computer",
             &serde_json::json!({"action": "click", "ref": "ax-0123456789abcdef"}),
@@ -2718,7 +2837,7 @@ done"#;
             &worktree,
             &approval,
         );
-        assert_eq!(non_sensitive.risk, RiskLevel::External);
+        assert_eq!(non_sensitive.risk, RiskLevel::HostState);
     }
 
     #[test]
@@ -2729,7 +2848,15 @@ done"#;
             &serde_json::json!({"action": "screenshot", "target": "window"}),
             &worktree,
         );
-        assert_eq!(window.risk, RiskLevel::External);
+        assert_eq!(window.risk, RiskLevel::HostState);
+        assert!(matches!(
+            decide(ApprovalMode::Smart, &window, false),
+            ApprovalDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            decide(ApprovalMode::Unattended, &window, false),
+            ApprovalDecision::Deny { .. }
+        ));
         let screen = assess_tool_call(
             "computer",
             &serde_json::json!({"action": "screenshot", "target": "screen"}),

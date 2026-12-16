@@ -495,7 +495,11 @@ final class RuntimeReliabilityTests: XCTestCase {
             ])
         )
         XCTAssertTrue(detail.contains("host state"))
-        XCTAssertTrue(detail.contains("rm -rf build"))
+        XCTAssertTrue(detail.contains("shell"))
+        XCTAssertTrue(detail.contains("Worker"))
+        // SW-4: commands are never copied into persisted notices or banners.
+        XCTAssertFalse(detail.contains("rm -rf build"))
+        XCTAssertFalse(detail.contains("second line"))
         XCTAssertFalse(detail.contains("\n"))
         XCTAssertLessThanOrEqual(detail.count, 220)
     }

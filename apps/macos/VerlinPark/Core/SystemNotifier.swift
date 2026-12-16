@@ -19,7 +19,10 @@ final class SystemNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// resolving the request from a notification action.
     var onReviewApproval: ((String) -> Void)?
     private var requestedAuthorization = false
+    private var configuredCategories = false
     nonisolated static let pendingApprovalReviewKey = "verlinpark.pendingApprovalReview"
+    nonisolated static let pendingApprovalDecisionKey = "verlinpark.pendingApprovalDecision"
+    nonisolated static let pendingOpenSessionKey = "verlinpark.pendingOpenSession"
 
     nonisolated static func approvalID(from noticeID: String) -> String? {
         guard noticeID.hasPrefix("approval-") else { return nil }
@@ -27,42 +30,96 @@ final class SystemNotifier: NSObject, UNUserNotificationCenterDelegate {
         return id.isEmpty ? nil : id
     }
 
+    /// Persists an inline Approve/Deny action when the app has not wired its
+    /// approval callback yet (for example when the action launched the app).
+    nonisolated static func recordPendingDecision(
+        approvalID: String,
+        approved: Bool,
+        defaults: UserDefaults = .standard
+    ) {
+        var pending = defaults.dictionary(forKey: pendingApprovalDecisionKey) ?? [:]
+        pending[approvalID] = approved
+        defaults.set(pending, forKey: pendingApprovalDecisionKey)
+    }
+
+    /// Returns and clears persisted inline decisions. Sorted for deterministic
+    /// replay order.
+    nonisolated static func takePendingDecisions(
+        defaults: UserDefaults = .standard
+    ) -> [(approvalID: String, approved: Bool)] {
+        let raw = defaults.dictionary(forKey: pendingApprovalDecisionKey) ?? [:]
+        defaults.removeObject(forKey: pendingApprovalDecisionKey)
+        var decisions: [(String, Bool)] = []
+        for (key, value) in raw {
+            if let approved = value as? Bool {
+                decisions.append((key, approved))
+            }
+        }
+        return decisions
+            .sorted { $0.0 < $1.0 }
+            .map { (approvalID: $0.0, approved: $0.1) }
+    }
+
+    nonisolated static func recordPendingOpenSession(
+        _ sessionID: String,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.set(sessionID, forKey: pendingOpenSessionKey)
+    }
+
+    nonisolated static func takePendingOpenSession(
+        defaults: UserDefaults = .standard
+    ) -> String? {
+        defer { defaults.removeObject(forKey: pendingOpenSessionKey) }
+        guard let value = defaults.string(forKey: pendingOpenSessionKey),
+              !value.isEmpty
+        else { return nil }
+        return value
+    }
+
     func requestAuthorization() {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        let approve = UNNotificationAction(
-            identifier: "verlinpark.approve",
-            title: "Approve",
-            options: []
-        )
-        let deny = UNNotificationAction(
-            identifier: "verlinpark.deny",
-            title: "Deny",
-            options: [.destructive]
-        )
-        let review = UNNotificationAction(
-            identifier: "verlinpark.review",
-            title: "Review in VerlinPark",
-            options: [.foreground]
-        )
-        center.setNotificationCategories([
-            UNNotificationCategory(
-                identifier: NotificationApprovalPolicy.inlineCategory,
-                actions: [approve, deny],
-                intentIdentifiers: [],
+        if !configuredCategories {
+            let approve = UNNotificationAction(
+                identifier: "verlinpark.approve",
+                title: "Approve",
                 options: []
-            ),
-            // No Approve/Deny action here: the request only opens the app.
-            UNNotificationCategory(
-                identifier: NotificationApprovalPolicy.reviewCategory,
-                actions: [review],
-                intentIdentifiers: [],
-                options: []
-            ),
-        ])
+            )
+            let deny = UNNotificationAction(
+                identifier: "verlinpark.deny",
+                title: "Deny",
+                options: [.destructive]
+            )
+            let review = UNNotificationAction(
+                identifier: "verlinpark.review",
+                title: "Review in VerlinPark",
+                options: [.foreground]
+            )
+            center.setNotificationCategories([
+                UNNotificationCategory(
+                    identifier: NotificationApprovalPolicy.inlineCategory,
+                    actions: [approve, deny],
+                    intentIdentifiers: [],
+                    options: []
+                ),
+                // No Approve/Deny action here: the request only opens the app.
+                UNNotificationCategory(
+                    identifier: NotificationApprovalPolicy.reviewCategory,
+                    actions: [review],
+                    intentIdentifiers: [],
+                    options: []
+                ),
+            ])
+            configuredCategories = true
+        }
         guard !requestedAuthorization else { return }
         requestedAuthorization = true
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound]) { _, error in
+            if let error {
+                NSLog("VerlinPark notification authorization failed: %@", error.localizedDescription)
+            }
+        }
     }
 
     func notify(notice: AppNotice, sessionGoal: String?) {
@@ -76,14 +133,18 @@ final class SystemNotifier: NSObject, UNUserNotificationCenterDelegate {
         if let sessionGoal, !sessionGoal.isEmpty {
             content.subtitle = String(sessionGoal.prefix(120))
         }
-        content.body = notice.detail
         content.sound = .default
         content.userInfo = ["session_id": notice.sessionId]
         if let approvalID = Self.approvalID(from: notice.id) {
             let risk = notice.approvalRisk
+            // Approval banners never include the target/command/URL/query; the
+            // operator reviews the live request in the app.
+            content.body = "Approval requested. Review the request in VerlinPark."
             content.categoryIdentifier = NotificationApprovalPolicy.categoryIdentifier(risk: risk)
             content.userInfo["approval_id"] = approvalID
             content.userInfo["approval_risk"] = risk ?? ""
+        } else {
+            content.body = notice.detail
         }
         let request = UNNotificationRequest(
             identifier: "verlinpark-\(notice.id)",
@@ -122,7 +183,14 @@ final class SystemNotifier: NSObject, UNUserNotificationCenterDelegate {
                     self.routeToReview(approvalID)
                     return
                 }
-                self.onResolveApproval?(approvalID, action == "verlinpark.approve")
+                let approved = action == "verlinpark.approve"
+                if let onResolveApproval = self.onResolveApproval {
+                    onResolveApproval(approvalID, approved)
+                } else {
+                    // Callback not wired yet (action launched the app). Persist
+                    // the decision and replay it from AppModel.start().
+                    Self.recordPendingDecision(approvalID: approvalID, approved: approved)
+                }
                 return
             }
             NSApp.activate(ignoringOtherApps: true)
@@ -137,7 +205,11 @@ final class SystemNotifier: NSObject, UNUserNotificationCenterDelegate {
                 return
             }
             if let sessionID {
-                self.onOpenSession?(sessionID)
+                if let onOpenSession = self.onOpenSession {
+                    onOpenSession(sessionID)
+                } else {
+                    Self.recordPendingOpenSession(sessionID)
+                }
             }
         }
         completionHandler()

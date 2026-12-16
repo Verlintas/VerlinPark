@@ -280,6 +280,17 @@ impl Fixture {
         issued: i64,
         expires: i64,
     ) -> SignedIntent {
+        let hash = target.target_hash_for_action(action).expect("target hash");
+        self.signed_intent_with_hash(action, &hash, issued, expires)
+    }
+
+    fn signed_intent_with_hash(
+        &self,
+        action: &str,
+        target_hash: &str,
+        issued: i64,
+        expires: i64,
+    ) -> SignedIntent {
         let payload = IntentPayload {
             version: 1,
             intent_id: "11".repeat(16),
@@ -287,7 +298,7 @@ impl Fixture {
             epoch: EPOCH,
             issued_at_unix: issued,
             expires_at_unix: expires,
-            target_hash: target.target_hash_for_action(action).expect("target hash"),
+            target_hash: target_hash.to_string(),
             nonce: "22".repeat(16),
         };
         let signatures = [&self.core, &self.warden]
@@ -295,6 +306,19 @@ impl Fixture {
             .map(|signer| signer.sign_payload(&payload).expect("signature"))
             .collect();
         SignedIntent::new(payload, signatures)
+    }
+
+    fn signed_restore_intent(
+        &self,
+        target: &CustosActionTarget,
+        request: &RestoreRequest,
+        owner_uid: u32,
+        issued: i64,
+        expires: i64,
+    ) -> SignedIntent {
+        let hash =
+            crate::action::restore_target_hash(target, request, owner_uid).expect("binding hash");
+        self.signed_intent_with_hash(REC_02, &hash, issued, expires)
     }
 
     fn transport(&self, behavior: Behavior) -> FakeTransport {
@@ -1472,24 +1496,28 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
     );
 }
 
+fn fake_restore_runner() -> FakeRunner {
+    FakeRunner::with_handler(move |request| {
+        if request.args.iter().any(|arg| arg == "restore")
+            && let Some(index) = request.args.iter().position(|arg| arg == "--data-dir")
+            && let Some(fresh) = request.args.get(index + 1)
+        {
+            let _ = fs::create_dir_all(fresh);
+            let _ = fs::write(Path::new(fresh).join("verlinpark.db"), "restored");
+        }
+        FakeResponse::ok(Vec::new())
+    })
+}
+
 #[test]
 fn rec_02_repository_restore_uses_passphrase_and_omits_rollback() {
     let fixture = Fixture::new();
     let target = fixture.daemon_safe_mode();
-    let signed = fixture.signed_intent_with(&target, REC_02, NOW - 10, NOW + 60);
     let temp = tempfile::tempdir().expect("tempdir");
     let data = temp.path().join("data");
     fs::create_dir_all(&data).expect("data");
     fs::write(data.join("verlinpark.db"), "corrupt").expect("corrupt db");
-    let fresh = temp.path().join(format!("data.restore-{NOW}"));
-    let fresh_for_handler = fresh.clone();
-    let runner = FakeRunner::with_handler(move |request| {
-        if request.args.iter().any(|arg| arg == "restore") {
-            let _ = fs::create_dir_all(&fresh_for_handler);
-            let _ = fs::write(fresh_for_handler.join("verlinpark.db"), "restored");
-        }
-        FakeResponse::ok(Vec::new())
-    });
+    let runner = fake_restore_runner();
     fs::write(data.join("backup-anchor.json"), "anchor").expect("anchor");
     let repository = temp.path().join("repo");
     fs::create_dir_all(&repository).expect("repo");
@@ -1509,10 +1537,12 @@ fn rec_02_repository_restore_uses_passphrase_and_omits_rollback() {
         passphrase_file: Some(passphrase),
         keyring_dir: None,
     };
+    let owner_uid: u32 = 501;
+    let signed = fixture.signed_restore_intent(&target, &request, owner_uid, NOW - 10, NOW + 60);
     apply_local_verified_restore(
         &fixture.layout,
         fixture.uid,
-        501,
+        owner_uid,
         &fixture.record,
         &signed,
         &target,
@@ -1540,20 +1570,11 @@ fn rec_02_repository_restore_uses_passphrase_and_omits_rollback() {
 fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
     let fixture = Fixture::new();
     let target = fixture.daemon_safe_mode();
-    let signed = fixture.signed_intent_with(&target, REC_02, NOW - 10, NOW + 60);
     let temp = tempfile::tempdir().expect("tempdir");
     let data = temp.path().join("data");
     fs::create_dir_all(&data).expect("data");
     fs::write(data.join("verlinpark.db"), "corrupt").expect("corrupt db");
-    let fresh = temp.path().join(format!("data.restore-{NOW}"));
-    let fresh_for_handler = fresh.clone();
-    let runner = FakeRunner::with_handler(move |request| {
-        if request.args.iter().any(|arg| arg == "restore") {
-            let _ = fs::create_dir_all(&fresh_for_handler);
-            let _ = fs::write(fresh_for_handler.join("verlinpark.db"), "restored");
-        }
-        FakeResponse::ok(Vec::new())
-    });
+    let runner = fake_restore_runner();
     let backup = temp.path().join("backup.zip");
     fs::write(&backup, "zip").expect("zip");
     let vp = temp.path().join("vp");
@@ -1571,6 +1592,7 @@ fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
         keyring_dir: None,
     };
     let owner_uid: u32 = 501;
+    let signed = fixture.signed_restore_intent(&target, &request, owner_uid, NOW - 10, NOW + 60);
     let outcome = apply_local_verified_restore(
         &fixture.layout,
         fixture.uid,
@@ -1593,7 +1615,15 @@ fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
         fs::read_to_string(data.join("verlinpark.db")).expect("db"),
         "restored"
     );
-    assert!(temp.path().join(format!("data.corrupt-{NOW}")).is_dir());
+    assert!(
+        fs::read_dir(temp.path())
+            .expect("entries")
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("data.corrupt-"))
+    );
     let domain = format!("gui/{owner_uid}/com.verlinpark.daemon");
     let calls = runner.calls();
     assert!(
@@ -1613,9 +1643,11 @@ fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
 fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
     let fixture = Fixture::new();
     let target = fixture.daemon_safe_mode();
-    let signed = fixture.signed_intent_with(&target, REC_01, NOW - 10, NOW + 60);
-    let runner = FakeRunner::new();
     let owner_uid: u32 = 501;
+    let hash =
+        crate::action::daemon_restart_target_hash(&target, owner_uid).expect("REC-01 binding");
+    let signed = fixture.signed_intent_with_hash(REC_01, &hash, NOW - 10, NOW + 60);
+    let runner = FakeRunner::new();
     let outcome = apply_local_daemon_restart(
         &fixture.layout,
         fixture.uid,
@@ -1645,6 +1677,341 @@ fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
     }));
     let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
     assert_eq!(chain.entries, 1);
+}
+
+fn zip_restore_fixture(temp: &TempDir, vp: &Path, plist: &Path) -> (RestoreRequest, PathBuf) {
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).expect("data");
+    fs::write(data.join("verlinpark.db"), "corrupt").expect("corrupt db");
+    let backup = temp.path().join("backup.zip");
+    fs::write(&backup, "zip").expect("zip");
+    let request = RestoreRequest {
+        data_dir: data,
+        vp_binary: vp.to_path_buf(),
+        plist: plist.to_path_buf(),
+        backup_zip: Some(backup),
+        repository: None,
+        snapshot: None,
+        passphrase_file: None,
+        keyring_dir: None,
+    };
+    (request, temp.path().join("data"))
+}
+
+#[test]
+fn rec_02_tampering_each_bound_parameter_is_rejected_before_side_effects() {
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vp = temp.path().join("vp");
+    fs::write(&vp, "#!/bin/sh\n").expect("vp");
+    let plist = temp.path().join("daemon.plist");
+    fs::write(&plist, "<plist/>").expect("plist");
+    let (request, data) = zip_restore_fixture(&temp, &vp, &plist);
+    let target = fixture.daemon_safe_mode();
+    let owner_uid: u32 = 501;
+    let signed = fixture.signed_restore_intent(&target, &request, owner_uid, NOW - 10, NOW + 60);
+
+    let other_dir = temp.path().join("other-data");
+    fs::create_dir_all(&other_dir).expect("other data");
+    let other_vp = temp.path().join("vp2");
+    fs::write(&other_vp, "#!/bin/sh\necho other\n").expect("other vp");
+    let other_plist = temp.path().join("other.plist");
+    fs::write(&other_plist, "<plist>other</plist>").expect("other plist");
+    let other_zip = temp.path().join("backup2.zip");
+    fs::write(&other_zip, "other zip").expect("other zip");
+
+    let mut variants = Vec::new();
+    let mut changed = request.clone();
+    changed.data_dir = other_dir;
+    variants.push(("data_dir", changed));
+    let mut changed = request.clone();
+    changed.vp_binary = other_vp;
+    variants.push(("vp_binary", changed));
+    let mut changed = request.clone();
+    changed.plist = other_plist;
+    variants.push(("plist", changed));
+    let mut changed = request.clone();
+    changed.backup_zip = Some(other_zip);
+    variants.push(("backup_zip", changed));
+
+    for (label, changed) in variants {
+        let runner = FakeRunner::new();
+        let error = apply_local_verified_restore(
+            &fixture.layout,
+            fixture.uid,
+            owner_uid,
+            &fixture.record,
+            &signed,
+            &target,
+            &changed,
+            NOW,
+            &runner,
+        )
+        .expect_err(label);
+        assert!(
+            error.to_string().contains("target_hash") || error.to_string().contains("target"),
+            "{label}: {error}"
+        );
+        assert!(runner.calls().is_empty(), "{label} must not run commands");
+        assert_eq!(
+            fs::read_to_string(data.join("verlinpark.db")).expect("original db"),
+            "corrupt",
+            "{label} must not touch the data dir"
+        );
+    }
+    // Owner uid is bound too.
+    let runner = FakeRunner::new();
+    assert!(
+        apply_local_verified_restore(
+            &fixture.layout,
+            fixture.uid,
+            owner_uid + 1,
+            &fixture.record,
+            &signed,
+            &target,
+            &request,
+            NOW,
+            &runner,
+        )
+        .is_err()
+    );
+    assert!(runner.calls().is_empty());
+
+    // Repository binding: snapshot, passphrase source, repository path, keyring.
+    let repository = temp.path().join("repo");
+    fs::create_dir_all(&repository).expect("repo");
+    let passphrase = temp.path().join("pass");
+    fs::write(&passphrase, "secret").expect("pass");
+    let keyring = temp.path().join("keyring");
+    fs::create_dir_all(&keyring).expect("keyring");
+    let repo_request = RestoreRequest {
+        data_dir: request.data_dir.clone(),
+        vp_binary: request.vp_binary.clone(),
+        plist: request.plist.clone(),
+        backup_zip: None,
+        repository: Some(repository.clone()),
+        snapshot: Some("snap-1".into()),
+        passphrase_file: Some(passphrase.clone()),
+        keyring_dir: Some(keyring.clone()),
+    };
+    let repo_signed =
+        fixture.signed_restore_intent(&target, &repo_request, owner_uid, NOW - 10, NOW + 60);
+    let mut variants = Vec::new();
+    let mut changed = repo_request.clone();
+    changed.snapshot = Some("snap-2".into());
+    variants.push(("snapshot", changed));
+    let other_pass = temp.path().join("pass2");
+    fs::write(&other_pass, "other").expect("other pass");
+    let mut changed = repo_request.clone();
+    changed.passphrase_file = Some(other_pass);
+    variants.push(("passphrase_file", changed));
+    let mut changed = repo_request.clone();
+    changed.keyring_dir = None;
+    variants.push(("keyring_dir", changed));
+    let other_repo = temp.path().join("repo2");
+    fs::create_dir_all(&other_repo).expect("other repo");
+    let mut changed = repo_request.clone();
+    changed.repository = Some(other_repo);
+    variants.push(("repository", changed));
+    for (label, changed) in variants {
+        let runner = FakeRunner::new();
+        assert!(
+            apply_local_verified_restore(
+                &fixture.layout,
+                fixture.uid,
+                owner_uid,
+                &fixture.record,
+                &repo_signed,
+                &target,
+                &changed,
+                NOW,
+                &runner,
+            )
+            .is_err(),
+            "{label}"
+        );
+        assert!(runner.calls().is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn local_actions_assert_the_exact_signed_action_id() {
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vp = temp.path().join("vp");
+    fs::write(&vp, "#!/bin/sh\n").expect("vp");
+    let plist = temp.path().join("daemon.plist");
+    fs::write(&plist, "<plist/>").expect("plist");
+    let (request, data) = zip_restore_fixture(&temp, &vp, &plist);
+    let target = fixture.daemon_safe_mode();
+    let owner_uid: u32 = 501;
+    let rec01 = fixture.signed_intent_with_hash(
+        REC_01,
+        &crate::action::daemon_restart_target_hash(&target, owner_uid).expect("REC-01 hash"),
+        NOW - 10,
+        NOW + 60,
+    );
+    let runner = FakeRunner::new();
+    let error = apply_local_verified_restore(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &rec01,
+        &target,
+        &request,
+        NOW,
+        &runner,
+    )
+    .expect_err("REC-01 intent must not restore");
+    assert!(error.to_string().contains("REC-01"), "{error}");
+    assert!(runner.calls().is_empty());
+    assert_eq!(
+        fs::read_to_string(data.join("verlinpark.db")).expect("db"),
+        "corrupt"
+    );
+    let rec02 = fixture.signed_restore_intent(&target, &request, owner_uid, NOW - 10, NOW + 60);
+    let error = apply_local_daemon_restart(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &rec02,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect_err("REC-02 intent must not restart");
+    assert!(error.to_string().contains("REC-02"), "{error}");
+    assert!(runner.calls().is_empty());
+    let service = fixture.service();
+    let self04 = fixture.signed_intent_with(&service, SELF_04, NOW - 10, NOW + 60);
+    let error = apply_local_daemon_restart(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &self04,
+        &service,
+        NOW,
+        &runner,
+    )
+    .expect_err("SELF-04 intent must not restart the daemon");
+    assert!(error.to_string().contains("SELF-04"), "{error}");
+}
+
+#[test]
+fn local_actions_reject_replayed_intent_without_second_side_effect() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let runner = FakeRunner::new();
+    apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect("first run");
+    let calls_after_first = runner.calls().len();
+    let error = apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW + 1,
+        &runner,
+    )
+    .expect_err("replay must be rejected");
+    assert!(error.to_string().contains("replay"), "{error}");
+    assert_eq!(runner.calls().len(), calls_after_first);
+    let outcome = apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    );
+    assert!(outcome.is_err());
+    assert_eq!(runner.calls().len(), calls_after_first);
+}
+
+#[test]
+fn local_audit_failure_blocks_side_effect() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let runner = FakeRunner::new();
+    fs::write(fixture.layout.audit_log(), b"not-json\n").expect("corrupt audit");
+    fs::set_permissions(
+        fixture.layout.audit_log(),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("mode");
+    let error = apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect_err("audit failure must fail closed");
+    assert!(runner.calls().is_empty(), "{error}");
+}
+
+#[test]
+fn rec_02_post_swap_start_failure_rolls_back_original_data_dir() {
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vp = temp.path().join("vp");
+    fs::write(&vp, "#!/bin/sh\n").expect("vp");
+    let plist = temp.path().join("daemon.plist");
+    fs::write(&plist, "<plist/>").expect("plist");
+    let (request, data) = zip_restore_fixture(&temp, &vp, &plist);
+    let target = fixture.daemon_safe_mode();
+    let owner_uid: u32 = 501;
+    let signed = fixture.signed_restore_intent(&target, &request, owner_uid, NOW - 10, NOW + 60);
+    let runner = FakeRunner::with_handler(move |request| {
+        if request.args.iter().any(|arg| arg == "bootstrap") {
+            return FakeResponse::failure(1, b"bootstrap failed".to_vec());
+        }
+        if request.args.iter().any(|arg| arg == "restore")
+            && let Some(index) = request.args.iter().position(|arg| arg == "--data-dir")
+            && let Some(fresh) = request.args.get(index + 1)
+        {
+            let _ = fs::create_dir_all(fresh);
+            let _ = fs::write(Path::new(fresh).join("verlinpark.db"), "restored");
+        }
+        FakeResponse::ok(Vec::new())
+    });
+    let error = apply_local_verified_restore(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &request,
+        NOW,
+        &runner,
+    )
+    .expect_err("post-swap startup failure must surface");
+    assert!(error.to_string().contains("bootstrap"), "{error}");
+    assert!(data.is_dir(), "original data dir must be restored");
+    assert_eq!(
+        fs::read_to_string(data.join("verlinpark.db")).expect("original db"),
+        "corrupt"
+    );
+    let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
+    assert!(chain.entries >= 2, "failure audit must be recorded");
 }
 
 #[test]

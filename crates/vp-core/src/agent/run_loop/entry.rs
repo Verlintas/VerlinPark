@@ -115,6 +115,34 @@ pub(in crate::agent) async fn run_loop(
     };
     if let Err(error) = finish {
         tracing::warn!(%error, run_id = journal.id(), "failed to finish durable run journal");
+        // Do not leave only a log line: a terminal journal write failure can
+        // leave the run row `running` and unresumable. Record a bounded
+        // diagnostic event and surface the failure to the caller when the
+        // run itself otherwise succeeded.
+        let message = format!("{error:#}");
+        if let Err(event_error) = engine
+            .append_event(
+                &session.id,
+                "agent.run_journal_terminal_failed",
+                serde_json::json!({
+                    "run_id": journal.id(),
+                    "error": message.chars().take(1_000).collect::<String>(),
+                }),
+            )
+            .await
+        {
+            tracing::warn!(
+                %event_error,
+                run_id = journal.id(),
+                "failed to record the run-journal terminal failure diagnostic event"
+            );
+        }
+        if result.is_ok() {
+            return Err(anyhow!(
+                "failed to finalize the durable run journal {}: {message}",
+                journal.id()
+            ));
+        }
     }
     result
 }

@@ -40,6 +40,59 @@ pub(super) async fn emit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn emit_permission_denied(
+    engine: &Engine,
+    session_id: &str,
+    spec: &AgentSpec,
+    tool_name: &str,
+    call_id: &str,
+    risk: RiskLevel,
+    reason: &str,
+    audit_extra: Option<(&str, serde_json::Value)>,
+) -> Result<()> {
+    let mut payload = serde_json::json!({
+        "tool": tool_name,
+        "tool_call_id": call_id,
+        "risk": risk.as_str(),
+        "reason": reason,
+    });
+    if let (Some((key, value)), Some(object)) = (audit_extra, payload.as_object_mut()) {
+        object.insert(key.to_string(), value);
+    }
+    emit(engine, session_id, spec, "permission.denied", payload).await
+}
+
+async fn resolve_approval_logged(
+    engine: &Engine,
+    approval_id: &str,
+    approved: bool,
+    context: &str,
+) -> bool {
+    match engine.resolve_approval(approval_id, approved).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(
+                approval_id,
+                approved,
+                context,
+                "approval row was no longer pending when resolving"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                approval_id,
+                approved,
+                context,
+                "failed to resolve approval row"
+            );
+            false
+        }
+    }
+}
+
 /// Parse one provider tool-call argument string. An empty/whitespace argument
 /// string is the unambiguous no-argument form; any other non-object JSON is
 /// rejected instead of being silently replaced with `{}`. The caller turns the
@@ -275,6 +328,52 @@ pub(super) async fn authorize_tool_call(
 ) -> Result<ToolAuthorization> {
     let mut assessment =
         crate::permissions::assess_tool_call_with_gui(tool_name, input, &spec.worktree, gui_policy);
+    // The Verifier is a read-only review role. Its shell/process/local_http
+    // access is for running tests and inspecting state in the detached
+    // verification checkout, not for mutating host state or creating durable
+    // background processes. Enforce this at authorization time rather than
+    // relying on prompt-level policy.
+    if spec.role == AgentRole::Verifier {
+        let verifier_block = if tool_name == "process" {
+            let action = input
+                .get("action")
+                .and_then(|value| value.as_str())
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "status" | "logs" | "list" | "read" | "wait"
+            ) {
+                Some(format!(
+                    "Verifier may only inspect processes (got process action '{action}')"
+                ))
+            } else {
+                None
+            }
+        } else if tool_name == "local_http" {
+            let method = input
+                .get("method")
+                .and_then(|value| value.as_str())
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase();
+            if !matches!(method.as_str(), "GET" | "HEAD") {
+                Some(format!(
+                    "Verifier may only use read-only local_http methods (got '{method}')"
+                ))
+            } else {
+                None
+            }
+        } else if tool_name == "remote_exec" {
+            Some("Verifier may not execute commands on a remote host".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = verifier_block {
+            assessment = crate::permissions::PermissionAssessment::blocked(reason);
+        }
+    }
     if dynamic_mcp {
         assessment = crate::permissions::PermissionAssessment::new(
             RiskLevel::HostState,
@@ -327,6 +426,27 @@ pub(super) async fn authorize_tool_call(
             });
         }
     }
+    // Capability-consented experimental tools are enforced here at execution
+    // time, not only by schema advertisement. A hidden direct call to
+    // `run_script` or `computer` without an explicit project opt-in is denied
+    // before the approval broker, so it cannot create an approval row, prompt,
+    // or execute. A failed policy read fails closed.
+    let experimental_denied = if matches!(tool_name, "run_script" | "computer") {
+        match engine.get_project_run_policy(&session.project_id).await {
+            Ok(result) => !result.policy.experimental_tools,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    project_id = %session.project_id,
+                    tool = tool_name,
+                    "experimental-tool consent probe failed; denying execution"
+                );
+                true
+            }
+        }
+    } else {
+        false
+    };
     // Argument-level intent authorization runs before the approval broker. A
     // contract can only narrow: Deny never prompts, Escalate raises the
     // assessment to at least HostState and then takes the normal approval path.
@@ -380,16 +500,33 @@ pub(super) async fn authorize_tool_call(
             }
         }
     }
-    let decision = if let Some((risk, reason)) = &contract_denied {
-        crate::permissions::ApprovalDecision::Deny {
-            risk: *risk,
-            reason: reason.clone(),
-        }
+    let (decision, decision_source) = if experimental_denied {
+        (
+            crate::permissions::ApprovalDecision::Deny {
+                risk: assessment.risk,
+                reason: format!(
+                    "experimental tool '{}' requires explicit project consent (ProjectRunPolicy.experimental_tools is disabled)",
+                    tool_name
+                ),
+            },
+            crate::approvals::ApprovalDecisionSource::RiskPolicy,
+        )
+    } else if let Some((risk, reason)) = &contract_denied {
+        (
+            crate::permissions::ApprovalDecision::Deny {
+                risk: *risk,
+                reason: reason.clone(),
+            },
+            crate::approvals::ApprovalDecisionSource::ExplicitDeny,
+        )
     } else if scout_blocked {
-        crate::permissions::ApprovalDecision::Allow {
-            risk: RiskLevel::ReadOnly,
-            reason: "tool is outside the Scout read-only policy".to_string(),
-        }
+        (
+            crate::permissions::ApprovalDecision::Allow {
+                risk: RiskLevel::ReadOnly,
+                reason: "tool is outside the Scout read-only policy".to_string(),
+            },
+            crate::approvals::ApprovalDecisionSource::RiskPolicy,
+        )
     } else {
         match engine.evaluate_tool_permission(
             &session.id,
@@ -400,11 +537,14 @@ pub(super) async fn authorize_tool_call(
             config.approval_mode,
             spec.auto_approve,
         ) {
-            Ok(evaluation) => evaluation.decision,
-            Err(error) => crate::permissions::ApprovalDecision::Deny {
-                risk: assessment.risk,
-                reason: format!("approval evaluation failed: {error}"),
-            },
+            Ok(evaluation) => (evaluation.decision, evaluation.source),
+            Err(error) => (
+                crate::permissions::ApprovalDecision::Deny {
+                    risk: assessment.risk,
+                    reason: format!("approval evaluation failed: {error}"),
+                },
+                crate::approvals::ApprovalDecisionSource::RiskPolicy,
+            ),
         }
     };
     let mut approval_wait_ms: Option<u64> = None;
@@ -434,156 +574,325 @@ pub(super) async fn authorize_tool_call(
             control
                 .preempt
                 .set_phase(crate::preemption::Phase::Queue, None);
-            let mut context = approval_context
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({}));
-            agent_fields(&mut context, spec);
+            let escalate =
+                decision_source == crate::approvals::ApprovalDecisionSource::TemplateEscalate;
             // Asset-damaging requests (hardware, accounts/credentials, host
-            // system, destructive actions) always stay with the operator.
+            // system, destructive actions), every HostState/Destructive risk,
+            // and every escalate-template match stay with the operator.
             // Routine scope/attention requests go to the nearest supervisor
             // agent for one bounded review instead of interrupting the user.
             let asset_risk =
                 super::approval_review::classify_asset_risk(tool_name, input, risk, &reason);
-            let approval_route = super::approval_review::route_approval(
-                engine,
-                &session.id,
-                &spec.id,
-                asset_risk.as_ref(),
-                config.delegate_approvals,
-            )
-            .await;
-            let reviewer = match &approval_route {
-                super::approval_review::ApprovalRoute::Supervisor(reviewer) => {
-                    Some(reviewer.clone())
-                }
-                super::approval_review::ApprovalRoute::User => None,
-            };
-            let request_reason = match &reviewer {
-                Some(reviewer) => format!(
-                    "{reason} [delegated to {} {}]",
-                    reviewer.role, reviewer.name
-                ),
-                None => reason.clone(),
-            };
-            let (approval, receiver) = Box::pin(engine.request_approval_with_risk(
-                &session.id,
-                call_id,
-                tool_name,
-                input.clone(),
-                Some(context),
-                Some(risk.as_str()),
-                Some(&request_reason),
-            ))
-            .await?;
-            let approval_step = match journal
-                .approval_intent(
+            let operator_only = escalate || risk.requires_human() || asset_risk.is_some();
+            let unattended = config.approval_mode == ApprovalMode::Unattended;
+            if unattended && operator_only {
+                // Unattended never blocks on a human: operator-owned work and
+                // operator escalation fail closed immediately, with no row.
+                let denial = if escalate {
+                    format!("{reason}; operator escalation is unavailable in unattended mode")
+                } else {
+                    format!(
+                        "{reason}; this request is operator-owned and unattended sessions cannot request a human decision"
+                    )
+                };
+                emit_permission_denied(
                     engine,
-                    turn,
-                    &approval.id,
+                    &session.id,
+                    spec,
                     tool_name,
                     call_id,
-                    risk.as_str(),
-                    &reason,
+                    risk,
+                    &denial,
+                    audit_extra.clone(),
                 )
-                .await
-            {
-                Ok(step) => step,
-                Err(error) => {
-                    let _ = engine.resolve_approval(&approval.id, false).await;
-                    return Err(error);
-                }
-            };
-            let wait_started = Instant::now();
-            let mut supervisor_denial: Option<String> = None;
-            if let (Some(reviewer), Some(budget)) = (&reviewer, budget)
-                && !control.is_cancelled()
-            {
-                let review = super::approval_review::review_approval(
-                    engine, config, session, budget, reviewer, &approval, spec, tool_name, input,
-                    risk, &reason, contract,
-                )
-                .await;
-                match &review {
-                    super::approval_review::ReviewOutcome::Approved => {
-                        let _ = engine.resolve_approval(&approval.id, true).await;
+                .await?;
+                denied_reason = Some(format!("Blocked by the local permission policy: {denial}"));
+            } else {
+                let approval_route = if operator_only {
+                    super::approval_review::ApprovalRoute::User
+                } else {
+                    super::approval_review::route_approval(
+                        engine,
+                        &session.id,
+                        &spec.id,
+                        asset_risk.as_ref(),
+                        config.delegate_approvals,
+                    )
+                    .await
+                };
+                let reviewer = match &approval_route {
+                    super::approval_review::ApprovalRoute::Supervisor(reviewer) => {
+                        Some(reviewer.clone())
                     }
-                    super::approval_review::ReviewOutcome::Denied {
-                        reason: review_reason,
-                    } => {
-                        supervisor_denial = Some(format!(
-                            "Supervisor {} ({}) denied this tool call: {review_reason}",
-                            reviewer.name, reviewer.role
-                        ));
-                        let _ = engine.resolve_approval(&approval.id, false).await;
+                    super::approval_review::ApprovalRoute::User => None,
+                };
+                let can_review = reviewer.is_some() && budget.is_some() && !control.is_cancelled();
+                if unattended && !can_review {
+                    let denial = format!(
+                        "{reason}; unattended sessions cannot request a human decision and no supervisor review is available"
+                    );
+                    emit_permission_denied(
+                        engine,
+                        &session.id,
+                        spec,
+                        tool_name,
+                        call_id,
+                        risk,
+                        &denial,
+                        audit_extra.clone(),
+                    )
+                    .await?;
+                    denied_reason =
+                        Some(format!("Blocked by the local permission policy: {denial}"));
+                } else {
+                    let mut context = approval_context
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    agent_fields(&mut context, spec);
+                    let request_reason = match &reviewer {
+                        Some(reviewer) => format!(
+                            "{reason} [delegated to {} {}]",
+                            reviewer.role, reviewer.name
+                        ),
+                        None => reason.clone(),
+                    };
+                    let (approval, receiver) = Box::pin(engine.request_approval_with_risk(
+                        &session.id,
+                        call_id,
+                        tool_name,
+                        input.clone(),
+                        Some(context),
+                        Some(risk.as_str()),
+                        Some(&request_reason),
+                    ))
+                    .await?;
+                    let approval_step = match journal
+                        .approval_intent(
+                            engine,
+                            turn,
+                            &approval.id,
+                            tool_name,
+                            call_id,
+                            risk.as_str(),
+                            &reason,
+                        )
+                        .await
+                    {
+                        Ok(step) => step,
+                        Err(error) => {
+                            resolve_approval_logged(
+                                engine,
+                                &approval.id,
+                                false,
+                                "journal approval intent failed",
+                            )
+                            .await;
+                            return Err(error);
+                        }
+                    };
+                    let wait_started = Instant::now();
+                    let mut supervisor_denial: Option<String> = None;
+                    let mut supervisor_resolved = false;
+                    if control.is_cancelled() {
+                        resolve_approval_logged(
+                            engine,
+                            &approval.id,
+                            false,
+                            "cancelled before supervisor review",
+                        )
+                        .await;
+                        journal
+                            .approval_completed(engine, &approval_step, "cancelled")
+                            .await?;
+                        return Ok(ToolAuthorization {
+                            risk: assessment.risk,
+                            denied_reason,
+                            skill_denied: None,
+                            approval_wait_ms,
+                            cancelled: true,
+                        });
                     }
-                    super::approval_review::ReviewOutcome::Failed(kind) => {
-                        tracing::warn!(
-                            approval_id = %approval.id,
-                            kind,
-                            "supervisor review failed; leaving the approval for the operator"
-                        );
+                    if let (Some(reviewer), Some(budget)) = (&reviewer, budget) {
+                        let review = super::approval_review::review_approval(
+                            engine, config, session, budget, reviewer, &approval, spec, tool_name,
+                            input, risk, &reason, contract,
+                        )
+                        .await;
+                        match &review {
+                            super::approval_review::ReviewOutcome::Approved => {
+                                if resolve_approval_logged(
+                                    engine,
+                                    &approval.id,
+                                    true,
+                                    "supervisor approval",
+                                )
+                                .await
+                                {
+                                    supervisor_resolved = true;
+                                } else {
+                                    supervisor_denial = Some(format!(
+                                        "Supervisor {} ({}) approved this tool call, but the decision could not be recorded; denying fail-closed.",
+                                        reviewer.name, reviewer.role
+                                    ));
+                                    supervisor_resolved = true;
+                                }
+                            }
+                            super::approval_review::ReviewOutcome::Denied {
+                                reason: review_reason,
+                            } => {
+                                supervisor_denial = Some(format!(
+                                    "Supervisor {} ({}) denied this tool call: {review_reason}",
+                                    reviewer.name, reviewer.role
+                                ));
+                                supervisor_resolved = true;
+                                resolve_approval_logged(
+                                    engine,
+                                    &approval.id,
+                                    false,
+                                    "supervisor denial",
+                                )
+                                .await;
+                            }
+                            super::approval_review::ReviewOutcome::Failed(kind) => {
+                                if unattended {
+                                    supervisor_denial = Some(format!(
+                                        "Unattended mode cannot wait for an operator and supervisor review failed ({kind}); denying this tool call: {reason}"
+                                    ));
+                                    supervisor_resolved = true;
+                                    resolve_approval_logged(
+                                        engine,
+                                        &approval.id,
+                                        false,
+                                        "supervisor review failed in unattended mode",
+                                    )
+                                    .await;
+                                } else {
+                                    tracing::warn!(
+                                        approval_id = %approval.id,
+                                        kind,
+                                        "supervisor review failed; leaving the approval for the operator"
+                                    );
+                                }
+                            }
+                        }
                     }
+                    let outcome = if unattended {
+                        if control.is_cancelled() {
+                            resolve_approval_logged(
+                                engine,
+                                &approval.id,
+                                false,
+                                "cancelled during unattended supervisor review",
+                            )
+                            .await;
+                            journal
+                                .approval_completed(engine, &approval_step, "cancelled")
+                                .await?;
+                            return Ok(ToolAuthorization {
+                                risk: assessment.risk,
+                                denied_reason,
+                                skill_denied: None,
+                                approval_wait_ms,
+                                cancelled: true,
+                            });
+                        }
+                        if let Some(denial) = supervisor_denial.clone() {
+                            denied_reason = Some(denial);
+                            "denied"
+                        } else if supervisor_resolved {
+                            "approved"
+                        } else {
+                            resolve_approval_logged(
+                                engine,
+                                &approval.id,
+                                false,
+                                "unattended approval without supervisor decision",
+                            )
+                            .await;
+                            journal
+                                .approval_completed(engine, &approval_step, "cancelled")
+                                .await?;
+                            return Ok(ToolAuthorization {
+                                risk: assessment.risk,
+                                denied_reason,
+                                skill_denied: None,
+                                approval_wait_ms,
+                                cancelled: true,
+                            });
+                        }
+                    } else if let Some(denial) = supervisor_denial.clone() {
+                        denied_reason = Some(denial);
+                        "denied"
+                    } else {
+                        match wait_for_approval(
+                            receiver,
+                            control,
+                            Duration::from_secs(config.approval_timeout_secs),
+                        )
+                        .await
+                        {
+                            ApprovalOutcome::Approved => "approved",
+                            ApprovalOutcome::Denied => {
+                                denied_reason =
+                                    Some(supervisor_denial.clone().unwrap_or_else(|| {
+                                        "The user denied this tool call.".to_string()
+                                    }));
+                                "denied"
+                            }
+                            ApprovalOutcome::TimedOut => {
+                                denied_reason = Some("The approval request timed out.".to_string());
+                                resolve_approval_logged(
+                                    engine,
+                                    &approval.id,
+                                    false,
+                                    "approval timed out",
+                                )
+                                .await;
+                                "timed_out"
+                            }
+                            ApprovalOutcome::Cancelled => {
+                                resolve_approval_logged(
+                                    engine,
+                                    &approval.id,
+                                    false,
+                                    "approval wait cancelled",
+                                )
+                                .await;
+                                journal
+                                    .approval_completed(engine, &approval_step, "cancelled")
+                                    .await?;
+                                return Ok(ToolAuthorization {
+                                    risk: assessment.risk,
+                                    denied_reason,
+                                    skill_denied: None,
+                                    approval_wait_ms,
+                                    cancelled: true,
+                                });
+                            }
+                        }
+                    };
+                    journal
+                        .approval_completed(engine, &approval_step, outcome)
+                        .await?;
+                    control
+                        .preempt
+                        .set_phase(crate::preemption::Phase::Tool, Some(tool_name));
+                    approval_wait_ms =
+                        Some(wait_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                 }
             }
-            let outcome = match wait_for_approval(
-                receiver,
-                control,
-                Duration::from_secs(config.approval_timeout_secs),
-            )
-            .await
-            {
-                ApprovalOutcome::Approved => "approved",
-                ApprovalOutcome::Denied => {
-                    denied_reason = Some(
-                        supervisor_denial
-                            .clone()
-                            .unwrap_or_else(|| "The user denied this tool call.".to_string()),
-                    );
-                    "denied"
-                }
-                ApprovalOutcome::TimedOut => {
-                    denied_reason = Some("The approval request timed out.".to_string());
-                    let _ = engine.resolve_approval(&approval.id, false).await;
-                    "timed_out"
-                }
-                ApprovalOutcome::Cancelled => {
-                    let _ = engine.resolve_approval(&approval.id, false).await;
-                    journal
-                        .approval_completed(engine, &approval_step, "cancelled")
-                        .await?;
-                    return Ok(ToolAuthorization {
-                        risk: assessment.risk,
-                        denied_reason,
-                        skill_denied: None,
-                        approval_wait_ms,
-                        cancelled: true,
-                    });
-                }
-            };
-            journal
-                .approval_completed(engine, &approval_step, outcome)
-                .await?;
-            control
-                .preempt
-                .set_phase(crate::preemption::Phase::Tool, Some(tool_name));
-            approval_wait_ms =
-                Some(wait_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         }
         crate::permissions::ApprovalDecision::Deny { risk, reason } => {
-            emit(engine, &session.id, spec, "permission.denied", {
-                let mut payload = serde_json::json!({
-                    "tool": tool_name,
-                    "tool_call_id": call_id,
-                    "risk": risk.as_str(),
-                    "reason": reason,
-                });
-                if let (Some((key, value)), Some(object)) =
-                    (audit_extra.clone(), payload.as_object_mut())
-                {
-                    object.insert(key.to_string(), value);
-                }
-                payload
-            })
+            emit_permission_denied(
+                engine,
+                &session.id,
+                spec,
+                tool_name,
+                call_id,
+                risk,
+                &reason,
+                audit_extra.clone(),
+            )
             .await?;
             denied_reason = Some(format!("Blocked by the local permission policy: {reason}"));
         }
@@ -1170,7 +1479,45 @@ pub(super) async fn shape_tool_output_batch(
     Ok((pending, next_turn_bytes))
 }
 
-/// Registry tools that only read repository state and can safely run in a
+/// Registry tools that only read repository/workspace/network/document state
+/// and can safely run in a bounded parallel batch. GUI, process, write,
+/// delegation, and mutating tools are deliberately excluded; `shell` is
+/// handled separately because the run loop requires every shell sibling to
+/// opt in with `parallel: true` plus workspace-write risk and an Allow preview.
+pub(super) fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "grep"
+            | "find_files"
+            | "file_info"
+            | "read_files"
+            | "project_profile"
+            | "git"
+            | "repo_map"
+            | "find_symbol"
+            | "find_references"
+            | "dependency_graph"
+            | "build_context"
+            | "affected_tests"
+            | "read_tool_output"
+            | "remote_read"
+            | "remote_list"
+            | "remote_git"
+            | "fetch_url"
+            | "web_search"
+            | "search_sources"
+            | "data_query"
+            | "read_pdf"
+            | "read_image"
+            | "read_document"
+            | "archive_list"
+            | "media_info"
+            | "tool_help"
+    )
+}
+
 /// Execute one tool inside a read-only parallel batch with its own deadline
 /// token. The token observes both the batch/run parent and the per-tool
 /// deadline; only this future is dropped when the deadline fires. Sibling
@@ -1229,32 +1576,6 @@ where
     }
 }
 
-/// bounded parallel batch. `shell` and `fetch_url` are deliberately excluded:
-/// shell commands can mutate state and network calls should not fan out.
-pub(super) fn is_parallel_safe_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_dir"
-            | "grep"
-            | "find_files"
-            | "file_info"
-            | "read_files"
-            | "project_profile"
-            | "git"
-            | "repo_map"
-            | "find_symbol"
-            | "find_references"
-            | "dependency_graph"
-            | "build_context"
-            | "affected_tests"
-            | "read_tool_output"
-            | "remote_read"
-            | "remote_list"
-            | "remote_git"
-    )
-}
-
 pub(super) enum ApprovalOutcome {
     Approved,
     Denied,
@@ -1273,10 +1594,12 @@ pub(super) async fn wait_for_question(
     control: &RunControl,
     timeout_secs: u64,
 ) -> QuestionOutcome {
-    if control.is_cancelled() || control.is_preempted() {
+    // Subscribe before reading the current value so a cancellation between the
+    // check and the select cannot be lost.
+    let mut cancel_rx = control.subscribe();
+    if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
         return QuestionOutcome::Cancelled;
     }
-    let mut cancel_rx = control.subscribe();
     tokio::select! {
         _ = cancel_rx.changed() => QuestionOutcome::Cancelled,
         _ = control.preempt.cancelled() => QuestionOutcome::Cancelled,
@@ -1308,7 +1631,7 @@ pub(super) async fn wait_for_approval_with(
     receiver: oneshot::Receiver<bool>,
     timeout_duration: Duration,
 ) -> ApprovalOutcome {
-    if *cancel_rx.borrow() {
+    if *cancel_rx.borrow() || preempt.as_ref().is_some_and(|token| token.is_preempted()) {
         return ApprovalOutcome::Cancelled;
     }
     let preempted = async {

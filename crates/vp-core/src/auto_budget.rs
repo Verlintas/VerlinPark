@@ -294,6 +294,11 @@ pub fn budget_status(
         .cost_budget_usd
         .map(|budget| (budget - session.cost_spent_usd).max(0.0));
     let elapsed_secs = state.as_ref().map(|state| state.elapsed_secs).unwrap_or(0);
+    // Fixed sessions use a per-run clock that is not persisted in auto state;
+    // their elapsed time is enforced by the run loop preemption deadline. The
+    // governor's time dimension must not present retained cumulative Auto state
+    // as fixed-mode spend; the session budget status reports 0 here, and the
+    // turn decision applies the active run clock separately when available.
     let remaining_secs = session
         .time_budget_secs
         .map(|budget| budget.saturating_sub(elapsed_secs));

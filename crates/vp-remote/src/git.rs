@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -21,6 +22,45 @@ use crate::protocol::{
 };
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
+
+pub(crate) fn kill_process_group(pgid: i32) {
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: kill(2) with a negative pid targets the group created with
+    // process_group(0); no memory-safety requirements.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Read up to `cap` bytes into memory while continuing to drain the pipe so the
+/// child cannot block on a full pipe. Returns `(captured, saw_more)`.
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        if captured.len() < cap {
+            let take = (cap - captured.len()).min(count);
+            captured.extend_from_slice(&buffer[..take]);
+            if take < count {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((captured, truncated))
+}
 const MAX_STATUS_ENTRIES: usize = 2_000;
 const MAX_LOG_LIMIT: u32 = 200;
 const MAX_PATCH_CHARS: usize = 1_000_000;
@@ -74,39 +114,86 @@ async fn run_git(root: &Path, args: &[String]) -> Result<GitOutput, RemoteError>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     git_environment(&mut command, root);
-    let child = command.spawn().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         RemoteError::new(
             RemoteErrorCode::GitUnavailable,
             format!("cannot run git on the remote host: {error}"),
         )
         .with_hint("install git or use the file tools")
     })?;
-    let output = match timeout(GIT_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
+    let pid = child.id().map(|pid| pid as i32);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        match stdout {
+            Some(stdout) => read_capped(stdout, MAX_GIT_OUTPUT_BYTES as usize).await,
+            None => Ok((Vec::new(), false)),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr {
+            Some(stderr) => read_capped(stderr, MAX_GIT_STDERR_BYTES).await,
+            None => Ok((Vec::new(), false)),
+        }
+    });
+    let status = match timeout(GIT_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
         Ok(Err(error)) => {
+            if let Some(pid) = pid {
+                kill_process_group(pid);
+            }
             return Err(RemoteError::new(
                 RemoteErrorCode::GitFailed,
                 format!("git process failed: {error}"),
             ));
         }
         Err(_) => {
+            if let Some(pid) = pid {
+                kill_process_group(pid);
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             return Err(RemoteError::new(
                 RemoteErrorCode::Timeout,
                 format!("git command exceeded {} seconds", GIT_TIMEOUT.as_secs()),
             ));
         }
     };
-    let stdout = output.stdout;
-    let truncated = stdout.len() > MAX_GIT_OUTPUT_BYTES as usize;
-    let stdout =
-        String::from_utf8_lossy(&stdout[..stdout.len().min(MAX_GIT_OUTPUT_BYTES as usize)])
-            .to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // If the direct child exited but descendants still hold the pipes open,
+    // bound the reader joins instead of hanging forever.
+    let (stdout_bytes, stdout_truncated) = match timeout(Duration::from_secs(5), stdout_task).await
+    {
+        Ok(Ok(Ok((bytes, truncated)))) => (bytes, truncated),
+        _ => {
+            if let Some(pid) = pid {
+                kill_process_group(pid);
+            }
+            (Vec::new(), true)
+        }
+    };
+    let (stderr_bytes, _stderr_truncated) = match timeout(Duration::from_secs(5), stderr_task).await
+    {
+        Ok(Ok(Ok((bytes, truncated)))) => (bytes, truncated),
+        _ => {
+            if let Some(pid) = pid {
+                kill_process_group(pid);
+            }
+            (Vec::new(), true)
+        }
+    };
+    let truncated = stdout_truncated;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     Ok(GitOutput {
         stdout,
         stderr,
-        success: output.status.success(),
+        success: status.success(),
         truncated,
     })
 }

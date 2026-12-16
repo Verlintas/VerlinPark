@@ -1,3 +1,4 @@
+use super::focus::{focus_nudge_text, focus_nudge_turns};
 use super::*;
 
 /// Refresh a run-local budget from the persisted effective budget. This is
@@ -31,6 +32,97 @@ impl std::fmt::Display for EmptyProviderTurnError {
 
 impl std::error::Error for EmptyProviderTurnError {}
 
+type ParallelPending = (
+    usize,
+    usize,
+    String,
+    String,
+    Value,
+    Option<Arc<dyn crate::tools::AgentTool>>,
+);
+
+#[derive(Clone)]
+struct ParallelCandidate {
+    index: usize,
+    call_id: String,
+    name: String,
+    input: Value,
+    tool: Option<Arc<dyn crate::tools::AgentTool>>,
+    risk: RiskLevel,
+}
+
+struct ParallelPreparedCall {
+    index: usize,
+    call_id: String,
+    name: String,
+    input: Value,
+    effect_input: Value,
+    risk: RiskLevel,
+    tool: Option<Arc<dyn crate::tools::AgentTool>>,
+    planned_effect: Option<crate::effect::ToolEffectPlan>,
+    effect_begin: Option<EffectReceipt>,
+    journal_pair: Option<(vp_protocol::types::RunStep, vp_protocol::types::RunToolCall)>,
+    override_output: Option<ToolOutput>,
+}
+
+async fn cleanup_parallel_prepared(
+    engine: &Engine,
+    session: &Session,
+    spec: &AgentSpec,
+    journal: &crate::run_journal::RunJournal,
+    prepared: &mut [ParallelPreparedCall],
+    approval_mode: ApprovalMode,
+    reason: &str,
+) {
+    for call in prepared.iter_mut() {
+        let pair = call.journal_pair.take();
+        let effect_begin = call.effect_begin.take();
+        let planned = call.planned_effect.take();
+        let mut output = ToolOutput::error_coded(
+            call.name.as_str(),
+            crate::tooling::errors::ToolErrorCode::TOOL_FAILED,
+            format!("not executed: {reason}"),
+        );
+        if let Err(error) = finish_tool_call(
+            engine,
+            session,
+            spec,
+            journal,
+            &call.call_id,
+            &call.name,
+            &call.effect_input,
+            &mut output,
+            0,
+            Some(call.risk),
+            approval_mode,
+            None,
+            planned.as_ref(),
+            effect_begin,
+            pair.as_ref(),
+            Some(("parallel_batch", serde_json::json!({"aborted": reason}))),
+        )
+        .await
+        {
+            tracing::warn!(%error, tool = %call.name, call_id = %call.call_id, "failed to clean up a prepared parallel tool call");
+        }
+    }
+}
+
+fn legacy_cache_tracker_seed(payload: &serde_json::Value) -> serde_json::Value {
+    let mut seed = payload.clone();
+    if let Some(raw) = payload
+        .get("raw_message_prefix_hash")
+        .and_then(serde_json::Value::as_str)
+        && let Some(object) = seed.as_object_mut()
+    {
+        object.insert(
+            "message_prefix_hash".to_string(),
+            serde_json::Value::String(raw.to_string()),
+        );
+    }
+    seed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::agent) async fn run_loop_body(
     engine: &Engine,
@@ -47,10 +139,27 @@ pub(in crate::agent) async fn run_loop_body(
     journal: &crate::run_journal::RunJournal,
     resumed: bool,
 ) -> Result<LoopOutcome> {
-    let mut empty_ids = Vec::new();
+    let mut owned_ids = Vec::new();
     let conversation_ids: &mut Vec<Option<String>> = match conversation_ids {
-        Some(ids) => ids,
-        None => &mut empty_ids,
+        Some(ids) => {
+            // Every append must keep the two vectors index-aligned. Repair a
+            // legacy/misaligned caller defensively instead of letting
+            // compaction cut at the wrong message id.
+            if ids.len() < conversation.len() {
+                ids.resize(conversation.len(), None);
+            } else if ids.len() > conversation.len() {
+                ids.truncate(conversation.len());
+            }
+            ids
+        }
+        None => {
+            // Child/delegated runs supply a non-empty starting conversation
+            // (for example the child objective) but no stored ids. Every
+            // entry must still have a slot, with `None` for messages that are
+            // not persisted in the session transcript.
+            owned_ids.resize(conversation.len(), None);
+            &mut owned_ids
+        }
     };
     let mut citations = CitationRegistry::default();
     let mut active_skill: Option<Skill> = None;
@@ -158,7 +267,11 @@ pub(in crate::agent) async fn run_loop_body(
     };
     let shell_policy = engine.get_shell_policy(&project.id).await?;
     let effect_policy = engine.get_effect_policy(&project.id).await?;
-    let mut secret_roots = shell_secret_roots(engine.store().data_dir());
+    let secret_data_dir = engine.store().data_dir().to_path_buf();
+    let mut secret_roots =
+        tokio::task::spawn_blocking(move || shell_secret_roots(&secret_data_dir))
+            .await
+            .map_err(|error| anyhow!("shell secret-root scan task failed: {error}"))?;
     secret_roots.extend(shell_policy.read_deny.iter().map(PathBuf::from));
     let tool_context = ToolContext {
         root: spec.worktree.clone(),
@@ -430,7 +543,7 @@ pub(in crate::agent) async fn run_loop_body(
     // churn. A resumed run can still attribute a tool/project change to the
     // previous agent generation.
     let recent_cache_events = engine
-        .recent_events_of_kind(&session.id, "context.cache", 20)
+        .recent_events_of_kind(&session.id, "context.cache", 1_000)
         .await?;
     let latest_agent_cache_event = recent_cache_events.iter().rev().find(|event| {
         event
@@ -440,9 +553,13 @@ pub(in crate::agent) async fn run_loop_body(
             != Some(true)
             && cache_event_belongs_to(&event.payload, spec)
     });
-    let mut cache_tracker = crate::prompt_cache::CacheCallTracker::from_event(
-        latest_agent_cache_event.map(|event| &event.payload),
-    );
+    // The canonical continuity tracker reads `message_prefix_hash` as the
+    // canonical chain hash. The legacy raw-list tracker reads the same key, so
+    // seed it from the namespaced raw hash when present (legacy events without
+    // the raw field still decode as before).
+    let cache_seed =
+        latest_agent_cache_event.map(|event| legacy_cache_tracker_seed(&event.payload));
+    let mut cache_tracker = crate::prompt_cache::CacheCallTracker::from_event(cache_seed.as_ref());
     let mut message_tracker = crate::conversation::MessagePrefixTracker::from_event(
         latest_agent_cache_event.map(|event| &event.payload),
     );
@@ -495,6 +612,7 @@ pub(in crate::agent) async fn run_loop_body(
             config,
             session,
             spec,
+            control,
             budget,
             &warm_sections,
             &tools,
@@ -980,6 +1098,42 @@ pub(in crate::agent) async fn run_loop_body(
                 }
             }
         }
+        const MIN_OUTPUT_TOKENS: u64 = 64;
+        // Auto request-fit runs before compaction so a session whose effective
+        // allowance was momentarily exhausted can extend/pause first and then
+        // compact against the real budget. Otherwise compaction returns early
+        // on `budget.exhausted()` and the provider call proceeds oversized.
+        {
+            let pre_request = ChatRequest {
+                model: model_name.clone(),
+                messages: conversation.clone(),
+                system: Some(system.clone()),
+                system_stable_prefix: Some(stable_prefix.clone()),
+                system_sections: sections.provider_sections(),
+                tail_sections: sections.tail_sections(),
+                cache: Some(cache_config),
+                max_tokens: config.max_tokens,
+                temperature: Some(0.2),
+                tools: tools.clone(),
+            };
+            let pre_input_estimate = estimate_request_tokens(&pre_request);
+            if let Some(runtime) = auto_budget.as_mut()
+                && !runtime
+                    .ensure_request_fits(
+                        engine,
+                        config,
+                        session,
+                        spec,
+                        control,
+                        budget,
+                        pre_input_estimate,
+                        MIN_OUTPUT_TOKENS,
+                    )
+                    .await?
+            {
+                return Ok(LoopOutcome::Cancelled);
+            }
+        }
         {
             let compaction_before = crate::run_journal::journal_cursors(engine, &session.id)
                 .await?
@@ -1072,8 +1226,9 @@ pub(in crate::agent) async fn run_loop_body(
             .await?;
         for steering in delivered {
             conversation.push(ChatMessage::user(steering.content));
-            if let Some(message) = steering.message {
-                conversation_ids.push(Some(message.id));
+            match steering.message {
+                Some(message) => conversation_ids.push(Some(message.id)),
+                None => conversation_ids.push(None),
             }
         }
         // Reserve the last few turns for a durable commit instead of letting a
@@ -1105,10 +1260,17 @@ pub(in crate::agent) async fn run_loop_body(
                 }),
             )
             .await?;
-            let stored = engine
-                .append_message(&session.id, "system", notice, serde_json::json!([]), None)
-                .await?;
-            conversation_ids.push(Some(stored.id));
+            let stored_id = if top_level {
+                Some(
+                    engine
+                        .append_message(&session.id, "system", notice, serde_json::json!([]), None)
+                        .await?
+                        .id,
+                )
+            } else {
+                None
+            };
+            conversation_ids.push(stored_id);
             conversation.push(ChatMessage::system(notice));
             finalize_nudged = true;
         }
@@ -1126,10 +1288,23 @@ pub(in crate::agent) async fn run_loop_body(
         ) {
             for notice in notices {
                 let text = notice.system_message();
-                let stored = engine
-                    .append_message(&session.id, "system", &text, serde_json::json!([]), None)
-                    .await?;
-                conversation_ids.push(Some(stored.id));
+                let stored_id = if top_level {
+                    Some(
+                        engine
+                            .append_message(
+                                &session.id,
+                                "system",
+                                &text,
+                                serde_json::json!([]),
+                                None,
+                            )
+                            .await?
+                            .id,
+                    )
+                } else {
+                    None
+                };
+                conversation_ids.push(stored_id);
                 conversation.push(ChatMessage::system(text));
                 emit(
                     engine,
@@ -1158,10 +1333,17 @@ pub(in crate::agent) async fn run_loop_body(
         {
             let readiness = engine.session_readiness(&session.id).await.ok();
             let notice = focus_nudge_text(session, spec, run_contract.as_ref(), readiness.as_ref());
-            let stored = engine
-                .append_message(&session.id, "system", &notice, serde_json::json!([]), None)
-                .await?;
-            conversation_ids.push(Some(stored.id));
+            let stored_id = if top_level {
+                Some(
+                    engine
+                        .append_message(&session.id, "system", &notice, serde_json::json!([]), None)
+                        .await?
+                        .id,
+                )
+            } else {
+                None
+            };
+            conversation_ids.push(stored_id);
             conversation.push(ChatMessage::system(notice));
             emit(
                 engine,
@@ -1200,7 +1382,6 @@ pub(in crate::agent) async fn run_loop_body(
         journal
             .checkpoint(engine, turn + 1, budget.run_snapshot())
             .await?;
-        const MIN_OUTPUT_TOKENS: u64 = 64;
         let configured_output = config.max_tokens.unwrap_or(4096).max(1) as u64;
         let input_estimate = estimate_request_tokens(&request);
         // The first request of an Auto session may be larger than its initial
@@ -1211,6 +1392,7 @@ pub(in crate::agent) async fn run_loop_body(
             && !runtime
                 .ensure_request_fits(
                     engine,
+                    config,
                     session,
                     spec,
                     control,
@@ -1243,7 +1425,6 @@ pub(in crate::agent) async fn run_loop_body(
             return Ok(LoopOutcome::Cancelled);
         }
         let prices = role_prices(config, spec.role);
-        let (input_price, output_price) = (prices.input, prices.output);
         let scope_spent = if plan_budget.active() && !budget.is_unlimited() {
             Some(
                 engine
@@ -1297,6 +1478,7 @@ pub(in crate::agent) async fn run_loop_body(
                 if !runtime
                     .ensure_request_fits(
                         engine,
+                        config,
                         session,
                         spec,
                         control,
@@ -1368,13 +1550,15 @@ pub(in crate::agent) async fn run_loop_body(
             }
         }
         let scope_lease = if plan_budget.active() && !budget.is_unlimited() {
-            let requests = plan_budget.requests(
+            let requests = plan_budget.requests_with_prices(
                 &session.id,
                 task_spent,
                 department_spent,
                 project_spent,
-                input_price,
-                output_price,
+                prices.input,
+                prices.output,
+                prices.cache_read,
+                prices.cache_write,
             );
             match engine.budget_registry().grant_governed(
                 &requests,
@@ -1436,9 +1620,7 @@ pub(in crate::agent) async fn run_loop_body(
                 )));
             }
         };
-        if output_budget < configured_output {
-            request.max_tokens = Some(output_budget.min(u32::MAX as u64) as u32);
-        }
+        request.max_tokens = Some(output_budget.min(configured_output).min(u32::MAX as u64) as u32);
         let _scope_lease = scope_lease;
         // Canonical continuity is computed from the exact request that will be
         // sent, before the provider call. A structural break is recorded now;
@@ -1666,13 +1848,29 @@ pub(in crate::agent) async fn run_loop_body(
                         "theoretical_max_hit_ratio".into(),
                         serde_json::json!(cache_telemetry.theoretical_max_hit_ratio),
                     );
+                    // `message_prefix_hash` / `previous_message_prefix_hash` /
+                    // `append_only` are the canonical chain fields inserted
+                    // above. Keep the legacy raw-list tracker values under a
+                    // separate namespace so resume continuity is not broken.
                     object.insert(
-                        "message_prefix_hash".into(),
+                        "raw_message_prefix_hash".into(),
                         serde_json::json!(cache_telemetry.message_prefix_hash),
                     );
                     object.insert(
-                        "previous_message_prefix_hash".into(),
+                        "raw_previous_message_prefix_hash".into(),
                         serde_json::json!(cache_telemetry.previous_message_prefix_hash),
+                    );
+                    object.insert(
+                        "raw_message_prefix_count".into(),
+                        serde_json::json!(cache_telemetry.message_prefix_count),
+                    );
+                    object.insert(
+                        "raw_previous_message_prefix_count".into(),
+                        serde_json::json!(cache_telemetry.previous_message_prefix_count),
+                    );
+                    object.insert(
+                        "raw_append_only".into(),
+                        serde_json::json!(cache_telemetry.append_only),
                     );
                     object.insert(
                         "message_prefix_count".into(),
@@ -1681,10 +1879,6 @@ pub(in crate::agent) async fn run_loop_body(
                     object.insert(
                         "previous_message_prefix_count".into(),
                         serde_json::json!(cache_telemetry.previous_message_prefix_count),
-                    );
-                    object.insert(
-                        "append_only".into(),
-                        serde_json::json!(cache_telemetry.append_only),
                     );
                     object.insert(
                         "previous_input_tokens".into(),
@@ -1787,6 +1981,23 @@ pub(in crate::agent) async fn run_loop_body(
             return Ok(LoopOutcome::Cancelled);
         }
         if stream_turn.cancelled {
+            if !stream_turn.text.is_empty()
+                && let Err(error) = emit(
+                    engine,
+                    &session.id,
+                    spec,
+                    "agent.message",
+                    serde_json::json!({
+                        "text": stream_turn.text,
+                        "tool_calls": stream_turn.tool_calls,
+                        "partial": true,
+                        "cancelled": true,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(%error, "could not persist partial cancelled assistant output");
+            }
             journal
                 .model_failed(
                     engine,
@@ -1836,10 +2047,23 @@ pub(in crate::agent) async fn run_loop_body(
                 journal
                     .model_failed(engine, &model_step, &format!("{error:#}"))
                     .await?;
-                let stored = engine
-                    .append_message(&session.id, "system", &notice, serde_json::json!([]), None)
-                    .await?;
-                conversation_ids.push(Some(stored.id));
+                let stored_id = if top_level {
+                    Some(
+                        engine
+                            .append_message(
+                                &session.id,
+                                "system",
+                                &notice,
+                                serde_json::json!([]),
+                                None,
+                            )
+                            .await?
+                            .id,
+                    )
+                } else {
+                    None
+                };
+                conversation_ids.push(stored_id);
                 conversation.push(ChatMessage::system(notice));
                 continue;
             }
@@ -1881,7 +2105,20 @@ pub(in crate::agent) async fn run_loop_body(
             }
         }
         let text = stream_turn.text;
-        let tool_calls = stream_turn.tool_calls;
+        // Normalize/synthesize tool-call ids once at receipt so the persisted
+        // assistant message, provider request history, events, journal, tool
+        // results, and resume all use the exact same ids.
+        let tool_calls: Vec<ToolCall> = stream_turn
+            .tool_calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut call)| {
+                if call.id.is_empty() {
+                    call.id = format!("call_{}_{}", turn, index);
+                }
+                call
+            })
+            .collect();
 
         if text.is_empty() && tool_calls.is_empty() {
             // An assistant turn with no text and no tool calls is not a valid
@@ -1909,11 +2146,11 @@ pub(in crate::agent) async fn run_loop_body(
                     None,
                 )
                 .await?;
-            conversation_ids.push(Some(stored.id.clone()));
             Some(stored.id)
         } else {
             None
         };
+        conversation_ids.push(stored_id.clone());
         let citation_records = citations.list();
         emit(
             engine,
@@ -1993,14 +2230,25 @@ pub(in crate::agent) async fn run_loop_body(
                         .await?;
                         if !gate.passed && gate.can_retry && !delivery_nudge_sent {
                             delivery_nudge_sent = true;
-                            conversation.push(ChatMessage::system(format!(
+                            let notice = format!(
                                 "DELIVERY GATE: this session has a stored TeamPlan that is not \
                                  fully delivered. {}. Do not claim completion or present the work \
                                  as delivered. Continue the plan (retry, verify, merge) or report \
                                  blocked/partial with the exact remaining tasks and evidence. \
                                  This is a runtime check.",
                                 gate.reasons.join("; ")
-                            )));
+                            );
+                            let stored = engine
+                                .append_message(
+                                    &session.id,
+                                    "system",
+                                    &notice,
+                                    serde_json::json!([]),
+                                    None,
+                                )
+                                .await?;
+                            conversation_ids.push(Some(stored.id));
+                            conversation.push(ChatMessage::system(notice));
                             continue;
                         }
                     }
@@ -2017,43 +2265,64 @@ pub(in crate::agent) async fn run_loop_body(
             return Ok(LoopOutcome::Final(text));
         }
 
-        let safe_parallel_batch = tool_calls.len() > 1
-            && tool_calls.iter().all(|call| {
-                is_parallel_safe_tool(&call.name)
-                    && spec.role.allows_tool(spec.profile, &call.name)
-                    && active_skill
-                        .as_ref()
-                        .is_none_or(|skill| skill_allows_tool(skill, &call.name))
-                    && (config.tools.get(&call.name).is_some() || call.name == "read_tool_output")
-            });
         let gui_policy = engine
             .gui_policy_for_session(&session.id)
             .await
             .unwrap_or_default();
-        if safe_parallel_batch {
-            let mut prepared = Vec::new();
+        let mut parallel_candidates: Option<Vec<ParallelCandidate>> = None;
+        if tool_calls.len() > 1 {
+            let mut candidates = Vec::with_capacity(tool_calls.len());
+            let mut eligible = true;
             for (index, call) in tool_calls.iter().enumerate() {
                 let call_id = if call.id.is_empty() {
                     format!("call_{}_{}", turn, index)
                 } else {
                     call.id.clone()
                 };
-                let Ok(input) = parse_tool_arguments(&call.arguments) else {
-                    // Invalid provider arguments are a typed tool failure on
-                    // the sequential path. Do not assess or execute a call
-                    // with guessed `{}` input.
-                    prepared.clear();
-                    break;
+                let mut input = match parse_tool_arguments(&call.arguments) {
+                    Ok(input) => input,
+                    Err(_) => {
+                        eligible = false;
+                        break;
+                    }
                 };
+                crate::tooling::schema::normalize_argument_aliases(&call.name, &mut input);
+                if let Some(schema) = tools.iter().find(|tool| tool.name == call.name)
+                    && crate::tooling::schema::validate_arguments(&schema.parameters, &input, 0)
+                        .is_err()
+                {
+                    eligible = false;
+                    break;
+                }
+                if !spec.role.allows_tool(spec.profile, &call.name)
+                    || active_skill
+                        .as_ref()
+                        .is_some_and(|skill| !skill_allows_tool(skill, &call.name))
+                {
+                    eligible = false;
+                    break;
+                }
+                let tool = config.tools.get(&call.name);
+                if tool.is_none() && call.name != "read_tool_output" {
+                    eligible = false;
+                    break;
+                }
                 let assessment = crate::permissions::assess_tool_call_with_gui(
                     &call.name,
                     &input,
                     &spec.worktree,
                     &gui_policy,
                 );
-                // A contract denial/escalation on a read-only parallel call
-                // falls back to the sequential path, which records the intent
-                // decision and takes the normal approval route.
+                let parallel_ok = if call.name == "shell" {
+                    input.get("parallel").and_then(Value::as_bool) == Some(true)
+                        && assessment.risk <= RiskLevel::WorkspaceWrite
+                } else {
+                    is_parallel_safe_tool(&call.name)
+                };
+                if !parallel_ok {
+                    eligible = false;
+                    break;
+                }
                 if let Some(contract) = &run_contract {
                     let contract_spec = crate::contract::ContractCallSpec {
                         tool: &call.name,
@@ -2068,15 +2337,10 @@ pub(in crate::agent) async fn run_loop_body(
                     if !crate::contract::authorize(&contract_spec, contract, &run_contract_policy)
                         .is_allow()
                     {
-                        prepared.clear();
+                        eligible = false;
                         break;
                     }
                 }
-                // Preview the persisted broker (templates, grants, audit) with
-                // a non-consuming rule evaluation. The fast path may only run
-                // when every candidate is a plain Allow; anything else falls
-                // back to the sequential dispatcher, which performs the one
-                // real evaluation and records the operator-visible decision.
                 let preview = match preview_tool_permission(
                     engine,
                     session,
@@ -2088,50 +2352,93 @@ pub(in crate::agent) async fn run_loop_body(
                 ) {
                     Ok(preview) => preview,
                     Err(error) => {
-                        // Let the sequential broker surface the error with its
-                        // normal Deny path instead of adding a new failure mode.
                         tracing::warn!(%error, tool = %call.name, "approval preview failed");
-                        prepared.clear();
+                        eligible = false;
                         break;
                     }
                 };
                 if !matches!(preview.decision, ApprovalDecision::Allow { .. }) {
-                    prepared.clear();
+                    eligible = false;
                     break;
                 }
-                let tool = config.tools.get(&call.name);
-                if tool.is_none() && call.name != "read_tool_output" {
-                    prepared.clear();
-                    break;
-                }
-                prepared.push((
+                candidates.push(ParallelCandidate {
                     index,
                     call_id,
-                    call.name.clone(),
+                    name: call.name.clone(),
                     input,
                     tool,
-                    assessment.risk,
-                ));
+                    risk: assessment.risk,
+                });
             }
-            if !prepared.is_empty() {
-                // Every candidate passed the non-consuming preview. Record the
-                // real contract decision and the persisted broker decision
-                // exactly once now. A concurrent policy change that makes the
-                // real decision non-Allow fails closed before any tool runs;
-                // falling back here would consume a template use twice.
-                for (_, _, name, input, _, _) in &prepared {
+            if eligible && candidates.len() == tool_calls.len() {
+                parallel_candidates = Some(candidates);
+            }
+        }
+        if let Some(candidates) = parallel_candidates {
+            let mut cancel_rx = control.subscribe();
+            if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                return Ok(LoopOutcome::Cancelled);
+            }
+            // The journal duplicate-write gate is read-only. If any call in the
+            // batch would replay a journaled write, fall back to the sequential
+            // dispatcher before recording any contract/effect state so the
+            // replay path is identical to a lone call.
+            let mut duplicate_fallback = false;
+            for candidate in &candidates {
+                if journal
+                    .check_duplicate_write(engine, &candidate.name, &candidate.input)
+                    .await?
+                    .is_some()
+                {
+                    duplicate_fallback = true;
+                    break;
+                }
+            }
+            if !duplicate_fallback {
+                if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                    return Ok(LoopOutcome::Cancelled);
+                }
+                if !wait_for_task_resume(engine, &session.id, spec, control).await? {
+                    return Ok(LoopOutcome::Cancelled);
+                }
+                if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                    return Ok(LoopOutcome::Cancelled);
+                }
+                // Second pass: evaluate the real persisted approval broker and
+                // the real contract decision exactly once for every call. A
+                // non-Allow result fails closed before any tool/journal/effect
+                // mutation.
+                for candidate in &candidates {
+                    let assessment = crate::permissions::assess_tool_call_with_gui(
+                        &candidate.name,
+                        &candidate.input,
+                        &spec.worktree,
+                        &gui_policy,
+                    );
+                    let evaluation = engine.evaluate_tool_permission(
+                        &session.id,
+                        &session.project_id,
+                        &assessment,
+                        &candidate.name,
+                        &candidate.input,
+                        config.approval_mode,
+                        spec.auto_approve,
+                    )?;
+                    if !matches!(
+                        evaluation.decision,
+                        crate::permissions::ApprovalDecision::Allow { .. }
+                    ) {
+                        return Err(anyhow!(
+                            "approval policy changed while preparing a parallel batch for {}; retry the turn",
+                            candidate.name
+                        ));
+                    }
                     if let Some(contract) = &run_contract {
                         let contract_spec = crate::contract::ContractCallSpec {
-                            tool: name,
+                            tool: &candidate.name,
                             contract_tool: None,
-                            input,
-                            risk: crate::permissions::assess_tool_call_with_gui(
-                                name,
-                                input,
-                                &spec.worktree,
-                                &gui_policy,
-                            )
-                            .risk,
+                            input: &candidate.input,
+                            risk: assessment.risk,
                             worktree: &spec.worktree,
                             usage: run_contract_usage,
                             mcp_trust: None,
@@ -2142,171 +2449,299 @@ pub(in crate::agent) async fn run_loop_body(
                             contract,
                             &run_contract_policy,
                         );
+                        if !decision.is_allow() {
+                            return Err(anyhow!(
+                                "contract authorization changed while preparing a parallel batch for {}; retry the turn",
+                                candidate.name
+                            ));
+                        }
                         engine
                             .record_intent_decision(contract, &decision, &contract_spec)
                             .await?;
                     }
-                    let assessment = crate::permissions::assess_tool_call_with_gui(
-                        name,
-                        input,
-                        &spec.worktree,
-                        &gui_policy,
-                    );
-                    let evaluation = engine.evaluate_tool_permission(
-                        &session.id,
-                        &session.project_id,
-                        &assessment,
-                        name,
-                        input,
-                        config.approval_mode,
-                        spec.auto_approve,
-                    )?;
-                    if !matches!(
-                        evaluation.decision,
-                        crate::permissions::ApprovalDecision::Allow { .. }
-                    ) {
-                        return Err(anyhow!(
-                            "approval policy changed while preparing a parallel read batch for {name}; retry the turn"
-                        ));
-                    }
                 }
-                let mut journal_pairs = std::collections::HashMap::new();
-                for (_, call_id, name, input, _, _) in &prepared {
+                let mut prepared: Vec<ParallelPreparedCall> = Vec::with_capacity(candidates.len());
+                let mut prepare_abort: Option<anyhow::Error> = None;
+                for candidate in &candidates {
+                    if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                        prepare_abort =
+                            Some(anyhow!("parallel batch cancelled during preparation"));
+                        break;
+                    }
+                    if control.is_paused()
+                        && !wait_for_task_resume(engine, &session.id, spec, control).await?
+                    {
+                        prepare_abort =
+                            Some(anyhow!("parallel batch cancelled during preparation"));
+                        break;
+                    }
                     if let Err(error) = engine
                         .touch_task_progress(
                             &session.id,
                             spec.task_id.as_deref(),
                             turn + 1,
-                            Some(name),
+                            Some(&candidate.name),
                         )
                         .await
                     {
                         tracing::warn!(%error, "failed to record task tool progress");
                     }
-                    let (step, tool, _) = journal
-                        .tool_intent(engine, turn + 1, call_id, name, input, None)
-                        .await?;
-                    journal_pairs.insert(call_id.to_string(), (step, tool));
-                    emit(
+                    let gate = match prepare_tool_effect_gate(
+                        engine,
+                        session,
+                        spec,
+                        journal,
+                        turn + 1,
+                        &candidate.call_id,
+                        &candidate.name,
+                        &candidate.input,
+                        candidate.risk,
+                        false,
+                        false,
+                        false,
+                        &effect_policy,
+                        &tool_context,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(gate) => gate,
+                        Err(error) => {
+                            prepare_abort = Some(error);
+                            break;
+                        }
+                    };
+                    let override_output = gate.effect_override;
+                    prepared.push(ParallelPreparedCall {
+                        index: candidate.index,
+                        call_id: candidate.call_id.clone(),
+                        name: candidate.name.clone(),
+                        input: candidate.input.clone(),
+                        effect_input: candidate.input.clone(),
+                        risk: candidate.risk,
+                        tool: candidate.tool.clone(),
+                        planned_effect: gate.planned_effect,
+                        effect_begin: gate.effect_begin,
+                        journal_pair: gate.journal_pair,
+                        override_output,
+                    });
+                }
+                if let Some(error) = prepare_abort {
+                    let cancelled =
+                        *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted();
+                    cleanup_parallel_prepared(
+                        engine,
+                        session,
+                        spec,
+                        journal,
+                        &mut prepared,
+                        config.approval_mode,
+                        &format!("{error:#}"),
+                    )
+                    .await;
+                    if cancelled {
+                        return Ok(LoopOutcome::Cancelled);
+                    }
+                    return Err(error);
+                }
+                let mut started_emit_error = None;
+                for call in &prepared {
+                    let block = call
+                        .override_output
+                        .as_ref()
+                        .is_some_and(|output| output.is_error);
+                    if let Err(error) = emit(
                         engine,
                         &session.id,
                         spec,
                         "tool.started",
                         serde_json::json!({
-                            "tool_call_id": call_id,
-                            "name": name,
-                            "input": input,
+                            "tool_call_id": call.call_id,
+                            "name": call.name,
+                            "input": call.input,
+                            "parallel": true,
+                            "effect_blocked": block,
                         }),
                     )
-                    .await?;
-                }
-                let mut cancel_rx = control.subscribe();
-                // Parallel tools are a short read-only batch. A per-tool
-                // deadline is enforced on sequential tools; the batch observes
-                // the run token so one slow read cannot leave siblings running
-                // after an operator/wall-clock preemption.
-                let batch_token = crate::preemption::Token::tool_child(&control.preempt, None);
-                batch_token.set_phase(crate::preemption::Phase::Tool, None);
-                // Each tool gets its own deadline token in addition to the
-                // run/batch token. A tool deadline must abort only that tool;
-                // the run token still aborts the whole batch on operator or
-                // wall-clock preemption.
-                let tool_deadline = crate::preemption::tool_deadline(&control.preemption_policy());
-                let mut pending = prepared.into_iter();
-                let mut set = tokio::task::JoinSet::new();
-                for _ in 0..4 {
-                    let Some((index, call_id, name, input, tool, risk)) = pending.next() else {
-                        break;
-                    };
-                    let context = tool_context.clone();
-                    let engine = engine.clone();
-                    let session = session.clone();
-                    let tool_token =
-                        crate::preemption::Token::tool_child(&batch_token, tool_deadline);
-                    tool_token.set_phase(crate::preemption::Phase::Tool, Some(&name));
-                    set.spawn(async move {
-                        let started = Instant::now();
-                        let (mut output, deadline) = execute_parallel_tool(
-                            tool,
-                            engine,
-                            session,
-                            context,
-                            tool_token,
-                            input,
-                            name.clone(),
-                        )
-                        .await;
-                        output.normalize_failure(&name);
-                        let duration_ms =
-                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                        (index, call_id, name, output, duration_ms, risk, deadline)
-                    });
-                }
-                let mut results = Vec::new();
-                loop {
-                    if set.is_empty() && pending.len() == 0 {
+                    .await
+                    {
+                        started_emit_error = Some(error);
                         break;
                     }
+                }
+                if let Some(error) = started_emit_error {
+                    cleanup_parallel_prepared(
+                        engine,
+                        session,
+                        spec,
+                        journal,
+                        &mut prepared,
+                        config.approval_mode,
+                        "parallel batch aborted while emitting tool.started",
+                    )
+                    .await;
+                    return Err(error);
+                }
+                if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                    cleanup_parallel_prepared(
+                        engine,
+                        session,
+                        spec,
+                        journal,
+                        &mut prepared,
+                        config.approval_mode,
+                        "cancelled before parallel tool execution",
+                    )
+                    .await;
+                    return Ok(LoopOutcome::Cancelled);
+                }
+                let batch_token = crate::preemption::Token::tool_child(&control.preempt, None);
+                batch_token.set_phase(crate::preemption::Phase::Tool, None);
+                let tool_deadline = crate::preemption::tool_deadline(&control.preemption_policy());
+                let mut results = Vec::new();
+                let mut pending: std::collections::VecDeque<ParallelPending> =
+                    std::collections::VecDeque::new();
+                for (position, call) in prepared.iter_mut().enumerate() {
+                    if let Some(output) = call.override_output.take() {
+                        results.push((
+                            call.index,
+                            call.call_id.clone(),
+                            call.name.clone(),
+                            output,
+                            0u64,
+                            call.risk,
+                            None,
+                        ));
+                    } else {
+                        pending.push_back((
+                            position,
+                            call.index,
+                            call.call_id.clone(),
+                            call.name.clone(),
+                            call.input.clone(),
+                            call.tool.take(),
+                        ));
+                    }
+                }
+                let mut set = tokio::task::JoinSet::new();
+                let mut batch_aborted: Option<LoopOutcome> = None;
+                let mut join_error: Option<anyhow::Error> = None;
+                loop {
+                    if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                        batch_aborted = Some(LoopOutcome::Cancelled);
+                        break;
+                    }
+                    if control.is_paused()
+                        && !wait_for_task_resume(engine, &session.id, spec, control).await?
+                    {
+                        batch_aborted = Some(LoopOutcome::Cancelled);
+                        break;
+                    }
+                    while set.len() < 4 {
+                        let Some((position, index, call_id, name, input, tool)) =
+                            pending.pop_front()
+                        else {
+                            break;
+                        };
+                        if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
+                            pending.push_front((position, index, call_id, name, input, tool));
+                            batch_aborted = Some(LoopOutcome::Cancelled);
+                            break;
+                        }
+                        let context = tool_context.clone();
+                        let engine = engine.clone();
+                        let session = session.clone();
+                        let tool_token =
+                            crate::preemption::Token::tool_child(&batch_token, tool_deadline);
+                        tool_token.set_phase(crate::preemption::Phase::Tool, Some(&name));
+                        let risk = prepared[position].risk;
+                        set.spawn(async move {
+                            let started = Instant::now();
+                            let (mut output, deadline) = execute_parallel_tool(
+                                tool,
+                                engine,
+                                session,
+                                context,
+                                tool_token,
+                                input,
+                                name.clone(),
+                            )
+                            .await;
+                            output.normalize_failure(&name);
+                            let duration_ms =
+                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            (index, call_id, name, output, duration_ms, risk, deadline)
+                        });
+                    }
+                    if batch_aborted.is_some() {
+                        break;
+                    }
+                    if set.is_empty() {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
-                        _ = cancel_rx.changed() => {
-                            set.abort_all();
-                            return Ok(LoopOutcome::Cancelled);
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                batch_aborted = Some(LoopOutcome::Cancelled);
+                                break;
+                            }
                         }
                         _ = batch_token.cancelled() => {
-                            set.abort_all();
                             if let Some(snapshot) = batch_token.snapshot() {
                                 let mut snapshot = snapshot;
                                 snapshot.detail = Some("parallel_batch_aborted".to_string());
-                                Box::pin(emit_tool_preempted(
+                                if let Err(error) = Box::pin(emit_tool_preempted(
                                     engine, session, project, spec, &snapshot,
-                                ))
-                                .await?;
+                                )).await {
+                                    tracing::warn!(%error, "failed to emit parallel batch preemption");
+                                }
                             }
-                            return Ok(LoopOutcome::Cancelled);
+                            batch_aborted = Some(LoopOutcome::Cancelled);
+                            break;
                         }
                         joined = set.join_next() => {
                             match joined {
                                 Some(Ok(item)) => results.push(item),
                                 Some(Err(error)) => {
-                                    return Err(anyhow!("parallel tool task failed: {error}"));
+                                    join_error = Some(anyhow!("parallel tool task failed: {error}"));
+                                    break;
                                 }
                                 None => break,
-                            }
-                            if let Some((index, call_id, name, input, tool, risk)) = pending.next() {
-                                let context = tool_context.clone();
-                                let engine = engine.clone();
-                                let session = session.clone();
-                                let tool_token = crate::preemption::Token::tool_child(
-                                    &batch_token,
-                                    tool_deadline,
-                                );
-                                tool_token
-                                    .set_phase(crate::preemption::Phase::Tool, Some(&name));
-                                set.spawn(async move {
-                                    let started = Instant::now();
-                                    let (mut output, deadline) = execute_parallel_tool(
-                                        tool,
-                                        engine,
-                                        session,
-                                        context,
-                                        tool_token,
-                                        input,
-                                        name.clone(),
-                                    )
-                                    .await;
-                                    output.normalize_failure(&name);
-                                    let duration_ms =
-                                        started.elapsed().as_millis().min(u128::from(u64::MAX))
-                                            as u64;
-                                    (index, call_id, name, output, duration_ms, risk, deadline)
-                                });
                             }
                         }
                     }
                 }
+                if batch_aborted.is_some() || join_error.is_some() {
+                    set.abort_all();
+                    while set.join_next().await.is_some() {}
+                    let reason = join_error
+                        .as_ref()
+                        .map(|error| format!("{error:#}"))
+                        .unwrap_or_else(|| "cancelled during parallel batch".to_string());
+                    cleanup_parallel_prepared(
+                        engine,
+                        session,
+                        spec,
+                        journal,
+                        &mut prepared,
+                        config.approval_mode,
+                        &reason,
+                    )
+                    .await;
+                    if let Some(error) = join_error {
+                        return Err(error);
+                    }
+                    return Ok(batch_aborted.unwrap_or(LoopOutcome::Cancelled));
+                }
+                // Normalize any pre-gate override outputs too, then sort into
+                // original provider call order.
+                for result in &mut results {
+                    result.3.normalize_failure(&result.2);
+                }
                 results.sort_by_key(|(index, _, _, _, _, _, _)| *index);
-                // A per-tool deadline is recorded as that tool's event only.
-                // It never changes session status and never aborts siblings.
                 for (_, _, _, _, _, _, deadline) in &results {
                     if let Some(snapshot) = deadline
                         && snapshot.reason == crate::preemption::Reason::ToolDeadline
@@ -2317,11 +2752,17 @@ pub(in crate::agent) async fn run_loop_body(
                         .await?;
                     }
                 }
-                let mut parallel_metrics = std::collections::HashMap::new();
-                let pending = results
+                let mut parallel_metrics: Vec<(usize, String, String, u64, RiskLevel)> = Vec::new();
+                let pending_outputs = results
                     .into_iter()
-                    .map(|(_, call_id, name, output, duration_ms, risk, _)| {
-                        parallel_metrics.insert(call_id.clone(), (duration_ms, risk));
+                    .map(|(index, call_id, name, output, duration_ms, risk, _)| {
+                        parallel_metrics.push((
+                            index,
+                            call_id.clone(),
+                            name.clone(),
+                            duration_ms,
+                            risk,
+                        ));
                         crate::tool_output::PendingToolOutput {
                             tool_call_id: call_id,
                             tool_name: name,
@@ -2329,45 +2770,54 @@ pub(in crate::agent) async fn run_loop_body(
                         }
                     })
                     .collect::<Vec<_>>();
-                let (mut shaped, _) = shape_tool_output_batch(
+                let (shaped, _next_turn_bytes) = shape_tool_output_batch(
                     engine,
                     session,
                     spec,
                     project,
                     turn_tool_bytes,
-                    pending,
+                    pending_outputs,
                 )
                 .await?;
-                for item in &mut shaped {
-                    let call_id = item.tool_call_id.clone();
-                    let name = item.tool_name.clone();
-                    let output = &mut item.output;
+                let mut failure_loop: Option<(String, u32, String)> = None;
+                for ((index, call_id, name, duration_ms, risk), item) in
+                    parallel_metrics.into_iter().zip(shaped)
+                {
+                    let mut output = item.output;
                     output.annotate_shape_metadata();
-                    if let Some((journal_step, journal_tool)) = journal_pairs.remove(&call_id) {
-                        journal
-                            .tool_completed(engine, &journal_step, &journal_tool, output)
-                            .await?;
-                    }
-                    let (duration_ms, risk) = parallel_metrics
-                        .get(&call_id)
-                        .copied()
-                        .unwrap_or((0, RiskLevel::ReadOnly));
-                    emit(
+                    let (planned, effect_begin, journal_pair, effect_input) = {
+                        let call = &mut prepared[index];
+                        (
+                            call.planned_effect.take(),
+                            call.effect_begin.take(),
+                            call.journal_pair.take(),
+                            call.effect_input.clone(),
+                        )
+                    };
+                    finish_tool_call(
                         engine,
-                        &session.id,
+                        session,
                         spec,
-                        "tool.finished",
-                        tool_finished_payload(
-                            &call_id,
-                            &name,
-                            output,
-                            duration_ms,
-                            Some(risk),
-                            config.approval_mode,
-                            None,
-                        ),
+                        journal,
+                        &call_id,
+                        &name,
+                        &effect_input,
+                        &mut output,
+                        duration_ms,
+                        Some(risk),
+                        config.approval_mode,
+                        None,
+                        planned.as_ref(),
+                        effect_begin,
+                        journal_pair.as_ref(),
+                        Some(("parallel", serde_json::json!(true))),
                     )
                     .await?;
+                    if let Some(stop) = tool_failure_guard.observe(&name, &output)
+                        && failure_loop.is_none()
+                    {
+                        failure_loop = Some((stop.tool, stop.attempts, stop.last_error));
+                    }
                     if top_level {
                         let stored = engine
                             .append_message(
@@ -2379,8 +2829,31 @@ pub(in crate::agent) async fn run_loop_body(
                             )
                             .await?;
                         conversation_ids.push(Some(stored.id));
+                    } else {
+                        conversation_ids.push(None);
                     }
-                    conversation.push(ChatMessage::tool(call_id, output.content.clone()));
+                    conversation.push(ChatMessage::tool(call_id, output.content));
+                }
+                if let Some((tool, attempts, last_error)) = failure_loop {
+                    emit(
+                        engine,
+                        &session.id,
+                        spec,
+                        "agent.tool_failure_loop",
+                        serde_json::json!({
+                            "tool": tool,
+                            "attempts": attempts,
+                            "last_error": last_error,
+                            "parallel": true,
+                        }),
+                    )
+                    .await?;
+                    return Err(anyhow!(
+                        "TOOL_FAILURE_LOOP: tool '{}' failed {} consecutive times; last error: {}. Stop retrying this tool unchanged.",
+                        tool,
+                        attempts,
+                        last_error
+                    ));
                 }
                 emit(
                     engine,
@@ -2452,172 +2925,4 @@ pub(in crate::agent) async fn run_loop_body(
     }
 
     Err(anyhow!("maximum turns reached"))
-}
-
-/// Bounded reorientation reminder cadence. `0` disables the nudge. The default
-/// is deliberately conservative; the message is tail-only and appends no plan,
-/// budget, or approval authority.
-fn focus_nudge_turns() -> u32 {
-    std::env::var("VERLINPARK_FOCUS_NUDGE_TURNS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(6)
-        .min(50)
-}
-
-fn focus_nudge_text(
-    session: &Session,
-    spec: &AgentSpec,
-    contract: Option<&crate::contract::TaskContract>,
-    readiness: Option<&vp_protocol::types::ReadinessSnapshot>,
-) -> String {
-    let goal = truncate_chars(session.goal.trim(), 300);
-    let mut text = format!("[focus] Reorient before the next action. Objective: {goal}");
-    if let Some(task_id) = spec.task_id.as_deref() {
-        text.push_str(&format!(" Task: {task_id}"));
-        if let Some(title) = spec.title.as_deref() {
-            text.push_str(&format!(" ({title})"));
-        }
-    }
-    let paths = contract
-        .map(|contract| {
-            contract
-                .allowed_paths
-                .iter()
-                .take(6)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .filter(|paths| !paths.is_empty())
-        .unwrap_or_else(|| spec.write_scope.iter().take(6).cloned().collect());
-    if !paths.is_empty() {
-        text.push_str(&format!(" Write scope: {}.", paths.join(", ")));
-    }
-    if let Some(contract) = contract {
-        let acceptance = contract
-            .acceptance
-            .iter()
-            .take(5)
-            .cloned()
-            .collect::<Vec<_>>();
-        if !acceptance.is_empty() {
-            text.push_str(&format!(" Acceptance evidence: {}.", acceptance.join("; ")));
-        }
-    }
-    if let Some(readiness) = readiness {
-        text.push_str(&focus_evidence_text(readiness));
-    }
-    text.push_str(
-        " Evidence rule: use tools before claiming results; never claim tests, commits, or merges you did not run or create. Next: state the current evidence, the next concrete action, and any blocker.",
-    );
-    truncate_chars(&text, 1_200)
-}
-
-/// Compact, deterministic evidence summary for the focus nudge. It is derived
-/// read-only state: a missing field is omitted rather than guessed, and a
-/// failed test is stated as `FAILED` so the agent cannot accidentally treat a
-/// stale or failing check as success.
-fn focus_evidence_text(readiness: &vp_protocol::types::ReadinessSnapshot) -> String {
-    let mut parts = vec![format!("level={}", readiness.level)];
-    if let Some(test) = readiness.latest_test.as_deref() {
-        let verdict = match readiness.latest_test_passed {
-            Some(true) => "passed",
-            Some(false) => "FAILED",
-            None => "unknown",
-        };
-        parts.push(format!("tests={verdict} ({})", truncate_chars(test, 80)));
-    }
-    if let Some(verifier) = readiness.verifier.as_deref() {
-        parts.push(format!("verifier={}", truncate_chars(verifier, 60)));
-    }
-    if let Some(merge) = readiness.merge.as_deref() {
-        parts.push(format!("merge={}", truncate_chars(merge, 40)));
-    }
-    if !readiness.blockers.is_empty() {
-        let blockers = readiness
-            .blockers
-            .iter()
-            .take(2)
-            .map(|blocker| truncate_chars(blocker, 120))
-            .collect::<Vec<_>>()
-            .join("; ");
-        parts.push(format!("blockers={blockers}"));
-    }
-    if !readiness.changed_paths.is_empty() {
-        parts.push(format!(
-            "session_changed_paths={}",
-            readiness.changed_paths.len()
-        ));
-    }
-    if !readiness.remaining_work.is_empty() {
-        parts.push(format!("open_tasks={}", readiness.remaining_work.len()));
-    }
-    format!(" Evidence snapshot (session-level): {}.", parts.join("; "))
-}
-
-fn truncate_chars(value: &str, limit: usize) -> String {
-    let mut chars = value.chars();
-    let truncated = chars.by_ref().take(limit).collect::<String>();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn readiness() -> vp_protocol::types::ReadinessSnapshot {
-        vp_protocol::types::ReadinessSnapshot {
-            session_id: "ses-1".into(),
-            level: "blocked".into(),
-            shippable: false,
-            mergeable: false,
-            latest_commit: Some("abc123".into()),
-            latest_test: Some("test failed · 2026-12-10T00:00:00Z".into()),
-            latest_test_passed: Some(false),
-            verifier: Some("approved · queue entry".into()),
-            merge: Some("conflict".into()),
-            changed_paths: vec!["src/lib.rs".into(), "src/main.rs".into()],
-            remaining_work: vec!["T1: running".into(), "T2: pending".into()],
-            blockers: vec![
-                "merge queue T1 conflict: rebase required".into(),
-                "1 pending approval(s) require operator attention".into(),
-            ],
-            partial_delivery: None,
-            generated_at: "2026-12-10T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn focus_evidence_marks_failed_tests_and_blockers() {
-        let text = focus_evidence_text(&readiness());
-        assert!(text.contains("Evidence snapshot (session-level): level=blocked"));
-        assert!(text.contains("tests=FAILED"));
-        assert!(text.contains("verifier=approved"));
-        assert!(text.contains("merge=conflict"));
-        assert!(text.contains("blockers=merge queue T1 conflict"));
-        assert!(text.contains("session_changed_paths=2"));
-        assert!(text.contains("open_tasks=2"));
-        assert!(text.chars().count() <= 1_000, "{text}");
-    }
-
-    #[test]
-    fn focus_evidence_omits_absent_fields() {
-        let mut snapshot = readiness();
-        snapshot.level = "none".into();
-        snapshot.latest_test = None;
-        snapshot.latest_test_passed = None;
-        snapshot.verifier = None;
-        snapshot.merge = None;
-        snapshot.changed_paths.clear();
-        snapshot.remaining_work.clear();
-        snapshot.blockers.clear();
-        let text = focus_evidence_text(&snapshot);
-        assert_eq!(text, " Evidence snapshot (session-level): level=none.");
-        assert!(!text.contains("tests="));
-        assert!(!text.contains("blockers="));
-    }
 }

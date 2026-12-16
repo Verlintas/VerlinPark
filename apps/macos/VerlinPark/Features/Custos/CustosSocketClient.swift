@@ -365,34 +365,49 @@ struct CustosUnixSocketClient: CustosStatusProviding, CustosDiagnosticsProviding
             throw CustosSocketError.connectFailed(lastError())
         }
 
-        var receiveTimeout = timeval(tv_sec: Int(timeout), tv_usec: 0)
-        var sendTimeout = timeval(tv_sec: Int(timeout), tv_usec: 0)
-        setsockopt(
+        var receiveTimeout = timeoutValue(timeout)
+        var sendTimeout = timeoutValue(timeout)
+        guard setsockopt(
             descriptor,
             SOL_SOCKET,
             SO_RCVTIMEO,
             &receiveTimeout,
             socklen_t(MemoryLayout<timeval>.size)
-        )
-        setsockopt(
+        ) == 0, setsockopt(
             descriptor,
             SOL_SOCKET,
             SO_SNDTIMEO,
             &sendTimeout,
             socklen_t(MemoryLayout<timeval>.size)
-        )
+        ) == 0 else {
+            throw CustosSocketError.connectFailed(lastError())
+        }
 
         var noSignal: Int32 = 1
-        setsockopt(
+        guard setsockopt(
             descriptor,
             SOL_SOCKET,
             SO_NOSIGPIPE,
             &noSignal,
             socklen_t(MemoryLayout<Int32>.size)
-        )
+        ) == 0 else {
+            throw CustosSocketError.connectFailed(lastError())
+        }
 
         keepOpen = true
         return descriptor
+    }
+
+    /// Converts a possibly fractional timeout into `timeval` without truncating
+    /// `tv_usec` (a zero `timeval` means "block forever" on Darwin).
+    static func timeoutValue(_ timeout: TimeInterval) -> timeval {
+        let sanitized = max(0.001, timeout)
+        let seconds = floor(sanitized)
+        let microseconds = max(
+            1,
+            min(999_999, Int32(((sanitized - seconds) * 1_000_000).rounded()))
+        )
+        return timeval(tv_sec: Int(seconds), tv_usec: microseconds)
     }
 
     private static func writeAll(_ data: Data, descriptor: Int32) throws {
@@ -421,13 +436,19 @@ struct CustosUnixSocketClient: CustosStatusProviding, CustosDiagnosticsProviding
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
 
-        while data.count <= limit {
+        while true {
             let count = buffer.withUnsafeMutableBytes { bytes in
                 Darwin.read(descriptor, bytes.baseAddress, bytes.count)
             }
             if count > 0 {
                 data.append(contentsOf: buffer[0 ..< count])
+                if data.count > limit {
+                    throw CustosSocketError.malformedResponse("response exceeded 1 MiB")
+                }
                 if let newline = data.firstIndex(of: 0x0A) {
+                    guard newline <= limit else {
+                        throw CustosSocketError.malformedResponse("response exceeded 1 MiB")
+                    }
                     return Data(data[..<newline])
                 }
             } else if count == 0 {

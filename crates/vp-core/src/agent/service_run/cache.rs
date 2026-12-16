@@ -152,7 +152,7 @@ impl AgentService {
                 "session must be idle, failed, or cancelled before an explicit cache warm"
             );
         }
-        let _control = self.begin_manual_operation(session_id)?;
+        let control = self.begin_manual_operation(session_id)?;
         let result = async {
             let agents = self.engine.list_agents(session_id).await?;
             let agent = agents.into_iter().find(|agent| agent.role == role.as_str());
@@ -183,24 +183,7 @@ impl AgentService {
                 ..
             } = assembly;
             let tools = frozen_bundle.tools.clone();
-            let budget = SessionBudget::new(
-                session.token_budget,
-                session.tokens_in + session.tokens_out,
-                AgentCaps {
-                    managers: config.max_managers,
-                    workers: config.max_workers,
-                    labour: config.max_labour,
-                },
-            )
-            .with_cost(session.cost_budget_usd, session.cost_spent_usd)
-            .with_time(session.time_budget_secs)
-            .with_unlimited_flag(self.engine.unlimited_flag(&session.id, session.unlimited))
-            .with_scaling_slots(self.engine.scaling_slots(
-                &session.id,
-                &session.project_id,
-                config.max_workers,
-                config.max_labour,
-            ));
+            let budget = load_session_budget(&self.engine, &session, Some(&config)).await?;
             if budget.exhausted() {
                 anyhow::bail!("session budget is exhausted; cache warm needs provider tokens");
             }
@@ -209,6 +192,7 @@ impl AgentService {
                 &config,
                 &session,
                 &spec,
+                &control,
                 &budget,
                 &sections,
                 &tools,

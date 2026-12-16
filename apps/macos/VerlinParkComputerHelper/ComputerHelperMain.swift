@@ -193,21 +193,12 @@ private final class ComputerController {
         case .type:
             result = try input.typeText(TypeSpec.parse(request.params))
         case .key:
-            let rawKey = try ParamReader.requiredString(request.params, "key", max: 32)
-            let modifiers = try (ParamReader.optionalStringArray(
-                request.params,
-                "modifiers",
-                maxItems: ComputerProtocol.maxModifiers,
-                maxItemBytes: 24
-            )) ?? []
+            let spec = try KeySpec.parse(request.params)
             let allowDestructive = try (ParamReader.optionalBool(
                 request.params,
                 "allow_destructive"
             )) ?? false
-            result = try input.key(
-                KeySpec(key: rawKey, modifiers: modifiers),
-                allowDestructive: allowDestructive
-            )
+            result = try input.key(spec, allowDestructive: allowDestructive)
         case .scroll:
             result = try input.scroll(ScrollSpec.parse(request.params))
         case .drag:

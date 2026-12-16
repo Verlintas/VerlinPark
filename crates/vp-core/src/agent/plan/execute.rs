@@ -398,6 +398,10 @@ pub(in crate::agent) async fn execute_team_plan(
 
         let mut prepared = Vec::new();
         let mut worker_slots = Vec::new();
+        // At most one task in a batch may use each shared Worker workspace
+        // worktree. Additional same-workspace tasks get isolated task
+        // worktrees so their commits/verification can never cross-contaminate.
+        let mut claimed_workspaces = std::collections::HashSet::new();
         let claimed_ids = claimed
             .iter()
             .map(|task| task.task_id.clone())
@@ -409,13 +413,22 @@ pub(in crate::agent) async fn execute_team_plan(
                 // only the claims need settling.
                 let detail = format!("plan batch setup failed: {error:#}");
                 for task_id in &claimed_ids {
-                    if let Err(finish_error) = record_scheduled_task_finish(
+                    let payload = serde_json::json!({
+                        "task_id": task_id,
+                        "task_status": "failed",
+                        "summary": truncate(&detail),
+                        "reason": "batch_setup_failed",
+                    });
+                    if let Err(finish_error) = finish_task_and_emit(
                         engine,
                         &session.id,
                         plan_seq,
+                        leader_spec,
                         task_id,
                         "failed",
                         Some(&detail),
+                        payload,
+                        &mut statuses,
                     )
                     .await
                     {
@@ -457,6 +470,11 @@ pub(in crate::agent) async fn execute_team_plan(
                     .iter()
                     .map(|scope| normalize_scope(scope))
                     .collect::<Vec<_>>();
+                // Reject unsupported glob scopes at the execution boundary;
+                // empty scope remains the documented legacy unrestricted form
+                // and is serialized alone by select_plan_batch.
+                worktree::validate_scope_entries(&write_scope, false)
+                    .map_err(|error| anyhow!("task {} write_scope: {error}", task.id))?;
                 let worker_name = format!("{} · {}", task.department, truncate_to(&task.title, 48));
                 let Some((_ordinal, slot)) = budget.reserve_slot(AgentRole::Worker) else {
                     return Err(anyhow!("the Worker cap for this session has been reached"));
@@ -482,13 +500,28 @@ pub(in crate::agent) async fn execute_team_plan(
                         Some(task.department.clone()),
                     )
                     .await?;
-                let workspace_binding = engine
+                let mut workspace_fallback_shared = false;
+                let workspace_binding = match engine
                     .attach_worker_workspace_for_run(
                         &session.id,
                         None,
                         Some(task.department.as_str()),
                     )
-                    .await?;
+                    .await?
+                {
+                    Some(binding) => {
+                        if super::support::claim_batch_workspace(
+                            &mut claimed_workspaces,
+                            &binding.workspace.id,
+                        ) {
+                            Some(binding)
+                        } else {
+                            workspace_fallback_shared = true;
+                            None
+                        }
+                    }
+                    None => None,
+                };
                 let (worker_identity_id, worker_identity_generation) =
                     match workspace_binding.as_ref() {
                         Some(binding) => {
@@ -589,6 +622,19 @@ pub(in crate::agent) async fn execute_team_plan(
                     }),
                 )
                 .await?;
+                if workspace_fallback_shared {
+                    emit(
+                        engine,
+                        &session.id,
+                        &worker_spec,
+                        "agent.workspace.fallback",
+                        serde_json::json!({
+                            "reason": "concurrent batch task shares the workspace worktree; using an isolated task worktree",
+                            "mode": "isolated_task_worktree",
+                        }),
+                    )
+                    .await?;
+                }
                 statuses.insert(task.id.clone(), "running".to_string());
                 let dependency_brief = task_dependency_brief(task, &statuses, &plan_results);
                 let coordination = coordination_brief_for_agent(
@@ -698,6 +744,19 @@ pub(in crate::agent) async fn execute_team_plan(
         let mut abort: Option<PlanAbort> = None;
         for (index, result) in results.into_iter().enumerate() {
             let (task, worker_spec, manager_spec, objective, acceptance, _) = &prepared[index];
+            let prior_abort = if abort
+                .as_ref()
+                .is_some_and(|abort| abort.settles_remaining_tasks())
+            {
+                abort.as_ref().map(|abort| {
+                    (
+                        abort.interrupted_batch_status(),
+                        abort.interrupted_batch_reason(),
+                    )
+                })
+            } else {
+                None
+            };
             match result {
                 Ok(LoopOutcome::Final(summary)) => {
                     let summary = if summary.trim().is_empty() {
@@ -749,6 +808,50 @@ pub(in crate::agent) async fn execute_team_plan(
                         }
                         if session_cancelled {
                             abort = Some(PlanAbort::Cancelled);
+                        }
+                        continue;
+                    }
+                    if let Some((aborted_status, aborted_reason)) = prior_abort.as_ref() {
+                        let aborted_status = *aborted_status;
+                        let aborted_reason = aborted_reason.as_str();
+                        // A sibling already recorded a session-scope abort;
+                        // do not verify/integrate this completed run. Settle
+                        // it explicitly without losing the event/projection
+                        // consistency.
+                        let payload = serde_json::json!({
+                            "task_id": task.id,
+                            "task_status": aborted_status,
+                            "reason": aborted_reason,
+                            "summary": truncate(&summary),
+                            "sibling_abort": true,
+                        });
+                        let applied = finish_task_and_emit(
+                            engine,
+                            &session.id,
+                            plan_seq,
+                            worker_spec,
+                            &task.id,
+                            aborted_status,
+                            Some(aborted_reason),
+                            payload,
+                            &mut statuses,
+                        )
+                        .await?;
+                        if applied.is_some() {
+                            engine
+                                .update_agent_status(
+                                    &worker_spec.id,
+                                    if aborted_status == "cancelled" {
+                                        "cancelled"
+                                    } else {
+                                        "failed"
+                                    },
+                                )
+                                .await?;
+                            reports.push(format!(
+                                "{} [{}]: {}",
+                                task.id, aborted_status, aborted_reason
+                            ));
                         }
                         continue;
                     }

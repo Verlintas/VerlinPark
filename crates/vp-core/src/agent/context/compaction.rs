@@ -7,36 +7,118 @@ important tool results and test outcomes, open tasks and blockers, and exact ide
 that would be costly to rediscover. Be concise and factual. Do not invent work, results, or files. \
 Return only the summary text.";
 
+/// Bound one rendered transcript chunk so its estimated token count never
+/// exceeds `max_tokens` (the budget can be tiny in tests or on small model
+/// windows). Walks UTF-8 boundaries only.
+fn bound_transcript_part(part: String, max_tokens: u64) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if estimate_context_tokens(&part) <= max_tokens {
+        return part;
+    }
+    let chars = part.chars().collect::<Vec<_>>();
+    let suffix = "… [truncated]";
+    let use_suffix = estimate_context_tokens(suffix) < max_tokens;
+    let fitted = |count: usize| -> String {
+        let prefix = chars[..count].iter().collect::<String>();
+        if use_suffix {
+            format!("{prefix}{suffix}")
+        } else {
+            prefix
+        }
+    };
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if estimate_context_tokens(&fitted(mid)) <= max_tokens {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    fitted(low)
+}
+
 pub(in crate::agent) fn compaction_transcript(messages: &[ChatMessage], max_tokens: u64) -> String {
-    const PER_MESSAGE: usize = 4_000;
+    const PER_MESSAGE_CHARS: usize = 2_000;
+    const PER_TOOL_ARGUMENT_CHARS: usize = 600;
+    const MAX_TOOL_CALLS_PER_MESSAGE: usize = 16;
+    if max_tokens == 0 {
+        return String::new();
+    }
     let mut rendered = Vec::new();
     let mut used = 0u64;
     let mut omitted = false;
     // Keep the most recent (most relevant) summarized messages when the
-    // transcript would not fit the summarizer's own context window.
+    // transcript would not fit the summarizer's own context window. Tool-call
+    // arguments are bounded per call as well as by the total budget so a huge
+    // write_file payload cannot blow the summarizer context.
     for message in messages.iter().rev() {
         let mut part = String::new();
         part.push_str(&message.role);
         part.push_str(": ");
-        part.push_str(&truncate_to(&message.content, PER_MESSAGE));
+        part.push_str(&truncate_to(&message.content, PER_MESSAGE_CHARS));
         part.push('\n');
         if let Some(tool_calls) = &message.tool_calls {
-            part.push_str("tool_calls: ");
-            part.push_str(&serde_json::to_string(tool_calls).unwrap_or_default());
-            part.push('\n');
+            part.push_str("tool_calls:\n");
+            for (index, call) in tool_calls
+                .iter()
+                .take(MAX_TOOL_CALLS_PER_MESSAGE)
+                .enumerate()
+            {
+                part.push_str(&format!(
+                    "- #{} {} id={} args={}\n",
+                    index,
+                    call.name,
+                    truncate_to(&call.id, 120),
+                    truncate_to(&call.arguments, PER_TOOL_ARGUMENT_CHARS)
+                ));
+            }
+            if tool_calls.len() > MAX_TOOL_CALLS_PER_MESSAGE {
+                part.push_str(&format!(
+                    "… {} more tool calls omitted\n",
+                    tool_calls.len() - MAX_TOOL_CALLS_PER_MESSAGE
+                ));
+            }
         }
         if let Some(tool_call_id) = &message.tool_call_id {
             part.push_str("tool_call_id: ");
-            part.push_str(tool_call_id);
+            part.push_str(&truncate_to(tool_call_id, 120));
             part.push('\n');
         }
+        // Reserve room for the omission banner once at least one message was
+        // kept. The first (newest) message is also bounded, never unbounded.
+        let banner_tokens =
+            estimate_context_tokens("… older messages omitted at the compaction limit …\n");
+        let remaining = if rendered.is_empty() {
+            max_tokens
+        } else {
+            max_tokens
+                .saturating_sub(used)
+                .saturating_sub(banner_tokens)
+        };
         let tokens = estimate_context_tokens(&part);
-        if used.saturating_add(tokens) > max_tokens && !rendered.is_empty() {
-            omitted = true;
-            break;
+        if tokens > remaining {
+            if rendered.is_empty() {
+                rendered.push(bound_transcript_part(part, remaining));
+                used = estimate_context_tokens(&rendered[0]);
+            } else if remaining > 0 {
+                part = bound_transcript_part(part, remaining);
+                rendered.push(part);
+                omitted = true;
+                // Older messages may still be smaller; the per-part budget is
+                // capped by remaining so stop after filling the window.
+                break;
+            } else {
+                omitted = true;
+                break;
+            }
+        } else {
+            used = used.saturating_add(tokens);
+            rendered.push(part);
         }
-        used = used.saturating_add(tokens);
-        rendered.push(part);
     }
     rendered.reverse();
     let mut transcript = String::new();
@@ -44,7 +126,21 @@ pub(in crate::agent) fn compaction_transcript(messages: &[ChatMessage], max_toke
         transcript.push_str("… older messages omitted at the compaction limit …\n");
     }
     transcript.extend(rendered);
+    // Final safety clamp for tiny budgets where the banner itself consumed
+    // part of the estimate.
+    if estimate_context_tokens(&transcript) > max_tokens {
+        transcript = bound_transcript_part(transcript, max_tokens);
+    }
     transcript
+}
+
+pub(in crate::agent) struct CompactionCompletion {
+    text: String,
+    usage: TokenUsage,
+    error: Option<anyhow::Error>,
+    cancelled: bool,
+    preempted: bool,
+    stream_started: bool,
 }
 
 pub(in crate::agent) async fn collect_compaction_completion(
@@ -52,60 +148,150 @@ pub(in crate::agent) async fn collect_compaction_completion(
     request: &ChatRequest,
     idle_timeout: Duration,
     control: &RunControl,
-) -> Result<(String, TokenUsage)> {
-    let mut stream = provider
-        .stream_chat(request.clone())
-        .await
-        .context("starting context compaction stream")?;
+) -> CompactionCompletion {
+    let mut completion = CompactionCompletion {
+        text: String::new(),
+        usage: TokenUsage::default(),
+        error: None,
+        cancelled: false,
+        preempted: false,
+        stream_started: false,
+    };
+    let preempt = control.preempt.clone();
+    preempt.set_phase(crate::preemption::Phase::Provider, None);
     let mut cancel_rx = control.subscribe();
-    let mut text = String::new();
-    let mut usage = TokenUsage::default();
-    loop {
-        if control.is_cancelled() {
-            anyhow::bail!("context compaction cancelled");
+    if *cancel_rx.borrow() || control.is_cancelled() {
+        completion.cancelled = true;
+        return completion;
+    }
+    if preempt.is_preempted() {
+        completion.preempted = true;
+        return completion;
+    }
+    let setup = tokio::select! {
+        changed = cancel_rx.changed() => {
+            let _ = changed;
+            completion.cancelled = *cancel_rx.borrow() || control.is_cancelled();
+            if !completion.cancelled {
+                completion.error = Some(anyhow!("context compaction stream closed before start"));
+            }
+            return completion;
         }
+        _ = preempt.cancelled() => {
+            completion.preempted = true;
+            return completion;
+        }
+        result = tokio::time::timeout(
+            idle_timeout,
+            provider.stream_chat_preemptible(request.clone(), Some(preempt.clone())),
+        ) => result,
+    };
+    let mut stream = match setup {
+        Ok(Ok(stream)) => {
+            completion.stream_started = true;
+            stream
+        }
+        Ok(Err(error)) => {
+            if error.is_preempted() {
+                completion.preempted = true;
+            } else {
+                completion.error =
+                    Some(anyhow!(error).context("starting context compaction stream"));
+            }
+            return completion;
+        }
+        Err(_) => {
+            completion.error = Some(anyhow!(
+                "context compaction stream was idle for {}s",
+                idle_timeout.as_secs()
+            ));
+            return completion;
+        }
+    };
+    const MAX_COMPACTION_TEXT_BYTES: usize = 32_768;
+    const MAX_COMPACTION_EVENTS: usize = 16_384;
+    let mut capped = false;
+    let mut event_count = 0usize;
+    loop {
+        if *cancel_rx.borrow() || control.is_cancelled() {
+            completion.cancelled = true;
+            break;
+        }
+        if preempt.is_preempted() {
+            completion.preempted = true;
+            break;
+        }
+        if event_count >= MAX_COMPACTION_EVENTS {
+            break;
+        }
+        event_count = event_count.saturating_add(1);
         let item = tokio::select! {
             changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    anyhow::bail!("context compaction cancelled");
+                if changed.is_err() || *cancel_rx.borrow() || control.is_cancelled() {
+                    completion.cancelled = true;
+                    break;
                 }
                 continue;
             }
+            _ = preempt.cancelled() => {
+                completion.preempted = true;
+                break;
+            }
             item = tokio::time::timeout(idle_timeout, stream.next()) => match item {
                 Ok(item) => item,
-                Err(_) => anyhow::bail!(
-                    "context compaction stream was idle for {}s",
-                    idle_timeout.as_secs()
-                ),
+                Err(_) => {
+                    completion.error = Some(anyhow!(
+                        "context compaction stream was idle for {}s",
+                        idle_timeout.as_secs()
+                    ));
+                    break;
+                }
             },
         };
         let Some(item) = item else {
             break;
         };
-        match item? {
-            StreamEvent::TextDelta(delta) => {
-                text.push_str(&delta);
-                if text.len() >= 32_768 {
-                    break;
+        match item {
+            Ok(StreamEvent::TextDelta(delta)) => {
+                if !capped {
+                    let remaining = MAX_COMPACTION_TEXT_BYTES.saturating_sub(completion.text.len());
+                    if delta.len() <= remaining {
+                        completion.text.push_str(&delta);
+                    } else {
+                        let mut end = remaining.min(delta.len());
+                        while end > 0 && !delta.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        completion.text.push_str(&delta[..end]);
+                    }
+                    if completion.text.len() >= MAX_COMPACTION_TEXT_BYTES {
+                        capped = true;
+                    }
                 }
+                // Continue draining after the cap so provider usage/Done still
+                // reaches the usage ledger; text is not stored past the bound.
             }
-            StreamEvent::Usage {
+            Ok(StreamEvent::Usage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
-            } => {
-                usage.add(
+            }) => {
+                completion.usage.add(
                     input_tokens,
                     output_tokens,
                     cache_read_tokens,
                     cache_write_tokens,
                 );
             }
-            StreamEvent::ToolCall(_) | StreamEvent::Done => {}
+            Ok(StreamEvent::ToolCall(_)) | Ok(StreamEvent::Done) => {}
+            Err(error) => {
+                completion.error = Some(anyhow!(error).context("context compaction stream failed"));
+                break;
+            }
         }
     }
-    Ok((text, usage))
+    completion
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,8 +389,9 @@ pub(in crate::agent) struct SummaryCall {
 }
 
 /// Run exactly one summarizer call under the session budget. `Ok(None)` means
-/// a token reservation could not be granted; the caller falls back to a rolling
-/// trim. This never starts a second agent run.
+/// a token/cost reservation could not be granted or the provider returned an
+/// empty summary; the caller falls back to a rolling trim. This never starts a
+/// second agent run.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::agent) async fn run_compaction_summary(
     engine: &Engine,
@@ -230,31 +417,53 @@ pub(in crate::agent) async fn run_compaction_summary(
         temperature: Some(0.2),
         tools: Vec::new(),
     };
-    let reservation = budget
-        .token_limit()
-        .is_some()
-        .then(|| budget.reserve_tokens(estimate_request_tokens(&request).saturating_add(1024)))
-        .flatten();
-    if !(budget.is_unlimited() || budget.token_limit().is_none() || reservation.is_some()) {
-        return Ok(None);
-    }
-    let outcome = collect_compaction_completion(
+    let prices = role_prices(config, spec.role);
+    let estimate_input = estimate_request_tokens(&request);
+    let reserve_tokens = !budget.is_unlimited() && budget.token_limit().is_some();
+    let token_reservation = if reserve_tokens {
+        match budget.reserve_tokens(estimate_input.saturating_add(1024)) {
+            Some(reservation) => Some(reservation),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    // Cost is reserved with the same conservative input-side pricing as the
+    // run loop. A cost cap with no headroom falls back to trim without a
+    // provider call.
+    let cost_reservation = match budget.reserve_cost(estimate_input, 1024, prices) {
+        Ok(reservation) => reservation,
+        Err(()) => return Ok(None),
+    };
+    let completion = collect_compaction_completion(
         config.provider.as_ref(),
         &request,
         Duration::from_secs(config.provider_idle_timeout_secs),
         control,
     )
     .await;
-    let (summary, usage) = match outcome {
-        Ok(value) => value,
-        Err(error) => {
-            drop(reservation);
+    let CompactionCompletion {
+        text,
+        usage,
+        error,
+        cancelled,
+        preempted,
+        stream_started,
+    } = completion;
+    let summary = text.trim();
+    let billable = !usage.is_empty()
+        || !summary.is_empty()
+        || (stream_started && (error.is_some() || cancelled || preempted));
+    if !billable {
+        if cancelled {
+            anyhow::bail!("context compaction cancelled");
+        }
+        if preempted {
+            anyhow::bail!("context compaction preempted during provider stream");
+        }
+        if let Some(error) = error {
             return Err(error);
         }
-    };
-    let summary = summary.trim();
-    if summary.is_empty() {
-        drop(reservation);
         return Ok(None);
     }
     let (input_tokens, output_tokens, cache_read, cache_write, estimated_usage) =
@@ -267,21 +476,9 @@ pub(in crate::agent) async fn run_compaction_summary(
                 false,
             )
         } else {
-            (
-                estimate_request_tokens(&request),
-                estimate_text_tokens(summary),
-                0,
-                0,
-                true,
-            )
+            (estimate_input, estimate_text_tokens(summary), 0, 0, true)
         };
-    let cost = usage_cost(
-        input_tokens,
-        output_tokens,
-        cache_read,
-        cache_write,
-        role_prices(config, spec.role),
-    );
+    let cost = usage_cost(input_tokens, output_tokens, cache_read, cache_write, prices);
     engine
         .record_agent_usage_with_cache(
             &session.id,
@@ -299,10 +496,33 @@ pub(in crate::agent) async fn run_compaction_summary(
             cost,
         )
         .await?;
-    if let Some(reservation) = reservation {
-        let _ = reservation.settle(input_tokens.saturating_add(output_tokens));
+    let mut budget_exceeded = false;
+    if let Some(reservation) = token_reservation
+        && reservation.settle(input_tokens.saturating_add(output_tokens))
+    {
+        budget_exceeded = true;
     }
-    budget.add_cost(cost);
+    let cost_exceeded = if let Some(reservation) = cost_reservation {
+        reservation.settle(cost)
+    } else {
+        budget.add_cost(cost)
+    };
+    budget_exceeded |= cost_exceeded;
+    if cancelled {
+        anyhow::bail!("context compaction cancelled");
+    }
+    if preempted {
+        anyhow::bail!("context compaction preempted during provider stream");
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if budget_exceeded {
+        anyhow::bail!("session budget was exceeded during context compaction");
+    }
+    if summary.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(SummaryCall {
         summary: summary.to_string(),
         input_tokens,
@@ -391,7 +611,13 @@ pub(in crate::agent) async fn compact_context_if_needed(
                 .prepared
                 .as_ref()
                 .is_some_and(|prepared| prepared.key == key);
-            if !already_valid && !runtime.failed_prepare_keys.contains(&key.stable_id()) {
+            if !already_valid
+                && !runtime.failed_prepare_keys.contains(&key.stable_id())
+                && !runtime
+                    .failed_prepare_keys
+                    .contains(&format!("sync:{}", key.stable_id()))
+                && !runtime.failed_prepare_keys.contains("sync-summary-failed")
+            {
                 let transcript = compaction_transcript(
                     &conversation[..cut],
                     compaction_transcript_budget(config, spec, calibration),
@@ -429,7 +655,9 @@ pub(in crate::agent) async fn compact_context_if_needed(
                         )
                         .await?;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        runtime.failed_prepare_keys.insert(key.stable_id());
+                    }
                     Err(error) => {
                         runtime.failed_prepare_keys.insert(key.stable_id());
                         emit(
@@ -478,17 +706,40 @@ pub(in crate::agent) async fn compact_context_if_needed(
         });
     let cache_epoch_after = cache_epoch_before.clone();
     let cache_epoch_recorded = cache_epoch_before.is_some();
+    let cache_epoch_changed = cache_epoch_before != cache_epoch_after;
     let conversation_tokens_before_cache = estimate_messages_tokens(conversation);
     let state = load_compaction_structured_state(engine, session, spec).await;
+    // Work on private copies: the live conversation must not be mutated
+    // unless a real `context.compacted` boundary is committed (or, for a
+    // child/ephemeral run, until the in-memory result is final). Early
+    // no-op returns therefore leave the caller's conversation byte-identical.
+    let mut working = conversation.clone();
+    let mut working_ids = conversation_ids.clone();
+    if working_ids.len() < working.len() {
+        working_ids.resize(working.len(), None);
+    } else if working_ids.len() > working.len() {
+        working_ids.truncate(working.len());
+    }
     let mut estimated = estimated_before;
     let mut summarized_messages = 0usize;
     let mut dropped_messages = 0usize;
-    let mut has_model_summary = conversation
+    // Identify a loaded compaction summary/structured-state block by an
+    // explicit marker plus a synthetic (`None`) id, never by raw content alone
+    // or by the first id being None (a child objective is also `None`).
+    let first_id_is_none = working_ids.first().is_some_and(Option::is_none);
+    let first_content = working
         .first()
-        .is_some_and(|message| message.content.starts_with("Earlier conversation summary"));
-    // Preserve a summary already loaded at the head of the conversation.
-    let mut summary_text = if conversation_ids.first().is_some_and(Option::is_none) {
-        conversation.first().map(|message| message.content.clone())
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    let first_is_model_summary = first_id_is_none
+        && first_content.starts_with("Earlier conversation summary")
+        && (first_content.starts_with("Earlier conversation summary (auto-compacted from")
+            || first_content.contains(STRUCTURED_STATE_START));
+    let first_is_state_block =
+        first_id_is_none && first_content.starts_with(STRUCTURED_STATE_START);
+    let mut has_model_summary = first_is_model_summary;
+    let mut summary_text = if first_is_model_summary || first_is_state_block {
+        Some(first_content)
     } else {
         None
     };
@@ -497,6 +748,7 @@ pub(in crate::agent) async fn compact_context_if_needed(
     let mut usage_estimated = true;
     let mut background_reuse = false;
     let mut fallback_to_sync = false;
+    let mut sync_summary_failed = false;
 
     if strategy == ContextStrategy::Summarize
         && (force || (compact_threshold > 0 && estimated >= compact_threshold))
@@ -505,23 +757,14 @@ pub(in crate::agent) async fn compact_context_if_needed(
         // after it stay in the retained tail, so reuse does not require the
         // current ideal cut to equal the prepared cut.
         let (prepared, had_prepared) =
-            runtime.take_reusable(config, spec, prefix_hash, state.plan_revision, conversation);
+            runtime.take_reusable(config, spec, prefix_hash, state.plan_revision, &working);
         let cut = prepared
             .as_ref()
             .map(|prepared| prepared.key.cut)
-            .or_else(|| safe_context_cut_with_tokens(conversation, keep_messages, keep_tokens, 0));
+            .or_else(|| safe_context_cut_with_tokens(&working, keep_messages, keep_tokens, 0));
         fallback_to_sync = had_prepared && prepared.is_none();
-        if let Some(cut) = cut
-            && let Some(through) = if conversation_ids.is_empty() {
-                Some(None)
-            } else {
-                conversation_ids
-                    .get(cut.saturating_sub(1))
-                    .cloned()
-                    .flatten()
-                    .map(Some)
-            }
-        {
+        if let Some(cut) = cut {
+            let through = working_ids.get(cut.saturating_sub(1)).cloned().flatten();
             let state_block = render_structured_state(&state);
             let mut model_summary: Option<String> = None;
             let mut call_usage = None;
@@ -534,31 +777,74 @@ pub(in crate::agent) async fn compact_context_if_needed(
                 ));
                 background_reuse = true;
             } else {
-                let transcript = compaction_transcript(
-                    &conversation[..cut],
-                    compaction_transcript_budget(config, spec, calibration),
+                let key = prepared_summary_key(
+                    config,
+                    spec,
+                    prefix_hash,
+                    state.plan_revision,
+                    &working,
+                    cut,
                 );
-                match run_compaction_summary(
-                    engine, config, session, spec, budget, control, transcript,
-                )
-                .await
+                let sync_failure_key = format!("sync:{}", key.stable_id());
+                if runtime.failed_prepare_keys.contains(&sync_failure_key)
+                    || runtime.failed_prepare_keys.contains("sync-summary-failed")
                 {
-                    Ok(Some(call)) => {
-                        model_summary = Some(call.summary);
-                        call_usage = Some((call.input_tokens, call.output_tokens, call.estimated));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        emit(
-                            engine,
-                            &session.id,
-                            spec,
-                            "context.compact_failed",
-                            serde_json::json!({
-                                "error": truncate(&format!("{error:#}")),
-                            }),
-                        )
-                        .await?;
+                    sync_summary_failed = true;
+                } else {
+                    let transcript = compaction_transcript(
+                        &working[..cut],
+                        compaction_transcript_budget(config, spec, calibration),
+                    );
+                    match run_compaction_summary(
+                        engine, config, session, spec, budget, control, transcript,
+                    )
+                    .await
+                    {
+                        Ok(Some(call)) => {
+                            model_summary = Some(call.summary);
+                            call_usage =
+                                Some((call.input_tokens, call.output_tokens, call.estimated));
+                        }
+                        Ok(None) => {
+                            runtime.failed_prepare_keys.insert(sync_failure_key.clone());
+                            runtime
+                                .failed_prepare_keys
+                                .insert("sync-summary-failed".to_string());
+                            sync_summary_failed = true;
+                            if let Err(error) = emit(
+                                engine,
+                                &session.id,
+                                spec,
+                                "context.compact_failed",
+                                serde_json::json!({
+                                    "error": "summarizer returned an empty summary or no reservation",
+                                }),
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "could not persist empty summary fallback telemetry");
+                            }
+                        }
+                        Err(error) => {
+                            runtime.failed_prepare_keys.insert(sync_failure_key.clone());
+                            runtime
+                                .failed_prepare_keys
+                                .insert("sync-summary-failed".to_string());
+                            sync_summary_failed = true;
+                            if let Err(emit_error) = emit(
+                                engine,
+                                &session.id,
+                                spec,
+                                "context.compact_failed",
+                                serde_json::json!({
+                                    "error": truncate(&format!("{error:#}")),
+                                }),
+                            )
+                            .await
+                            {
+                                tracing::warn!(%emit_error, "could not persist compaction failure telemetry");
+                            }
+                        }
                     }
                 }
             }
@@ -566,10 +852,10 @@ pub(in crate::agent) async fn compact_context_if_needed(
                 let prefixed = format!(
                     "Earlier conversation summary (auto-compacted from {cut} messages):\n{state_block}\n\n{model_summary}"
                 );
-                conversation.drain(..cut);
-                conversation_ids.drain(..cut);
-                conversation.insert(0, ChatMessage::user(prefixed.clone()));
-                conversation_ids.insert(0, None);
+                working.drain(..cut);
+                working_ids.drain(..cut);
+                working.insert(0, ChatMessage::user(prefixed.clone()));
+                working_ids.insert(0, None);
                 summarized_messages = cut;
                 summary_text = Some(prefixed);
                 through_id = through;
@@ -579,7 +865,7 @@ pub(in crate::agent) async fn compact_context_if_needed(
                     usage_estimated = estimated_usage;
                 }
                 estimated = calibrate_context_tokens(
-                    estimate_messages_tokens(conversation).saturating_add(base_tokens),
+                    estimate_messages_tokens(&working).saturating_add(base_tokens),
                     calibration,
                 );
             }
@@ -588,9 +874,18 @@ pub(in crate::agent) async fn compact_context_if_needed(
 
     // Rolling-window fallback. The structured state block is authoritative and
     // is preserved even when summarization failed; a trim-only compaction
-    // still carries it at index 0.
-    let trim_target = if force && !has_model_summary {
+    // still carries it at index 0. If threshold-range summarization failed,
+    // trim back to the threshold instead of leaving the context unchanged and
+    // retrying the summarizer on every turn.
+    let threshold_trim_target = if compact_threshold > 0 {
+        compact_threshold.min(hard_limit)
+    } else {
+        hard_limit
+    };
+    let trim_target = if !has_model_summary && force {
         (hard_limit / 2).max(1_024).min(estimated.saturating_sub(1))
+    } else if !has_model_summary && sync_summary_failed {
+        threshold_trim_target
     } else {
         hard_limit
     };
@@ -604,26 +899,27 @@ pub(in crate::agent) async fn compact_context_if_needed(
     if estimated > trim_target && state_can_fit {
         if let Some(existing) = summary_text.as_mut() {
             *existing = refresh_structured_state(existing, &state_block);
-            if let Some(first) = conversation.first_mut() {
+            if let Some(first) = working.first_mut() {
                 first.content = existing.clone();
             }
         } else {
-            conversation.insert(0, ChatMessage::user(state_block.clone()));
-            conversation_ids.insert(0, None);
+            working.insert(0, ChatMessage::user(state_block.clone()));
+            working_ids.insert(0, None);
             summary_text = Some(state_block);
         }
         estimated = calibrate_context_tokens(
-            estimate_messages_tokens(conversation).saturating_add(base_tokens),
+            estimate_messages_tokens(&working).saturating_add(base_tokens),
             calibration,
         );
     }
     let floor = usize::from(summary_text.is_some());
+    let ids_have_stored_messages = working_ids.iter().any(Option::is_some);
     let mut retention = keep_messages;
     loop {
         if estimated <= trim_target {
             break;
         }
-        let cut = match safe_context_cut_with_tokens(conversation, retention, keep_tokens, floor) {
+        let cut = match safe_context_cut_with_tokens(&working, retention, keep_tokens, floor) {
             Some(cut) => cut,
             None if retention > 2 => {
                 retention = 2;
@@ -634,8 +930,8 @@ pub(in crate::agent) async fn compact_context_if_needed(
         if cut <= floor {
             break;
         }
-        let through = conversation_ids.get(cut - 1).cloned().flatten();
-        if !conversation_ids.is_empty() && through.is_none() {
+        let through = working_ids.get(cut - 1).cloned().flatten();
+        if ids_have_stored_messages && through.is_none() {
             if retention > 2 {
                 retention = 2;
                 continue;
@@ -643,14 +939,14 @@ pub(in crate::agent) async fn compact_context_if_needed(
             break;
         }
         let removed = cut - floor;
-        conversation.drain(floor..cut);
-        conversation_ids.drain(floor..cut);
+        working.drain(floor..cut);
+        working_ids.drain(floor..cut);
         dropped_messages = dropped_messages.saturating_add(removed);
         if through.is_some() {
             through_id = through;
         }
         estimated = calibrate_context_tokens(
-            estimate_messages_tokens(conversation).saturating_add(base_tokens),
+            estimate_messages_tokens(&working).saturating_add(base_tokens),
             calibration,
         );
     }
@@ -658,13 +954,22 @@ pub(in crate::agent) async fn compact_context_if_needed(
     if summarized_messages == 0 && dropped_messages == 0 {
         return Ok(false);
     }
-    let mode = if has_model_summary { "summary" } else { "trim" };
-    let kept_messages = conversation.len();
+    // Only a persistent top-level Leader conversation owns the session-global
+    // `context.compacted` boundary and its checkpoint. Child/Worker/Manager
+    // trims stay in-memory and emit a clearly scoped diagnostic event instead
+    // of shadowing the Leader's summary for later resume.
+    let persist_boundary = spec.role == AgentRole::Leader && spec.depth == 0;
+    let mode = if has_model_summary && summary_text.is_some() {
+        "summary"
+    } else {
+        "trim"
+    };
+    let kept_messages = working.len();
     let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let cache_generation_after =
-        crate::prompt_cache::conversation_generation(prefix_hash, conversation);
+        crate::prompt_cache::conversation_generation(prefix_hash, &working);
     let cache_invalidation_tokens = if cache_policy.compact_aware {
-        conversation_tokens_before_cache.saturating_sub(estimate_messages_tokens(conversation))
+        conversation_tokens_before_cache.saturating_sub(estimate_messages_tokens(&working))
     } else {
         0
     };
@@ -681,10 +986,45 @@ pub(in crate::agent) async fn compact_context_if_needed(
     // `compact_aware` switch is off. The estimate is zero when prices are not
     // configured, and it is explicitly an estimate, not an invoice.
     let invalidated_tokens_all =
-        conversation_tokens_before_cache.saturating_sub(estimate_messages_tokens(conversation));
+        conversation_tokens_before_cache.saturating_sub(estimate_messages_tokens(&working));
     let estimated_lost_cache_read_usd = crate::prompt_cache::round_usd(
         invalidated_tokens_all as f64 * (prices.input - prices.cache_read).max(0.0) / 1_000_000.0,
     );
+    if !persist_boundary {
+        if let Err(error) = emit(
+            engine,
+            &session.id,
+            spec,
+            "context.compaction",
+            serde_json::json!({
+                "scope": "agent",
+                "persistent": false,
+                "mode": mode,
+                "latency_ms": latency_ms,
+                "estimated_tokens_before": estimated_before,
+                "estimated_tokens_after": estimated,
+                "summarized_messages": summarized_messages,
+                "dropped_messages": dropped_messages,
+                "kept_messages": kept_messages,
+                "threshold_tokens": compact_threshold,
+                "hard_limit_tokens": hard_limit,
+                "input_tokens": usage_tokens.0,
+                "output_tokens": usage_tokens.1,
+                "estimated": usage_estimated,
+                "background_reuse": background_reuse,
+                "fallback_to_sync": fallback_to_sync,
+                "cache_generation_before": cache_generation_before,
+                "cache_generation_after": cache_generation_after,
+            }),
+        )
+        .await
+        {
+            tracing::warn!(%error, "could not persist child compaction telemetry");
+        }
+        *conversation = working;
+        *conversation_ids = working_ids;
+        return Ok(true);
+    }
     let compaction_count = engine
         .count_events_of_kind(&session.id, "context.compacted")
         .await?
@@ -692,9 +1032,6 @@ pub(in crate::agent) async fn compact_context_if_needed(
     let checkpoint_id = uuid::Uuid::now_v7().to_string();
     let checkpoint_plan_revision = state.plan_revision;
     let checkpoint_structured_state = state.clone();
-    // The contract capsule is a head section, so compaction cannot drop it.
-    // Record its identity on the boundary anyway: a changed contract after a
-    // compaction is a priced prefix change, not silent churn.
     let compact_contract = engine
         .latest_task_contract(&session.id, spec.task_id.as_deref())
         .await
@@ -714,12 +1051,10 @@ pub(in crate::agent) async fn compact_context_if_needed(
         .unwrap_or(false);
     let checkpoint_summary = summary_text.clone();
     let checkpoint_through_id = through_id.clone();
-    let checkpoint_mode = if mode == "summary" && checkpoint_summary.is_none() {
-        "trim"
-    } else {
-        mode
-    };
+    let checkpoint_mode = mode;
     let mut compaction_payload = serde_json::json!({
+        "scope": "session",
+        "persistent": true,
         "mode": mode,
         "through_message_id": through_id,
         "summary": summary_text,
@@ -752,7 +1087,7 @@ pub(in crate::agent) async fn compact_context_if_needed(
         "cache_compact_aware": cache_policy.compact_aware,
         "cache_epoch_before": cache_epoch_before.clone(),
         "cache_epoch_after": cache_epoch_after.clone(),
-        "cache_epoch_changed": false,
+        "cache_epoch_changed": cache_epoch_changed,
         "cache_epoch_source": if cache_epoch_recorded { "recorded" } else { "unavailable" },
         "estimated_lost_cache_read_usd": estimated_lost_cache_read_usd,
         "contract_hash": compact_contract_hash,
@@ -761,6 +1096,12 @@ pub(in crate::agent) async fn compact_context_if_needed(
         "contract_policy_enabled": compact_contract_enabled,
     });
     agent_fields(&mut compaction_payload, spec);
+    let worktree_head = {
+        let worktree = session.worktree.clone();
+        tokio::task::spawn_blocking(move || context_worktree_head(worktree.as_deref()))
+            .await
+            .unwrap_or_default()
+    };
     let checkpoint = ContextCheckpoint {
         id: checkpoint_id,
         session_id: session.id.clone(),
@@ -774,7 +1115,7 @@ pub(in crate::agent) async fn compact_context_if_needed(
         provider: config.provider_name.clone(),
         model: model_for(config, spec.role),
         prompt_prefix_hash: prefix_hash.to_string(),
-        worktree_head: context_worktree_head(session.worktree.as_deref()),
+        worktree_head,
         tokens_before: estimated_before,
         tokens_after: estimated,
         structured_state: Some(checkpoint_structured_state),
@@ -784,17 +1125,23 @@ pub(in crate::agent) async fn compact_context_if_needed(
     };
     // The compaction boundary and its durable checkpoint are one transaction:
     // replay must never observe a compaction without its checkpoint reference.
+    // Only after this succeeds do we publish the in-memory conversation swap.
     engine
         .append_context_compaction_with_checkpoint(checkpoint, compaction_payload)
         .await?;
-    // Operational metrics event. It deliberately omits the summary text; the
-    // compatibility event above remains the audit record.
-    emit(
+    *conversation = working;
+    *conversation_ids = working_ids;
+    // Operational metrics events are best-effort after the durable boundary:
+    // a telemetry append failure must not report the committed compaction as
+    // a failed tool/run or leave the live prompt out of sync with events.
+    if let Err(error) = emit(
         engine,
         &session.id,
         spec,
         "context.compaction",
         serde_json::json!({
+            "scope": "session",
+            "persistent": true,
             "mode": mode,
             "latency_ms": latency_ms,
             "estimated_tokens_before": estimated_before,
@@ -822,16 +1169,17 @@ pub(in crate::agent) async fn compact_context_if_needed(
             "cache_compact_aware": cache_policy.compact_aware,
             "cache_epoch_before": cache_epoch_before.clone(),
             "cache_epoch_after": cache_epoch_after.clone(),
-            "cache_epoch_changed": false,
+            "cache_epoch_changed": cache_epoch_changed,
             "cache_epoch_source": if cache_epoch_recorded { "recorded" } else { "unavailable" },
             "estimated_lost_cache_read_usd": estimated_lost_cache_read_usd,
             "invalidated_tokens": invalidated_tokens_all,
         }),
     )
-    .await?;
-    // Bounded L4 accounting event. It contains counts, epochs, and USD
-    // estimates only; the summary text stays on `context.compacted`.
-    emit(
+    .await
+    {
+        tracing::warn!(%error, "could not persist context.compaction metrics after the boundary commit");
+    }
+    if let Err(error) = emit(
         engine,
         &session.id,
         spec,
@@ -841,7 +1189,7 @@ pub(in crate::agent) async fn compact_context_if_needed(
             "compaction_count": compaction_count,
             "cache_epoch_before": cache_epoch_before,
             "cache_epoch_after": cache_epoch_after,
-            "cache_epoch_changed": false,
+            "cache_epoch_changed": cache_epoch_changed,
             "cache_epoch_source": if cache_epoch_recorded { "recorded" } else { "unavailable" },
             "cache_generation_before": cache_generation_before,
             "cache_generation_after": cache_generation_after,
@@ -858,6 +1206,241 @@ pub(in crate::agent) async fn compact_context_if_needed(
             "background_reuse": background_reuse,
         }),
     )
-    .await?;
+    .await
+    {
+        tracing::warn!(%error, "could not persist context.compaction.cache_reset metrics after the boundary commit");
+    }
     Ok(true)
+}
+
+#[cfg(test)]
+mod transcript_and_child_tests {
+    use super::*;
+    use crate::agent::{AgentConfig, AgentProfile, AgentRole, AgentSpec};
+    use crate::tools::ToolRegistry;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use vp_providers::EventStream;
+
+    struct TestProvider {
+        responses: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TestProvider {
+        fn id(&self) -> &str {
+            "compaction-test"
+        }
+
+        async fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> std::result::Result<EventStream, ProviderError> {
+            let events = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default();
+            Ok(Box::pin(futures_util::stream::iter(
+                events.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[test]
+    fn compaction_transcript_bounds_huge_tool_calls_and_cjk() {
+        let huge_args = serde_json::json!({
+            "path": "big.txt",
+            "content": "x".repeat(1_000_000),
+        })
+        .to_string();
+        let messages = vec![
+            ChatMessage::user("界".repeat(50_000)),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_big".into(),
+                    name: "write_file".into(),
+                    arguments: huge_args,
+                }],
+            ),
+            ChatMessage::user("latest message ".repeat(2_000)),
+        ];
+        for max in [0u64, 1, 2, 5, 10, 50, 200, 1_024, 4_096] {
+            let transcript = compaction_transcript(&messages, max);
+            if max == 0 {
+                assert!(transcript.is_empty());
+                continue;
+            }
+            assert!(
+                estimate_context_tokens(&transcript) <= max,
+                "max {max}: got {} tokens",
+                estimate_context_tokens(&transcript)
+            );
+            assert!(!transcript.contains(&"x".repeat(2_000)));
+        }
+    }
+
+    fn init_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("README.md"), "hello\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@verlinpark.local"],
+            vec!["config", "user.name", "VerlinPark Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    fn test_config(store: Store, provider: Arc<dyn Provider>) -> AgentConfig {
+        AgentConfig {
+            provider,
+            provider_name: "compaction-test".into(),
+            model: "test-model".into(),
+            role_models: Default::default(),
+            base_url: None,
+            max_turns: Some(4),
+            max_tokens: Some(1024),
+            max_managers: 2,
+            max_workers: 2,
+            max_labour: 2,
+            auto_expand_workers: false,
+            integration_command: None,
+            tools: ToolRegistry::default_tools(),
+            max_active_sessions: 2,
+            scope_locks: Arc::new(crate::agent::ScopeLocks::with_store(store)),
+            capacity: Arc::new(crate::agent::CapacityController::new(2, 2)),
+            provider_idle_timeout_secs: 30,
+            question_timeout_secs: 60,
+            approval_mode: ApprovalMode::default(),
+            delegate_approvals: false,
+            approval_timeout_secs: 600,
+            compact_after_tokens: 0,
+            compact_keep_messages: 2,
+            compact_keep_tokens: 0,
+            compact_prepare_ratio: 0.6,
+            context_window: 0,
+        }
+    }
+
+    fn child_spec(worktree: &std::path::Path) -> AgentSpec {
+        AgentSpec {
+            id: "worker-child".into(),
+            role: AgentRole::Worker,
+            name: "Worker".into(),
+            depth: 1,
+            parent_name: Some("Leader".into()),
+            title: None,
+            task_id: None,
+            department: None,
+            identity_id: None,
+            identity_generation: None,
+            profile: AgentProfile::Generic,
+            allow_delegation: false,
+            task_kind: None,
+            auto_approve: false,
+            worktree: worktree.to_path_buf(),
+            branch: "child".into(),
+            session_worktree: worktree.to_path_buf(),
+            session_branch: "child".into(),
+            write_scope: Vec::new(),
+            base_commit: String::new(),
+            workspace_id: None,
+            session_workspace_id: None,
+            parent_workspace_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn child_compaction_keeps_ids_aligned_and_never_writes_the_session_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let engine = Engine::new(store);
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let project = engine
+            .store()
+            .add_project(repo.to_str().unwrap(), Some("repo"))
+            .unwrap();
+        let session = engine
+            .create_session(project.id.clone(), "child compaction".into(), None)
+            .await
+            .unwrap();
+        let provider = Arc::new(TestProvider {
+            responses: Mutex::new(VecDeque::from(vec![vec![
+                StreamEvent::TextDelta("child summary".into()),
+                StreamEvent::Done,
+            ]])),
+        });
+        let config = test_config(engine.store().clone(), provider);
+        let spec = child_spec(std::path::Path::new("."));
+        let budget = SessionBudget::new(
+            None,
+            0,
+            AgentCaps {
+                managers: 1,
+                workers: 1,
+                labour: 1,
+            },
+        );
+        let control = RunControl::new();
+        let mut conversation = vec![ChatMessage::user("child objective")];
+        for index in 0..9 {
+            conversation.push(ChatMessage::user(format!(
+                "child message {index} with enough words to exceed the tiny threshold"
+            )));
+        }
+        // Simulates a child run: no stored message ids, but a non-empty
+        // starting conversation plus an aligned None slot for every entry.
+        let mut conversation_ids = vec![None; conversation.len()];
+        let mut runtime = CompactionRuntime::default();
+        let changed = compact_context_if_needed(
+            &engine,
+            &config,
+            &session,
+            &spec,
+            &budget,
+            &control,
+            &mut conversation,
+            &mut conversation_ids,
+            20,
+            10_000,
+            0,
+            1.0,
+            true,
+            "child-prefix",
+            0.6,
+            &mut runtime,
+            ContextStrategy::Summarize,
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_eq!(conversation.len(), conversation_ids.len());
+        assert!(conversation[0].content.contains("child summary"));
+        assert!(conversation_ids.iter().all(Option::is_none));
+        let events = engine
+            .list_events(session.id.clone(), 0, 200)
+            .await
+            .unwrap();
+        assert!(
+            !events.iter().any(|event| event.kind == "context.compacted"),
+            "a child compaction must not write a session-global boundary"
+        );
+        assert!(
+            events.iter().any(
+                |event| event.kind == "context.compaction" && event.payload["scope"] == "agent"
+            )
+        );
+    }
 }

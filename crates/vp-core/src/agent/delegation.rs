@@ -1030,7 +1030,35 @@ pub(super) fn parse_write_scope(input: &serde_json::Value) -> Result<Vec<String>
         }
         scopes.push(scope);
     }
+    worktree::validate_scope_entries(&scopes, false)?;
     Ok(scopes)
+}
+
+fn claim_parallel_workspace(claimed: &mut HashSet<String>, workspace_id: &str) -> bool {
+    claimed.insert(workspace_id.to_string())
+}
+
+fn normalized_scope_ci(scope: &str) -> String {
+    normalize_scope(scope).to_lowercase()
+}
+
+fn scopes_overlap_ci(left: &[String], right: &[String]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return true;
+    }
+    let is_unrestricted = |scope: &str| matches!(normalized_scope_ci(scope).as_str(), "*" | "**");
+    if left.iter().any(|scope| is_unrestricted(scope))
+        || right.iter().any(|scope| is_unrestricted(scope))
+    {
+        return true;
+    }
+    left.iter().any(|a| {
+        let a = normalized_scope_ci(a);
+        right.iter().any(|b| {
+            let b = normalized_scope_ci(b);
+            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+        })
+    })
 }
 
 pub(super) struct ParallelTask {
@@ -1121,9 +1149,9 @@ pub(super) fn parse_parallel_tasks(
     }
     for (index, left) in parsed.iter().enumerate() {
         for right in parsed.iter().skip(index + 1) {
-            if scopes_overlap(&left.scope, &right.scope) {
+            if scopes_overlap_ci(&left.scope, &right.scope) {
                 return Err(anyhow!(
-                    "write scopes overlap: {} and {}",
+                    "write scopes overlap (case-insensitive): {} and {}",
                     left.scope.join(","),
                     right.scope.join(",")
                 ));
@@ -1139,6 +1167,7 @@ pub(super) fn parse_parallel_tasks(
 pub(in crate::agent) struct BatchSetupSnapshot {
     agent_ids: HashSet<String>,
     worktree_paths: HashSet<String>,
+    session_workspace_identities: HashSet<String>,
     task_root: PathBuf,
     project_root: PathBuf,
     session_head: Option<String>,
@@ -1154,6 +1183,19 @@ pub(in crate::agent) async fn batch_setup_snapshot(
         .iter()
         .filter_map(|agent| agent.worktree.clone())
         .collect();
+    let workspace_store = engine.store().clone();
+    let workspace_session = session.id.clone();
+    let session_workspace_identities = tokio::task::spawn_blocking(move || {
+        workspace_store
+            .list_session_worker_workspaces(&workspace_session)
+            .map(|bindings| {
+                bindings
+                    .into_iter()
+                    .map(|binding| binding.identity_id)
+                    .collect::<HashSet<_>>()
+            })
+    })
+    .await??;
     let task_root = engine
         .store()
         .data_dir()
@@ -1171,6 +1213,7 @@ pub(in crate::agent) async fn batch_setup_snapshot(
     Ok(BatchSetupSnapshot {
         agent_ids,
         worktree_paths,
+        session_workspace_identities,
         task_root,
         project_root: PathBuf::from(project.root),
         session_head,
@@ -1234,13 +1277,23 @@ pub(in crate::agent) async fn rollback_batch_setup(
         let store = engine.store().clone();
         let session = session_id.to_string();
         let reason = detail.to_string();
-        match tokio::task::spawn_blocking(move || {
-            store.release_session_worker_workspace(
-                &session,
-                None,
-                &reason,
-                Some("engine:batch-setup-failed"),
-            )
+        let snapshot_identities = snapshot.session_workspace_identities.clone();
+        match tokio::task::spawn_blocking(move || -> Result<usize> {
+            let bindings = store.list_session_worker_workspaces(&session)?;
+            let mut released = 0usize;
+            for binding in bindings {
+                if snapshot_identities.contains(&binding.identity_id) {
+                    continue;
+                }
+                let events = store.release_session_worker_workspace(
+                    &session,
+                    Some(&binding.identity_id),
+                    &reason,
+                    Some("engine:batch-setup-failed"),
+                )?;
+                released += events.len();
+            }
+            Ok(released)
         })
         .await
         {
@@ -1295,7 +1348,7 @@ pub(in crate::agent) async fn rollback_batch_setup(
     }
     if let Some(plan_seq) = plan_seq {
         for task_id in claimed_task_ids {
-            if let Err(error) = record_scheduled_task_finish(
+            match record_scheduled_task_finish(
                 engine,
                 session_id,
                 plan_seq,
@@ -1305,7 +1358,27 @@ pub(in crate::agent) async fn rollback_batch_setup(
             )
             .await
             {
-                tracing::warn!(%error, task_id, "batch setup rollback could not settle claimed task");
+                Ok(Some(_)) => {
+                    if let Err(error) = engine
+                        .append_event(
+                            session_id,
+                            "plan_task.finished",
+                            serde_json::json!({
+                                "task_id": task_id,
+                                "task_status": "failed",
+                                "summary": detail,
+                                "reason": "batch_setup_failed",
+                            }),
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, task_id, "batch setup rollback could not emit plan_task.finished");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, task_id, "batch setup rollback could not settle claimed task");
+                }
             }
         }
     }
@@ -1387,6 +1460,7 @@ pub(super) async fn run_parallel_workers(
     let snapshot = batch_setup_snapshot(engine, session).await?;
     let mut prepared = Vec::new();
     let mut worker_slots = Vec::new();
+    let mut claimed_workspaces = HashSet::new();
     let setup_result: Result<Option<ParallelResult>> = Box::pin(async {
         for task in tasks {
             if control.is_cancelled() {
@@ -1412,9 +1486,21 @@ pub(super) async fn run_parallel_workers(
                     &model_for(config, AgentRole::Worker),
                 )
                 .await?;
-            let workspace_binding = engine
+            let mut workspace_fallback_shared = false;
+            let workspace_binding = match engine
                 .attach_worker_workspace_for_run(&session.id, None, spec.department.as_deref())
-                .await?;
+                .await?
+            {
+                Some(binding) => {
+                    if claim_parallel_workspace(&mut claimed_workspaces, &binding.workspace.id) {
+                        Some(binding)
+                    } else {
+                        workspace_fallback_shared = true;
+                        None
+                    }
+                }
+                None => None,
+            };
             let (child_identity_id, child_identity_generation) = match workspace_binding.as_ref() {
                 Some(binding) => {
                     let identity_id = binding.workspace.identity_id.clone();
@@ -1511,6 +1597,19 @@ pub(super) async fn run_parallel_workers(
                 }),
             )
             .await?;
+            if workspace_fallback_shared {
+                emit(
+                    engine,
+                    &session.id,
+                    &child_spec,
+                    "agent.workspace.fallback",
+                    serde_json::json!({
+                        "reason": "concurrent parallel Worker shares the workspace worktree; using an isolated task worktree",
+                        "mode": "isolated_task_worktree",
+                    }),
+                )
+                .await?;
+            }
             let conversation = vec![ChatMessage::user(task.objective.clone())];
             prepared.push((child_spec, task.objective, conversation));
         }
@@ -1572,6 +1671,7 @@ pub(super) async fn run_parallel_workers(
 
     let mut cancelled = false;
     let mut budget_exceeded = false;
+    let mut abort_stop: Option<BudgetStop> = None;
     let mut handled = vec![false; prepared.len()];
     for (index, result) in results.iter().enumerate() {
         match result {
@@ -1621,6 +1721,9 @@ pub(super) async fn run_parallel_workers(
                 handled[index] = true;
                 if stop.is_abortive() {
                     budget_exceeded = true;
+                    if abort_stop.is_none() {
+                        abort_stop = Some(stop.clone());
+                    }
                 }
                 let (child_spec, _, _) = &prepared[index];
                 engine.update_agent_status(&child_spec.id, "failed").await?;
@@ -1639,34 +1742,13 @@ pub(super) async fn run_parallel_workers(
             Ok(LoopOutcome::Final(_)) | Ok(LoopOutcome::Deferred(_)) | Err(_) => {}
         }
     }
-    if cancelled || budget_exceeded {
-        let status = if cancelled { "cancelled" } else { "failed" };
-        for (index, (child_spec, _, _)) in prepared.iter().enumerate() {
-            if handled[index] {
-                continue;
-            }
-            engine.update_agent_status(&child_spec.id, status).await?;
-            emit(
-                engine,
-                &session.id,
-                child_spec,
-                "agent.finished",
-                serde_json::json!({
-                    "status": status,
-                    "summary": "batch aborted before integration",
-                }),
-            )
-            .await?;
-        }
-        return if cancelled {
-            Ok(ParallelResult::Cancelled)
-        } else {
-            Ok(ParallelResult::BudgetExceeded(BudgetStop::session(budget)))
-        };
-    }
 
+    // Completed siblings are still committed/verified/integrated even when a
+    // different child was cancelled or budget-stopped: discarding completed
+    // work silently loses patches. Every child receives a terminal status and
+    // its worktree is left clean (commit) or untouched with an explicit event.
     let mut reports = Vec::new();
-    let mut all_success = true;
+    let mut all_success = !cancelled && !budget_exceeded;
     let mut deferred_wait: Option<DeferredWait> = None;
     for (index, result) in results.into_iter().enumerate() {
         let (child_spec, objective, _) = &prepared[index];
@@ -1688,45 +1770,26 @@ pub(super) async fn run_parallel_workers(
                         reports.push(format!("{}: {}", child_spec.name, report));
                     }
                     WorkerFinish::Cancelled => {
-                        for (_, (remaining, _, _)) in prepared.iter().enumerate().skip(index + 1) {
-                            engine
-                                .update_agent_status(&remaining.id, "cancelled")
-                                .await?;
-                            emit(
-                                engine,
-                                &session.id,
-                                remaining,
-                                "agent.finished",
-                                serde_json::json!({
-                                    "status": "cancelled",
-                                    "summary": "batch aborted during verification",
-                                }),
-                            )
-                            .await?;
-                        }
-                        return Ok(ParallelResult::Cancelled);
+                        all_success = false;
+                        cancelled = true;
+                        reports.push(format!(
+                            "{}: cancelled during verification",
+                            child_spec.name
+                        ));
                     }
                     WorkerFinish::BudgetExceeded(stop) => {
-                        for (_, (remaining, _, _)) in prepared.iter().enumerate().skip(index + 1) {
-                            engine.update_agent_status(&remaining.id, "failed").await?;
-                            emit(
-                                engine,
-                                &session.id,
-                                remaining,
-                                "agent.finished",
-                                serde_json::json!({
-                                    "status": "failed",
-                                    "summary": "batch aborted during verification",
-                                }),
-                            )
-                            .await?;
+                        all_success = false;
+                        if stop.is_abortive() {
+                            budget_exceeded = true;
+                            if abort_stop.is_none() {
+                                abort_stop = Some(stop.clone());
+                            }
                         }
-                        return Ok(ParallelResult::BudgetExceeded(stop));
+                        reports.push(format!("{}: {}", child_spec.name, stop.summary()));
                     }
                 }
             }
             Ok(LoopOutcome::Verdict(_)) => {
-                // Terminalized in the abort scan above; never report success.
                 all_success = false;
             }
             Ok(LoopOutcome::Cancelled) => {
@@ -1778,6 +1841,14 @@ pub(super) async fn run_parallel_workers(
                 reports.push(format!("{}: failed: {error}", child_spec.name));
             }
         }
+    }
+    if cancelled {
+        return Ok(ParallelResult::Cancelled);
+    }
+    if budget_exceeded {
+        return Ok(ParallelResult::BudgetExceeded(
+            abort_stop.unwrap_or_else(|| BudgetStop::session(budget)),
+        ));
     }
     let text = reports.join("\n\n");
     if let Some(wait) = deferred_wait {

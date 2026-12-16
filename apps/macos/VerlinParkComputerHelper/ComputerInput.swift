@@ -10,11 +10,157 @@ import CoreGraphics
 import Foundation
 
 final class InputController {
+    private struct BoundTarget {
+        let frame: ComputerRect
+        let info: [String: Any]
+        let pid: Int32
+        let bundleID: String?
+    }
+
     private let accessibility: AccessibilityController
     private let source = CGEventSource(stateID: .hidSystemState)
 
     init(accessibility: AccessibilityController) {
         self.accessibility = accessibility
+    }
+
+    /// Resolves, raises, and verifies the exact application/window/ref an input
+    /// action targets. Fails closed on missing or mismatched targets and when
+    /// the resolved target is not frontmost, so keyboard/scroll events can never
+    /// be delivered to a different (possibly sensitive) application.
+    private func bindTarget(
+        _ target: InputTarget,
+        ref: String?,
+        action: String
+    ) throws -> BoundTarget {
+        try target.requireBinding(ref: ref, action: action)
+        var resolvedPID: Int32?
+        if let ref {
+            let element = try accessibility.resolveRef(ref)
+            var elementPid: pid_t = 0
+            AXUIElementGetPid(element, &elementPid)
+            guard elementPid > 0 else {
+                throw ComputerFailure("TARGET_NOT_FOUND", "element \(ref) has no owning application")
+            }
+            resolvedPID = Int32(elementPid)
+        } else if let windowID = target.windowID {
+            guard let window = AccessibilityController.cgWindow(id: windowID) else {
+                throw ComputerFailure("WINDOW_NOT_FOUND", "window id \(windowID) was not found")
+            }
+            resolvedPID = window.pid
+        } else if let pid = target.pid {
+            guard let app = NSRunningApplication(processIdentifier: pid) else {
+                throw ComputerFailure("APP_NOT_FOUND", "no running application with pid \(pid)")
+            }
+            resolvedPID = app.processIdentifier
+        } else if let bundleID = target.bundleID {
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            else {
+                throw ComputerFailure("APP_NOT_FOUND", "no running application with bundle id \(bundleID)")
+            }
+            resolvedPID = app.processIdentifier
+        } else if let title = target.windowTitle {
+            let match = AccessibilityController.cgWindows(includeOffscreen: false)
+                .first {
+                    $0.layer == 0 && !$0.title.isEmpty
+                        && $0.title.localizedCaseInsensitiveContains(title)
+                }
+            guard let match else {
+                throw ComputerFailure("WINDOW_NOT_FOUND", "no window matching title \(title)")
+            }
+            resolvedPID = match.pid
+        }
+        guard let resolvedPID, resolvedPID > 0 else {
+            throw ComputerFailure("TARGET_NOT_FOUND", "target could not be resolved")
+        }
+        if let explicitPID = target.pid, explicitPID != resolvedPID {
+            throw ComputerFailure(
+                "TARGET_MISMATCH",
+                "supplied pid \(explicitPID) does not match resolved target pid \(resolvedPID)"
+            )
+        }
+        guard let app = NSRunningApplication(processIdentifier: resolvedPID) else {
+            throw ComputerFailure("APP_NOT_FOUND", "target application pid \(resolvedPID) is not running")
+        }
+        if let bundleID = target.bundleID, let actual = app.bundleIdentifier, bundleID != actual {
+            throw ComputerFailure(
+                "TARGET_MISMATCH",
+                "supplied bundle_id \(bundleID) does not match target \(actual)"
+            )
+        }
+        if let windowID = target.windowID {
+            guard let window = AccessibilityController.cgWindow(id: windowID) else {
+                throw ComputerFailure("WINDOW_NOT_FOUND", "window id \(windowID) was not found")
+            }
+            guard window.pid == resolvedPID else {
+                throw ComputerFailure(
+                    "TARGET_MISMATCH",
+                    "window id \(windowID) does not belong to target pid \(resolvedPID)"
+                )
+            }
+        }
+        let frame: ComputerRect
+        if let ref {
+            frame = try accessibility.frame(ofRef: ref)
+            if let element = try? accessibility.resolveRef(ref) {
+                accessibility.focusElement(element)
+            }
+        } else {
+            frame = try accessibility.prepareTarget(
+                bundleID: app.bundleIdentifier,
+                pid: app.processIdentifier,
+                windowID: target.windowID,
+                title: target.windowTitle
+            )
+        }
+        _ = app.activate(options: [.activateAllWindows])
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+                break
+            }
+            usleep(20000)
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        let info = try accessibility.targetInfo(
+            bundleID: app.bundleIdentifier,
+            pid: app.processIdentifier,
+            windowID: target.windowID,
+            ref: ref,
+            windowTitle: target.windowTitle
+        )
+        let infoPID = Int32(clamping: info["pid"] as? Int ?? Int(app.processIdentifier))
+        let infoBundle = info["bundle_id"] as? String ?? app.bundleIdentifier
+        let infoWindow = (info["window_id"] as? Int).map { UInt32(clamping: $0) }
+        try target.validateBound(
+            resolvedBundleID: infoBundle,
+            resolvedPID: infoPID,
+            frontmostPID: front?.processIdentifier,
+            frontmostBundleID: front?.bundleIdentifier,
+            focusedWindowID: nil,
+            resolvedWindowID: infoWindow ?? target.windowID
+        )
+        if let ref, let element = try? accessibility.resolveRef(ref) {
+            accessibility.focusElement(element)
+            usleep(20000)
+        }
+        return BoundTarget(
+            frame: frame,
+            info: info,
+            pid: app.processIdentifier,
+            bundleID: app.bundleIdentifier
+        )
+    }
+
+    private func verifyStillFrontmost(_ bound: BoundTarget) throws {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == bound.pid
+        else {
+            throw ComputerFailure(
+                "TARGET_NOT_FOCUSED",
+                "target application stopped being frontmost; input refused"
+            )
+        }
     }
 
     func click(_ spec: ClickSpec) throws -> [String: Any] {
@@ -98,11 +244,7 @@ final class InputController {
 
     func typeText(_ spec: TypeSpec) throws -> [String: Any] {
         try AccessibilityController.requireAccessibility()
-        if let ref = spec.ref {
-            let element = try accessibility.resolveRef(ref)
-            accessibility.focusElement(element)
-            usleep(20000)
-        }
+        let bound = try bindTarget(spec.target, ref: spec.ref, action: "type")
         let utf16 = Array(spec.text.utf16)
         var index = 0
         var chunks = 0
@@ -127,6 +269,7 @@ final class InputController {
                     up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: base)
                 }
             }
+            try verifyStillFrontmost(bound)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             chunks += 1
@@ -141,6 +284,7 @@ final class InputController {
             "utf16_units": utf16.count,
             "chunks": chunks,
             "ref": spec.ref ?? NSNull(),
+            "target": bound.info,
         ]
     }
 
@@ -152,6 +296,8 @@ final class InputController {
                 "destructive key combination requires daemon approval"
             )
         }
+        let bound = try bindTarget(spec.target, ref: nil, action: "key")
+        try verifyStillFrontmost(bound)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: false)
         else {
@@ -159,6 +305,7 @@ final class InputController {
         }
         down.flags = spec.eventFlags
         up.flags = spec.eventFlags
+        try verifyStillFrontmost(bound)
         down.post(tap: .cghidEventTap)
         usleep(10000)
         up.post(tap: .cghidEventTap)
@@ -167,29 +314,23 @@ final class InputController {
             "key_code": Int(spec.keyCode),
             "modifiers": spec.modifiers.map(\.rawValue).sorted(),
             "destructive": spec.isDestructive,
+            "target": bound.info,
         ]
     }
 
     func scroll(_ spec: ScrollSpec) throws -> [String: Any] {
         try AccessibilityController.requireAccessibility()
-        var point: CGPoint?
-        if let ref = spec.ref {
-            let frame = try accessibility.frame(ofRef: ref)
-            guard frame.isUsable else {
-                throw ComputerFailure("ELEMENT_NOT_ACTIONABLE", "element \(ref) has no scrollable frame")
-            }
-            point = CGPoint(x: frame.x + frame.width / 2, y: frame.y + frame.height / 2)
-            if let element = try? accessibility.resolveRef(ref) {
-                accessibility.focusElement(element)
-            }
-        } else {
-            let frame = try accessibility.prepareTarget(bundleID: nil, pid: nil, windowID: nil)
-            point = CGPoint(x: frame.x + frame.width / 2, y: frame.y + frame.height / 2)
+        let bound = try bindTarget(spec.target, ref: spec.ref, action: "scroll")
+        guard bound.frame.isUsable else {
+            throw ComputerFailure("ELEMENT_NOT_ACTIONABLE", "target has no scrollable frame")
         }
-        if let point {
-            postMouse(.mouseMoved, point: point, button: .left)
-            usleep(10000)
-        }
+        let point = CGPoint(
+            x: bound.frame.x + bound.frame.width / 2,
+            y: bound.frame.y + bound.frame.height / 2
+        )
+        try verifyStillFrontmost(bound)
+        postMouse(.mouseMoved, point: point, button: .left)
+        usleep(10000)
         let units: CGScrollEventUnit = spec.unit == "pixel" ? .pixel : .line
         guard let event = CGEvent(
             scrollWheelEvent2Source: source,
@@ -201,9 +342,8 @@ final class InputController {
         ) else {
             throw ComputerFailure("INPUT_FAILED", "could not create scroll event")
         }
-        if let point {
-            event.location = point
-        }
+        event.location = point
+        try verifyStillFrontmost(bound)
         event.post(tap: .cghidEventTap)
         return [
             "scrolled": true,
@@ -211,6 +351,7 @@ final class InputController {
             "dy": spec.dy,
             "unit": spec.unit,
             "ref": spec.ref ?? NSNull(),
+            "target": bound.info,
         ]
     }
 

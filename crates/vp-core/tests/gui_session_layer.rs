@@ -516,7 +516,7 @@ fn project_sensitive_policy_reaches_the_permission_assessment() {
         worktree,
         &policy,
     );
-    assert_eq!(ordinary.risk, RiskLevel::External);
+    assert_eq!(ordinary.risk, RiskLevel::HostState);
 }
 
 #[tokio::test]

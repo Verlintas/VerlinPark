@@ -3369,7 +3369,7 @@ fn permission_risk_classification_table() {
         (
             "computer",
             json!({"action": "snapshot"}),
-            RiskLevel::External,
+            RiskLevel::HostState,
             false,
         ),
         (
@@ -3427,7 +3427,7 @@ fn sensitive_gui_targets_deny_or_require_approval() {
     let ordinary = json!({"action": "snapshot", "bundle_id": "com.apple.Safari"});
     let assessment = assess_tool_call_with_gui("computer", &ordinary, worktree.path(), &deny);
     assert!(!assessment.blocked);
-    assert_eq!(assessment.risk, RiskLevel::External);
+    assert_eq!(assessment.risk, RiskLevel::HostState);
 }
 
 #[test]
@@ -3465,12 +3465,7 @@ fn permission_decision_matrix() {
             false,
             "allow",
         ),
-        (
-            ApprovalMode::Unattended,
-            RiskLevel::External,
-            false,
-            "allow",
-        ),
+        (ApprovalMode::Unattended, RiskLevel::External, false, "ask"),
         (
             ApprovalMode::Unattended,
             RiskLevel::HostState,

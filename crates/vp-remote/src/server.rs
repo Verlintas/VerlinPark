@@ -22,12 +22,12 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use vp_protocol::rpc::RpcResponse;
 
 use crate::bundle::{self, BundleRegistry};
 use crate::exec::{ExecControl, allowed_env_names, run_exec, validate_exec};
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{read_frame, write_response_frame};
 use crate::git;
 use crate::jail::PathJail;
 use crate::ledger::{LedgerEntry, LedgerReplay, OperationLedger};
@@ -89,7 +89,11 @@ struct ServerState {
     bundles: AsyncMutex<BundleRegistry>,
     cancels: Arc<Mutex<HashMap<String, ExecControl>>>,
     shutdown: Arc<Notify>,
+    inflight: Arc<Semaphore>,
 }
+
+/// Maximum concurrent authenticated request tasks per helper connection.
+const MAX_INFLIGHT_REQUESTS: usize = 64;
 
 impl ServerState {
     fn new(config: ServerConfig) -> Result<Self, RemoteError> {
@@ -115,6 +119,7 @@ impl ServerState {
             bundles: AsyncMutex::new(BundleRegistry::new()),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             shutdown: Arc::new(Notify::new()),
+            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
         })
     }
 
@@ -217,13 +222,19 @@ where
         let id = value.get("id").cloned();
         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
         let Some(id) = id else {
-            // Notifications never receive a response.
-            if method == METHOD_CANCEL {
-                if let Ok(cancel) = serde_json::from_value::<CancelParams>(params) {
-                    cancel_operation(&state, &cancel);
+            // Notifications never receive a response. Pre-auth notifications
+            // are ignored entirely (RM-12): they must not cancel operations or
+            // request shutdown before the hello handshake succeeds.
+            if authenticated {
+                if method == METHOD_CANCEL {
+                    if let Ok(cancel) = serde_json::from_value::<CancelParams>(params) {
+                        cancel_operation(&state, &cancel);
+                    }
+                } else if method == METHOD_SHUTDOWN {
+                    // Stored permit (notify_one) so a shutdown arriving between
+                    // select iterations is not lost.
+                    state.shutdown.notify_one();
                 }
-            } else if method == METHOD_SHUTDOWN {
-                state.shutdown.notify_waiters();
             }
             continue;
         };
@@ -299,12 +310,31 @@ where
                 ),
             )
             .await?;
-            state.shutdown.notify_waiters();
+            state.shutdown.notify_one();
             break;
         }
         let state = state.clone();
         let writer = writer.clone();
+        let permit = match state.inflight.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let remote = RemoteError::new(
+                    RemoteErrorCode::Internal,
+                    format!(
+                        "remote helper has more than {MAX_INFLIGHT_REQUESTS} concurrent requests"
+                    ),
+                );
+                write_response(
+                    &writer,
+                    state.max_frame_bytes,
+                    RpcResponse::error(Some(id), remote.to_rpc_error()),
+                )
+                .await?;
+                continue;
+            }
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             let id_value = id.clone();
             let response = handle_request(&state, &id_value, &method, params).await;
             let response = match response {
@@ -341,7 +371,7 @@ async fn write_response<W: AsyncWrite + Unpin>(
     response: RpcResponse,
 ) -> Result<(), RemoteError> {
     let mut writer = writer.lock().await;
-    write_frame(&mut *writer, &response, max_frame_bytes)
+    write_response_frame(&mut *writer, &response, max_frame_bytes)
         .await
         .map_err(|error| {
             RemoteError::new(
@@ -1040,6 +1070,7 @@ async fn write_file(
             .with_hint("set create_parents=true"));
         }
     }
+    let mut existing_mode: Option<u32> = None;
     let existing_sha = if resolved.exists {
         let metadata = tokio::fs::metadata(&target).await.map_err(|error| {
             RemoteError::new(
@@ -1052,6 +1083,10 @@ async fn write_file(
                 RemoteErrorCode::NotAFile,
                 format!("write target is not a regular file: {}", params.path),
             ));
+        }
+        #[cfg(unix)]
+        {
+            existing_mode = Some(metadata.permissions().mode() & 0o777);
         }
         let path = target.clone();
         Some(
@@ -1146,22 +1181,28 @@ async fn write_file(
                 format!("cannot sync atomic temp file: {error}"),
             )
         })?;
-        if let Some(mode) = params.mode {
+        let requested_mode = params.mode.or(existing_mode);
+        if let Some(mode) = requested_mode {
             if mode > 0o777 {
                 return Err(RemoteError::new(
                     RemoteErrorCode::InvalidParams,
                     "mode must be between 0 and 0777",
                 ));
             }
-            let permissions = std::fs::Permissions::from_mode(mode);
-            tokio::fs::set_permissions(&temp, permissions)
-                .await
-                .map_err(|error| {
-                    RemoteError::new(
-                        RemoteErrorCode::Internal,
-                        format!("cannot set file mode: {error}"),
-                    )
-                })?;
+            #[cfg(unix)]
+            {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                tokio::fs::set_permissions(&temp, permissions)
+                    .await
+                    .map_err(|error| {
+                        RemoteError::new(
+                            RemoteErrorCode::Internal,
+                            format!("cannot set file mode: {error}"),
+                        )
+                    })?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
         }
         tokio::fs::rename(&temp, &target).await.map_err(|error| {
             RemoteError::new(
@@ -1851,5 +1892,114 @@ mod tests {
         let data: RemoteError = serde_json::from_value(error.data.unwrap()).unwrap();
         assert_eq!(data.code, RemoteErrorCode::Unauthorized);
         assert!(handle.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn rm12_pre_auth_shutdown_notification_is_ignored() {
+        use crate::framing::{read_frame, write_frame};
+        use tokio::io::BufReader;
+        let dir = TempDir::new().unwrap();
+        let (mut client, server) = duplex(64 * 1024);
+        let (server_reader, server_writer) = tokio::io::split(server);
+        let handle = tokio::spawn(round_trip(server_reader, server_writer, config(&dir)));
+        let notification = json!({"jsonrpc": "2.0", "method": "shutdown"});
+        write_frame(&mut client, &notification, 64 * 1024)
+            .await
+            .unwrap();
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol_version": REMOTE_PROTOCOL_VERSION,
+                "client_version": "test",
+                "auth_token": TOKEN,
+                "root": dir.path().canonicalize().unwrap().to_string_lossy().to_string(),
+            }
+        });
+        write_frame(&mut client, &hello, 64 * 1024).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_frame(&mut reader, 64 * 1024),
+        )
+        .await
+        .expect("server still alive after pre-auth shutdown notification")
+        .unwrap()
+        .expect("hello response");
+        let response: RpcResponse = serde_json::from_slice(&frame).unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        drop(reader);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
+
+    #[tokio::test]
+    async fn rm12_authenticated_shutdown_notification_stops_server() {
+        use crate::framing::{read_frame, write_frame};
+        use tokio::io::BufReader;
+        let dir = TempDir::new().unwrap();
+        let (mut client, server) = duplex(64 * 1024);
+        let (server_reader, server_writer) = tokio::io::split(server);
+        let handle = tokio::spawn(round_trip(server_reader, server_writer, config(&dir)));
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol_version": REMOTE_PROTOCOL_VERSION,
+                "client_version": "test",
+                "auth_token": TOKEN,
+                "root": dir.path().canonicalize().unwrap().to_string_lossy().to_string(),
+            }
+        });
+        write_frame(&mut client, &hello, 64 * 1024).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let _ = read_frame(&mut reader, 64 * 1024).await.unwrap().unwrap();
+        let notification = json!({"jsonrpc": "2.0", "method": "shutdown"});
+        write_frame(&mut reader.get_mut(), &notification, 64 * 1024)
+            .await
+            .unwrap();
+        // Keep the client connection open: the notification alone must wake
+        // the main loop and terminate the server.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        assert!(result.is_ok(), "shutdown notification wake was lost");
+        assert!(result.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn rm12_write_file_preserves_existing_mode_without_explicit_mode() {
+        let dir = TempDir::new().unwrap();
+        let jail = PathJail::new(dir.path()).unwrap();
+        fs::write(dir.path().join("run.sh"), "old").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("run.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        write_file(
+            &jail,
+            &WriteFileParams {
+                path: "run.sh".into(),
+                content: "new".into(),
+                encoding: WriteEncoding::Utf8,
+                expected_sha256: None,
+                create_parents: false,
+                allow_overwrite: true,
+                mode: None,
+                operation_id: Some("mode-preserve".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let mode = fs::metadata(dir.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("run.sh")).unwrap(),
+            "new"
+        );
     }
 }

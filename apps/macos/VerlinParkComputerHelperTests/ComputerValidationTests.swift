@@ -164,10 +164,12 @@ final class ComputerValidationTests: XCTestCase {
     }
 
     func testScrollUnitCaseAndReferenceValidation() throws {
-        XCTAssertEqual(try ScrollSpec.parse(["dy": 1, "unit": "PIXEL"]).unit, "pixel")
+        XCTAssertEqual(try ScrollSpec.parse(["dy": 1, "unit": "PIXEL", "window_id": 3]).unit, "pixel")
         XCTAssertThrowsError(
             try ScrollSpec.parse(["dy": 1, "ref": "not-a-ref"])
         )
+        // CS-4: a bare ref is a valid scroll binding; anything else needs a target.
+        XCTAssertNoThrow(try ScrollSpec.parse(["dy": 1, "ref": "ax-0123456789abcdef"]))
     }
 
     func testDragCoordinatesAreAllRequired() {

@@ -68,8 +68,9 @@ mod install_tests;
 mod tests;
 
 pub use action::{
-    ActionError, ActionOutcome, apply_action, parse_target_json, publish_public_keys,
-    read_discovery, sign_action_attestation, target_helper, verify_action_intent,
+    ActionError, ActionOutcome, apply_action, daemon_restart_target_hash, parse_target_json,
+    publish_public_keys, read_discovery, restore_target_hash, sign_action_attestation,
+    target_helper, verify_action_intent, verify_restore_intent,
 };
 pub use audit::{
     AuditChain, AuditEntry, AuditEvent, AuditRecord, append_audit, verify_audit_chain,

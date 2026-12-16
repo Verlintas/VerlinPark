@@ -10,6 +10,11 @@ pub(super) const STREAM_RETRY_BASE: Duration = Duration::from_millis(250);
 /// `agent.message` still carries the complete text.
 const DELTA_FLUSH_BYTES: usize = 8 * 1024;
 const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
+/// Runtime-side stream accumulation ceilings (defense in depth over the
+/// provider adapter caps; PC-12). Exceeding any cap fails the turn closed.
+const MAX_TURN_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TURN_TOOL_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TURN_TOOL_CALLS: usize = 256;
 
 #[derive(Default)]
 pub(super) struct StreamTurn {
@@ -70,6 +75,8 @@ pub(super) fn stream_error_retryable(error: &ProviderError) -> bool {
         ProviderError::MissingApiKey
         | ProviderError::Parse(_)
         | ProviderError::Unsupported(_)
+        | ProviderError::Limit(_)
+        | ProviderError::OutputTruncated { .. }
         | ProviderError::Preempted { .. } => false,
     }
 }
@@ -315,6 +322,12 @@ pub(super) async fn consume_stream(
             match item {
                 Ok(StreamEvent::TextDelta(delta)) => {
                     produced = true;
+                    if turn.text.len().saturating_add(delta.len()) > MAX_TURN_TEXT_BYTES {
+                        turn.error = Some(anyhow!(
+                            "provider turn text exceeded {MAX_TURN_TEXT_BYTES} bytes"
+                        ));
+                        break 'streams;
+                    }
                     if turn.first_token_ms == 0 && !delta.is_empty() {
                         turn.first_token_ms =
                             started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -337,6 +350,18 @@ pub(super) async fn consume_stream(
                 }
                 Ok(StreamEvent::ToolCall(call)) => {
                     produced = true;
+                    if turn.tool_calls.len() >= MAX_TURN_TOOL_CALLS {
+                        turn.error = Some(anyhow!(
+                            "provider turn exceeded {MAX_TURN_TOOL_CALLS} tool calls"
+                        ));
+                        break 'streams;
+                    }
+                    if call.arguments.len() > MAX_TURN_TOOL_ARGUMENT_BYTES {
+                        turn.error = Some(anyhow!(
+                            "provider tool call arguments exceeded {MAX_TURN_TOOL_ARGUMENT_BYTES} bytes"
+                        ));
+                        break 'streams;
+                    }
                     if turn.first_token_ms == 0 {
                         turn.first_token_ms =
                             started.elapsed().as_millis().min(u64::MAX as u128) as u64;

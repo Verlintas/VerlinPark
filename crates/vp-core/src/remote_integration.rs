@@ -254,18 +254,38 @@ pub fn sha256_file(path: &Path) -> Result<String, RemoteIntegrationFailure> {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    let path = std::env::var_os("PATH")
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".into());
+    let home = std::env::var_os("HOME");
+    let tmpdir = std::env::var_os("TMPDIR");
+    command
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
         .arg("-c")
         .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.pager=cat")
         .arg("-C")
         .arg(root)
         .args(args)
+        .stdin(std::process::Stdio::null())
+        .env_clear()
+        .env("PATH", path)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
-        .output()
-        .context("running local git")
+        .env("GIT_AUTHOR_NAME", "VerlinPark")
+        .env("GIT_AUTHOR_EMAIL", "verlinpark@localhost")
+        .env("GIT_COMMITTER_NAME", "VerlinPark")
+        .env("GIT_COMMITTER_EMAIL", "verlinpark@localhost");
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    if let Some(tmpdir) = tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
+    command.output().context("running local git")
 }
 
 fn git_stdout(root: &Path, args: &[&str]) -> Result<String> {
@@ -537,14 +557,8 @@ pub fn import_ref_exists(project_root: &Path, reference: &str) -> bool {
     let Ok(root) = project_root.canonicalize() else {
         return false;
     };
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "--quiet", reference])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
+    run_git(&root, &["rev-parse", "--verify", "--quiet", reference])
+        .map(|output| output.status.success())
         .unwrap_or(false)
 }
 

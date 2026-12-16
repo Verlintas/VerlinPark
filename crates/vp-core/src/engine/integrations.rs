@@ -3,7 +3,12 @@ use super::*;
 impl Engine {
     pub async fn list_mcp_servers(&self) -> Result<McpServerListResult> {
         let store = self.store.clone();
-        let servers = tokio::task::spawn_blocking(move || store.list_mcp_servers()).await??;
+        let mut servers = tokio::task::spawn_blocking(move || store.list_mcp_servers()).await??;
+        // RM-5: never return legacy literal credential-like env values in list
+        // RPCs. Stored `${ENV_VAR}` references stay visible as references.
+        for server in &mut servers {
+            crate::mcp::redact_server_env(server);
+        }
         Ok(McpServerListResult { servers })
     }
 
@@ -50,7 +55,10 @@ impl Engine {
 
     pub async fn list_acp_agents(&self) -> Result<AcpAgentListResult> {
         let store = self.store.clone();
-        let agents = tokio::task::spawn_blocking(move || store.list_acp_agents()).await??;
+        let mut agents = tokio::task::spawn_blocking(move || store.list_acp_agents()).await??;
+        for agent in &mut agents {
+            crate::acp::config::redact_env_map(&mut agent.env);
+        }
         Ok(AcpAgentListResult { agents })
     }
 

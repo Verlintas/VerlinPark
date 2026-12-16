@@ -668,16 +668,12 @@ async fn post_initialize(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-    let text = response
-        .text()
-        .await
-        .context("reading ACP initialize response")?;
-    if text.len() > config.max_message_bytes {
-        bail!(
-            "ACP initialize response exceeded {} bytes",
-            config.max_message_bytes
-        );
-    }
+    let text = read_bounded_response_text(
+        response,
+        config.max_message_bytes,
+        "ACP initialize response",
+    )
+    .await?;
     let value: serde_json::Value =
         serde_json::from_str(&text).context("ACP initialize response is not JSON")?;
     if value.is_array() {
@@ -742,18 +738,11 @@ async fn post_message(
         return Ok(PostReply::Accepted);
     }
     if status == reqwest::StatusCode::OK {
-        let text = response
-            .text()
-            .await
-            .context("reading direct ACP response")?;
+        let text =
+            read_bounded_response_text(response, config.max_message_bytes, "ACP direct response")
+                .await?;
         if text.trim().is_empty() {
             return Ok(PostReply::Accepted);
-        }
-        if text.len() > config.max_message_bytes {
-            bail!(
-                "ACP direct response exceeded {} bytes",
-                config.max_message_bytes
-            );
         }
         let value: serde_json::Value =
             serde_json::from_str(&text).context("ACP direct response is not JSON")?;
@@ -761,6 +750,34 @@ async fn post_message(
         return Ok(PostReply::Direct(message));
     }
     Err(http_status_error("ACP request", status))
+}
+
+/// Read a direct HTTP response body incrementally with a hard byte cap (RM-3).
+/// Content-Length is rejected early and chunked/HTTP2 bodies stop as soon as
+/// the cap is crossed instead of buffering the full response first.
+async fn read_bounded_response_text(
+    mut response: reqwest::Response,
+    limit: usize,
+    context: &str,
+) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        bail!("{context} exceeded {limit} bytes");
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("reading {context}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!("{context} exceeded {limit} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).with_context(|| format!("{context} is not valid UTF-8"))
 }
 
 fn http_status_error(context: &str, status: reqwest::StatusCode) -> anyhow::Error {

@@ -153,6 +153,14 @@ struct StopIntent {
     signal: i32,
 }
 
+/// Result of one blocking wait poll. Kept as an enum so the regex/tail work
+/// happens inside spawn_blocking and only the decision returns to async code.
+enum WaitPoll {
+    Matched(SupervisedProcess, String),
+    Terminal(SupervisedProcess, String),
+    Pending(SupervisedProcess),
+}
+
 #[derive(Debug, Clone)]
 struct OutputTracker {
     offset: u64,
@@ -178,6 +186,15 @@ struct ProcessIdentity {
 
 type ChildSlot = Arc<StdMutex<Option<tokio::process::Child>>>;
 
+#[derive(Debug, Clone)]
+struct OutputRefreshResult {
+    output_bytes: u64,
+    output_lines: u64,
+    total_output_bytes: u64,
+    output_rotations: u64,
+    tracker: OutputTracker,
+}
+
 pub struct ProcessSupervisor {
     store: Store,
     instance: String,
@@ -187,6 +204,11 @@ pub struct ProcessSupervisor {
     monitored: StdMutex<HashSet<String>>,
     stop_intents: StdMutex<HashMap<String, StopIntent>>,
     output_trackers: StdMutex<HashMap<String, OutputTracker>>,
+    /// Per-session start serialization so the active-process cap check and the
+    /// `process.starting` insert are atomic across concurrent agents.
+    start_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    fail_next_started_update: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProcessSupervisor {
@@ -220,7 +242,22 @@ impl ProcessSupervisor {
             monitored: StdMutex::new(HashSet::new()),
             stop_intents: StdMutex::new(HashMap::new()),
             output_trackers: StdMutex::new(HashMap::new()),
+            start_locks: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_next_started_update: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn session_start_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(mut locks) = self.start_locks.lock() {
+            if let Some(lock) = locks.get(session_id) {
+                return Arc::clone(lock);
+            }
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(session_id.to_string(), Arc::clone(&lock));
+            return lock;
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
     }
 
     pub fn instance(&self) -> &str {
@@ -275,6 +312,8 @@ impl ProcessSupervisor {
         effective.max_output_lines = max_output_lines;
         validate_start_spec(&effective)?;
         let spec = &effective;
+        let start_lock = self.session_start_lock(session_id);
+        let start_guard = start_lock.lock().await;
         if self.store.count_active_supervised_processes(session_id)? >= policy.max_processes {
             bail!(
                 "process limit is {} per session; stop an existing process first",
@@ -409,6 +448,7 @@ impl ProcessSupervisor {
             &starting,
             PROCESS_STARTING_EVENT,
         )?;
+        drop(start_guard);
         if let Err(error) = self.store.set_supervised_process_owner(
             &id,
             session_id,
@@ -433,7 +473,7 @@ impl ProcessSupervisor {
             .env(ENV_PROCESS_NONCE, &nonce)
             .env(ENV_COMMAND_HASH, &command_hash);
 
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 let reason = format!("spawn failed: {error}");
@@ -451,10 +491,12 @@ impl ProcessSupervisor {
                 return Err(anyhow!("{reason}"));
             }
         };
-        let pid = child
-            .id()
-            .map(i64::from)
-            .ok_or_else(|| anyhow!("supervised process has no pid"))?;
+        let Some(pid) = child.id().map(i64::from) else {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = std::fs::remove_dir_all(&process_dir);
+            bail!("supervised process has no pid");
+        };
         let identity = observe_process_identity(pid as i32);
         let mut running = starting.clone();
         running.state = "running".to_string();
@@ -466,8 +508,44 @@ impl ProcessSupervisor {
         if identity.is_none() {
             running.detail = Some("process identity was not observable at spawn".to_string());
         }
-        self.store
-            .update_supervised_process_with_event(&running, PROCESS_STARTED_EVENT)?;
+        let started_update = {
+            #[cfg(test)]
+            if self
+                .fail_next_started_update
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(anyhow!("injected process.started update failure"))
+            } else {
+                self.store
+                    .update_supervised_process_with_event(&running, PROCESS_STARTED_EVENT)
+            }
+            #[cfg(not(test))]
+            {
+                self.store
+                    .update_supervised_process_with_event(&running, PROCESS_STARTED_EVENT)
+            }
+        };
+        if let Err(error) = started_update {
+            // Never leave a spawned, untracked child behind if durable
+            // registration fails: kill the whole process group, reap the
+            // direct child, and best-effort mark the intent row lost.
+            let _ = kill_group(Some(pid as i32), libc::SIGKILL);
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let mut lost = starting.clone();
+            lost.state = "lost".to_string();
+            lost.finished_at = Some(vp_protocol::now_rfc3339());
+            lost.retention_deadline = Some(self.retention_deadline());
+            lost.detail = Some(format!("recording process start failed: {error}"));
+            if let Err(update) = self
+                .store
+                .update_supervised_process_with_event(&lost, PROCESS_LOST_EVENT)
+            {
+                tracing::warn!(%update, "failed to persist aborted process start");
+            }
+            let _ = std::fs::remove_dir_all(&process_dir);
+            return Err(error.context("recording supervised-process start failed"));
+        }
 
         let slot: ChildSlot = Arc::new(StdMutex::new(Some(child)));
         if let Ok(mut children) = self.children.lock() {
@@ -719,9 +797,50 @@ impl ProcessSupervisor {
         })
     }
 
+    /// Async helper: move blocking SQLite/log reads off the Tokio worker.
+    pub async fn get_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        process_id: &str,
+    ) -> Result<SupervisedProcess> {
+        let supervisor = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let process_id = process_id.to_string();
+        tokio::task::spawn_blocking(move || supervisor.get(&session_id, &process_id))
+            .await
+            .map_err(|error| anyhow!("process lookup task failed: {error}"))?
+    }
+
+    /// Async helper: move blocking log reads off the Tokio worker.
+    pub async fn read_logs_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        process_id: &str,
+        offset: Option<u64>,
+        max_bytes: Option<u32>,
+        max_lines: Option<u32>,
+        from_end: bool,
+    ) -> Result<ProcessLogsResult> {
+        let supervisor = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let process_id = process_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            supervisor.read_logs(
+                &session_id,
+                &process_id,
+                offset,
+                max_bytes,
+                max_lines,
+                from_end,
+            )
+        })
+        .await
+        .map_err(|error| anyhow!("process log read task failed: {error}"))?
+    }
+
     /// Bounded wait for exit or a regex log match.
     pub async fn wait(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         process_id: &str,
         timeout_secs: u64,
@@ -731,10 +850,29 @@ impl ProcessSupervisor {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(timeout_secs);
         loop {
-            let mut row = self.get(session_id, process_id)?;
-            if let Some(pattern) = pattern {
-                let tail = self.tail_text(&row, 256 * 1024);
-                if pattern.is_match(&tail) {
+            let supervisor = Arc::clone(self);
+            let session = session_id.to_string();
+            let id = process_id.to_string();
+            let pattern_owned = pattern.cloned();
+            let poll = tokio::task::spawn_blocking(move || -> Result<WaitPoll> {
+                let row = supervisor.get(&session, &id)?;
+                let match_tail = pattern_owned.as_ref().map(|pattern| {
+                    let tail = supervisor.tail_text(&row, 256 * 1024);
+                    (pattern.is_match(&tail), tail)
+                });
+                if let Some((true, tail)) = match_tail {
+                    return Ok(WaitPoll::Matched(row, tail));
+                }
+                if is_terminal(&row.state) {
+                    let evidence = supervisor.tail_text(&row, 4_000);
+                    return Ok(WaitPoll::Terminal(row, evidence));
+                }
+                Ok(WaitPoll::Pending(row))
+            })
+            .await
+            .map_err(|error| anyhow!("process wait poll task failed: {error}"))??;
+            match poll {
+                WaitPoll::Matched(mut row, tail) => {
                     self.touch(&mut row);
                     return Ok(ProcessWaitOutcome {
                         process: row,
@@ -744,27 +882,28 @@ impl ProcessSupervisor {
                         evidence: tail.chars().take(4_000).collect(),
                     });
                 }
-            }
-            if is_terminal(&row.state) {
-                self.touch(&mut row);
-                let evidence = self.tail_text(&row, 4_000);
-                return Ok(ProcessWaitOutcome {
-                    process: row,
-                    matched: false,
-                    timed_out: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    evidence,
-                });
-            }
-            if Instant::now() >= deadline {
-                self.touch(&mut row);
-                return Ok(ProcessWaitOutcome {
-                    process: row,
-                    matched: false,
-                    timed_out: true,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    evidence: String::new(),
-                });
+                WaitPoll::Terminal(mut row, evidence) => {
+                    self.touch(&mut row);
+                    return Ok(ProcessWaitOutcome {
+                        process: row,
+                        matched: false,
+                        timed_out: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        evidence,
+                    });
+                }
+                WaitPoll::Pending(mut row) => {
+                    if Instant::now() >= deadline {
+                        self.touch(&mut row);
+                        return Ok(ProcessWaitOutcome {
+                            process: row,
+                            matched: false,
+                            timed_out: true,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            evidence: String::new(),
+                        });
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1268,9 +1407,18 @@ impl ProcessSupervisor {
                     format!("restart output directory failed: {error}"),
                 )
             })?;
-            dir.join("output.log")
+            self.managed_output_path(&dir.join("output.log").to_string_lossy())
+                .unwrap_or_else(|| dir.join("output.log"))
         } else {
-            PathBuf::from(&row.output_path)
+            // Never trust a stored path on respawn: it must resolve under the
+            // daemon-owned process root, matching the confinement used by log
+            // reads. A tampered/out-of-tree path blocks without creating dirs.
+            self.managed_output_path(&row.output_path).ok_or_else(|| {
+                (
+                    RESTART_BLOCKED_START.to_string(),
+                    "restart output path is outside the managed process root".to_string(),
+                )
+            })?
         };
         if let Some(parent) = output_path.parent() {
             vp_store::paths::ensure_private_dir(parent).map_err(|error| {
@@ -1421,11 +1569,19 @@ impl ProcessSupervisor {
         if let Ok(mut children) = self.children.lock() {
             children.insert(row.id.clone(), Arc::clone(&slot));
         }
+        // Start at the current end of the existing retained log: the row's
+        // line/total counters already cover everything on disk. Starting at 0
+        // would re-read and double-count retained bytes/lines on restart.
+        let existing_len = self
+            .managed_output_path(&row.output_path)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .unwrap_or(row.output_bytes);
         if let Ok(mut trackers) = self.output_trackers.lock() {
             trackers.insert(
                 row.id.clone(),
                 OutputTracker {
-                    offset: 0,
+                    offset: existing_len,
                     lines: row.output_lines,
                     total_bytes: row.total_output_bytes,
                 },
@@ -1655,7 +1811,13 @@ impl ProcessSupervisor {
                 };
                 if let Some(status) = status {
                     let intent = supervisor.stop_signal(&row.id);
-                    supervisor.refresh_output(&mut row, last_rotation_check.elapsed());
+                    // The tracked shell exited. Background descendants in the
+                    // same process group must not survive untracked: terminate
+                    // any remaining group members with bounded TERM -> KILL.
+                    let terminated_descendants = supervisor.terminate_descendants(&row).await;
+                    supervisor
+                        .refresh_output(&mut row, last_rotation_check.elapsed())
+                        .await;
                     let now = vp_protocol::now_rfc3339();
                     row.heartbeat_at = now.clone();
                     row.finished_at = Some(now.clone());
@@ -1669,6 +1831,10 @@ impl ProcessSupervisor {
                     };
                     if let Some(intent) = intent {
                         row.detail = Some(format!("stopped by signal {intent}"));
+                    } else if terminated_descendants {
+                        row.detail = Some(
+                            "background descendants were terminated after shell exit".to_string(),
+                        );
                     }
                     let kind = if row.state == "stopped" {
                         PROCESS_STOPPED_EVENT
@@ -1684,7 +1850,9 @@ impl ProcessSupervisor {
                     supervisor.forget_stop_intent(&row.id);
                     break;
                 }
-                supervisor.refresh_output(&mut row, last_rotation_check.elapsed());
+                supervisor
+                    .refresh_output(&mut row, last_rotation_check.elapsed())
+                    .await;
                 last_rotation_check = Instant::now();
                 if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                     last_heartbeat = Instant::now();
@@ -1729,7 +1897,7 @@ impl ProcessSupervisor {
                                 tracing::warn!(%error, process_id = %row.id, "failed to adopt process");
                             }
                         }
-                        supervisor.refresh_output(&mut row, REATTACH_INTERVAL);
+                        supervisor.refresh_output(&mut row, REATTACH_INTERVAL).await;
                         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                             last_heartbeat = Instant::now();
                             row.heartbeat_at = vp_protocol::now_rfc3339();
@@ -1827,71 +1995,157 @@ impl ProcessSupervisor {
     /// caps. Rotation rewrites the append-only file with its tail; the child's
     /// O_APPEND descriptor continues at the new end. This is best-effort and
     /// can lose a few bytes that race the rewrite.
-    fn refresh_output(&self, row: &mut SupervisedProcess, _elapsed: Duration) {
+    /// Bounded TERM -> KILL cleanup for descendants left in a supervised
+    /// process's group after its tracked shell has exited. Returns true when
+    /// the group still had members and a signal was sent.
+    async fn terminate_descendants(&self, row: &SupervisedProcess) -> bool {
+        let Some(pgid) = row.pgid.or(row.pid).and_then(|pid| i32::try_from(pid).ok()) else {
+            return false;
+        };
+        if !group_alive(pgid) {
+            return false;
+        }
+        let _ = kill_group(Some(pgid), libc::SIGTERM);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while tokio::time::Instant::now() < deadline {
+            if !group_alive(pgid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if group_alive(pgid) {
+            let _ = kill_group(Some(pgid), libc::SIGKILL);
+            let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while tokio::time::Instant::now() < kill_deadline {
+                if !group_alive(pgid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        true
+    }
+
+    async fn refresh_output(self: &Arc<Self>, row: &mut SupervisedProcess, _elapsed: Duration) {
         let Some(path) = self.managed_output_path(&row.output_path) else {
             return;
         };
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            return;
-        };
-        let len = metadata.len();
-        let mut tracker = self
+        let existing = self
             .output_trackers
             .lock()
             .ok()
-            .and_then(|trackers| trackers.get(&row.id).cloned())
-            .unwrap_or(OutputTracker {
-                offset: len,
-                lines: row.output_lines,
-                total_bytes: row.total_output_bytes,
-            });
-        if len < tracker.offset {
-            tracker.offset = 0;
-            tracker.lines = 0;
+            .and_then(|trackers| trackers.get(&row.id).cloned());
+        let row_lines = row.output_lines;
+        let row_total = row.total_output_bytes;
+        let row_rotations = row.output_rotations;
+        let max_bytes = row.max_output_bytes;
+        let max_lines = row.max_output_lines;
+        let id = row.id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            refresh_output_blocking(
+                &path,
+                max_bytes,
+                max_lines,
+                row_lines,
+                row_total,
+                row_rotations,
+                existing,
+            )
+        })
+        .await;
+        let Ok(Some(result)) = outcome else {
+            return;
+        };
+        row.output_bytes = result.output_bytes;
+        row.output_lines = result.output_lines;
+        row.total_output_bytes = result.total_output_bytes;
+        row.output_rotations = result.output_rotations;
+        if let Ok(mut trackers) = self.output_trackers.lock() {
+            trackers.insert(id, result.tracker);
         }
-        if len > tracker.offset
-            && let Ok(mut file) = File::open(&path)
-            && file.seek(SeekFrom::Start(tracker.offset)).is_ok()
-        {
-            let mut read_total = 0usize;
-            let mut buffer = [0u8; 8192];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        tracker.lines = tracker
-                            .lines
-                            .saturating_add(count_newlines(&buffer[..read]));
-                        tracker.total_bytes = tracker.total_bytes.saturating_add(read as u64);
-                        tracker.offset = tracker.offset.saturating_add(read as u64);
-                        read_total += read;
-                        if read_total >= MAX_LOG_READ_BYTES {
-                            break;
-                        }
+    }
+}
+
+fn refresh_output_blocking(
+    path: &Path,
+    max_output_bytes: u64,
+    max_output_lines: u64,
+    row_lines: u64,
+    row_total_bytes: u64,
+    row_rotations: u64,
+    existing: Option<OutputTracker>,
+) -> Option<OutputRefreshResult> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let len = metadata.len();
+    let mut tracker = existing.unwrap_or(OutputTracker {
+        offset: len,
+        lines: row_lines,
+        total_bytes: row_total_bytes,
+    });
+    if len < tracker.offset {
+        tracker.offset = 0;
+        tracker.lines = 0;
+    }
+    if len > tracker.offset
+        && let Ok(mut file) = File::open(path)
+        && file.seek(SeekFrom::Start(tracker.offset)).is_ok()
+    {
+        let mut read_total = 0usize;
+        let mut buffer = [0u8; 8192];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    tracker.lines = tracker
+                        .lines
+                        .saturating_add(count_newlines(&buffer[..read]));
+                    tracker.total_bytes = tracker.total_bytes.saturating_add(read as u64);
+                    tracker.offset = tracker.offset.saturating_add(read as u64);
+                    read_total += read;
+                    if read_total >= MAX_LOG_READ_BYTES {
+                        break;
                     }
                 }
             }
         }
-        row.output_bytes = len;
-        row.output_lines = tracker.lines;
-        row.total_output_bytes = tracker.total_bytes;
-        if len > row.max_output_bytes || tracker.lines > row.max_output_lines {
-            match rotate_log(&path, row.max_output_bytes, row.max_output_lines) {
-                Ok((retained_bytes, retained_lines)) => {
-                    row.output_bytes = retained_bytes;
-                    row.output_lines = retained_lines;
-                    row.output_rotations = row.output_rotations.saturating_add(1);
-                    tracker.offset = retained_bytes;
-                    tracker.lines = retained_lines;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, process_id = %row.id, "process output rotation failed");
-                }
+    }
+    let mut result = OutputRefreshResult {
+        output_bytes: len,
+        output_lines: tracker.lines,
+        total_output_bytes: tracker.total_bytes,
+        output_rotations: row_rotations,
+        tracker: tracker.clone(),
+    };
+    if len > max_output_bytes || tracker.lines > max_output_lines {
+        match rotate_log(path, max_output_bytes, max_output_lines) {
+            Ok((retained_bytes, retained_lines)) => {
+                result.output_bytes = retained_bytes;
+                result.output_lines = retained_lines;
+                result.output_rotations = result.output_rotations.saturating_add(1);
+                tracker.offset = retained_bytes;
+                tracker.lines = retained_lines;
+                result.tracker = tracker;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "process output rotation failed");
             }
         }
-        if let Ok(mut trackers) = self.output_trackers.lock() {
-            trackers.insert(row.id.clone(), tracker);
+    }
+    Some(result)
+}
+
+fn group_alive(pgid: i32) -> bool {
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(-pgid, 0) == 0 {
+            return true;
         }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
     }
 }
 
@@ -5058,6 +5312,239 @@ mod process_policy_tests {
         assert_eq!(
             blocked.restart_blocked_reason.as_deref(),
             Some(RESTART_BLOCKED_POLICY_OFF)
+        );
+        let _ = data;
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_respect_the_session_process_cap() {
+        let (worktree, data, store, project, session) = setup();
+        let mut policy = restart_policy(1);
+        policy.max_processes = 2;
+        store.set_process_policy(&project, &policy).unwrap();
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let context = context(worktree.path(), data.path(), &store, &session);
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let supervisor = Arc::clone(&supervisor);
+            let context = context.clone();
+            let session = session.clone();
+            handles.push(tokio::spawn(async move {
+                supervisor
+                    .start(
+                        &session,
+                        &context,
+                        &StartSpec {
+                            command: "sleep 20".to_string(),
+                            ..StartSpec::default()
+                        },
+                    )
+                    .await
+            }));
+        }
+        let mut started = Vec::new();
+        let mut limit_errors = 0;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Ok(row) => started.push(row),
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("process limit"),
+                        "unexpected error: {error}"
+                    );
+                    limit_errors += 1;
+                }
+            }
+        }
+        assert_eq!(started.len(), 2, "cap must admit exactly two processes");
+        assert_eq!(limit_errors, 3);
+        assert_eq!(supervisor.active_count(&session).unwrap(), 2);
+        for row in started {
+            supervisor
+                .stop(&session, &row.id, Some("KILL"), Some(1), "cleanup")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn start_failure_after_spawn_kills_child_and_cleans_up() {
+        let (worktree, data, store, project, session) = setup();
+        let _ = project;
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        supervisor
+            .fail_next_started_update
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let context = context(worktree.path(), data.path(), &store, &session);
+        let error = supervisor
+            .start(
+                &session,
+                &context,
+                &StartSpec {
+                    command: "echo $$ > shell.pid; sleep 30".to_string(),
+                    ..StartSpec::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected process.started update failure")
+                || error
+                    .to_string()
+                    .contains("recording supervised-process start failed"),
+            "{error}"
+        );
+        let pid_file = worktree.path().join("shell.pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.is_file() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            assert!(!process_alive(pid), "spawned shell {pid} survived cleanup");
+        }
+        assert_eq!(supervisor.active_count(&session).unwrap(), 0);
+        let rows = supervisor.list(&session, true, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "lost");
+        let output_dir = Path::new(&rows[0].output_path)
+            .parent()
+            .map(Path::to_path_buf);
+        if let Some(dir) = output_dir {
+            assert!(!dir.exists(), "orphan output dir {} kept", dir.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn natural_exit_terminates_background_descendants() {
+        let (worktree, data, store, project, session) = setup();
+        let _ = project;
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let context = context(worktree.path(), data.path(), &store, &session);
+        let row = supervisor
+            .start(
+                &session,
+                &context,
+                &StartSpec {
+                    command: "sleep 30 & echo $! > child.pid".to_string(),
+                    ..StartSpec::default()
+                },
+            )
+            .await
+            .unwrap();
+        let pid_file = worktree.path().join("child.pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.is_file() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let child_pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let exited = wait_for_state(
+            &supervisor,
+            &session,
+            &row.id,
+            "exited",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(exited.exit_code, Some(0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_alive(child_pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_alive(child_pid),
+            "background descendant {child_pid} survived after the tracked shell exited"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_output_tracker_starts_at_existing_file_length() {
+        let (worktree, data, store, project, session) = setup();
+        let _ = project;
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let id = "psup_tracker";
+        let dir = data.path().join("processes").join(&session).join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output_path = dir.join("output.log");
+        std::fs::write(&output_path, "old1\nold2\n").unwrap();
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 20"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap() as i32;
+        let mut row = fake_row(
+            &session,
+            worktree.path(),
+            id,
+            "running",
+            Some(child_pid as i64),
+        );
+        row.output_path = output_path.to_string_lossy().to_string();
+        row.output_bytes = 10;
+        row.output_lines = 2;
+        row.total_output_bytes = 10;
+        supervisor.install_child(row.clone(), child);
+        {
+            let trackers = supervisor.output_trackers.lock().unwrap();
+            let tracker = trackers.get(&row.id).unwrap();
+            assert_eq!(tracker.offset, 10);
+            assert_eq!(tracker.lines, 2);
+            assert_eq!(tracker.total_bytes, 10);
+        }
+        {
+            use std::io::Write as _;
+            let mut file = OpenOptions::new().append(true).open(&output_path).unwrap();
+            file.write_all(b"new1\n").unwrap();
+        }
+        supervisor.refresh_output(&mut row, Duration::ZERO).await;
+        assert_eq!(row.output_bytes, 15);
+        assert_eq!(
+            row.output_lines, 3,
+            "existing lines must not be double-counted"
+        );
+        assert_eq!(row.total_output_bytes, 15);
+        assert_eq!(row.output_rotations, 0);
+        let _ = kill_group(Some(child_pid), libc::SIGKILL);
+    }
+
+    #[tokio::test]
+    async fn respawn_rejects_output_path_outside_managed_root() {
+        let (worktree, data, store, project, session) = setup();
+        let _ = project;
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let mut row = fake_row(
+            &session,
+            worktree.path(),
+            "psup_bad_path",
+            "running",
+            Some(999_999),
+        );
+        let env_path = supervisor.process_env_path(&session, &row.id);
+        std::fs::create_dir_all(env_path.parent().unwrap()).unwrap();
+        write_process_env_file(&env_path, &BTreeMap::new()).unwrap();
+        let outside = TempDir::new().unwrap();
+        let escape_dir = outside.path().join("escape");
+        row.output_path = escape_dir.join("output.log").to_string_lossy().to_string();
+        let (reason, message) = supervisor.respawn_boot_row(&row).await.unwrap_err();
+        assert_eq!(reason, RESTART_BLOCKED_START);
+        assert!(
+            message.contains("outside the managed process root"),
+            "{message}"
+        );
+        assert!(
+            !escape_dir.exists(),
+            "respawn created an out-of-tree directory"
         );
         let _ = data;
     }

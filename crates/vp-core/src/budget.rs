@@ -21,6 +21,24 @@ pub struct ScopeRequest {
     pub observed: Spend,
     pub input_price_per_m: f64,
     pub output_price_per_m: f64,
+    /// Cache-read/write input-side prices. Unset/zero fall back to
+    /// `input_price_per_m`; reservations price all input at the highest
+    /// configured input-side price because the cache mix is unknown pre-call.
+    pub cache_read_price_per_m: f64,
+    pub cache_write_price_per_m: f64,
+}
+
+/// Conservative reservation price for all input tokens of one call: the
+/// highest valid configured input-side price (uncached, cache-read, cache-write).
+fn reservation_input_price(request: &ScopeRequest) -> f64 {
+    [
+        request.input_price_per_m,
+        request.cache_read_price_per_m,
+        request.cache_write_price_per_m,
+    ]
+    .into_iter()
+    .filter(|price| price.is_finite() && *price > 0.0)
+    .fold(0.0, f64::max)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +141,11 @@ struct Pool {
     observed_cost: f64,
     reserved_tokens: u64,
     reserved_cost: f64,
+    /// Live provider-call leases holding reservations in this pool. A pool
+    /// marked `clear_pending` is removed only after its last lease drops, so an
+    /// in-flight call cannot be overwritten by a fresh pool during finalize.
+    active_leases: usize,
+    clear_pending: bool,
 }
 
 /// Daemon-wide reservations for plan task/department budgets.
@@ -155,11 +178,19 @@ impl BudgetLease {
 impl Drop for BudgetLease {
     fn drop(&mut self) {
         if let Ok(mut pools) = self.registry.inner.lock() {
+            let mut remove = Vec::new();
             for (key, tokens, cost) in &self.keys {
                 if let Some(pool) = pools.get_mut(key) {
                     pool.reserved_tokens = pool.reserved_tokens.saturating_sub(*tokens);
                     pool.reserved_cost = (pool.reserved_cost - cost).max(0.0);
+                    pool.active_leases = pool.active_leases.saturating_sub(1);
+                    if pool.clear_pending && pool.active_leases == 0 {
+                        remove.push(key.clone());
+                    }
                 }
+            }
+            for key in remove {
+                pools.remove(&key);
             }
         }
     }
@@ -254,14 +285,16 @@ impl BudgetRegistry {
             };
             if let Some(limit) = pool.limit_tokens {
                 let used = pool.observed_tokens.saturating_add(pool.reserved_tokens);
+                // Exact fit is admitted consistently with SessionBudget:
+                // equality is sufficient, only strictly exceeding rejects.
                 if limit
-                    <= used
+                    < used
                         .saturating_add(input_estimate)
                         .saturating_add(min_output)
                 {
                     return Err(rejection(pool, request, BudgetReason::Tokens));
                 }
-                let available_output = limit - used - input_estimate;
+                let available_output = limit.saturating_sub(used).saturating_sub(input_estimate);
                 if available_output < granted {
                     granted = available_output;
                     limiting = Some((request.scope, request.id.as_str(), BudgetReason::Tokens));
@@ -270,11 +303,11 @@ impl BudgetRegistry {
             if let Some(limit) = pool.limit_cost {
                 let used = pool.observed_cost + pool.reserved_cost;
                 let remaining = limit - used;
-                if remaining <= 0.0 {
+                if remaining < 0.0 {
                     return Err(rejection(pool, request, BudgetReason::Cost));
                 }
-                let input_cost = token_cost(input_estimate, request.input_price_per_m);
-                if input_cost >= remaining && request.output_price_per_m <= 0.0 {
+                let input_cost = token_cost(input_estimate, reservation_input_price(request));
+                if input_cost > remaining && request.output_price_per_m <= 0.0 {
                     return Err(rejection(pool, request, BudgetReason::Cost));
                 }
                 if request.output_price_per_m > 0.0 {
@@ -318,7 +351,7 @@ impl BudgetRegistry {
                 continue;
             };
             let want_tokens = input_estimate.saturating_add(granted);
-            let want_cost = token_cost(input_estimate, request.input_price_per_m)
+            let want_cost = token_cost(input_estimate, reservation_input_price(request))
                 + token_cost(granted, request.output_price_per_m);
             if let Some(limit) = pool.limit_tokens {
                 let used = pool.observed_tokens.saturating_add(pool.reserved_tokens);
@@ -338,6 +371,7 @@ impl BudgetRegistry {
             if let Some(pool) = pools.get_mut(key) {
                 pool.reserved_tokens = pool.reserved_tokens.saturating_add(*tokens);
                 pool.reserved_cost += cost;
+                pool.active_leases = pool.active_leases.saturating_add(1);
             }
         }
 
@@ -348,19 +382,35 @@ impl BudgetRegistry {
         })
     }
 
-    /// Remove all reservations and limits for a finished session. Live leases
-    /// may still release into an absent entry; that release is ignored.
+    /// Remove all reservations and limits for a finished session. Pools with
+    /// live in-flight leases are retained until those leases drop so a new run
+    /// cannot overshoot the same scope during the finalize window.
     pub fn clear_session(&self, session_id: &str) {
         let prefix = format!("session:{session_id}:");
         if let Ok(mut pools) = self.inner.lock() {
-            pools.retain(|key, _| !key.starts_with(&prefix));
+            let keys = pools
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                if pools.get(&key).is_some_and(|pool| pool.active_leases == 0) {
+                    pools.remove(&key);
+                } else if let Some(pool) = pools.get_mut(&key) {
+                    pool.clear_pending = true;
+                }
+            }
         }
     }
 
     pub fn clear_project(&self, project_id: &str) {
         let key = format!("project:{project_id}");
         if let Ok(mut pools) = self.inner.lock() {
-            pools.remove(&key);
+            if pools.get(&key).is_some_and(|pool| pool.active_leases == 0) {
+                pools.remove(&key);
+            } else if let Some(pool) = pools.get_mut(&key) {
+                pool.clear_pending = true;
+            }
         }
     }
 
@@ -458,6 +508,8 @@ mod tests {
             observed: Spend::default(),
             input_price_per_m: 0.0,
             output_price_per_m: 0.0,
+            cache_read_price_per_m: 0.0,
+            cache_write_price_per_m: 0.0,
         }
     }
 
@@ -677,6 +729,57 @@ mod tests {
     }
 
     #[test]
+    fn cache_write_premium_reserves_worst_case_input_price() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let mut request = request("task", "T1", 10_000);
+        request.limit_cost = Some(0.0015);
+        request.input_price_per_m = 1.0;
+        request.cache_write_price_per_m = 2.0;
+        // 1,000 input tokens at the cache-write price cost $0.002 > $0.0015,
+        // while uncached pricing ($0.001) would have wrongly admitted it.
+        let rejection = registry.grant(&[request], 1_000, 0, 0).unwrap_err();
+        assert_eq!(rejection.reason, BudgetReason::Cost);
+    }
+
+    #[test]
+    fn clear_while_a_lease_is_live_keeps_the_reservation_visible() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let mut department = request("department", "impl", 100);
+        department.pool_key = "session:session-1:department:impl".to_string();
+        let first = registry
+            .grant(std::slice::from_ref(&department), 10, 50, 10)
+            .unwrap();
+        assert_eq!(first.granted_output_tokens(), 50);
+        registry.clear_session("session-1");
+        let second = registry
+            .grant(std::slice::from_ref(&department), 10, 50, 10)
+            .unwrap();
+        assert_eq!(
+            second.granted_output_tokens(),
+            30,
+            "the live lease's reservation must still bound a new grant"
+        );
+        drop(first);
+        drop(second);
+        registry.clear_session("session-1");
+        let fresh = registry.grant(&[department], 10, 50, 10).unwrap();
+        assert_eq!(fresh.granted_output_tokens(), 50);
+    }
+
+    #[test]
+    fn exact_fit_scope_token_budget_is_admitted() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let scope = request("task", "T1", 100);
+        let lease = registry.grant(&[scope], 60, 50, 40).unwrap();
+        assert_eq!(lease.granted_output_tokens(), 40);
+        assert!(
+            registry
+                .grant(&[request("task", "T1", 100)], 1, 1, 1)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn reserved_for_session_counts_only_session_pools() {
         let registry = Arc::new(BudgetRegistry::new());
         let mut task = request("task", "T1", 1_000);
@@ -692,6 +795,8 @@ mod tests {
             observed: Spend::default(),
             input_price_per_m: 0.0,
             output_price_per_m: 0.0,
+            cache_read_price_per_m: 0.0,
+            cache_write_price_per_m: 0.0,
         };
         let lease = registry
             .grant(&[task, department, project], 10, 100, 10)

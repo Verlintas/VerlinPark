@@ -16,12 +16,30 @@ final class CustosFaceEmbedder: @unchecked Sendable {
 
     private let lock = NSLock()
     private var model: VNCoreMLModel?
-    private var loadAttempted = false
+    private var lastFailedAttempt: Date?
+    private var lastFailureDescription: String?
+    /// A failed load is retried after this interval instead of being cached for
+    /// the life of the process, so installing the model while the app runs takes
+    /// effect without a restart.
+    var retryInterval: TimeInterval = 2
 
     private init() {}
 
     var isAvailable: Bool {
         loadModel() != nil
+    }
+
+    var lastError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastFailureDescription
+    }
+
+    func reloadModel() {
+        lock.lock()
+        lastFailedAttempt = nil
+        lastFailureDescription = nil
+        lock.unlock()
     }
 
     func embed(alignedFace: CGImage) -> [Float]? {
@@ -54,15 +72,34 @@ final class CustosFaceEmbedder: @unchecked Sendable {
         if let model {
             return model
         }
-        if loadAttempted {
+        if let lastFailedAttempt,
+           // Negative-result cache is bounded so a later install can be picked
+           // up, while a tight per-frame call loop does not hammer the disk.
+           Date().timeIntervalSince(lastFailedAttempt) < retryInterval
+        {
             return nil
         }
-        loadAttempted = true
-        guard let url = Self.modelURL(), let mlModel = try? MLModel(contentsOf: url) else {
+        guard let url = Self.modelURL() else {
+            lastFailedAttempt = Date()
+            lastFailureDescription = "FaceEmbedding.mlmodelc was not found."
             return nil
         }
-        model = try? VNCoreMLModel(for: mlModel)
-        return model
+        do {
+            let mlModel = try MLModel(contentsOf: url)
+            guard let loaded = try? VNCoreMLModel(for: mlModel) else {
+                lastFailedAttempt = Date()
+                lastFailureDescription = "FaceEmbedding could not be wrapped as a Vision model."
+                return nil
+            }
+            model = loaded
+            lastFailedAttempt = nil
+            lastFailureDescription = nil
+            return model
+        } catch {
+            lastFailedAttempt = Date()
+            lastFailureDescription = "FaceEmbedding failed to load: \(error.localizedDescription)"
+            return nil
+        }
     }
 
     static func modelsDirectory() -> URL? {

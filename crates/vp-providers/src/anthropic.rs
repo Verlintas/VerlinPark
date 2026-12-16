@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
@@ -12,7 +11,7 @@ use crate::cache::{
 use crate::canonical::{ProviderCacheCapabilities, anthropic_wire_messages};
 use crate::{
     ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolCall, ToolSchema,
-    provider_client, provider_error_from_stream,
+    provider_client,
 };
 
 /// Anthropic Messages API adapter.
@@ -304,23 +303,32 @@ impl UsageReconciler {
 /// and `tool_use` mean the message completed. `max_tokens`, `refusal`, and any
 /// unknown vendor reason are explicit provider failures: partial text or tool
 /// arguments from such a turn must not be treated as a successful completion.
-fn completion_failure(provider_id: &str, reason: &str) -> Option<String> {
+fn completion_failure(provider_id: &str, reason: &str) -> Option<ProviderError> {
     let detail = match reason {
         "end_turn" | "stop_sequence" | "tool_use" => return None,
         "max_tokens" => "the message reached the provider max-token limit and is truncated",
         "refusal" => "the provider refused to complete the request",
         _ => {
-            return Some(format!(
+            return Some(ProviderError::Stream(format!(
                 "provider `{provider_id}` ended the stream with unrecognized stop_reason \
                  `{reason}`; the completion state is unknown and the turn is not accepted"
-            ));
+            )));
         }
     };
-    Some(format!(
+    let message = format!(
         "provider `{provider_id}` ended the stream with stop_reason `{reason}`: {detail}. \
          Partial output is kept, but the turn is not a successful completion and buffered \
          tool calls were discarded"
-    ))
+    );
+    if reason == "max_tokens" {
+        Some(ProviderError::OutputTruncated {
+            provider: provider_id.to_string(),
+            reason: reason.to_string(),
+            message,
+        })
+    } else {
+        Some(ProviderError::Stream(message))
+    }
 }
 
 #[async_trait]
@@ -467,11 +475,9 @@ impl AnthropicProvider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"))
         {
-            return Err(ProviderError::Unsupported(
-                "provider returned a JSON response; expected a stream".into(),
-            ));
+            return Err(crate::non_stream_json_error(&self.id, response).await);
         }
-        let stream = Box::pin(response.bytes_stream().eventsource());
+        let stream = Box::pin(crate::sse::bounded_sse_stream(response));
         let preempt = preempt.clone();
         let provider_id = self.id.clone();
         let mapped = async_stream::stream! {
@@ -481,11 +487,17 @@ impl AnthropicProvider {
             // emitting a call there would execute a tool call from a
             // `max_tokens`/refusal-truncated message.
             let mut tool_calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
+            // Indices that received a streaming `input_json_delta`. A complete
+            // input object on `content_block_start` is used only when no delta
+            // replaces it (PC-7).
+            let mut saw_input_delta: BTreeSet<u64> = BTreeSet::new();
             // A tool call is only executable after its `content_block_stop`.
             // An allowed `tool_use` stop_reason with an unclosed block still
             // means the arguments may be incomplete.
             let mut closed_tool_calls: BTreeSet<u64> = BTreeSet::new();
             let mut stop_reason: Option<String> = None;
+            let mut text_bytes: usize = 0;
+            let mut argument_bytes: usize = 0;
             // A terminal provider error ends the stream after the error event;
             // it is never followed by a second end-of-stream error (PR-15).
             let mut terminated = false;
@@ -507,7 +519,7 @@ impl AnthropicProvider {
                 };
                 match item {
                     Err(error) => {
-                        yield Err(provider_error_from_stream(error));
+                        yield Err(error);
                         terminated = true;
                         break;
                     }
@@ -527,6 +539,40 @@ impl AnthropicProvider {
                                     && let Some(index) =
                                         value.get("index").and_then(Value::as_u64)
                                 {
+                                    if tool_calls.len() >= crate::MAX_TOOL_CALLS_PER_TURN {
+                                        yield Err(ProviderError::Limit(format!(
+                                            "provider stream exceeded {} tool calls",
+                                            crate::MAX_TOOL_CALLS_PER_TURN
+                                        )));
+                                        terminated = true;
+                                        break;
+                                    }
+                                    // Complete-input blocks carry the full JSON
+                                    // object on `content_block_start`. Capture it
+                                    // so a gateway that sends no `input_json_delta`
+                                    // does not execute the tool with `{}` (PC-7).
+                                    let start_input = value
+                                        .pointer("/content_block/input")
+                                        .filter(|input| !input.is_null())
+                                        .and_then(|input| match input {
+                                            Value::Object(map) if map.is_empty() => {
+                                                Some("{}".to_string())
+                                            }
+                                            Value::Object(_) => {
+                                                serde_json::to_string(input).ok()
+                                            }
+                                            _ => serde_json::to_string(input).ok(),
+                                        })
+                                        .unwrap_or_default();
+                                    argument_bytes = argument_bytes.saturating_add(start_input.len());
+                                    if argument_bytes > crate::MAX_TOOL_ARGUMENT_BYTES {
+                                        yield Err(ProviderError::Limit(format!(
+                                            "tool call arguments exceeded {} bytes",
+                                            crate::MAX_TOOL_ARGUMENT_BYTES
+                                        )));
+                                        terminated = true;
+                                        break;
+                                    }
                                     tool_calls.insert(
                                         index,
                                         ToolCall {
@@ -540,7 +586,7 @@ impl AnthropicProvider {
                                                 .and_then(Value::as_str)
                                                 .unwrap_or_default()
                                                 .to_string(),
-                                            arguments: String::new(),
+                                            arguments: start_input,
                                         },
                                     );
                                 }
@@ -554,6 +600,21 @@ impl AnthropicProvider {
                                         value.pointer("/delta/partial_json").and_then(Value::as_str)
                                     && let Some(call) = tool_calls.get_mut(&index)
                                 {
+                                    if saw_input_delta.insert(index) {
+                                        // First delta replaces any complete start input.
+                                        argument_bytes =
+                                            argument_bytes.saturating_sub(call.arguments.len());
+                                        call.arguments.clear();
+                                    }
+                                    argument_bytes = argument_bytes.saturating_add(partial.len());
+                                    if argument_bytes > crate::MAX_TOOL_ARGUMENT_BYTES {
+                                        yield Err(ProviderError::Limit(format!(
+                                            "tool call arguments exceeded {} bytes",
+                                            crate::MAX_TOOL_ARGUMENT_BYTES
+                                        )));
+                                        terminated = true;
+                                        break;
+                                    }
                                     call.arguments.push_str(partial);
                                 }
                                 if let Some(text) = value
@@ -561,6 +622,15 @@ impl AnthropicProvider {
                                     .and_then(Value::as_str)
                                     .filter(|text| !text.is_empty())
                                 {
+                                    text_bytes = text_bytes.saturating_add(text.len());
+                                    if text_bytes > crate::MAX_STREAM_TEXT_BYTES {
+                                        yield Err(ProviderError::Limit(format!(
+                                            "provider stream text exceeded {} bytes",
+                                            crate::MAX_STREAM_TEXT_BYTES
+                                        )));
+                                        terminated = true;
+                                        break;
+                                    }
                                     yield Ok(StreamEvent::TextDelta(text.to_string()));
                                 }
                             }
@@ -613,12 +683,12 @@ impl AnthropicProvider {
                                     yield Ok(event);
                                 }
                                 if let Some(reason) = stop_reason.as_deref()
-                                    && let Some(message) =
+                                    && let Some(error) =
                                         completion_failure(&provider_id, reason)
                                 {
                                     // Fails closed before any buffered tool
                                     // call is emitted and without `Done`.
-                                    yield Err(ProviderError::Stream(message));
+                                    yield Err(error);
                                     terminated = true;
                                     break;
                                 }
@@ -636,10 +706,10 @@ impl AnthropicProvider {
                                     stop_reason = Some(reason.to_string());
                                 }
                                 if let Some(reason) = stop_reason.as_deref()
-                                    && let Some(message) =
+                                    && let Some(error) =
                                         completion_failure(&provider_id, reason)
                                 {
-                                    yield Err(ProviderError::Stream(message));
+                                    yield Err(error);
                                     terminated = true;
                                     break;
                                 }
@@ -779,6 +849,7 @@ mod tests {
     fn stream_error_message(events: &[std::result::Result<StreamEvent, ProviderError>]) -> &str {
         match events.iter().find_map(|event| event.as_ref().err()) {
             Some(ProviderError::Stream(message)) => message.as_str(),
+            Some(ProviderError::OutputTruncated { message, .. }) => message.as_str(),
             other => panic!("expected a provider stream error, got {other:?}"),
         }
     }
@@ -1806,5 +1877,188 @@ mod tests {
         );
         let system = body["system"].to_string();
         assert!(!system.contains("MEMORY BRIEF"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_does_not_follow_cross_host_redirect_or_forward_api_key() {
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("unexpected"))
+            .mount(&target)
+            .await;
+        let source = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/v1/messages", target.uri())),
+            )
+            .mount(&source)
+            .await;
+        let provider = AnthropicProvider::with_base_url(
+            "test",
+            format!("{}/v1", source.uri()),
+            Some("anthropic-super-secret-key".to_string()),
+        );
+        let error = match provider
+            .stream_chat(ChatRequest::new(
+                "claude-test",
+                vec![ChatMessage::user("hi")],
+            ))
+            .await
+        {
+            Ok(_) => panic!("redirect must not be followed"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ProviderError::Api { status: 307, .. }));
+        let received = target.received_requests().await.unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "redirect target must never receive the request or x-api-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_complete_input_start_block_keeps_arguments() {
+        let server = anthropic_sse_server(concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\",\"input\":{\"path\":\"a.txt\",\"content\":\"hello\"}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        ))
+        .await;
+        let events = drain_anthropic(
+            &test_provider(&server),
+            ChatRequest::new("claude-test", vec![ChatMessage::user("hi")]),
+        )
+        .await;
+        let calls: Vec<ToolCall> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(StreamEvent::ToolCall(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let args: Value = serde_json::from_str(&calls[0].arguments).expect("valid args");
+        assert_eq!(args["path"], json!("a.txt"));
+        assert_eq!(args["content"], json!("hello"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_delta_replaces_start_input_without_doubling() {
+        let server = anthropic_sse_server(concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        ))
+        .await;
+        let events = drain_anthropic(
+            &test_provider(&server),
+            ChatRequest::new("claude-test", vec![ChatMessage::user("hi")]),
+        )
+        .await;
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::ToolCall(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(call.arguments, "{\"path\":\"b.txt\"}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_bounds_error_body_and_reports_non_stream_json_detail() {
+        let server = MockServer::start().await;
+        let huge = format!(
+            "{{\"error\":{{\"message\":\"bad api_key=topsecret\"}},\"pad\":\"{}\"}}",
+            "x".repeat(200_000)
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(huge))
+            .mount(&server)
+            .await;
+        let error = test_provider(&server)
+            .stream_chat(ChatRequest::new(
+                "claude-test",
+                vec![ChatMessage::user("hi")],
+            ))
+            .await
+            .err()
+            .expect("api error");
+        let ProviderError::Api { status, body } = error else {
+            panic!("expected api error");
+        };
+        assert_eq!(status, 400);
+        assert!(body.len() <= 8_020);
+        assert!(!body.contains("topsecret"));
+
+        let json_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "{\"error\":{\"message\":\"overloaded: api_key=leakme\"}}",
+                "application/json",
+            ))
+            .mount(&json_server)
+            .await;
+        let error = test_provider(&json_server)
+            .stream_chat(ChatRequest::new(
+                "claude-test",
+                vec![ChatMessage::user("hi")],
+            ))
+            .await
+            .err()
+            .expect("json error");
+        let message = error.to_string();
+        assert!(message.contains("overloaded"), "{message}");
+        assert!(!message.contains("leakme"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_bounds_oversized_sse_event() {
+        let server = MockServer::start().await;
+        let oversized = format!(
+            "data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+            "a".repeat(crate::sse::MAX_SSE_EVENT_BYTES + 1024)
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(oversized),
+            )
+            .mount(&server)
+            .await;
+        let mut stream = test_provider(&server)
+            .stream_chat(ChatRequest::new(
+                "claude-test",
+                vec![ChatMessage::user("hi")],
+            ))
+            .await
+            .expect("stream setup");
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(item) = item {
+                error = Some(item);
+                break;
+            }
+        }
+        let error = error.expect("oversized event error");
+        assert!(matches!(error, ProviderError::Limit(_)), "{error:?}");
     }
 }

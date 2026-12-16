@@ -376,7 +376,8 @@ impl Store {
         let changed = tx.execute(
             "UPDATE merge_queue
              SET status = 'queued', attempt = attempt + 1, commit_hash = ?1,
-                 base_commit = ?2, detail = ?3, updated_at = ?4
+                 base_commit = ?2, detail = ?3, updated_at = ?4,
+                 verifier_approved = NULL, verifier_summary = NULL
              WHERE id = ?5 AND status IN ('conflict', 'failed', 'interrupted')",
             params![commit, base_commit, detail, now_rfc3339(), id],
         )?;
@@ -399,6 +400,79 @@ impl Store {
             &entry.session_id,
             "merge_queue.updated",
             serde_json::json!({"entry": entry}),
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.append_event_mirror(&event) {
+            tracing::warn!(%error, "failed to append event mirror");
+        }
+        Ok(Some((entry, event)))
+    }
+
+    /// Retry a provably stale `queued` row. The caller must pass an age
+    /// threshold; rows still fresh or in any other status are refused so a
+    /// live integration can never be duplicated.
+    pub fn retry_stale_queued_merge_queue_entry_with_event(
+        &self,
+        id: &str,
+        commit: &str,
+        base_commit: &str,
+        detail: Option<&str>,
+        stale_after_secs: u64,
+    ) -> Result<Option<(MergeQueueEntry, Event)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT status, updated_at FROM merge_queue WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((status, updated_at)) = row else {
+            return Ok(None);
+        };
+        if status != "queued" {
+            return Ok(None);
+        }
+        let updated_at = time::OffsetDateTime::parse(
+            &updated_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| anyhow::anyhow!("merge queue entry has an unparsable updated_at"))?;
+        let age = (time::OffsetDateTime::now_utc() - updated_at)
+            .whole_seconds()
+            .max(0) as u64;
+        if age < stale_after_secs {
+            return Ok(None);
+        }
+        let changed = tx.execute(
+            "UPDATE merge_queue
+             SET status = 'queued', attempt = attempt + 1, commit_hash = ?1,
+                 base_commit = ?2, detail = ?3, updated_at = ?4,
+                 pre_merge_commit = NULL,
+                 verifier_approved = NULL, verifier_summary = NULL
+             WHERE id = ?5 AND status = 'queued'",
+            params![commit, base_commit, detail, now_rfc3339(), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let entry = tx
+            .query_row(
+                "SELECT id, session_id, agent_id, agent_name, task_id, branch, commit_hash, base_commit, pre_merge_commit, status, attempt, detail, source, remote_host, remote_branch, bundle_sha256, imported_ref, verifier_approved, verifier_summary, environment_caveat, remote_test_evidence_id, remote_test_digest, remote_test_status, created_at, updated_at
+                 FROM merge_queue WHERE id = ?1",
+                params![id],
+                map_merge_queue_entry,
+            )
+            .optional()?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let event = insert_event_tx(
+            &tx,
+            &entry.session_id,
+            "merge_queue.updated",
+            serde_json::json!({"entry": entry, "reason": "retried_stale_queued"}),
         )?;
         tx.commit()?;
         if let Err(error) = self.append_event_mirror(&event) {
@@ -484,7 +558,8 @@ impl Store {
         conn.execute(
             "UPDATE merge_queue
              SET status = 'queued', attempt = attempt + 1, commit_hash = ?1,
-                 base_commit = ?2, detail = ?3, updated_at = ?4
+                 base_commit = ?2, detail = ?3, updated_at = ?4,
+                 verifier_approved = NULL, verifier_summary = NULL
              WHERE id = ?5 AND status IN ('conflict', 'failed', 'interrupted')",
             params![commit, base_commit, detail, now_rfc3339(), id],
         )?;

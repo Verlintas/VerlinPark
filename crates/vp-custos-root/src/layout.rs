@@ -139,6 +139,10 @@ impl RootLayout {
         self.audit_dir().join("audit.jsonl")
     }
 
+    pub fn audit_head(&self) -> PathBuf {
+        self.audit_dir().join("head.json")
+    }
+
     pub fn audit_lock(&self) -> PathBuf {
         self.audit_dir().join("audit.lock")
     }
@@ -296,6 +300,7 @@ impl RootLayout {
         }
         for (path, mode) in [
             (self.audit_log(), FILE_PRIVATE_MODE),
+            (self.audit_head(), FILE_PRIVATE_MODE),
             (self.audit_lock(), FILE_PRIVATE_MODE),
             (self.epoch_file(), FILE_PRIVATE_MODE),
             (self.anchor_file(), FILE_PRIVATE_MODE),

@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
@@ -12,7 +11,7 @@ use crate::canonical::{
 };
 use crate::{
     ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolCall, openai_usage,
-    provider_client, provider_error_from_stream,
+    provider_client,
 };
 
 /// Adapter for OpenAI's chat completions API and compatible endpoints:
@@ -27,6 +26,9 @@ pub struct OpenAiCompatibleProvider {
     /// downgraded to the stable `[memory]` user fallback for later calls.
     capabilities: ProviderCacheCapabilities,
     tail_system_fallback_used: AtomicBool,
+    /// Remembered after a 400 rejecting `stream_options` so older servers do
+    /// not pay a failed request on every turn (PC-14).
+    stream_options_rejected: AtomicBool,
 }
 
 impl OpenAiCompatibleProvider {
@@ -42,6 +44,7 @@ impl OpenAiCompatibleProvider {
             client: provider_client(),
             capabilities: ProviderCacheCapabilities::openai_compatible(),
             tail_system_fallback_used: AtomicBool::new(false),
+            stream_options_rejected: AtomicBool::new(false),
         }
     }
 
@@ -120,7 +123,7 @@ impl OpenAiCompatibleProvider {
         preempt: Option<crate::PreemptToken>,
     ) -> Result<EventStream, ProviderError> {
         let mut capabilities = self.effective_capabilities();
-        let mut strip_stream_options = false;
+        let mut strip_stream_options = self.stream_options_rejected.load(Ordering::Relaxed);
         let mut tail_fallback_attempted = false;
         let response = loop {
             let body = openai_body(&request, capabilities, strip_stream_options);
@@ -136,8 +139,10 @@ impl OpenAiCompatibleProvider {
                 {
                     // Some OpenAI-compatible servers reject optional stream
                     // metadata; fall back once so older local servers still
-                    // work. The message bytes are unchanged.
+                    // work. The message bytes are unchanged, and the rejection
+                    // is remembered for later calls (PC-14).
                     strip_stream_options = true;
+                    self.stream_options_rejected.store(true, Ordering::Relaxed);
                 }
                 Err(ProviderError::Api {
                     status,
@@ -166,15 +171,15 @@ impl OpenAiCompatibleProvider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"))
         {
-            return Err(ProviderError::Unsupported(
-                "provider returned a JSON response; expected a stream".into(),
-            ));
+            return Err(crate::non_stream_json_error(&self.id, response).await);
         }
-        let stream = Box::pin(response.bytes_stream().eventsource());
+        let stream = Box::pin(crate::sse::bounded_sse_stream(response));
         let preempt = preempt.clone();
         let provider_id = self.id.clone();
         let mapped = async_stream::stream! {
             let mut tool_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+            let mut text_bytes: usize = 0;
+            let mut argument_bytes: usize = 0;
             let mut saw_done = false;
             // A terminal provider error ends the stream after the error event;
             // it must never be followed by ToolCall/Done events (PR-15).
@@ -211,7 +216,7 @@ impl OpenAiCompatibleProvider {
                         if let Some(usage) = pending_usage.take() {
                             yield Ok(usage);
                         }
-                        yield Err(provider_error_from_stream(error));
+                        yield Err(error);
                         terminated = true;
                         break;
                     }
@@ -249,43 +254,145 @@ impl OpenAiCompatibleProvider {
                         {
                             finish_reason = Some(reason.to_string());
                         }
-                        if let Some(text) = value
-                            .pointer("/choices/0/delta/content")
-                            .and_then(Value::as_str)
-                            .filter(|text| !text.is_empty())
-                        {
-                            yield Ok(StreamEvent::TextDelta(text.to_string()));
+                        // `delta.content` is normally a string; some compatible
+                        // servers send an array of content parts. Concatenate
+                        // the text parts instead of silently dropping them.
+                        let content_text = match value.pointer("/choices/0/delta/content") {
+                            Some(Value::String(text)) => Some(text.clone()),
+                            Some(Value::Array(parts)) => {
+                                let joined = parts
+                                    .iter()
+                                    .filter_map(|part| match part {
+                                        Value::String(text) => Some(text.as_str()),
+                                        Value::Object(map) => map
+                                            .get("text")
+                                            .and_then(Value::as_str),
+                                        _ => None,
+                                    })
+                                    .collect::<String>();
+                                (!joined.is_empty()).then_some(joined)
+                            }
+                            _ => None,
+                        };
+                        if let Some(text) = content_text.filter(|text| !text.is_empty()) {
+                            text_bytes = text_bytes.saturating_add(text.len());
+                            if text_bytes > crate::MAX_STREAM_TEXT_BYTES {
+                                if let Some(usage) = pending_usage.take() {
+                                    yield Ok(usage);
+                                }
+                                yield Err(ProviderError::Limit(format!(
+                                    "provider stream text exceeded {} bytes",
+                                    crate::MAX_STREAM_TEXT_BYTES
+                                )));
+                                terminated = true;
+                                break;
+                            }
+                            yield Ok(StreamEvent::TextDelta(text));
                         }
                         if let Some(calls) = value
                             .pointer("/choices/0/delta/tool_calls")
                             .and_then(Value::as_array)
                         {
-                            for call in calls {
-                                let Some(index) = call.get("index").and_then(Value::as_u64) else {
-                                    continue;
-                                };
+                            for (position, call) in calls.iter().enumerate() {
+                                // Some OpenAI-compatible servers omit `index`
+                                // for a single tool call. Default missing
+                                // indices deterministically (position, or a
+                                // matching existing id) instead of dropping the
+                                // call (PC-15).
+                                let index = call
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .map(|index| index as usize)
+                                    .or_else(|| {
+                                        let id = call.get("id").and_then(Value::as_str)?;
+                                        (!id.is_empty()).then(|| {
+                                            tool_calls
+                                                .iter()
+                                                .find(|(_, existing)| existing.id == id)
+                                                .map(|(index, _)| *index)
+                                        })?
+                                    })
+                                    .or_else(|| {
+                                        if calls.len() == 1 && tool_calls.len() == 1 {
+                                            tool_calls.keys().next().copied()
+                                        } else {
+                                            Some(position)
+                                        }
+                                    })
+                                    .unwrap_or(position);
+                                if !tool_calls.contains_key(&index)
+                                    && tool_calls.len() >= crate::MAX_TOOL_CALLS_PER_TURN
+                                {
+                                    if let Some(usage) = pending_usage.take() {
+                                        yield Ok(usage);
+                                    }
+                                    yield Err(ProviderError::Limit(format!(
+                                        "provider stream exceeded {} tool calls",
+                                        crate::MAX_TOOL_CALLS_PER_TURN
+                                    )));
+                                    terminated = true;
+                                    break;
+                                }
                                 let entry = tool_calls
-                                    .entry(index as usize)
+                                    .entry(index)
                                     .or_insert_with(|| ToolCall {
                                         id: String::new(),
                                         name: String::new(),
                                         arguments: String::new(),
                                     });
-                                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                                if let Some(id) = call
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                {
                                     entry.id = id.to_string();
                                 }
                                 if let Some(name) = call
                                     .pointer("/function/name")
                                     .and_then(Value::as_str)
+                                    .filter(|name| !name.is_empty())
                                 {
-                                    entry.name = name.to_string();
+                                    if entry.name.is_empty() {
+                                        entry.name = name.to_string();
+                                    } else if name.starts_with(entry.name.as_str()) {
+                                        // Cumulative/complete name chunk.
+                                        entry.name = name.to_string();
+                                    } else if name != entry.name {
+                                        // Split name chunks.
+                                        entry.name.push_str(name);
+                                    }
                                 }
                                 if let Some(arguments) = call
                                     .pointer("/function/arguments")
                                     .and_then(Value::as_str)
                                 {
-                                    entry.arguments.push_str(arguments);
+                                    // Some gateways repeat the complete argument
+                                    // JSON in later chunks; do not duplicate an
+                                    // already-complete payload.
+                                    let repeated_complete = !arguments.is_empty()
+                                        && entry.arguments == arguments
+                                        && serde_json::from_str::<Value>(&entry.arguments)
+                                            .is_ok();
+                                    if !repeated_complete && !arguments.is_empty() {
+                                        argument_bytes =
+                                            argument_bytes.saturating_add(arguments.len());
+                                        if argument_bytes > crate::MAX_TOOL_ARGUMENT_BYTES {
+                                            if let Some(usage) = pending_usage.take() {
+                                                yield Ok(usage);
+                                            }
+                                            yield Err(ProviderError::Limit(format!(
+                                                "tool call arguments exceeded {} bytes",
+                                                crate::MAX_TOOL_ARGUMENT_BYTES
+                                            )));
+                                            terminated = true;
+                                            break;
+                                        }
+                                        entry.arguments.push_str(arguments);
+                                    }
                                 }
+                            }
+                            if terminated {
+                                break;
                             }
                         }
                         if let Some(usage) = openai_usage(&value) {
@@ -299,14 +406,14 @@ impl OpenAiCompatibleProvider {
                 return;
             }
             if let Some(reason) = finish_reason.as_deref()
-                && let Some(message) = completion_failure(&provider_id, reason)
+                && let Some(error) = completion_failure(&provider_id, reason)
             {
                 // The provider reported usage for a turn that is not usable.
                 // Record it, but never emit the buffered tool calls or `Done`.
                 if let Some(usage) = pending_usage.take() {
                     yield Ok(usage);
                 }
-                yield Err(ProviderError::Stream(message));
+                yield Err(error);
                 return;
             }
             if let Some(usage) = pending_usage.take() {
@@ -382,24 +489,33 @@ fn openai_body(
 /// and unknown vendor reasons are explicit provider failures: partial text or
 /// tool arguments from such a turn must not be treated as a successful
 /// completion.
-fn completion_failure(provider_id: &str, reason: &str) -> Option<String> {
+fn completion_failure(provider_id: &str, reason: &str) -> Option<ProviderError> {
     let detail = match reason {
         "stop" | "tool_calls" | "function_call" => return None,
         "length" => "the response reached the provider max-token limit and is truncated",
         "content_filter" => "the provider filtered the response content",
         "refusal" => "the provider refused to complete the request",
         _ => {
-            return Some(format!(
+            return Some(ProviderError::Stream(format!(
                 "provider `{provider_id}` ended the stream with unrecognized finish_reason \
                  `{reason}`; the completion state is unknown and the turn is not accepted"
-            ));
+            )));
         }
     };
-    Some(format!(
+    let message = format!(
         "provider `{provider_id}` ended the stream with finish_reason `{reason}`: {detail}. \
          Partial output is kept, but the turn is not a successful completion and buffered \
          tool calls were discarded"
-    ))
+    );
+    if reason == "length" {
+        Some(ProviderError::OutputTruncated {
+            provider: provider_id.to_string(),
+            reason: reason.to_string(),
+            message,
+        })
+    } else {
+        Some(ProviderError::Stream(message))
+    }
 }
 
 /// A deterministic in-memory provider used by tests and dry runs.
@@ -633,6 +749,7 @@ mod tests {
     fn stream_error_message(events: &[std::result::Result<StreamEvent, ProviderError>]) -> &str {
         match events.iter().find_map(|event| event.as_ref().err()) {
             Some(ProviderError::Stream(message)) => message.as_str(),
+            Some(ProviderError::OutputTruncated { message, .. }) => message.as_str(),
             other => panic!("expected a provider stream error, got {other:?}"),
         }
     }
@@ -1283,5 +1400,118 @@ mod tests {
         };
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(matches!(error, ProviderError::Preempted { .. }));
+    }
+
+    #[tokio::test]
+    async fn openai_tool_call_without_index_is_not_dropped() {
+        let server = openai_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let events = drain_openai(&server).await;
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::ToolCall(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("tool call without index");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.arguments, "{\"path\":\"a.txt\"}");
+    }
+
+    #[tokio::test]
+    async fn openai_split_tool_name_and_repeated_full_arguments_are_handled() {
+        let server = openai_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let events = drain_openai(&server).await;
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::ToolCall(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.arguments, "{\"path\":\"a.txt\"}");
+    }
+
+    #[tokio::test]
+    async fn openai_stream_options_rejection_is_remembered_across_calls() {
+        use std::sync::atomic::AtomicUsize;
+        let server = MockServer::start().await;
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                if body.get("stream_options").is_some() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(400).set_body_string("unsupported stream_options")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                }
+            })
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::local("test", format!("{}/v1", server.uri()));
+        for _ in 0..2 {
+            let mut stream = provider
+                .stream_chat(ChatRequest::new(
+                    "test-model",
+                    vec![ChatMessage::user("hi")],
+                ))
+                .await
+                .expect("stream starts");
+            let mut saw_done = false;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamEvent::Done) => saw_done = true,
+                    Ok(_) => {}
+                    Err(error) => panic!("unexpected error: {error:?}"),
+                }
+            }
+            assert!(saw_done);
+        }
+        // The server saw stream_options only on the very first request.
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_non_stream_json_error_body_is_surfaced_and_redacted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "{\"error\":{\"message\":\"bad tier api_key=hide-me\"}}",
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::local("test", format!("{}/v1", server.uri()));
+        let error = provider
+            .stream_chat(ChatRequest::new(
+                "test-model",
+                vec![ChatMessage::user("hi")],
+            ))
+            .await
+            .err()
+            .expect("json response rejected");
+        let message = error.to_string();
+        assert!(message.contains("bad tier"), "{message}");
+        assert!(!message.contains("hide-me"), "{message}");
     }
 }

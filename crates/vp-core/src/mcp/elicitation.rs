@@ -185,10 +185,38 @@ pub async fn handle_request(
         None,
     )
     .await;
+    // If this future is dropped (outer request timeout, caller cancellation,
+    // preemption), close the pending question instead of leaving an orphan row
+    // for operators/agents to find (RM-11).
+    struct PendingQuestionGuard {
+        engine: Engine,
+        question_id: String,
+        armed: bool,
+    }
+    impl Drop for PendingQuestionGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let engine = self.engine.clone();
+            let question_id = self.question_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = engine.close_question(&question_id, "cancelled").await;
+                });
+            }
+        }
+    }
+    let mut pending_guard = PendingQuestionGuard {
+        engine: engine.clone(),
+        question_id: item.id.clone(),
+        armed: true,
+    };
     let wait_timeout = elicitation_timeout();
     let answer = match timeout(wait_timeout, receiver).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) => {
+            pending_guard.armed = false;
             audit(
                 engine,
                 session_id,
@@ -204,6 +232,7 @@ pub async fn handle_request(
             return Ok(json!({"action": "cancel"}));
         }
         Err(_) => {
+            pending_guard.armed = false;
             let _ = engine.close_question(&item.id, "timed_out").await;
             audit(
                 engine,
@@ -220,6 +249,7 @@ pub async fn handle_request(
             return Ok(json!({"action": "cancel"}));
         }
     };
+    pending_guard.armed = false;
     let content = match parse_form_answer(schema.as_ref(), &answer) {
         Ok(content) => content,
         Err(error) => {
@@ -254,6 +284,14 @@ pub async fn handle_request(
     )
     .await;
     Ok(json!({"action": "accept", "content": content}))
+}
+
+/// Outer MCP request timeout for calls that may wait on an operator/form
+/// elicitation. It must exceed the elicitation wait window so the handler's
+/// own timeout/cancellation path runs instead of dropping a pending question
+/// (RM-11).
+pub(crate) fn handler_timeout_window() -> Duration {
+    elicitation_timeout() + Duration::from_secs(15)
 }
 
 fn elicitation_timeout() -> Duration {
@@ -527,5 +565,72 @@ mod tests {
         let summary = schema_fields(&schema);
         assert!(summary.contains("approved (boolean, required)"));
         assert!(summary.contains("note (string, optional)"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_handler_closes_pending_question() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("elicitation-cancel"))
+            .unwrap();
+        let session = store.create_session(&project.id, "elicit-cancel").unwrap();
+        let engine = Engine::new(store);
+        let handler = request_handler(
+            engine.clone(),
+            session.id.clone(),
+            "agent".to_string(),
+            "Agent".to_string(),
+            "server-1".to_string(),
+            "Server One".to_string(),
+            "tool".to_string(),
+        );
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "elicitation/create",
+            "params": {
+                "message": "Approve the request",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"approved": {"type": "boolean"}}
+                }
+            }
+        });
+        // Wait until the pending question exists, then cancel the waiting
+        // future (simulating an outer request timeout/preemption).
+        let task = tokio::spawn(async move { handler(request).await });
+        let mut found = false;
+        for _ in 0..200 {
+            let items = engine
+                .list_questions(Some(session.id.clone()))
+                .await
+                .unwrap()
+                .questions;
+            if items.iter().any(|question| question.status == "pending") {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(found, "pending question should be created");
+        task.abort();
+        let _ = task.await;
+        let mut closed = false;
+        for _ in 0..200 {
+            let items = engine
+                .list_questions(Some(session.id.clone()))
+                .await
+                .unwrap()
+                .questions;
+            if items.iter().all(|question| question.status != "pending") {
+                assert!(items.iter().any(|question| question.status == "cancelled"));
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed, "cancelled handler must close its pending question");
     }
 }

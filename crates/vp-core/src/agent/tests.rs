@@ -248,6 +248,22 @@ fn test_service_with_provider(
     test_service_with_provider_cap(dir, provider, 4)
 }
 
+async fn enable_experimental_tools(engine: &Engine, project: &vp_protocol::types::Project) {
+    let mut policy = engine
+        .get_project_run_policy(&project.id)
+        .await
+        .unwrap()
+        .policy;
+    policy.experimental_tools = true;
+    engine
+        .set_project_run_policy(vp_protocol::types::SetProjectRunPolicyParams {
+            project_id: project.id.clone(),
+            policy,
+        })
+        .await
+        .unwrap();
+}
+
 fn test_service_with_provider_cap(
     dir: &TempDir,
     provider: Arc<dyn Provider>,
@@ -3311,7 +3327,7 @@ async fn rejects_a_verifier_that_modifies_tracked_files() {
             && event.payload["approved"] == false
             && event.payload["summary"]
                 .as_str()
-                .is_some_and(|summary| summary.contains("modified tracked files"))
+                .is_some_and(|summary| summary.contains("modified files"))
     }));
 }
 
@@ -4233,9 +4249,11 @@ async fn recovers_once_from_a_provider_output_limit_without_failing_the_task() {
     let dir = TempDir::new().unwrap();
     let provider: Arc<dyn Provider> = Arc::new(ScriptedStreamProvider {
         responses: Mutex::new(VecDeque::from(vec![
-            vec![Err(ProviderError::Stream(
-                "provider `openai-compatible` ended the stream with finish_reason `length`: the response reached the provider max-token limit and is truncated".into(),
-            ))],
+            vec![Err(ProviderError::OutputTruncated {
+                provider: "openai-compatible".into(),
+                reason: "length".into(),
+                message: "provider `openai-compatible` ended the stream with finish_reason `length`: the response reached the provider max-token limit and is truncated".into(),
+            })],
             vec![
                 Ok(StreamEvent::TextDelta("recovered after split".into())),
                 Ok(StreamEvent::Done),
@@ -7485,7 +7503,9 @@ fn token_reservations_bound_concurrent_requests() {
     assert_eq!(budget.available_tokens(), Some(700));
 
     let second = budget.reserve_tokens(700).expect("second reservation");
-    assert!(second.settle(700));
+    // Exact-fit settlement is allowed and preserves the response; only
+    // exceeding the limit reports an overspend.
+    assert!(!second.settle(700));
     assert_eq!(budget.spent(), 1000);
     assert!(budget.reserve_tokens(1).is_none());
 }
@@ -7517,7 +7537,7 @@ fn cost_reservations_bound_concurrent_calls() {
         .reserve_cost(100_000, 100_000, prices(1.0, 1.0))
         .expect("remaining cost reservation")
         .expect("cost limit configured");
-    assert!(second.settle(0.4));
+    assert!(!second.settle(0.4));
 }
 
 struct PausingProvider {
@@ -29369,6 +29389,7 @@ async fn run_script_composes_read_only_tools_through_inner_events() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let session = engine
         .create_session(project.id, "code mode read".into(), None)
         .await
@@ -29457,6 +29478,7 @@ async fn run_script_write_binding_is_separately_approved_and_effect_tracked() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let session = engine
         .create_session(project.id, "code mode write".into(), None)
         .await
@@ -29556,6 +29578,7 @@ async fn run_script_stops_when_the_session_is_cancelled() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let session = engine
         .create_session(project.id, "code mode cancel".into(), None)
         .await
@@ -29626,6 +29649,7 @@ async fn run_script_inner_write_denial_is_catchable_and_does_not_write() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     set_approval_mode(&service, ApprovalMode::Strict);
     let session = engine
         .create_session(project.id, "code mode denied write".into(), None)
@@ -29727,6 +29751,7 @@ async fn run_script_replays_a_completed_inner_write_on_a_second_run() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let session = engine
         .create_session(project.id, "code mode effect replay".into(), None)
         .await
@@ -29826,6 +29851,7 @@ async fn run_script_stdout_goes_through_output_spill_and_invalid_source_is_typed
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let session = engine
         .create_session(project.id, "code mode spill".into(), None)
         .await
@@ -29941,6 +29967,7 @@ async fn run_script_inner_contract_denial_fails_closed_without_approval() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    enable_experimental_tools(&engine, &project).await;
     let mut policy = engine.get_contract_policy(&project.id).await.unwrap();
     policy.forbidden_paths = vec!["docs".to_string()];
     engine
@@ -30416,26 +30443,20 @@ mod custos_gate_enforcement_tests {
             .create_leader_agent(&session.id, "test")
             .await
             .unwrap();
-        service.start(&session.id, "run the plan").await.unwrap();
-        let settled = wait_until_idle(&engine, &session).await;
-        assert_eq!(settled.status, "idle");
+        // AP-3: direct in-process start is now gated at admission too, so the
+        // Observer acknowledgement is required before any provider call.
+        let error = service
+            .start(&session.id, "run the plan")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
+            "{error:#}"
+        );
         let events = engine
             .list_events(session.id.clone(), 0, 300)
             .await
             .unwrap();
-        let finished = events
-            .iter()
-            .find(|event| event.kind == "tool.finished" && event.payload["name"] == "run_team_plan")
-            .expect("run_team_plan tool.finished");
-        assert_eq!(finished.payload["is_error"], true);
-        assert!(
-            finished
-                .payload
-                .to_string()
-                .contains(crate::custos_guard::CUSTOS_OBSERVER_ACK_REQUIRED),
-            "{}",
-            finished.payload
-        );
         assert!(!events.iter().any(|event| event.kind == "plan_task.started"));
     }
 

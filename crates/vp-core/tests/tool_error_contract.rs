@@ -171,7 +171,7 @@ async fn registry_failures_use_the_public_stable_contract() {
         .await
         .unwrap();
     assert!(output.is_error);
-    assert_eq!(code_of(&output), "FETCH_BLOCKED");
+    assert_eq!(code_of(&output), "NETWORK_DENIED");
     let structured = serde_json::to_string(output.structured.as_ref().unwrap()).unwrap();
     assert!(!structured.contains("secret=abc"));
     assert!(!output.content.contains("secret=abc"));

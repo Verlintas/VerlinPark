@@ -1346,6 +1346,11 @@ struct SessionChatView: View {
         transcript
     }
 
+    /// Never render another session's events under this session's header.
+    private var sessionEvents: [Event] {
+        model.events.filter { $0.sessionId == session.id }
+    }
+
     private var userFormat: TranscriptDisplayFormat {
         TranscriptDisplayPreference.format(
             rawValue: userFormatRaw,
@@ -1432,10 +1437,13 @@ struct SessionChatView: View {
                 }
             }
             .onAppear {
-                transcript = TranscriptProjection.build(events: model.events)
+                transcript = TranscriptProjection.build(events: sessionEvents)
             }
-            .onChange(of: model.events) { _, events in
-                transcript = TranscriptProjection.build(events: events)
+            .onChange(of: model.events) { _, _ in
+                transcript = TranscriptProjection.build(events: sessionEvents)
+            }
+            .onChange(of: model.selectedSessionID) { _, _ in
+                transcript = TranscriptProjection.build(events: sessionEvents)
             }
         }
         .sheet(item: $activeCitation) { citation in

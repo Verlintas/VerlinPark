@@ -73,6 +73,16 @@ pub(in crate::agent) async fn record_scheduled_task_finish(
     Ok(task)
 }
 
+/// Reserve a shared Worker workspace worktree for at most one concurrent task
+/// in a batch. `false` means another task already claimed it, so the caller
+/// must allocate an isolated task worktree instead.
+pub(in crate::agent) fn claim_batch_workspace(
+    claimed: &mut std::collections::HashSet<String>,
+    workspace_id: &str,
+) -> bool {
+    claimed.insert(workspace_id.to_string())
+}
+
 pub(in crate::agent) fn task_profile(
     task: &PlanTask,
     department_profile: AgentProfile,
@@ -205,6 +215,26 @@ pub(super) fn normalized_task_scope(task: &PlanTask) -> Vec<String> {
         .collect()
 }
 
+fn scopes_overlap_normalized(left: &[String], right: &[String]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return true;
+    }
+    let is_unrestricted =
+        |scope: &str| matches!(normalize_scope(scope).to_lowercase().as_str(), "*" | "**");
+    if left.iter().any(|scope| is_unrestricted(scope))
+        || right.iter().any(|scope| is_unrestricted(scope))
+    {
+        return true;
+    }
+    left.iter().any(|a| {
+        let a = normalize_scope(a).to_lowercase();
+        right.iter().any(|b| {
+            let b = normalize_scope(b).to_lowercase();
+            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+        })
+    })
+}
+
 /// Select a ready batch that can safely run concurrently. The input order is
 /// the scheduler's effective-priority order (session + task + aging); this
 /// function only removes scope conflicts. Tasks with no scope are treated as
@@ -224,7 +254,7 @@ pub(in crate::agent) fn select_plan_batch(ready: Vec<PlanTask>, limit: usize) ->
             }
             let overlaps = batch.iter().any(|existing| {
                 let existing = normalized_task_scope(existing);
-                existing.is_empty() || scopes_overlap(&scope, &existing)
+                existing.is_empty() || scopes_overlap_normalized(&scope, &existing)
             });
             if overlaps {
                 continue;
@@ -233,4 +263,64 @@ pub(in crate::agent) fn select_plan_batch(ready: Vec<PlanTask>, limit: usize) ->
         batch.push(task);
     }
     batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str, scope: &[&str]) -> PlanTask {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "department": "impl",
+            "title": id,
+            "kind": "coding",
+            "deps": [],
+            "acceptance": ["ok"],
+            "write_scope": scope,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_one_concurrent_task_may_claim_a_shared_workspace_worktree() {
+        let mut claimed = std::collections::HashSet::new();
+        assert!(claim_batch_workspace(&mut claimed, "workspace-1"));
+        assert!(
+            !claim_batch_workspace(&mut claimed, "workspace-1"),
+            "second same-department task must fall back to an isolated task worktree"
+        );
+        assert!(claim_batch_workspace(&mut claimed, "workspace-2"));
+    }
+
+    #[test]
+    fn case_colliding_scopes_are_not_selected_into_one_parallel_batch() {
+        let batch = select_plan_batch(
+            vec![task("T1", &["src/App.tsx"]), task("T2", &["src/app.tsx"])],
+            2,
+        );
+        assert_eq!(
+            batch.len(),
+            1,
+            "case-insensitive overlap must serialize tasks"
+        );
+        assert_eq!(batch[0].id, "T1");
+    }
+
+    #[test]
+    fn empty_scope_task_is_deferred_out_of_a_scoped_batch_and_runs_alone() {
+        let batch = select_plan_batch(
+            vec![
+                task("T1", &["src/a.ts"]),
+                task("T2", &[]),
+                task("T3", &["src/b.ts"]),
+            ],
+            3,
+        );
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().all(|task| task.id != "T2"));
+        let alone = select_plan_batch(vec![task("T2", &[]), task("T3", &["src/b.ts"])], 3);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].id, "T2");
+    }
 }

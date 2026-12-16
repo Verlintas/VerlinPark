@@ -214,6 +214,11 @@ final class ComputerCoreTests: XCTestCase {
                 "text": String(repeating: "a", count: ComputerProtocol.maxTypeBytes + 1),
             ])
         )
+        // CS-4: type without a ref requires an explicit target.
+        XCTAssertThrowsError(try TypeSpec.parse(["text": "hello"]))
+        let target = try TypeSpec.parse(["text": "hello", "window_id": 42, "bundle_id": "com.example.App"])
+        XCTAssertEqual(target.target.windowID, 42)
+        XCTAssertEqual(target.target.bundleID, "com.example.App")
     }
 
     func testKeySpecWhitelistAndDestructiveCombinations() throws {
@@ -246,15 +251,18 @@ final class ComputerCoreTests: XCTestCase {
     }
 
     func testScrollSpecBoundsAndTargets() throws {
-        let spec = try ScrollSpec.parse(["dy": 5, "unit": "pixel"])
+        let spec = try ScrollSpec.parse(["dy": 5, "unit": "pixel", "window_id": 9])
         XCTAssertEqual(spec.dy, 5)
         XCTAssertEqual(spec.unit, "pixel")
+        XCTAssertEqual(spec.target.windowID, 9)
         XCTAssertThrowsError(try ScrollSpec.parse([:]))
-        XCTAssertThrowsError(try ScrollSpec.parse(["dx": 0, "dy": 0]))
+        XCTAssertThrowsError(try ScrollSpec.parse(["dx": 0, "dy": 0, "window_id": 9]))
         XCTAssertThrowsError(
-            try ScrollSpec.parse(["dy": ComputerProtocol.maxScrollDelta + 1])
+            try ScrollSpec.parse(["dy": ComputerProtocol.maxScrollDelta + 1, "window_id": 9])
         )
-        XCTAssertThrowsError(try ScrollSpec.parse(["dy": 1, "unit": "page"]))
+        XCTAssertThrowsError(try ScrollSpec.parse(["dy": 1, "unit": "page", "window_id": 9]))
+        // CS-4: scroll without a ref requires an explicit target.
+        XCTAssertThrowsError(try ScrollSpec.parse(["dy": 5, "unit": "pixel"]))
     }
 
     func testDragSpecValidatesCornersAndDurations() throws {

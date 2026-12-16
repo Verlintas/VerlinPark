@@ -85,8 +85,10 @@ pub fn load(
     expected_uid: u32,
 ) -> Result<Option<CustosKeyHistory>, KeyHistoryError> {
     let path = layout.published_key_history();
-    if fs::symlink_metadata(&path).is_err() {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(KeyHistoryError::Io { path, source }),
     }
     let install = load_public_key(&layout.install_key_public(), expected_uid)?;
     read_verified_key_history(&path, expected_uid == 0, &install)

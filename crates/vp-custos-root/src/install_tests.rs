@@ -47,6 +47,7 @@ impl Fixture {
             InstallLocations::new(temp.path().join("LaunchDaemons"), temp.path().join("roles"));
         let source_dir = temp.path().join("source");
         fs::create_dir(&source_dir).expect("source dir");
+        let mut manifest = String::new();
         for binary in [
             INSTALLER_BINARY,
             MONITOR_BINARY,
@@ -54,7 +55,12 @@ impl Fixture {
             ROLE_BINARY,
         ] {
             fs::write(source_dir.join(binary), b"binary").expect("binary");
+            manifest.push_str(&format!(
+                "{}  {binary}\n",
+                crate::canonical::sha256_hex(b"binary")
+            ));
         }
+        fs::write(source_dir.join("SHA256SUMS"), manifest).expect("checksum manifest");
         let uid = fs::metadata(temp.path()).expect("metadata").uid();
         Self {
             _temp: temp,
@@ -1620,6 +1626,19 @@ fn interrupted_role_rotation_is_recovered_from_the_signed_journal() {
     )
     .unwrap();
     atomic_write_file(
+        &installed.private_key_path,
+        installed.private_key_path.parent().unwrap(),
+        &[9u8; 32],
+        WriteSpec {
+            mode: 0o400,
+            uid: fixture.uid,
+            gid: installed.gid,
+            context: "simulate interrupted role seed write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
         &installed.public_key_path,
         &fixture.layout.keys_dir(),
         &new_public,
@@ -1636,6 +1655,8 @@ fn interrupted_role_rotation_is_recovered_from_the_signed_journal() {
     let recovery = crate::key_rotation_journal::recover_role_rotation(
         &fixture.layout,
         &record,
+        Role::Core,
+        Some(fixture.uid),
         fixture.uid,
         NOW,
         &ownership,
@@ -1964,6 +1985,235 @@ fn logs_are_0600_and_owned_by_the_daemon_user() {
             daemon.stdout_path.display()
         );
     }
+}
+
+#[test]
+fn role_rotation_recovery_rejects_seed_new_public_old_and_retains_journal() {
+    let (fixture, ownership, record) = install_fixture();
+    let installed = record.role(Role::Core).expect("core role");
+    let old_seed = read_seed(&installed.private_key_path, fixture.uid, 0o400).unwrap();
+    let old_public =
+        crate::marker::load_public_key(&installed.public_key_path, fixture.uid).unwrap();
+    let old_history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let new_seed = [11u8; 32];
+    let new_public = crate::intent::Ed25519Signer::from_seed(Role::Core, new_seed)
+        .unwrap()
+        .public_key_bytes();
+    crate::key_rotation_journal::write_journal(
+        &fixture.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Role,
+        Some(Role::Core),
+        record.epoch,
+        record.epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        60,
+        old_seed,
+        NOW,
+        fixture.uid,
+        &ownership,
+    )
+    .unwrap();
+    // Simulate a crash after the seed write but before the public-key write.
+    atomic_write_file(
+        &installed.private_key_path,
+        installed.private_key_path.parent().unwrap(),
+        &new_seed,
+        WriteSpec {
+            mode: 0o400,
+            uid: fixture.uid,
+            gid: installed.gid,
+            context: "simulate interrupted role seed write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    let error = crate::key_rotation_journal::recover_role_rotation(
+        &fixture.layout,
+        &record,
+        Role::Core,
+        Some(fixture.uid),
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect_err("seed/public mismatch must fail closed");
+    assert!(error.to_string().contains("seed was replaced"), "{error}");
+    assert!(
+        fixture.layout.pending_key_rotation().exists(),
+        "journal must be retained for recovery"
+    );
+}
+
+#[test]
+fn role_rotation_recovery_rejects_a_different_requested_role() {
+    let (fixture, ownership, record) = install_fixture();
+    let installed = record.role(Role::Core).expect("core role");
+    let old_seed = read_seed(&installed.private_key_path, fixture.uid, 0o400).unwrap();
+    let old_public =
+        crate::marker::load_public_key(&installed.public_key_path, fixture.uid).unwrap();
+    let old_history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let new_public = crate::intent::Ed25519Signer::from_seed(Role::Core, [12u8; 32])
+        .unwrap()
+        .public_key_bytes();
+    crate::key_rotation_journal::write_journal(
+        &fixture.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Role,
+        Some(Role::Core),
+        record.epoch,
+        record.epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        60,
+        old_seed,
+        NOW,
+        fixture.uid,
+        &ownership,
+    )
+    .unwrap();
+    let error = crate::key_rotation_journal::recover_role_rotation(
+        &fixture.layout,
+        &record,
+        Role::Warden,
+        None,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect_err("wrong role recovery must fail closed");
+    assert!(
+        error.to_string().contains("requested for warden"),
+        "{error}"
+    );
+    assert!(fixture.layout.pending_key_rotation().exists());
+}
+
+#[test]
+fn install_rotation_recovery_rejects_seed_new_public_old_and_retains_journal() {
+    let (fixture, ownership, record) = install_fixture();
+    let old_seed = read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    let old_public =
+        crate::marker::load_public_key(&record.install_key_public, fixture.uid).unwrap();
+    let old_history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let new_seed = [13u8; 32];
+    let new_public = crate::marker::MarkerKey::from_seed(new_seed)
+        .unwrap()
+        .public_key_bytes();
+    let new_epoch = record.epoch + 1;
+    crate::key_rotation_journal::write_journal(
+        &fixture.layout,
+        &record,
+        crate::key_rotation_journal::RotationOperation::Install,
+        None,
+        record.epoch,
+        new_epoch,
+        &old_public,
+        &new_public,
+        Some(old_history),
+        60,
+        old_seed,
+        NOW,
+        fixture.uid,
+        &ownership,
+    )
+    .unwrap();
+    atomic_write_file(
+        &fixture.layout.install_key_seed(),
+        &fixture.layout.keys_dir(),
+        &new_seed,
+        WriteSpec {
+            mode: 0o400,
+            uid: fixture.uid,
+            gid: 0,
+            context: "simulate interrupted install seed write",
+        },
+        &ownership,
+    )
+    .unwrap();
+    let error = crate::key_rotation_journal::recover_install_rotation(
+        &fixture.layout,
+        &record,
+        fixture.uid,
+        NOW,
+        &ownership,
+    )
+    .expect_err("seed/public mismatch must fail closed");
+    assert!(error.to_string().contains("seed was replaced"), "{error}");
+    assert!(fixture.layout.pending_key_rotation().exists());
+}
+
+#[test]
+fn role_rotation_updates_the_signed_marker_history_generation() {
+    let (fixture, ownership, record) = install_fixture();
+    let install_seed = read_seed(&record.install_key_seed, fixture.uid, 0o400).unwrap();
+    let key = crate::marker::MarkerKey::from_seed(install_seed).unwrap();
+    let mut marker = crate::marker::new_marker(
+        record.install_id.clone(),
+        record.epoch,
+        crate::key_history::read_generation(&fixture.layout, fixture.uid).unwrap(),
+        NOW,
+    );
+    key.sign_marker(&mut marker).unwrap();
+    crate::marker::write_marker(&fixture.layout, fixture.uid, &marker).unwrap();
+    rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 60,
+            role_uid_override: Some(fixture.uid),
+        },
+        &ownership,
+    )
+    .expect("rotate core");
+    let history = crate::key_history::load(&fixture.layout, fixture.uid)
+        .unwrap()
+        .expect("history");
+    let marker = crate::marker::read_signed_marker(&fixture.layout, fixture.uid).expect("marker");
+    assert_eq!(marker.key_history_generation, history.generation);
+    assert!(history.generation > 1);
+}
+
+#[test]
+fn installer_rejects_a_tampered_source_binary_against_checksum_manifest() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source_dir.join(ROLE_BINARY), b"tampered").expect("tamper");
+    let error = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("tampered source binary must fail closed");
+    assert!(error.to_string().contains("checksum"), "{error}");
+    assert!(
+        !fixture.layout.bin_dir().join(ROLE_BINARY).exists(),
+        "no binary may be installed after a manifest mismatch"
+    );
+}
+
+#[test]
+fn installer_rejects_missing_checksum_manifest() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.source_dir.join("SHA256SUMS")).expect("remove manifest");
+    let error = install(
+        &fixture.options(false),
+        &Fixture::runner(),
+        &RecordingOwnership::default(),
+    )
+    .expect_err("missing checksum manifest must fail closed");
+    assert!(error.to_string().contains("checksum manifest"), "{error}");
 }
 
 #[test]

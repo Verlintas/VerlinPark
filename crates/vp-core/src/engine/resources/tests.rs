@@ -1219,7 +1219,7 @@ fn attention_weights_only_pending_approvals_and_unknown_effects() {
         "approval_risk": "destructive"
     }))
     .unwrap();
-    let (attention, risk) = resource_attention(&[approval, denied], 1);
+    let (attention, risk) = resource_attention(&[approval, denied], 1, 0);
     assert_eq!(attention.pending, 1);
     assert_eq!(attention.denied, 1);
     assert_eq!(attention.interrupts, 3, "resolved approvals stop counting");
@@ -1229,6 +1229,215 @@ fn attention_weights_only_pending_approvals_and_unknown_effects() {
     );
     assert_eq!(attention.by_risk.len(), 1);
     assert_eq!(attention.by_risk[0].key, "host_state");
+    assert_eq!(
+        attention.by_risk[0].weight, 3,
+        "by_risk must carry the real risk weight"
+    );
+
+    let (with_questions, question_risk) = resource_attention(&[], 0, 2);
+    assert_eq!(with_questions.pending, 2);
+    assert_eq!(with_questions.interrupts, 4);
+    assert_eq!(question_risk, 4);
+    assert_eq!(with_questions.by_risk[0].key, "question");
+    assert_eq!(with_questions.by_risk[0].weight, 4);
+}
+
+#[test]
+fn effects_rule_does_not_stop_unlimited_sessions() {
+    let caps = AutoBudgetCaps::default();
+    let dimensions = [
+        governor_dimension("money", "hard_limit"),
+        governor_dimension("tokens", "hard_limit"),
+        governor_dimension("time", "hard_limit"),
+    ];
+    let mut inputs = governor_inputs(&dimensions, &caps, true);
+    inputs.unlimited = false;
+    let (action, reason) = resource_governor_action(&inputs);
+    assert_eq!(action, "defer");
+    assert!(reason == "resource_cap_money" || reason == "recovery_blocked_effect_unknown");
+
+    inputs.unlimited = true;
+    let (action, reason) = resource_governor_action(&inputs);
+    assert!(
+        !matches!(action.as_str(), "defer" | "pause" | "stop"),
+        "unlimited must not stop on retained economic caps or blocked effects: {action} {reason}"
+    );
+    assert_ne!(reason, "recovery_blocked_effect_unknown");
+}
+
+#[test]
+fn bottleneck_reports_tokens_when_tokens_are_the_only_pressure() {
+    let dimensions = [
+        governor_dimension("money", "ok"),
+        governor_dimension("time", "ok"),
+        governor_dimension("tokens", "soft_limit"),
+        governor_dimension("context", "ok"),
+    ];
+    let bottleneck = resource_bottleneck(&dimensions, 0, 0, false, false);
+    assert_eq!(bottleneck.as_deref(), Some("tokens"));
+}
+
+#[test]
+fn top_up_never_lowers_a_corrupt_budget_and_rejects_non_finite_cost() {
+    let (value, capped) = top_up_u64(Some(5_000), Some(100), Some(2_000));
+    assert_eq!(
+        value,
+        Some(5_000),
+        "a top-up must never decrease the budget"
+    );
+    assert!(capped);
+    let (value, _capped) = top_up_u64(Some(1_000), Some(500), Some(1_200));
+    assert_eq!(value, Some(1_200));
+    let (value, capped) = top_up_f64(Some(5.0), Some(1.0), Some(2.0)).unwrap();
+    assert_eq!(value, Some(5.0));
+    assert!(capped);
+    assert!(top_up_f64(Some(1e308), Some(1e308), None).is_err());
+}
+
+async fn block_one_effect(engine: &Engine, session_id: &str) {
+    let plan = crate::effect::classify_tool_effect(
+        "remote_write",
+        &json!({"path": "out/app.txt", "content": "deploy"}),
+        crate::permissions::RiskLevel::External,
+        false,
+        &vp_protocol::types::EffectPolicy::default(),
+    )
+    .unwrap()
+    .expect("remote write plan");
+    let prepare = engine
+        .prepare_tool_effect(session_id, Some("T1"), "agent-1", "", &plan)
+        .await
+        .unwrap();
+    let intent = match prepare {
+        crate::effect::EffectPrepare::Proceed(receipt) => receipt,
+        other => panic!("expected proceed, got {other:?}"),
+    };
+    engine.begin_effect(intent).await.unwrap();
+}
+
+#[tokio::test]
+async fn unlimited_session_with_blocked_effect_and_retained_caps_keeps_running() {
+    let (_data, _repo, engine, session) = fixture().await;
+    block_one_effect(&engine, &session.id).await;
+    engine
+        .set_session_budget(SetSessionBudgetParams {
+            session_id: session.id.clone(),
+            mode: Some(BudgetMode::Fixed),
+            token_budget: Some(1_000),
+            ..SetSessionBudgetParams::default()
+        })
+        .await
+        .unwrap();
+    record_usage(&engine, &session.id, 950, 0).await;
+    engine
+        .set_session_unlimited(&session.id, true)
+        .await
+        .unwrap();
+    let turn = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_ne!(turn.action, "defer", "{turn:?}");
+    assert_ne!(turn.reason, "recovery_blocked_effect_unknown", "{turn:?}");
+}
+
+#[tokio::test]
+async fn fixed_effective_budget_drives_pressure_and_effects_block_even_with_large_hard_cap() {
+    let (_data, _repo, engine, session) = fixture().await;
+    block_one_effect(&engine, &session.id).await;
+    engine
+        .set_session_budget(SetSessionBudgetParams {
+            session_id: session.id.clone(),
+            mode: Some(BudgetMode::Fixed),
+            token_budget: Some(1_000),
+            hard_token_cap: Some(100_000),
+            ..SetSessionBudgetParams::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: Some(0.0),
+            attention_cap: Some(100),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    record_usage(&engine, &session.id, 850, 0).await;
+    let deferred = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(deferred.action, "defer", "{deferred:?}");
+    assert_eq!(deferred.reason, "recovery_blocked_effect_unknown");
+
+    // Contract and allocation preview agree on the enforced effective cap.
+    let contract = engine.run_contract_view(&session.id).await.unwrap();
+    assert_eq!(contract.hard_caps.token, Some(1_000));
+    let allocation = engine
+        .session_allocation(vp_protocol::types::SessionAllocationParams {
+            session_id: session.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(allocation.envelope.token_budget, Some(1_000));
+
+    record_usage(&engine, &session.id, 150, 0).await;
+    let exhausted = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(exhausted.action, "defer", "{exhausted:?}");
+    assert_eq!(exhausted.reason, "resource_cap_tokens");
+}
+
+#[tokio::test]
+async fn pending_questions_count_toward_attention_cap() {
+    let (_data, _repo, engine, session) = fixture().await;
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: None,
+            attention_cap: Some(2),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .store()
+        .create_question_with_event(&session.id, "agent-1", "Leader", "Proceed?", &[])
+        .unwrap();
+    let turn = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(turn.action, "defer", "{turn:?}");
+    assert_eq!(turn.reason, "attention_cap");
+    assert_eq!(turn.details["attention_batch"]["pending_questions"], 1);
+}
+
+#[tokio::test]
+async fn fixed_configuration_rejects_effective_budget_above_hard_cap() {
+    let (_data, _repo, engine, session) = fixture().await;
+    let error = engine
+        .set_session_budget(SetSessionBudgetParams {
+            session_id: session.id.clone(),
+            mode: Some(BudgetMode::Fixed),
+            token_budget: Some(10_000),
+            hard_token_cap: Some(1_000),
+            ..SetSessionBudgetParams::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds hard token cap"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]

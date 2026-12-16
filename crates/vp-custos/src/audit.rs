@@ -16,9 +16,70 @@ use sha2::{Digest, Sha256};
 
 pub const AUDIT_SCHEMA: &str = "verlinpark.custos_audit/v1";
 pub const AUDIT_FILE: &str = "events.jsonl";
+pub const AUDIT_HEAD_FILE: &str = "head.json";
 const MAX_AUDIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_KIND_BYTES: usize = 80;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AuditHead {
+    schema: String,
+    entries: u64,
+    last_hash: Option<String>,
+}
+
+fn write_head(dir: &Path, entries: u64, last_hash: Option<String>) -> Result<()> {
+    let head = AuditHead {
+        schema: "verlinpark.custos_audit_head/v1".to_string(),
+        entries,
+        last_hash,
+    };
+    let path = dir.join(AUDIT_HEAD_FILE);
+    let tmp = dir.join(format!(
+        ".head-{}-{}.tmp",
+        std::process::id(),
+        vp_protocol::now_rfc3339()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    set_mode(&tmp, 0o600)?;
+    let bytes = serde_json::to_vec(&head)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("updating {}", path.display()));
+    }
+    set_mode(&path, 0o600)?;
+    Ok(())
+}
+
+fn read_head(dir: &Path) -> Result<Option<AuditHead>> {
+    let path = dir.join(AUDIT_HEAD_FILE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() || metadata.len() > 4096
+    {
+        bail!("audit head anchor is not a bounded regular file");
+    }
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let head: AuditHead =
+        serde_json::from_slice(&bytes).context("audit head anchor is malformed")?;
+    if head.schema != "verlinpark.custos_audit_head/v1" {
+        bail!("audit head anchor schema mismatch");
+    }
+    Ok(Some(head))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -69,6 +130,11 @@ pub fn append(data_dir: &Path, kind: &str, payload: Value) -> Result<AuditEntry>
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     set_mode(&dir, 0o700)?;
     let path = audit_path(data_dir);
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && (metadata.file_type().is_symlink() || !metadata.file_type().is_file())
+    {
+        bail!("audit log path is not a regular file: {}", path.display());
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -99,6 +165,7 @@ pub fn append(data_dir: &Path, kind: &str, payload: Value) -> Result<AuditEntry>
         file.seek(SeekFrom::End(0))?;
         file.write_all(&line)?;
         file.sync_data()?;
+        write_head(&dir, entry.seq, Some(entry.hash.clone()))?;
         Ok(entry)
     })();
     let _ = file.unlock();
@@ -117,17 +184,85 @@ pub fn verify(data_dir: &Path) -> Result<AuditReport> {
         last_hash: None,
         errors: Vec::new(),
     };
-    let metadata = match fs::metadata(&path) {
+    let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        report.state = "invalid".to_string();
+        report
+            .errors
+            .push("audit log is not a regular file (symlink rejected)".to_string());
+        return Ok(report);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0 {
+            report.state = "invalid".to_string();
+            report
+                .errors
+                .push("audit log is group/other accessible".to_string());
+            return Ok(report);
+        }
+        if let Ok(dir_metadata) = fs::symlink_metadata(audit_dir(data_dir))
+            && dir_metadata.uid() != metadata.uid()
+        {
+            report.state = "invalid".to_string();
+            report
+                .errors
+                .push("audit log owner differs from the audit directory owner".to_string());
+            return Ok(report);
+        }
+    }
     if metadata.len() > MAX_AUDIT_BYTES {
         report.state = "invalid".to_string();
         report.errors.push("audit log exceeds size cap".to_string());
         return Ok(report);
     }
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+    file.lock_shared()?;
+    let verified = (|| -> Result<AuditReport> {
+        let mut reader = file.try_clone()?;
+        let mut text = String::new();
+        reader.read_to_string(&mut text)?;
+        verify_text(data_dir, text, report.clone())
+    })();
+    let _ = file.unlock();
+    let mut report = verified?;
+    // External head anchor catches suffix truncation that leaves a valid
+    // shorter chain. A missing anchor after entries exist is treated as
+    // invalid so deleting both files is still detected by the operator chain.
+    match read_head(&audit_dir(data_dir)) {
+        Ok(Some(head)) => {
+            if head.entries != report.entries || head.last_hash != report.last_hash {
+                report.state = "invalid".to_string();
+                report.errors.push(format!(
+                    "audit head anchor mismatch: anchored {} entries ending {:?}, log has {} entries ending {:?}",
+                    head.entries, head.last_hash, report.entries, report.last_hash
+                ));
+            }
+        }
+        Ok(None) if report.entries > 0 => {
+            report.state = "invalid".to_string();
+            report
+                .errors
+                .push("audit head anchor is missing for a non-empty audit log".to_string());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            report.state = "invalid".to_string();
+            report
+                .errors
+                .push(format!("audit head anchor invalid: {error}"));
+        }
+    }
+    Ok(report)
+}
+
+fn verify_text(data_dir: &Path, text: String, mut report: AuditReport) -> Result<AuditReport> {
+    let _ = data_dir;
     let mut expected_seq = 1u64;
     let mut prev = "genesis".to_string();
     for (index, line) in text.lines().enumerate() {
@@ -275,5 +410,40 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let payload = serde_json::json!({"blob": "x".repeat(MAX_PAYLOAD_BYTES + 1)});
         assert!(append(dir.path(), "too.big", payload).is_err());
+    }
+
+    #[test]
+    fn suffix_truncation_and_symlinked_audit_are_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        append(dir.path(), "one", serde_json::json!({})).unwrap();
+        append(dir.path(), "two", serde_json::json!({})).unwrap();
+        append(dir.path(), "three", serde_json::json!({})).unwrap();
+        let path = audit_path(dir.path());
+        let text = fs::read_to_string(&path).unwrap();
+        let truncated: String = text.lines().take(2).map(|l| format!("{l}\n")).collect();
+        fs::write(&path, truncated).unwrap();
+        let report = verify(dir.path()).unwrap();
+        assert_eq!(report.state, "invalid");
+        assert!(
+            report.errors.iter().any(|e| e.contains("head anchor")),
+            "{:?}",
+            report.errors
+        );
+
+        let dir2 = tempfile::TempDir::new().unwrap();
+        append(dir2.path(), "one", serde_json::json!({})).unwrap();
+        let real = dir2.path().join("real.jsonl");
+        fs::rename(audit_path(dir2.path()), &real).unwrap();
+        std::os::unix::fs::symlink(&real, audit_path(dir2.path())).unwrap();
+        let report = verify(dir2.path()).unwrap();
+        assert_eq!(report.state, "invalid");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("symlink") || e.contains("regular file")),
+            "{:?}",
+            report.errors
+        );
     }
 }

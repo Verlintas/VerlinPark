@@ -295,12 +295,19 @@ impl RemoteWorkspace {
                 return Err(error);
             }
         };
+        struct InflightGuard<'a>(&'a AtomicUsize);
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight_guard = InflightGuard(&self.inflight);
         if let Ok(mut last) = self.last_used.lock() {
             *last = Instant::now();
         }
         let result = call(client).await;
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        drop(inflight_guard);
         drop(permit);
         match result {
             Ok(value) => Ok(value),

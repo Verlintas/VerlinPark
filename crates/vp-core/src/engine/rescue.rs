@@ -50,8 +50,10 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))
     }
 
-    /// Newest valid rescue consumption receipt. A malformed payload is treated
-    /// as absent; the raw event remains in the audit stream.
+    /// Newest rescue consumption receipt. A malformed payload is treated as
+    /// consumed/fail-closed (it returns a synthetic sentinel grant id that
+    /// cannot match any real grant), so a corrupt or forged receipt can never
+    /// resurrect an active grant. The raw event remains in the audit stream.
     async fn latest_rescue_use(&self, session_id: &str) -> Result<Option<RescueUsed>> {
         let Some(event) = self
             .latest_event_of_kind(session_id, SESSION_RESCUE_USED_EVENT)
@@ -60,10 +62,18 @@ impl Engine {
             return Ok(None);
         };
         let Ok(payload) = serde_json::from_value::<RescueUsedPayload>(event.payload) else {
-            return Ok(None);
+            return Ok(Some(RescueUsed {
+                grant_id: "__malformed_rescue_used__".to_string(),
+                used_at: event.created_at,
+                seq: event.seq,
+            }));
         };
         if payload.schema != RESCUE_USED_SCHEMA || payload.grant_id.trim().is_empty() {
-            return Ok(None);
+            return Ok(Some(RescueUsed {
+                grant_id: "__malformed_rescue_used__".to_string(),
+                used_at: event.created_at,
+                seq: event.seq,
+            }));
         }
         let used_at = if payload.used_at.trim().is_empty() {
             event.created_at
@@ -103,8 +113,8 @@ impl Engine {
             return Ok(None);
         }
         if let Some(used) = self.latest_rescue_use(session_id).await?
-            && used.grant_id == grant.id
             && used.seq > event.seq
+            && (used.grant_id == grant.id || used.grant_id == "__malformed_rescue_used__")
         {
             return Ok(None);
         }
@@ -316,11 +326,22 @@ impl Engine {
         if !policy.auto_rescue {
             return Ok(false);
         }
+        // Unresolved effects block integration. Automatic rescue must never
+        // release the reserve into a session that cannot merge anyway; an
+        // explicit operator reconcile (or manual rescue decision) owns that.
+        if self
+            .session_effects(&session.id, None, false, 200)
+            .await?
+            .blocked
+        {
+            return Ok(false);
+        }
         // Readiness and budget reads can be slow, so do them before taking the
         // one-shot critical section. The turn loop is concurrent for
         // Leader/Manager/Worker/Labour; only the count and append must be
         // serialized or two children can both observe zero grants. Manual
-        // `session.rescue` deliberately stays outside this process-wide lock.
+        // grants share the same process-wide lock via `grant_rescue` so a
+        // manual grant and an auto grant cannot race into two active grants.
         let budget = self.session_budget(&session.id).await?;
         let readiness = self.session_readiness(&session.id).await?;
         let no_progress_turns = budget
@@ -1512,6 +1533,91 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_rescue_refuses_sessions_with_blocked_effects() {
+        let (_data, _repo, engine, session) = fixture(Some(1_000)).await;
+        set_auto_rescue(&engine, &session.project_id, true).await;
+        let plan = crate::effect::classify_tool_effect(
+            "remote_write",
+            &json!({"path": "out/app.txt", "content": "deploy"}),
+            crate::permissions::RiskLevel::External,
+            false,
+            &vp_protocol::types::EffectPolicy::default(),
+        )
+        .unwrap()
+        .expect("remote write plan");
+        let prepare = engine
+            .prepare_tool_effect(&session.id, Some("T1"), "agent-1", "", &plan)
+            .await
+            .unwrap();
+        let intent = match prepare {
+            crate::effect::EffectPrepare::Proceed(receipt) => receipt,
+            other => panic!("expected proceed, got {other:?}"),
+        };
+        engine.begin_effect(intent).await.unwrap();
+        engine
+            .set_run_contract(vp_protocol::types::SetRunContractParams {
+                session_id: session.id.clone(),
+                profile: vp_protocol::types::RunProfile::Balanced,
+                completion_reserve_ratio: Some(0.3),
+                attention_cap: Some(100),
+                stop_policy: None,
+                updated_by: None,
+            })
+            .await
+            .unwrap();
+        // 750/1000 is below the 80% soft target, so the effects rule does not
+        // fire, while 250 remaining is below the 30% completion reserve.
+        record_usage(&engine, &session.id, 750, 0).await;
+        let decision = engine
+            .resource_governor_turn_decision(&session.id)
+            .await
+            .unwrap();
+        assert_eq!(decision.reason, "completion_reserve_tokens", "{decision:?}");
+        assert!(
+            !engine
+                .maybe_auto_rescue(&session.id, &decision.reason)
+                .await
+                .unwrap(),
+            "auto rescue must not release the reserve while an effect blocks merge"
+        );
+        assert_eq!(
+            engine
+                .count_events_of_kind(&session.id, SESSION_RESCUE_EVENT)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_newest_rescue_used_receipt_fails_closed() {
+        let (_data, _repo, engine, session) = fixture(Some(10_000)).await;
+        let granted = engine.grant_rescue(params(&session)).await.unwrap();
+        engine
+            .append_event(
+                &session.id,
+                SESSION_RESCUE_USED_EVENT,
+                json!({"schema": "not-rescue", "bad": true}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .active_rescue_grant(&session.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a malformed newest consumption receipt must not resurrect the grant"
+        );
+        assert!(
+            !engine
+                .consume_rescue_grant(&session.id, &granted.grant.id)
+                .await
+                .unwrap()
         );
     }
 

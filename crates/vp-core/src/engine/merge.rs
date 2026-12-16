@@ -94,10 +94,66 @@ impl Engine {
         Ok(())
     }
 
+    /// Reject manual Engine mutations while a persisted integration/operation
+    /// lease or an active merge queue row exists for the session. This closes
+    /// the race where retry/remote integration persisted no session status.
+    pub(crate) async fn ensure_no_active_session_operation(
+        &self,
+        session_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let id = session_id.to_string();
+        let action = action.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let now = time::OffsetDateTime::now_utc();
+            let leases = store.list_runtime_leases()?;
+            for lease in leases {
+                if lease.session_id.as_deref() != Some(id.as_str()) {
+                    continue;
+                }
+                if let Ok(expires) = time::OffsetDateTime::parse(
+                    &lease.expires_at,
+                    &time::format_description::well_known::Rfc3339,
+                ) && expires <= now
+                {
+                    continue;
+                }
+                if matches!(
+                    lease.kind.as_str(),
+                    "integration" | "session" | "operation" | "merge" | "run"
+                ) {
+                    anyhow::bail!(
+                        "session has an active {} runtime lease ({}); wait for the operation to finish before trying to {action}",
+                        lease.kind,
+                        lease.lease_key
+                    );
+                }
+            }
+            let queue = store.list_merge_queue(&id)?;
+            if let Some(active) = queue.iter().find(|entry| {
+                matches!(entry.status.as_str(), "queued" | "merging" | "checking")
+            }) {
+                anyhow::bail!(
+                    "session has an active merge queue entry {} in status {}; wait for or retry it before trying to {action}",
+                    active.id,
+                    active.status
+                );
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     pub async fn discard_session(&self, session_id: &str) -> Result<()> {
         self.reject_imported_session(session_id).await?;
         let session = self.ensure_session_worktree(session_id).await?;
         ensure_session_quiescent(&session, "discard the session worktree")?;
+        self.ensure_no_active_session_operation(&session.id, "discard the session worktree")
+            .await?;
+        let branch = session.branch.clone().unwrap_or_default();
+        self.ensure_custos_merge_allowed(&session.id, &branch, None)
+            .await?;
         let worktree = session
             .worktree
             .clone()
@@ -128,6 +184,11 @@ impl Engine {
         }
         let session = self.ensure_session_worktree(session_id).await?;
         ensure_session_quiescent(&session, "commit the session worktree")?;
+        self.ensure_no_active_session_operation(&session.id, "commit the session worktree")
+            .await?;
+        let branch = session.branch.clone().unwrap_or_default();
+        self.ensure_custos_merge_allowed(&session.id, &branch, None)
+            .await?;
         let worktree = session
             .worktree
             .clone()
@@ -141,13 +202,10 @@ impl Engine {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
             git_output(&worktree, &["add", "-A"])?;
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&worktree)
-                .args(["commit", "-m", &message_for_git])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .context("running git commit")?;
+            let output = worktree::git_output_raw(
+                &worktree,
+                &["commit", "--no-verify", "-m", &message_for_git],
+            )?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -223,11 +281,15 @@ impl Engine {
         if session.status == "landed" {
             anyhow::bail!("session is already landed");
         }
-        self.assert_effects_settled(&session.id, None).await?;
+        self.ensure_no_active_session_operation(&session.id, "land the session")
+            .await?;
         let session_branch = session
             .branch
             .clone()
             .ok_or_else(|| anyhow::anyhow!("session has no branch"))?;
+        self.ensure_custos_merge_allowed(&session.id, &session_branch, None)
+            .await?;
+        self.assert_effects_settled(&session.id, None).await?;
         let session_worktree = PathBuf::from(
             session
                 .worktree
@@ -328,22 +390,25 @@ impl Engine {
             if current != target_for_merge {
                 anyhow::bail!("project is on branch '{current}', expected '{target_for_merge}'");
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&project_root)
-                .args([
+            worktree::validate_git_ref(&branch_for_merge)?;
+            let output = worktree::git_output_raw(
+                &project_root,
+                &[
                     "merge",
                     "--no-ff",
                     &branch_for_merge,
                     "-m",
                     &format!("land {branch_for_merge}"),
-                ])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .context("running git merge")?;
+                ],
+            )
+            .context("running git merge")?;
             if !output.status.success() {
                 let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let _ = git_output(&project_root, &["merge", "--abort"]);
+                if let Err(abort_error) = git_output(&project_root, &["merge", "--abort"]) {
+                    anyhow::bail!(
+                        "landing merge failed: {detail}; merge --abort also failed: {abort_error}"
+                    );
+                }
                 anyhow::bail!("landing merge failed: {detail}");
             }
             Ok((
@@ -676,13 +741,11 @@ impl Engine {
             if ahead.trim() == "0" {
                 anyhow::bail!("session branch has no commits ahead of {base_for_push_check}");
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&project_root_for_push)
-                .args(["push", "-u", "origin", &branch_for_push])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .context("running git push")?;
+            let output = worktree::git_output_raw(
+                &project_root_for_push,
+                &["push", "-u", "origin", &branch_for_push],
+            )
+            .context("running git push")?;
             if !output.status.success() {
                 anyhow::bail!(
                     "git push failed: {}",
@@ -1183,6 +1246,37 @@ impl Engine {
         let base_commit = base_commit.to_string();
         let updated = tokio::task::spawn_blocking(move || {
             store.retry_merge_queue_entry_with_event(&id, &commit, &base_commit, detail.as_deref())
+        })
+        .await??;
+        let entry = updated.map(|(entry, event)| {
+            let _ = self.events.send(event);
+            entry
+        });
+        Ok(entry)
+    }
+
+    /// Retry a stranded `queued` row only when the caller supplies the stale
+    /// threshold and the store proves the row is old enough.
+    pub(crate) async fn retry_stale_queued_merge_entry(
+        &self,
+        id: &str,
+        commit: &str,
+        base_commit: &str,
+        detail: Option<String>,
+        stale_after_secs: u64,
+    ) -> Result<Option<MergeQueueEntry>> {
+        let store = self.store.clone();
+        let id = id.to_string();
+        let commit = commit.to_string();
+        let base_commit = base_commit.to_string();
+        let updated = tokio::task::spawn_blocking(move || {
+            store.retry_stale_queued_merge_queue_entry_with_event(
+                &id,
+                &commit,
+                &base_commit,
+                detail.as_deref(),
+                stale_after_secs,
+            )
         })
         .await??;
         let entry = updated.map(|(entry, event)| {

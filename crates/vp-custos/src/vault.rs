@@ -292,13 +292,19 @@ fn verify_inner(
         files: Vec::new(),
         errors: Vec::new(),
     };
-    let bytes = match fs::read(&path) {
+    let bytes = match read_no_follow(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             report.errors.push("vault manifest missing".to_string());
             return Ok(report);
         }
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        Err(error) => {
+            report.errors.push(format!(
+                "vault manifest is not a safe regular file: {error}"
+            ));
+            report.state = VaultState::VaultDrift;
+            return Ok(report);
+        }
     };
     let manifest: VaultManifest = match serde_json::from_slice(&bytes) {
         Ok(manifest) => manifest,
@@ -321,6 +327,10 @@ fn verify_inner(
         report
             .errors
             .push("charter hash changed since vault init".to_string());
+        report.state = VaultState::VaultDrift;
+    }
+    if let Err(error) = validate_manifest_names(&manifest) {
+        report.errors.push(error.to_string());
         report.state = VaultState::VaultDrift;
     }
     match manifest.signature.as_ref() {
@@ -358,9 +368,10 @@ fn verify_inner(
         } else {
             "drift"
         };
+        let target_exists = target.as_deref().is_some_and(safe_regular_file_exists);
         let target_state = match target.as_deref() {
             Some(_) if target_hash.as_deref() == Some(entry.sha256.as_str()) => "ok",
-            Some(path) if path.is_file() => "drift",
+            Some(_) if target_exists => "drift",
             Some(_) => "missing",
             None => "unresolved",
         };
@@ -472,7 +483,19 @@ pub fn repair(
     if before.state == VaultState::VaultDrift {
         bail!("vault baseline is missing or drifted; refusing to repair from it");
     }
-    let manifest: VaultManifest = serde_json::from_slice(&fs::read(manifest_path(data_dir))?)?;
+    if before.signature == "invalid" || before.signature == "missing" {
+        bail!("vault signature is not valid; refusing to repair");
+    }
+    let manifest_bytes = read_no_follow(&manifest_path(data_dir))
+        .with_context(|| "reading vault manifest for repair")?;
+    let manifest: VaultManifest = serde_json::from_slice(&manifest_bytes)?;
+    validate_manifest_names(&manifest)?;
+    // Re-verify the manifest signature immediately before applying repairs
+    // when the manifest is signed.
+    if let Some(signature) = manifest.signature.as_ref() {
+        verify_signature(&manifest, signature, None)
+            .with_context(|| "vault manifest signature no longer verifies before repair")?;
+    }
     let root = vault_root(data_dir);
     let quarantine = data_dir
         .join("custos")
@@ -482,13 +505,14 @@ pub fn repair(
         if file.target_state == "ok" || file.vault_state != "ok" {
             continue;
         }
+        validate_plain_name(&file.name)?;
         let Some(entry) = manifest.files.get(&file.name) else {
             continue;
         };
         let Some(target) = target_path(paths, binary, entry.kind.as_str(), &file.name) else {
             continue;
         };
-        if target.exists() {
+        if target.exists() || fs::symlink_metadata(&target).is_ok() {
             fs::create_dir_all(&quarantine)?;
             set_mode(&quarantine, 0o700)?;
             let quarantined = quarantine.join(&file.name);
@@ -498,11 +522,55 @@ pub fn repair(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(root.join(&file.name), &target)
-            .with_context(|| format!("restoring {}", target.display()))?;
+        let bytes = read_no_follow(&root.join(&file.name))
+            .with_context(|| format!("reading vault {}", file.name))?;
+        fs::write(&target, bytes).with_context(|| format!("restoring {}", target.display()))?;
         set_mode(&target, if entry.kind == "binary" { 0o755 } else { 0o644 })?;
     }
     verify(data_dir, paths, binary)
+}
+
+fn validate_plain_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || Path::new(name).components().count() != 1
+    {
+        bail!("vault manifest entry name is not a plain file name: {name:?}");
+    }
+    Ok(())
+}
+
+fn validate_manifest_names(manifest: &VaultManifest) -> Result<()> {
+    for name in manifest.files.keys() {
+        validate_plain_name(name)?;
+    }
+    Ok(())
+}
+
+fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file (symlink rejected)",
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len().min(1024 * 1024) as usize);
+    use std::io::Read as _;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn safe_regular_file_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn copy_into_vault(
@@ -544,7 +612,7 @@ fn target_path(paths: &LaunchdPaths, binary: &Path, kind: &str, name: &str) -> O
 }
 
 fn hash_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
+    let bytes = read_no_follow(path)?;
     let digest = Sha256::digest(&bytes);
     Ok(format!("sha256:{}", hex(&digest)))
 }
@@ -694,6 +762,52 @@ mod tests {
         let data = paths.data_dir.clone();
         init(&data, &paths, &binary).unwrap();
         assert!(repair(&data, &paths, &binary, false).is_err());
+    }
+
+    #[test]
+    fn manifest_traversal_names_and_symlinked_vault_files_are_rejected() {
+        let (root, paths, binary) = fixture();
+        let data = paths.data_dir.clone();
+        let key = root.path().join("vault.key");
+        keygen(&key, true).unwrap();
+        init_signed(&data, &paths, &binary, &key).unwrap();
+        let path = manifest_path(&data);
+        let mut manifest: VaultManifest =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut entry = manifest.files.values().next().unwrap().clone();
+        entry.sha256 = format!("sha256:{}", "00".repeat(32));
+        manifest.files.insert("../escape".to_string(), entry);
+        set_mode(&path, 0o600).unwrap();
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let report = verify(&data, &paths, &binary).unwrap();
+        assert_eq!(report.state, VaultState::VaultDrift);
+        assert!(
+            report.errors.iter().any(|e| e.contains("plain file name")),
+            "{:?}",
+            report.errors
+        );
+        assert!(repair(&data, &paths, &binary, true).is_err());
+
+        // A symlinked target is treated as missing rather than hashed/followed.
+        let (root2, paths2, binary2) = fixture();
+        let data2 = paths2.data_dir.clone();
+        let report = init(&data2, &paths2, &binary2).unwrap();
+        assert_eq!(report.state, VaultState::Ok);
+        let _ = root2;
+        let plist = paths2.plist_path(crate::protocol::CustosRole::Core);
+        let decoy = paths2.data_dir.join("decoy");
+        fs::write(&decoy, b"plist-v1").unwrap();
+        fs::remove_file(&plist).unwrap();
+        std::os::unix::fs::symlink(&decoy, &plist).unwrap();
+        let report = verify(&data2, &paths2, &binary2).unwrap();
+        assert_eq!(report.state, VaultState::Drift);
+        let entry = report
+            .files
+            .iter()
+            .find(|file| file.kind == "plist")
+            .unwrap();
+        assert_ne!(entry.target_state, "ok");
     }
 
     #[test]

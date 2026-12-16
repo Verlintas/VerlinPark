@@ -1141,7 +1141,11 @@ pub(crate) fn anthropic_history_message(message: &ChatMessage) -> Option<Value> 
             ),
         ])));
     }
-    if let Some(tool_calls) = &message.tool_calls {
+    if let Some(tool_calls) = message
+        .tool_calls
+        .as_deref()
+        .filter(|tool_calls| !tool_calls.is_empty())
+    {
         let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
         if !message.content.is_empty() {
             blocks.push(Value::Object(Map::from_iter([
@@ -1150,13 +1154,34 @@ pub(crate) fn anthropic_history_message(message: &ChatMessage) -> Option<Value> 
             ])));
         }
         for call in tool_calls {
-            let input: Value =
-                serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()));
+            // Preserve malformed stored arguments visibly instead of fabricating
+            // `{}` and silently changing the recorded call (PC-17). Valid JSON
+            // arguments are used verbatim as the tool_use input.
+            let input: Value = match serde_json::from_str(&call.arguments) {
+                Ok(input) => input,
+                Err(error) => Value::Object(Map::from_iter([
+                    (
+                        "_verlinpark_invalid_arguments".to_string(),
+                        Value::String(call.arguments.clone()),
+                    ),
+                    (
+                        "_verlinpark_arguments_parse_error".to_string(),
+                        Value::String(error.to_string()),
+                    ),
+                ])),
+            };
             blocks.push(Value::Object(Map::from_iter([
                 ("type".to_string(), Value::String("tool_use".to_string())),
                 ("id".to_string(), Value::String(call.id.clone())),
                 ("name".to_string(), Value::String(call.name.clone())),
                 ("input".to_string(), input),
+            ])));
+        }
+        if blocks.is_empty() {
+            // Anthropic rejects an empty content array for an assistant turn.
+            blocks.push(Value::Object(Map::from_iter([
+                ("type".to_string(), Value::String("text".to_string())),
+                ("text".to_string(), Value::String(message.content.clone())),
             ])));
         }
         return Some(Value::Object(Map::from_iter([
@@ -2694,5 +2719,34 @@ mod additional_tests {
         }
         let issues = audit_message_sequence(&messages);
         assert_eq!(issues.len(), 32);
+    }
+
+    #[test]
+    fn anthropic_history_empty_tool_calls_and_invalid_arguments() {
+        let empty = ChatMessage::assistant_tool_calls("", Vec::new());
+        let projected = anthropic_history_message(&empty).expect("message");
+        // Empty tool_calls must not emit an empty content array.
+        assert!(
+            projected["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())
+        );
+        let invalid = ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "write_file".into(),
+                arguments: "{\"path\":".into(),
+            }],
+        );
+        let projected = anthropic_history_message(&invalid).expect("message");
+        let blocks = projected["content"].as_array().expect("blocks");
+        let input = &blocks[0]["input"];
+        assert_eq!(input["_verlinpark_invalid_arguments"], "{\"path\":");
+        assert!(input.get("_verlinpark_arguments_parse_error").is_some());
+        assert!(
+            !input.as_object().is_some_and(|map| map.is_empty()),
+            "invalid arguments must not silently become {{}}"
+        );
     }
 }

@@ -55,6 +55,13 @@ pub(super) fn ensure_custos_action_schema(conn: &Connection) -> Result<()> {
             receipts       INTEGER NOT NULL,
             tombstones     INTEGER NOT NULL,
             payload_json   TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS custos_action_reservations (
+            intent_id     TEXT PRIMARY KEY,
+            action_id     TEXT NOT NULL,
+            target_hash   TEXT NOT NULL,
+            intent_hash   TEXT NOT NULL,
+            created_at_unix INTEGER NOT NULL
         );",
     )?;
     Ok(())

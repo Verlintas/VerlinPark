@@ -104,7 +104,8 @@ impl CompactionPolicy {
         }
         let hard_limit = window
             .saturating_sub(output_reserve.saturating_add(framing))
-            .max(1_024);
+            .max(1_024)
+            .min(window.saturating_sub(1).max(1));
         let soft = context_budget
             .filter(|budget| *budget > 0 && *budget < window)
             .map(|budget| budget.min(hard_limit));
@@ -1107,5 +1108,23 @@ mod compaction_policy_tests {
         assert_eq!(payload["threshold_tokens"], 115_200);
         assert_eq!(payload["source"], "window_ratio");
         assert!(payload.get("summary").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tiny_window_bound_tests {
+    use super::*;
+
+    #[test]
+    fn hard_limit_never_exceeds_a_positive_window() {
+        for window in [1u64, 2, 16, 500, 1_024, 4_096] {
+            let policy = CompactionPolicy::derive(window, 4_096, 0);
+            assert!(
+                policy.hard_limit <= window,
+                "window {window} hard_limit {}",
+                policy.hard_limit
+            );
+            assert!(policy.threshold <= policy.hard_limit);
+        }
     }
 }

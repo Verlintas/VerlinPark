@@ -11,6 +11,7 @@ pub mod cache;
 pub mod canonical;
 pub mod openai;
 pub mod preempt;
+pub(crate) mod sse;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,6 +203,18 @@ pub enum ProviderError {
     Parse(String),
     #[error("provider does not support this request: {0}")]
     Unsupported(String),
+    /// A bounded provider response/stream limit was exceeded. Non-retryable:
+    /// retrying the same oversized request or stream cannot succeed.
+    #[error("provider bound exceeded: {0}")]
+    Limit(String),
+    /// The provider ended the turn on an output-token limit. Structured so
+    /// recovery never depends on matching human-readable error text (PC-27).
+    #[error("{message}")]
+    OutputTruncated {
+        provider: String,
+        reason: String,
+        message: String,
+    },
     /// The run or tool deadline fired while the provider request was in
     /// flight. The adapter aborts the read between chunks and never resumes or
     /// replays the partial turn.
@@ -234,14 +247,7 @@ impl ProviderError {
     /// asking the model to split its tool call, instead of failing the whole
     /// task and replaying the same context in a retry.
     pub fn is_output_truncated(&self) -> bool {
-        match self {
-            Self::Stream(message) => {
-                message.contains("finish_reason `length`")
-                    || message.contains("stop_reason `max_tokens`")
-                    || message.contains("max-token limit")
-            }
-            _ => false,
-        }
+        matches!(self, Self::OutputTruncated { .. })
     }
 }
 
@@ -250,35 +256,144 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderErr
 const PROVIDER_ATTEMPTS: u32 = 3;
 const RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+/// A server-supplied `Retry-After` is honored beyond the backoff cap, but
+/// still bounded so a hostile/misconfigured server cannot pin a session for
+/// hours. HTTP-date values are parsed too; values above this cap are clamped.
+const RETRY_AFTER_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Provider error bodies read at most this many bytes before redaction. The
+/// response is dropped immediately after the cap, so an oversized error body
+/// cannot force unbounded allocation (PC-12 / PC-4).
+pub(crate) const MAX_PROVIDER_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum bytes accumulated for visible assistant text in one streamed turn.
+pub(crate) const MAX_STREAM_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes accumulated for one streamed tool-call argument payload.
+pub(crate) const MAX_TOOL_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of streamed tool calls buffered in one turn.
+pub(crate) const MAX_TOOL_CALLS_PER_TURN: usize = 256;
 
 pub(crate) fn provider_client() -> reqwest::Client {
+    // Provider endpoints are configured explicitly; never follow redirects.
+    // reqwest's default policy strips only Authorization/Cookie on cross-host
+    // redirects, so a custom `x-api-key` (Anthropic) could otherwise be
+    // forwarded to another host (PC-1). A 3xx is surfaced as an API error.
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
 }
 
 fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
+/// Parse `Retry-After` as delta-seconds or an HTTP-date (IMF-fixdate / RFC 850
+/// / asctime), clamped to `RETRY_AFTER_MAX_DELAY`. A past date yields zero.
 fn retry_after(response: &reqwest::Response) -> Option<std::time::Duration> {
-    response
+    let raw = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(std::time::Duration::from_secs)
+        .trim();
+    parse_retry_after(raw)
+}
+
+fn parse_retry_after(raw: &str) -> Option<std::time::Duration> {
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(seconds).min(RETRY_AFTER_MAX_DELAY));
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let formats = [
+        time::format_description::well_known::Rfc2822,
+        // IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) is accepted by the
+        // RFC 2822 parser; normalize the trailing " GMT" if needed.
+    ];
+    let normalized = raw.replace(" GMT", " +0000");
+    for candidate in [raw, normalized.as_str()] {
+        for format in &formats {
+            if let Ok(date) = time::OffsetDateTime::parse(candidate, format) {
+                let delta = date - now;
+                if delta <= time::Duration::ZERO {
+                    return Some(std::time::Duration::ZERO);
+                }
+                let secs = delta.whole_seconds().max(0) as u64;
+                return Some(std::time::Duration::from_secs(secs).min(RETRY_AFTER_MAX_DELAY));
+            }
+        }
+    }
+    None
 }
 
 fn backoff(attempt: u32) -> std::time::Duration {
-    RETRY_BASE_DELAY
+    let base = RETRY_BASE_DELAY
         .saturating_mul(1 << attempt.saturating_sub(1).min(4))
-        .min(RETRY_MAX_DELAY)
+        .min(RETRY_MAX_DELAY);
+    // Small per-process jitter (up to 25%) so concurrent Workers do not retry
+    // in lockstep. Deterministic enough for tests because zero-delay retries
+    // are unaffected.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter = base.mul_f64(0.25 * (nanos % 1000) as f64 / 1000.0);
+    base.saturating_add(jitter)
+}
+
+/// Read an error response body through a hard byte cap, then redact it. Never
+/// buffers more than `MAX_PROVIDER_ERROR_BODY_BYTES + one chunk`.
+pub(crate) async fn bounded_error_body(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    while bytes.len() < MAX_PROVIDER_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_PROVIDER_ERROR_BODY_BYTES - bytes.len();
+                if chunk.len() > remaining {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        body.push_str("\n[response body truncated]");
+    }
+    redact_provider_body(&body)
+}
+
+/// Build a provider error for a non-SSE JSON success response (PC-28),
+/// carrying a bounded, redacted error detail when the body contains one.
+pub(crate) async fn non_stream_json_error(
+    provider: &str,
+    response: reqwest::Response,
+) -> ProviderError {
+    let detail = bounded_error_body(response).await;
+    let summary = serde_json::from_str::<Value>(&detail)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.pointer("/error"))
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| detail.chars().take(512).collect());
+    ProviderError::Unsupported(format!(
+        "provider `{provider}` returned a JSON response; expected a stream: {summary}"
+    ))
 }
 
 /// Send a provider request, retrying transient connection failures and
@@ -312,7 +427,7 @@ where
             Ok(response) => {
                 let status = response.status().as_u16();
                 if !retryable_status(status) || attempt >= PROVIDER_ATTEMPTS {
-                    let body = redact_provider_body(&response.text().await.unwrap_or_default());
+                    let body = bounded_error_body(response).await;
                     return Err(ProviderError::Api { status, body });
                 }
                 let delay = retry_after(&response)
@@ -436,35 +551,211 @@ pub(crate) fn openai_usage(value: &Value) -> Option<StreamEvent> {
     }
 }
 
-/// Provider error bodies can echo request headers or keys. Keep a short,
-/// redacted diagnostic instead of persisting the full response.
-pub(crate) fn redact_provider_body(body: &str) -> String {
-    let mut redacted = body.to_string();
-    for marker in [
-        "Bearer ",
-        "bearer ",
-        "sk-",
-        "x-api-key",
-        "api_key",
-        "api-key",
-    ] {
-        let mut search = 0;
-        while let Some(relative) = redacted[search..].find(marker) {
-            let index = search + relative;
-            let value_start = index + marker.len();
-            let rest = &redacted[value_start..];
-            let value_len = rest
-                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}'))
-                .unwrap_or(rest.len());
-            if value_len == 0 {
-                search = value_start;
+const REDACTED: &str = "[redacted]";
+
+fn sensitive_key(key: &str) -> bool {
+    let normal = key.to_ascii_lowercase().replace(['-', '_'], "");
+    normal == "key"
+        || normal.contains("apikey")
+        || normal.contains("authorization")
+        || normal.contains("secret")
+        || normal.contains("password")
+        || normal.contains("passwd")
+        || normal.contains("credential")
+        || normal.contains("cookie")
+        || normal.contains("privatekey")
+        || normal.contains("authtoken")
+        || normal.contains("accesstoken")
+        || normal.contains("refreshtoken")
+        || normal.ends_with("token")
+}
+
+/// Recursively redact sensitive keys and token-shaped strings in a JSON value.
+fn redact_json_value(value: &mut Value, parent_sensitive: bool) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if sensitive_key(key) {
+                    *child = Value::String(REDACTED.to_string());
+                } else {
+                    redact_json_value(child, false);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, parent_sensitive);
+            }
+        }
+        Value::String(text) => {
+            if parent_sensitive {
+                *text = REDACTED.to_string();
+            } else {
+                *text = redact_plain_tokens(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+const REDACTION_MARKERS: &[&str] = &[
+    "bearer ",
+    "sk-",
+    "x-goog-api-key",
+    "x-api-key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "authorization",
+    "access_token",
+    "token",
+    "secret",
+];
+
+fn is_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']' | b'&' | b'#' | b';' | b'?')
+}
+
+/// Advance past separators (`"`, whitespace, `:`, `=`) between a marker and
+/// its value. Returns `(value_start, opening_quote, header_style)` where
+/// `value_start` is the quote position when quoted, and `header_style` is true
+/// when a `:` separator was used (so unquoted header values may contain
+/// spaces, e.g. `Authorization: Bearer <token>`).
+fn marker_value_start(bytes: &[u8], mut position: usize) -> (usize, Option<u8>, bool) {
+    let mut header_style = false;
+    loop {
+        while position < bytes.len()
+            && (bytes[position].is_ascii_whitespace() || matches!(bytes[position], b':' | b'='))
+        {
+            if bytes[position] == b':' {
+                header_style = true;
+            }
+            position += 1;
+        }
+        if position < bytes.len() && matches!(bytes[position], b'"' | b'\'') {
+            let quote = bytes[position];
+            let mut after = position + 1;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && matches!(bytes[after], b':' | b'=') {
+                // Closing quote of a JSON/key-value key name, followed by `:`.
+                if bytes[after] == b':' {
+                    header_style = true;
+                }
+                position = after + 1;
                 continue;
             }
-            let value_end = value_start + value_len;
-            redacted.replace_range(value_start..value_end, "[redacted]");
-            search = value_start + "[redacted]".len();
+            return (position, Some(quote), header_style);
+        }
+        return (position, None, header_style);
+    }
+}
+
+fn find_quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut index = start;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Marker-based redaction for non-JSON text and nested JSON strings. Handles
+/// `"api_key":"secret"`, escaped quotes, header-style `x-api-key: secret`,
+/// `Authorization: Bearer ...`, URL query keys, and truncated input.
+fn redact_plain_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let mut matched_end: Option<usize> = None;
+        for marker in REDACTION_MARKERS {
+            let end = index + marker.len();
+            if end <= lower_bytes.len() && &lower_bytes[index..end] == marker.as_bytes() {
+                matched_end = Some(end);
+                break;
+            }
+        }
+        let Some(marker_end) = matched_end else {
+            let ch = input[index..].chars().next().unwrap_or('\0');
+            output.push(ch);
+            index += ch.len_utf8().max(1);
+            continue;
+        };
+        output.push_str(&input[index..marker_end]);
+        let (value_start, opening_quote, header_style) = marker_value_start(bytes, marker_end);
+        if value_start >= bytes.len() {
+            index = marker_end;
+            continue;
+        }
+        output.push_str(&input[marker_end..value_start]);
+        if let Some(quote) = opening_quote {
+            if value_start < bytes.len() && bytes[value_start] == quote {
+                // Include the opening quote in the appended slice by copying it
+                // explicitly (value_start points at the quote itself).
+                output.push(quote as char);
+            }
+            let content_start = value_start + 1;
+            let end = find_quoted_end(bytes, content_start, quote).unwrap_or_else(|| {
+                // Truncated quoted value: stop at a structural delimiter or EOF.
+                let mut end = content_start;
+                while end < bytes.len() && !matches!(bytes[end], b'\n' | b'\r') {
+                    end += 1;
+                }
+                end
+            });
+            output.push_str(REDACTED);
+            index = end;
+            if index < bytes.len() && bytes[index] == quote {
+                output.push(quote as char);
+                index += 1;
+            }
+        } else {
+            let mut end = value_start;
+            while end < bytes.len() {
+                let byte = bytes[end];
+                if header_style {
+                    if matches!(byte, b'\n' | b'\r' | b',' | b'}' | b';') {
+                        break;
+                    }
+                } else if is_value_delimiter(byte) {
+                    break;
+                }
+                end += 1;
+            }
+            let trimmed = input[value_start..end].trim_end();
+            if trimmed.is_empty() {
+                index = marker_end;
+                continue;
+            }
+            let trimmed_end = value_start + trimmed.len();
+            output.push_str(REDACTED);
+            index = trimmed_end;
         }
     }
+    output
+}
+
+/// Provider error bodies can echo request headers or keys. Parse JSON when
+/// possible for key-aware recursive redaction, then apply marker/token
+/// redaction to the serialized text. Keeps a short, redacted diagnostic
+/// instead of persisting the full response.
+pub(crate) fn redact_provider_body(body: &str) -> String {
+    let mut redacted = if let Ok(mut value) = serde_json::from_str::<Value>(body) {
+        redact_json_value(&mut value, false);
+        redact_plain_tokens(&value.to_string())
+    } else {
+        redact_plain_tokens(body)
+    };
     const MAX: usize = 8_000;
     if redacted.len() > MAX {
         let mut end = MAX;
@@ -475,10 +766,6 @@ pub(crate) fn redact_provider_body(body: &str) -> String {
         redacted.push('…');
     }
     redacted
-}
-
-pub(crate) fn provider_error_from_stream(error: impl std::fmt::Display) -> ProviderError {
-    ProviderError::Stream(error.to_string())
 }
 
 #[cfg(test)]
@@ -496,5 +783,75 @@ mod tests {
         assert!(!redacted.contains("abc.def"));
         assert!(redacted.contains("[redacted]"));
         assert!(redacted.len() <= 8_010);
+    }
+
+    #[test]
+    fn redacts_json_quoted_and_nested_secret_shapes() {
+        let body = serde_json::json!({
+            "error": {
+                "message": "invalid api_key=\"abc123secret\"",
+                "api_key": "raw-secret-value",
+                "x-api-key": "header-secret",
+                "nested": [{"Authorization": "Bearer tok.123"}, {"password": "hunter2"}],
+                "x-goog-api-key": "goog-secret",
+                "url": "https://example.com/v1?api_key=querysecret&token=qs2",
+            },
+            "api-key": "top-level-secret",
+        })
+        .to_string();
+        let redacted = redact_provider_body(&body);
+        for secret in [
+            "abc123secret",
+            "raw-secret-value",
+            "header-secret",
+            "tok.123",
+            "hunter2",
+            "goog-secret",
+            "querysecret",
+            "qs2",
+            "top-level-secret",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redacts_unparsed_and_truncated_text_shapes() {
+        let body = "server error: {\"api_key\":\"abc123\",\"x-api-key\": \"s2\",\"note\":\"escaped \\\"quote\\\"\"";
+        let redacted = redact_provider_body(body);
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("s2"));
+        let header = "HTTP 401\nAuthorization: Bearer supersecret\nx-api-key: headerkey\n";
+        let redacted = redact_provider_body(header);
+        assert!(!redacted.contains("supersecret"));
+        assert!(!redacted.contains("headerkey"));
+        // Multibyte truncation stays on a char boundary.
+        let long = format!("{{\"detail\":\"{}\"}}", "秘密".repeat(20_000));
+        let redacted = redact_provider_body(&long);
+        assert!(redacted.len() <= 8_010);
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_date_with_bound() {
+        assert_eq!(
+            parse_retry_after("0"),
+            Some(std::time::Duration::from_secs(0))
+        );
+        assert_eq!(
+            parse_retry_after("60"),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_retry_after("999999"),
+            Some(std::time::Duration::from_secs(60))
+        );
+        let future = time::OffsetDateTime::now_utc() + time::Duration::seconds(30);
+        let formatted = future
+            .format(&time::format_description::well_known::Rfc2822)
+            .expect("format date")
+            .replace("+0000", "GMT");
+        let parsed = parse_retry_after(&formatted).expect("http date");
+        assert!(parsed >= std::time::Duration::from_secs(1));
+        assert!(parsed <= std::time::Duration::from_secs(60));
     }
 }

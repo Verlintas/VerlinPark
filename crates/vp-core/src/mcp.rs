@@ -8,6 +8,7 @@ use elicitation::ServerRequestHandler;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -173,11 +174,65 @@ impl McpSession {
     }
 }
 
+/// Environment keys that look credential-like (RM-5). Their values must be a
+/// `${ENV_VAR}` reference so secrets never enter SQLite, list RPCs, or bundles.
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    [
+        "auth",
+        "bearer",
+        "cookie",
+        "credential",
+        "jwt",
+        "key",
+        "password",
+        "passwd",
+        "secret",
+        "session",
+        "sig",
+        "token",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
+/// True when a value is exactly one `${ENV_VAR}` reference (no literal prefix
+/// or suffix), used for credential-like stdio environment values.
+pub(crate) fn is_env_reference_only(value: &str) -> bool {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|remaining| remaining.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let inner = inner.trim();
+    let mut chars = inner.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    inner.len() <= MAX_HEADER_NAME_CHARS && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Mask legacy literal credential-like environment values on read-only list
+/// responses. Stored `${ENV_VAR}` references are shown as references.
+pub(crate) fn redact_server_env(server: &mut McpServer) {
+    for (key, value) in server.env.iter_mut() {
+        if is_sensitive_env_key(key) && !is_env_reference_only(value) {
+            *value = "[redacted]".to_string();
+        }
+    }
+}
+
 /// Validate and normalize a user-supplied MCP server configuration.
 ///
 /// The daemon stores the normalized form so transport-specific fields cannot
-/// become ambiguous. Sensitive HTTP headers must use `${ENV_VAR}` indirection;
-/// this keeps API keys out of SQLite and out of logs.
+/// become ambiguous. Sensitive HTTP headers and credential-like stdio
+/// environment values must use `${ENV_VAR}` indirection; this keeps API keys
+/// out of SQLite and out of logs.
 pub(crate) fn normalize_config(mut config: McpServerConfig) -> Result<McpServerConfig> {
     config.name = config.name.trim().to_string();
     if config.name.is_empty() {
@@ -212,6 +267,18 @@ pub(crate) fn normalize_config(mut config: McpServerConfig) -> Result<McpServerC
         }
         if value.chars().count() > MAX_HEADER_VALUE_CHARS {
             bail!("MCP environment values must be at most {MAX_HEADER_VALUE_CHARS} characters");
+        }
+        if value.contains('\0') {
+            bail!("MCP environment values must not contain NUL");
+        }
+        if value.contains("${") {
+            validate_env_template(value)
+                .map_err(|error| anyhow!("MCP environment variable {key}: {error}"))?;
+        }
+        if is_sensitive_env_key(key) && !is_env_reference_only(value) {
+            bail!(
+                "MCP environment variable {key} looks credential-like; use a ${{ENV_VAR}} reference instead of storing a secret"
+            );
         }
     }
     match config.transport {
@@ -253,6 +320,11 @@ fn normalize_url(value: &str) -> Result<String> {
     if url.host_str().is_none() {
         bail!("MCP server url must include a host");
     }
+    if matches!(url.scheme(), "http") && !is_loopback_host(&url) {
+        bail!(
+            "cleartext MCP http:// URLs are not allowed for non-loopback hosts; use https or a loopback endpoint"
+        );
+    }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("MCP server url must not contain credentials");
     }
@@ -260,6 +332,19 @@ fn normalize_url(value: &str) -> Result<String> {
         bail!("MCP server url must not contain a fragment");
     }
     Ok(url.to_string())
+}
+
+pub(crate) fn is_loopback_host(url: &Url) -> bool {
+    url.host_str()
+        .map(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 fn normalize_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
@@ -367,6 +452,13 @@ struct McpConnection {
     server: McpServer,
     session: Mutex<McpSession>,
     last_used: StdMutex<Instant>,
+    in_use: AtomicUsize,
+}
+
+impl McpConnection {
+    fn is_in_use(&self) -> bool {
+        self.in_use.load(Ordering::SeqCst) > 0
+    }
 }
 
 impl McpConnection {
@@ -399,6 +491,7 @@ impl McpConnection {
 pub struct McpManager {
     connections: Mutex<HashMap<String, Arc<McpConnection>>>,
     idle: Duration,
+    connect_lock: Mutex<()>,
 }
 
 impl McpManager {
@@ -406,6 +499,7 @@ impl McpManager {
         Self {
             connections: Mutex::new(HashMap::new()),
             idle,
+            connect_lock: Mutex::new(()),
         }
     }
 
@@ -744,7 +838,7 @@ impl McpManager {
             let mut stale = Vec::new();
             let mut active = HashMap::new();
             for (id, connection) in connections.drain() {
-                if connection.idle_for() < idle {
+                if connection.idle_for() < idle || connection.is_in_use() {
                     active.insert(id, connection);
                 } else {
                     stale.push(connection);
@@ -790,11 +884,25 @@ impl McpManager {
                 removed.close().await;
             }
         }
+        // Serialize connection establishment so concurrent first calls do not
+        // spawn duplicate server processes (RM-16). Re-check the map after
+        // taking the lock.
+        let _connecting = self.connect_lock.lock().await;
+        if let Some(connection) = self.connections.lock().await.get(&server.id).cloned()
+            && connection.server == *server
+        {
+            let alive = connection.session.lock().await.is_alive();
+            if alive {
+                connection.touch();
+                return Ok(connection);
+            }
+        }
         let session = McpSession::connect(server).await?;
         let fresh = Arc::new(McpConnection {
             server: server.clone(),
             session: Mutex::new(session),
             last_used: StdMutex::new(Instant::now()),
+            in_use: AtomicUsize::new(0),
         });
         let mut connections = self.connections.lock().await;
         if let Some(connection) = connections.get(&server.id)
@@ -817,13 +925,33 @@ impl McpManager {
         params: Value,
         handler: Option<ServerRequestHandler>,
     ) -> Result<Value> {
+        struct InUseGuard<'a>(&'a AtomicUsize);
+        impl Drop for InUseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        connection.in_use.fetch_add(1, Ordering::SeqCst);
+        let _guard = InUseGuard(&connection.in_use);
         let token = crate::preemption::current_token();
         let mut session = connection.session.lock().await;
-        let result = timeout(
-            method,
+        let request_timeout = if handler.is_some() {
+            MCP_TIMEOUT.max(elicitation::handler_timeout_window())
+        } else {
+            MCP_TIMEOUT
+        };
+        let result = match tokio::time::timeout(
+            request_timeout,
             session.request_preemptible(method, params, token.as_ref(), handler),
         )
-        .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(transport(format!(
+                "MCP {method} timed out after {}s",
+                request_timeout.as_secs()
+            ))),
+        };
         drop(session);
         if result.is_ok() {
             connection.touch();
@@ -1916,6 +2044,113 @@ for line in sys.stdin:
         assert!(
             error.to_string().contains("preempted"),
             "unexpected MCP error: {error}"
+        );
+    }
+
+    fn base_config(transport: McpTransport) -> McpServerConfig {
+        McpServerConfig {
+            name: "test".into(),
+            transport,
+            command: if transport == McpTransport::Stdio {
+                "python3".into()
+            } else {
+                String::new()
+            },
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: if transport == McpTransport::Stdio {
+                None
+            } else {
+                Some("https://mcp.example.test/mcp".into())
+            },
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn rm5_env_indirection_and_sensitive_rejection() {
+        let mut stdio = base_config(McpTransport::Stdio);
+        stdio.env.insert("API_KEY".into(), "literal-secret".into());
+        let error = normalize_config(stdio.clone()).unwrap_err().to_string();
+        assert!(error.contains("${ENV_VAR}"), "{error}");
+        stdio
+            .env
+            .insert("API_KEY".into(), "${MCP_TEST_API_KEY}".into());
+        stdio.env.insert("LOG_LEVEL".into(), "debug".into());
+        let normalized = normalize_config(stdio).unwrap();
+        assert_eq!(normalized.env["API_KEY"], "${MCP_TEST_API_KEY}");
+        assert_eq!(normalized.env["LOG_LEVEL"], "debug");
+
+        // Legacy rows with literal credential-like values are masked on read.
+        let mut legacy = mock_server(&TempDir::new().unwrap());
+        legacy
+            .env
+            .insert("SERVICE_TOKEN".into(), "legacy-literal".into());
+        legacy.env.insert("API_KEY".into(), "${KEEP_REF}".into());
+        redact_server_env(&mut legacy);
+        assert_eq!(legacy.env["SERVICE_TOKEN"], "[redacted]");
+        assert_eq!(legacy.env["API_KEY"], "${KEEP_REF}");
+    }
+
+    #[test]
+    fn rm6_cleartext_mcp_http_rejected_except_loopback() {
+        let mut remote = base_config(McpTransport::Http);
+        remote.url = Some("http://mcp.example.test/mcp".into());
+        let error = normalize_config(remote).unwrap_err().to_string();
+        assert!(error.contains("cleartext"), "{error}");
+
+        let mut loopback = base_config(McpTransport::Http);
+        loopback.url = Some("http://127.0.0.1:8765/mcp".into());
+        assert_eq!(
+            normalize_config(loopback).unwrap().url.as_deref(),
+            Some("http://127.0.0.1:8765/mcp")
+        );
+        let mut localhost = base_config(McpTransport::Sse);
+        localhost.url = Some("http://localhost:8765/sse".into());
+        assert!(normalize_config(localhost).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rm5_stdio_env_reference_is_expanded_only_at_spawn() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("starts.log");
+        let var = "VP_MCP_TEST_LOG_REF";
+        // SAFETY: test-only unique env name; removed before returning.
+        unsafe {
+            std::env::set_var(var, log.to_string_lossy().to_string());
+        }
+        let mut server = mock_server(&dir);
+        server.env.insert("MOCK_LOG".into(), format!("${{{var}}}"));
+        let manager = McpManager::new(Duration::from_secs(60));
+        let tools = manager.list_tools(&server).await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(startup_count(&log), 1);
+        manager.invalidate_all().await;
+        unsafe {
+            std::env::remove_var(var);
+        }
+    }
+
+    #[tokio::test]
+    async fn rm1_stdio_line_over_two_mib_fails_fast() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("oversize.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nsys.stdout.write('x' * (3 * 1024 * 1024))\nsys.stdout.flush()\ntime.sleep(20)\n",
+        )
+        .unwrap();
+        let mut server = mock_server(&dir);
+        server.args = vec![script.to_string_lossy().to_string()];
+        let manager = McpManager::new(Duration::from_secs(60));
+        let started = std::time::Instant::now();
+        let error = manager.list_tools(&server).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            error.to_string().contains("exceeds 2097152 bytes")
+                || error.to_string().contains("2 MiB"),
+            "{error}"
         );
     }
 }

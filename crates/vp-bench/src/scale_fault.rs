@@ -946,9 +946,12 @@ impl Provider for FaultProvider {
                     Ok(StreamEvent::TextDelta(
                         "partial output before the output limit".to_string(),
                     )),
-                    Err(ProviderError::Stream(
-                        "provider reported finish_reason `length` before completion".to_string(),
-                    )),
+                    Err(ProviderError::OutputTruncated {
+                        provider: "fault-provider".to_string(),
+                        reason: "length".to_string(),
+                        message: "provider reported finish_reason `length` before completion"
+                            .to_string(),
+                    }),
                 ];
                 Ok(Box::pin(futures_util::stream::iter(events)) as EventStream)
             }

@@ -3,6 +3,7 @@ use super::*;
 mod agent;
 mod body;
 mod entry;
+mod focus;
 mod governor;
 mod identity;
 mod plan_resume;

@@ -25,12 +25,65 @@ const READINESS_CACHE_MAX_ENTRIES: usize = 64;
 /// The proportional reserve is capped so a 4M-token session does not hold back
 /// 800k tokens for a small static artifact. The cap is intentionally generous
 /// for the final provider calls and the deterministic Integrator is exempt.
-const COMPLETION_RESERVE_TOKEN_CAP: f64 = 200_000.0;
-const COMPLETION_RESERVE_TIME_CAP_SECS: f64 = 300.0;
-const COMPLETION_RESERVE_COST_CAP_USD: f64 = 0.75;
+pub(crate) const COMPLETION_RESERVE_TOKEN_CAP: f64 = 200_000.0;
+pub(crate) const COMPLETION_RESERVE_TIME_CAP_SECS: f64 = 300.0;
+pub(crate) const COMPLETION_RESERVE_COST_CAP_USD: f64 = 0.75;
 
-fn completion_reserve(hard: f64, ratio: f64, cap: f64) -> f64 {
+pub(crate) fn completion_reserve(hard: f64, ratio: f64, cap: f64) -> f64 {
+    if !hard.is_finite() || !ratio.is_finite() || hard <= 0.0 || ratio <= 0.0 {
+        return 0.0;
+    }
     (hard * ratio).min(cap).max(0.0)
+}
+
+/// Fixed sessions are enforced against their effective allowance. A hard cap
+/// is only an independent ceiling for that allowance (and the absolute ceiling
+/// for Auto sessions). Keeping the cap choice in one helper ensures the
+/// governor dimensions, contract view, allocation preview, trade-off preview,
+/// and runtime SessionBudget agree on the enforced basis.
+pub(crate) fn enforced_token_cap(budget: &SessionBudgetStatus) -> Option<u64> {
+    let effective = budget.effective_token_budget;
+    let hard = budget.hard_token_cap;
+    if budget.mode == BudgetMode::Fixed {
+        match (effective, hard) {
+            (Some(effective), Some(hard)) => Some(effective.min(hard)),
+            (Some(effective), None) => Some(effective),
+            (None, Some(hard)) => Some(hard),
+            (None, None) => None,
+        }
+    } else {
+        hard.or(effective)
+    }
+}
+
+pub(crate) fn enforced_cost_cap(budget: &SessionBudgetStatus) -> Option<f64> {
+    let effective = budget.effective_cost_budget_usd;
+    let hard = budget.hard_cost_cap_usd;
+    if budget.mode == BudgetMode::Fixed {
+        match (effective, hard) {
+            (Some(effective), Some(hard)) => Some(effective.min(hard)),
+            (Some(effective), None) => Some(effective),
+            (None, Some(hard)) => Some(hard),
+            (None, None) => None,
+        }
+    } else {
+        hard.or(effective)
+    }
+}
+
+pub(crate) fn enforced_time_cap(budget: &SessionBudgetStatus) -> Option<u64> {
+    let effective = budget.effective_time_budget_secs;
+    let hard = budget.hard_wall_clock_secs;
+    if budget.mode == BudgetMode::Fixed {
+        match (effective, hard) {
+            (Some(effective), Some(hard)) => Some(effective.min(hard)),
+            (Some(effective), None) => Some(effective),
+            (None, Some(hard)) => Some(hard),
+            (None, None) => None,
+        }
+    } else {
+        hard.or(effective)
+    }
 }
 
 /// Optional critical-path-aware replacement for the proportional completion
@@ -400,7 +453,15 @@ impl Engine {
             "unconfigured"
         };
 
-        let (attention, risk_used) = resource_attention(&approvals, effects.counts.unknown);
+        let pending_questions = self
+            .list_questions(Some(session_id.to_string()))
+            .await?
+            .questions
+            .into_iter()
+            .filter(|question| question.status == "pending")
+            .count() as u32;
+        let (attention, risk_used) =
+            resource_attention(&approvals, effects.counts.unknown, pending_questions);
         let no_progress = budget
             .state
             .as_ref()
@@ -428,7 +489,7 @@ impl Engine {
                 "Raw tokens",
                 raw_tokens as f64,
                 budget.remaining_tokens,
-                budget.hard_token_cap.or(budget.effective_token_budget),
+                enforced_token_cap(&budget),
                 "usage_ledger",
                 "Cumulative input + output tokens; includes cache-read/write subsets.",
             ),
@@ -592,13 +653,9 @@ impl Engine {
             .as_ref()
             .and_then(|value| value.stop_policy.clone())
             .unwrap_or_else(|| project_run_policy.stop_policy.clone());
-        let hard_token = budget.hard_token_cap.or(budget.effective_token_budget);
-        let hard_cost = budget
-            .hard_cost_cap_usd
-            .or(budget.effective_cost_budget_usd);
-        let hard_time = budget
-            .hard_wall_clock_secs
-            .or(budget.effective_time_budget_secs);
+        let hard_token = enforced_token_cap(&budget);
+        let hard_cost = enforced_cost_cap(&budget);
+        let hard_time = enforced_time_cap(&budget);
         let mut warnings = Vec::new();
         if contract_override.is_some() {
             warnings.push("Session Run Contract override is active.".to_string());
@@ -779,7 +836,7 @@ impl Engine {
                     status.effective_cost_budget_usd,
                     params.add_cost_usd,
                     status.hard_cost_cap_usd,
-                );
+                )?;
                 let (new_time, time_capped) = top_up_u64(
                     status.effective_time_budget_secs,
                     params.add_time_secs,
@@ -1048,10 +1105,19 @@ impl Engine {
         };
         let context = self.session_context_status(session_id).await?;
         let approvals = self.list_approvals(Some(session_id.to_string())).await?;
+        let questions = self
+            .list_questions(Some(session_id.to_string()))
+            .await?
+            .questions;
+        let pending_questions = questions
+            .iter()
+            .filter(|question| question.status == "pending")
+            .count() as u32;
         let effects = self.session_effects(session_id, None, false, 200).await?;
-        let (attention, risk_used) = resource_attention(&approvals, effects.counts.unknown);
+        let (attention, risk_used) =
+            resource_attention(&approvals, effects.counts.unknown, pending_questions);
 
-        let hard_token = budget.hard_token_cap.or(budget.effective_token_budget);
+        let hard_token = enforced_token_cap(&budget);
         let raw_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
         let cost = budget.spent_cost_usd.max(usage.cost_usd);
         let pricing_source = if cost > 0.0 {
@@ -1130,7 +1196,8 @@ impl Engine {
             effective_completion_reserve_ratio,
             &dimensions,
         );
-        details["attention_batch"] = attention_batch_details(&approvals, &attention, attention_cap);
+        details["attention_batch"] =
+            attention_batch_details(&approvals, &questions, &attention, attention_cap);
         details["completion_reserve_source"] = serde_json::json!(reserve_override.source);
         details["completion_reserve_p90_tokens"] = serde_json::json!(reserve_override.p90_tokens);
         details["completion_reserve_p90_cost_usd"] =
@@ -1158,6 +1225,27 @@ impl Engine {
         decision: &ResourceGovernorDecision,
     ) -> Result<()> {
         if decision.action == "continue" {
+            // A prior defer/pause decision needs an explicit clear transition
+            // when the governor resumes continuing; repeated continues stay
+            // event-free.
+            let Some(previous) = self
+                .latest_event_of_kind(&decision.session_id, SESSION_RESOURCE_DECISION_EVENT)
+                .await?
+            else {
+                return Ok(());
+            };
+            if let Ok(previous) =
+                serde_json::from_value::<ResourceGovernorDecision>(previous.payload)
+                && previous.action == "continue"
+            {
+                return Ok(());
+            }
+            self.append_event(
+                &decision.session_id,
+                SESSION_RESOURCE_DECISION_EVENT,
+                serde_json::to_value(decision)?,
+            )
+            .await?;
             return Ok(());
         }
         // A scheduler tick can re-evaluate the same terminal resource block
@@ -1203,16 +1291,39 @@ fn top_up_u64(current: Option<u64>, add: Option<u64>, hard: Option<u64>) -> (Opt
     };
     let proposed = current.unwrap_or(0).saturating_add(add);
     let capped = hard.is_some_and(|cap| proposed > cap);
-    (Some(hard.map_or(proposed, |cap| cap.min(proposed))), capped)
+    let clamped = hard.map_or(proposed, |cap| cap.min(proposed));
+    // A top-up is monotonic: legacy/corrupt rows above a cap must never be
+    // silently reduced by a positive increment. Store validation rejects the
+    // invalid result instead of shrinking the effective allowance.
+    let next = match current {
+        Some(current) => clamped.max(current),
+        None => clamped,
+    };
+    (Some(next), capped)
 }
 
-fn top_up_f64(current: Option<f64>, add: Option<f64>, hard: Option<f64>) -> (Option<f64>, bool) {
+fn top_up_f64(
+    current: Option<f64>,
+    add: Option<f64>,
+    hard: Option<f64>,
+) -> Result<(Option<f64>, bool)> {
     let Some(add) = add else {
-        return (current, false);
+        return Ok((current, false));
     };
     let proposed = current.unwrap_or(0.0) + add;
+    if !proposed.is_finite() {
+        bail!("top-up cost must remain a finite USD amount");
+    }
     let capped = hard.is_some_and(|cap| proposed > cap);
-    (Some(hard.map_or(proposed, |cap| cap.min(proposed))), capped)
+    let clamped = hard.map_or(proposed, |cap| cap.min(proposed));
+    let next = match current {
+        Some(current) => clamped.max(current),
+        None => clamped,
+    };
+    if !next.is_finite() {
+        bail!("top-up cost must remain a finite USD amount");
+    }
+    Ok((Some(next), capped))
 }
 
 fn resource_money(
@@ -1220,9 +1331,7 @@ fn resource_money(
     cost: f64,
     pricing_source: &str,
 ) -> ResourceDimension {
-    let hard = budget
-        .hard_cost_cap_usd
-        .or(budget.effective_cost_budget_usd);
+    let hard = enforced_cost_cap(budget);
     let soft = hard.map(|cap| cap * 0.8);
     ResourceDimension {
         key: "money".to_string(),
@@ -1275,10 +1384,7 @@ fn resource_tokens(
 }
 
 fn resource_time(budget: &vp_protocol::types::SessionBudgetStatus) -> ResourceDimension {
-    let hard = budget
-        .hard_wall_clock_secs
-        .or(budget.effective_time_budget_secs)
-        .map(|value| value as f64);
+    let hard = enforced_time_cap(budget).map(|value| value as f64);
     let used = budget.elapsed_secs as f64;
     let soft = hard.map(|value| value * 0.8);
     ResourceDimension {
@@ -1451,7 +1557,10 @@ fn resource_governor_action(inputs: &ResourceGovernorInputs<'_>) -> (String, Str
     // scarce allowance on recovery cannot produce a mergeable result. Pause at
     // the turn boundary only when the budget is actually under pressure; a
     // healthy-budget session may still reconcile (`effect_reconcile`).
-    if inputs.effects_blocked && effects_block_budget_pressure(inputs.dimensions) {
+    if !inputs.unlimited
+        && inputs.effects_blocked
+        && effects_block_budget_pressure(inputs.dimensions)
+    {
         return (
             "defer".to_string(),
             "recovery_blocked_effect_unknown".to_string(),
@@ -1575,7 +1684,7 @@ fn resource_bottleneck(
     if no_progress > 0 {
         return Some("progress".to_string());
     }
-    for key in ["context", "time", "money"] {
+    for key in ["context", "time", "money", "tokens"] {
         if dimensions
             .iter()
             .find(|dimension| dimension.key == key)
@@ -1595,6 +1704,7 @@ fn resource_bottleneck(
 /// remain the only decision surfaces.
 fn attention_batch_details(
     approvals: &[Approval],
+    questions: &[vp_protocol::types::Question],
     attention: &ResourceAttention,
     attention_cap: u32,
 ) -> serde_json::Value {
@@ -1634,14 +1744,32 @@ fn attention_batch_details(
             serde_json::json!({"risk": risk, "count": count, "weight": weight})
         })
         .collect::<Vec<_>>();
+    let pending_questions = questions
+        .iter()
+        .filter(|question| question.status == "pending")
+        .collect::<Vec<_>>();
+    let question_items = pending_questions
+        .iter()
+        .take(8)
+        .map(|question| {
+            serde_json::json!({
+                "question_id": question.id,
+                "agent": bounded_text(&question.agent_name, 80),
+                "status": question.status,
+                "question": bounded_text(&question.question, 160),
+            })
+        })
+        .collect::<Vec<_>>();
     serde_json::json!({
         "schema": "verlinpark.attention_batch/v1",
         "pending": pending.len(),
+        "pending_questions": pending_questions.len(),
         "interrupts": attention.interrupts,
         "cap": attention_cap,
         "by_risk": by_risk,
         "items": items,
-        "truncated": pending.len() > 8,
+        "questions": question_items,
+        "truncated": pending.len() > 8 || pending_questions.len() > 8,
     })
 }
 
@@ -1649,14 +1777,18 @@ fn bounded_text(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
-fn resource_attention(approvals: &[Approval], unknown_effects: u64) -> (ResourceAttention, u64) {
+fn resource_attention(
+    approvals: &[Approval],
+    unknown_effects: u64,
+    pending_questions: u32,
+) -> (ResourceAttention, u64) {
     let mut attention = ResourceAttention::default();
-    let mut by_risk: BTreeMap<String, u32> = BTreeMap::new();
+    let mut by_risk: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut risk = unknown_effects.saturating_mul(5);
     for approval in approvals {
         let weight = approval_risk_weight(approval.approval_risk.as_deref());
         match approval.status.as_str() {
-            "pending" => attention.pending += 1,
+            "pending" => attention.pending = attention.pending.saturating_add(1),
             "approved" => attention.approved += 1,
             "denied" => attention.denied += 1,
             "expired" => attention.expired += 1,
@@ -1664,29 +1796,38 @@ fn resource_attention(approvals: &[Approval], unknown_effects: u64) -> (Resource
         }
         if approval.status == "pending" {
             attention.interrupts = attention.interrupts.saturating_add(weight);
-            *by_risk
+            let entry = by_risk
                 .entry(
                     approval
                         .approval_risk
                         .clone()
                         .unwrap_or_else(|| "unknown".to_string()),
                 )
-                .or_insert(0) += 1;
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(weight);
             risk = risk.saturating_add(weight as u64);
         }
     }
+    if pending_questions > 0 {
+        // Pending ask_user questions are operator attention too: weight 2 per
+        // the ResourceAttention protocol contract.
+        let weight = pending_questions.saturating_mul(2);
+        attention.pending = attention.pending.saturating_add(pending_questions);
+        attention.interrupts = attention.interrupts.saturating_add(weight);
+        risk = risk.saturating_add(weight as u64);
+        let entry = by_risk.entry("question".to_string()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(pending_questions);
+        entry.1 = entry.1.saturating_add(weight);
+    }
     attention.by_risk = by_risk
         .into_iter()
-        .map(|(key, count)| ResourceCount {
-            key,
-            count,
-            weight: 0,
-        })
+        .map(|(key, (count, weight))| ResourceCount { key, count, weight })
         .collect();
     (attention, risk)
 }
 
-fn approval_risk_weight(risk: Option<&str>) -> u32 {
+pub(crate) fn approval_risk_weight(risk: Option<&str>) -> u32 {
     match risk {
         Some("workspace_write") => 1,
         Some("external") => 2,

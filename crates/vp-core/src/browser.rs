@@ -21,10 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::Engine;
@@ -40,6 +40,44 @@ const MAX_NAVIGATION_URL_BYTES: usize = 4_096;
 const MAX_EVALUATE_BYTES: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(75);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard cap for one browser helper response/event frame (RM-9).
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Option<String>> {
+    let mut output = Vec::new();
+    loop {
+        let (chunk, newline) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if output.is_empty() {
+                    return Ok(None);
+                }
+                bail!("browser helper closed in the middle of a response frame");
+            }
+            match available.iter().position(|byte| *byte == b'\n') {
+                Some(position) => (available[..=position].to_vec(), true),
+                None => (available.to_vec(), false),
+            }
+        };
+        reader.consume(chunk.len());
+        if output.len().saturating_add(chunk.len()) > max {
+            bail!("browser helper response frame exceeds {max} bytes");
+        }
+        if newline {
+            output.extend_from_slice(&chunk[..chunk.len().saturating_sub(1)]);
+            if output.last() == Some(&b'\r') {
+                output.pop();
+            }
+            return Ok(Some(
+                String::from_utf8(output).context("browser helper frame is not UTF-8")?,
+            ));
+        }
+        output.extend_from_slice(&chunk);
+    }
+}
 
 /// Browser writes are allowed only under SCRATCH. The profile is deliberately
 /// narrow: no daemon paths, no worktree writes, and no Apple event delivery.
@@ -165,9 +203,22 @@ impl BrowserHelper {
             .take()
             .ok_or_else(|| anyhow!("browser helper has no stderr"))?;
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(target: "vp_core::browser", "{}", line);
+            // Drain stderr in fixed chunks; never accumulate an unbounded line.
+            let mut reader = BufReader::new(stderr);
+            loop {
+                match read_bounded_line(&mut reader, 256 * 1024).await {
+                    Ok(Some(line)) => {
+                        let preview: String = line.chars().take(2_000).collect();
+                        tracing::debug!(target: "vp_core::browser", "{preview}");
+                    }
+                    Ok(None) | Err(_) => {
+                        // Overlong line: read and discard remaining bytes.
+                        let mut chunk = [0u8; 4096];
+                        use tokio::io::AsyncReadExt;
+                        let _ = reader.read(&mut chunk).await;
+                        break;
+                    }
+                }
             }
         });
         let mut helper = Self {
@@ -178,9 +229,16 @@ impl BrowserHelper {
             next_id: 1,
             last_used: Arc::new(AtomicU64::new(unix_now())),
         };
-        let mut ready = String::new();
-        let read = timeout(READY_TIMEOUT, helper.stdout.read_line(&mut ready)).await;
-        let ready_ok = matches!(read, Ok(Ok(count)) if count > 0)
+        let ready = match timeout(
+            READY_TIMEOUT,
+            read_bounded_line(&mut helper.stdout, MAX_FRAME_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            _ => String::new(),
+        };
+        let ready_ok = !ready.is_empty()
             && serde_json::from_str::<Value>(ready.trim())
                 .ok()
                 .and_then(|value| {
@@ -215,12 +273,23 @@ impl BrowserHelper {
         line.push(b'\n');
         self.stdin.write_all(&line).await?;
         self.stdin.flush().await?;
+        // One absolute deadline for the whole request: a stream of helper
+        // `event` lines must not reset the timer forever (RM-9).
+        let deadline_at = TokioInstant::now() + deadline;
         loop {
-            let mut response = String::new();
-            let read = timeout(deadline, self.stdout.read_line(&mut response)).await;
-            let count = match read {
-                Ok(Ok(count)) => count,
-                Ok(Err(error)) => return Err(anyhow!("reading browser helper response: {error}")),
+            let response = match timeout_at(
+                deadline_at,
+                read_bounded_line(&mut self.stdout, MAX_FRAME_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    return Err(anyhow!("browser helper exited before responding"));
+                }
+                Ok(Err(error)) => {
+                    return Err(anyhow!("reading browser helper response: {error}"));
+                }
                 Err(_) => {
                     return Err(anyhow!(
                         "browser helper timed out after {} seconds",
@@ -228,15 +297,19 @@ impl BrowserHelper {
                     ));
                 }
             };
-            if count == 0 {
-                bail!("browser helper exited before responding");
+            if TokioInstant::now() >= deadline_at {
+                return Err(anyhow!(
+                    "browser helper timed out after {} seconds",
+                    deadline.as_secs()
+                ));
             }
             let trimmed = response.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            let preview: String = trimmed.chars().take(200).collect();
             let value: Value = serde_json::from_str(trimmed)
-                .with_context(|| format!("invalid browser helper response: {trimmed}"))?;
+                .with_context(|| format!("invalid browser helper response: {preview}"))?;
             if value.get("event").is_some() {
                 continue;
             }
@@ -2286,5 +2359,22 @@ done
         assert!(snapshot_generation_is_stale(1, 0));
         assert!(snapshot_generation_is_stale(1, 2));
         assert!(!snapshot_generation_is_stale(2, 2));
+    }
+
+    #[tokio::test]
+    async fn browser_bounded_line_rejects_oversized_helper_frame() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut reader = BufReader::new(reader);
+        let task = tokio::spawn(async move {
+            let _ = writer.write_all(&vec![b'x'; 4096]).await;
+            let _ = writer.write_all(b"\n").await;
+        });
+        let error = read_bounded_line(&mut reader, 1024)
+            .await
+            .expect_err("oversized frame must fail");
+        assert!(error.to_string().contains("exceeds 1024 bytes"), "{error}");
+        task.abort();
+        let _ = task.await;
     }
 }

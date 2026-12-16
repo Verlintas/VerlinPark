@@ -223,7 +223,10 @@ pub async fn run(config: ServerConfig) -> Result<()> {
                         .any(|file| file.kind == "binary" && file.target_state != "ok");
                     if heartbeat_state.auto_repair
                         && state == "drift"
-                        && report.signature != "invalid"
+                        && matches!(
+                            report.signature.as_str(),
+                            "valid_local_ed25519" | "valid_pinned_ed25519"
+                        )
                         && (!binary_drift || heartbeat_state.auto_repair_binary)
                     {
                         let repaired =

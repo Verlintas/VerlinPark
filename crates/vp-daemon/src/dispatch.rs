@@ -303,20 +303,45 @@ pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcRespon
             RpcError::new(codes::METHOD_NOT_FOUND, "method not found"),
         ),
     };
+    if should_record_project_manifest(method.as_str(), &response)
+        && let Err(error) = state.engine.record_project_manifest().await
+    {
+        tracing::warn!(%error, "failed to update project manifest");
+    }
+    response
+}
+
+/// Derived manifest-refresh predicate (ST-9). Any successful RPC that mutates
+/// project-scoped policy/config/evidence state must rewrite `projects.jsonl`,
+/// while failed RPCs must never rewrite it. The rules are prefix/suffix based
+/// so new `*.policy.set` / `project.*.set` / project-scoped mutable families
+/// are covered automatically instead of relying on a hand-maintained exact
+/// list that silently omitted preemption/context policies and memory erasure.
+fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool {
+    if response.error.is_some() {
+        return false;
+    }
+    // All project policy setters (existing and future), including
+    // session.context.policy.set / session.run.policy.set /
+    // source.*.policy.set / test_cache.policy.set / gui.policy.set.
+    if method.ends_with(".policy.set") {
+        return true;
+    }
+    if method.starts_with("project.") {
+        return method.ends_with(".set")
+            || matches!(
+                method,
+                "project.add" | "project.remove" | "project.fork.repair"
+            );
+    }
     if matches!(
-        method.as_str(),
-        "project.add"
-            | "project.shell_policy.set"
-            | "project.contract_policy.set"
-            | "project.agent_identity_policy.set"
-            | "agent.identity.create"
-            | "team.template.export"
-            | "team.template.import"
-            | "team.template.replay"
+        method,
+        "agent.identity.create"
             | "agent.identity.update"
             | "agent.identity.pause"
             | "agent.identity.resume"
             | "agent.identity.retire"
+            | "agent.identities.replay"
             | "agent.hire"
             | "agent.hire.approve"
             | "agent.hire.reject"
@@ -328,8 +353,7 @@ pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcRespon
             | "agent.retirement.reject"
             | "agent.performance.replay"
             | "agent.employment.replay"
-            | "project.retirement_policy.set"
-            | "agent.identities.replay"
+            | "agent.coordination.replay"
             | "agent.memory.remember"
             | "agent.memory.update"
             | "agent.memory.supersede"
@@ -337,48 +361,73 @@ pub(crate) async fn dispatch(state: &AppState, request: RpcRequest) -> RpcRespon
             | "agent.memory.verify"
             | "agent.memory.sweep"
             | "agent.memory.replay"
+            | "agent.memory.erase"
             | "session.assign"
             | "session.assignment.renew"
             | "session.release"
+            | "session.import"
             | "agent.inbox.send"
             | "agent.inbox.read"
             | "agent.inbox.ack"
-            | "agent.coordination.replay"
-            | "agent.workspace.ensure"
-            | "agent.workspace.land"
-            | "agent.workspace.archive"
-            | "agent.workspace.retire"
-            | "agent.workspace.replay"
-            | "project.effect_policy.set"
-            | "project.cache_policy.set"
-            | "project.integration_policy.set"
-            | "project.budget.set"
-            | "project.auto_budget.set"
-            | "project.run_policy.set"
-            | "project.worktree_policy.set"
-            | "project.checkpoint_policy.set"
-            | "project.task_scheduler.set"
-            | "scaling.policy.set"
             | "host.add"
             | "host.update"
             | "host.remove"
-            | "orchestration.policy.set"
-            | "memory.policy.set"
-            | "source.embedding.policy.set"
+            | "remote.bootstrap"
             | "source.embedding.reindex"
-            | "source.retrieval.policy.set"
-            | "process.policy.set"
-            | "mailbox.policy.set"
-            | "artifact.policy.set"
-            | "tool_output.policy.set"
-            | "session.import"
             | "mcp.pin.approve"
             | "mcp.pin.reject"
-    ) && let Err(error) = state.engine.record_project_manifest().await
-    {
-        tracing::warn!(%error, "failed to update project manifest");
+            | "intake.create"
+            | "intake.update"
+            | "intake.dispatch"
+            | "intake.cancel"
+            | "intake.retry"
+            | "intake.delete"
+            | "skill.create"
+            | "skill.update"
+            | "skill.delete"
+            | "skill.import"
+            | "skill.set_enabled"
+            | "approval.grant.create"
+            | "approval.grant.delete"
+            | "approval.template.create"
+            | "approval.template.update"
+            | "approval.template.delete"
+            | "approval.template.from_approval"
+    ) {
+        return true;
     }
-    response
+    if method.starts_with("agent.workspace.")
+        && !matches!(method, "agent.workspace.list" | "agent.workspace.get")
+    {
+        return true;
+    }
+    if matches!(
+        method,
+        "workspace.ensure"
+            | "workspace.land"
+            | "workspace.archive"
+            | "workspace.retire"
+            | "workspace.replay"
+    ) {
+        return true;
+    }
+    if method.starts_with("team.template.")
+        && !matches!(
+            method,
+            "team.template.list"
+                | "team.template.get"
+                | "team.template.diff"
+                | "team.template.preview"
+        )
+    {
+        return true;
+    }
+    if method.starts_with("program.")
+        && !matches!(method, "program.list" | "program.status" | "program.replay")
+    {
+        return true;
+    }
+    false
 }
 
 /// Conservative read-only RPC allowlist during daemon-wide safe mode. The
@@ -491,4 +540,65 @@ async fn template_known_models(state: &AppState) -> Vec<String> {
     models.sort();
     models.dedup();
     models
+}
+
+#[cfg(test)]
+mod manifest_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_refresh_covers_policy_erase_and_error_responses() {
+        let ok = RpcResponse::success(None, json!({"ok": true}));
+        let failed = RpcResponse::error(None, RpcError::new(codes::INTERNAL_ERROR, "failed"));
+        for method in [
+            "project.preemption_policy.set",
+            "session.context.policy.set",
+            "project.shell_policy.set",
+            "project.custos_policy.set",
+            "project.prompt_layout.set",
+            "agent.memory.erase",
+            "agent.memory.remember",
+            "intake.create",
+            "skill.update",
+            "approval.template.create",
+            "program.create",
+            "remote.bootstrap",
+            "workspace.land",
+        ] {
+            assert!(
+                should_record_project_manifest(method, &ok),
+                "{method} must refresh the project manifest"
+            );
+            assert!(
+                !should_record_project_manifest(method, &failed),
+                "failed {method} must not rewrite the project manifest"
+            );
+        }
+        for read_only in [
+            "ping",
+            "project.list",
+            "project.preemption_policy.get",
+            "session.context.policy",
+            "agent.memory.list",
+            "intake.list",
+            "program.status",
+            "team.template.diff",
+            "workspace.tree",
+        ] {
+            assert!(
+                !should_record_project_manifest(read_only, &ok),
+                "read-only {read_only} must not refresh the project manifest"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_refresh_derives_new_policy_setters() {
+        let ok = RpcResponse::success(None, json!({}));
+        assert!(should_record_project_manifest(
+            "project.future_unknown_policy.set",
+            &ok
+        ));
+        assert!(should_record_project_manifest("future.policy.set", &ok));
+    }
 }

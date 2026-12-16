@@ -73,29 +73,15 @@ impl Store {
         if exists.is_none() {
             return Err(anyhow!("project not found: {project_id}"));
         }
-        let sessions: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE project_id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-        let identities: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_identities WHERE project_id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-        let workspaces: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_workspaces WHERE project_id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-        let intake: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM intake_tasks WHERE project_id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-        if sessions > 0 || identities > 0 || workspaces > 0 || intake > 0 {
+        let child_counts = project_child_counts(&conn, project_id)?;
+        if !child_counts.is_empty() {
+            let summary = child_counts
+                .iter()
+                .map(|(table, count)| format!("{table}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(anyhow!(
-                "project has {sessions} session(s), {identities} identity(ies), {workspaces} workspace(s), and {intake} intake task(s); remove or archive that work before removing the project"
+                "project still has project-scoped rows ({summary}); remove or archive that work before removing the project"
             ));
         }
         conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
@@ -290,6 +276,18 @@ impl Store {
     /// Append a full project/policy snapshot to `projects.jsonl`. The latest
     /// line per project is used by `read_project_manifest` for rebuilds.
     pub fn record_project_manifest(&self) -> Result<()> {
+        self.record_project_manifest_inner(true)
+    }
+
+    /// Rewrite the project manifest after a logical memory erasure (ST-2).
+    /// Unlike the normal snapshot write this does NOT preserve the previous
+    /// manifest as `projects.jsonl.prev`, so erased content does not remain in
+    /// the backup copy.
+    pub fn record_project_manifest_after_erasure(&self) -> Result<()> {
+        self.record_project_manifest_inner(false)
+    }
+
+    fn record_project_manifest_inner(&self, preserve_previous: bool) -> Result<()> {
         let projects = self.list_projects()?;
         if projects.is_empty() {
             return Ok(());
@@ -419,7 +417,7 @@ impl Store {
             serde_json::to_writer(&mut line_buffer, &snapshot)?;
             line_buffer.push(b'\n');
         }
-        write_project_manifest_atomic(&self.data_dir, &line_buffer)
+        write_project_manifest_atomic(&self.data_dir, &line_buffer, preserve_previous)
             .with_context(|| format!("writing project manifest {}", path.display()))?;
         Ok(())
     }
@@ -674,33 +672,99 @@ impl Store {
 /// rename. A crash can leave the previous complete manifest or the new one,
 /// never a half-written line. The previous snapshot is preserved as
 /// `projects.jsonl.prev` for manual recovery.
-fn write_project_manifest_atomic(data_dir: &Path, contents: &[u8]) -> Result<()> {
+fn write_project_manifest_atomic(
+    data_dir: &Path,
+    contents: &[u8],
+    preserve_previous: bool,
+) -> Result<()> {
     let path = data_dir.join("projects.jsonl");
     let previous = data_dir.join("projects.jsonl.prev");
     let temp = data_dir.join(format!(".projects.jsonl.{}.tmp", Uuid::now_v7()));
     let write = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
         paths::ensure_private_file(&temp)?;
-        if path.is_file()
-            && let Err(error) = std::fs::copy(&path, &previous)
+        if preserve_previous {
+            if path.is_file()
+                && let Err(error) = std::fs::copy(&path, &previous)
+            {
+                tracing::warn!(%error, "could not preserve the previous project manifest");
+            }
+        } else if let Err(error) = std::fs::remove_file(&previous)
+            && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(%error, "could not preserve the previous project manifest");
+            return Err(error).with_context(|| {
+                format!(
+                    "removing previous project manifest {} after erasure",
+                    previous.display()
+                )
+            });
         }
         std::fs::rename(&temp, &path)?;
         // Best-effort directory sync so the rename survives a power loss.
-        if let Ok(directory) = std::fs::File::open(data_dir) {
-            let _ = directory.sync_all();
+        match std::fs::File::open(data_dir) {
+            Ok(directory) => {
+                if let Err(error) = directory.sync_all() {
+                    tracing::warn!(%error, "could not sync project manifest directory");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not open project manifest directory for sync");
+            }
         }
         Ok(())
     })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if write.is_err()
+        && let Err(error) = std::fs::remove_file(&temp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, temp = %temp.display(), "could not remove failed manifest temp file");
     }
     write
+}
+
+/// Count rows in every project-scoped table that would be cascade-deleted with
+/// the project row. This keeps `remove_project` an empty-project recovery path
+/// instead of a silent knowledge/evidence purge (ST-8).
+fn project_child_counts(conn: &Connection, project_id: &str) -> Result<Vec<(String, i64)>> {
+    let mut table_statement = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'
+         ORDER BY name ASC",
+    )?;
+    let tables = table_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(table_statement);
+    let mut non_empty = Vec::new();
+    for table in tables {
+        let has_project_id = {
+            let mut info = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+            let columns = info
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            columns.iter().any(|column| column == "project_id")
+        };
+        if !has_project_id {
+            continue;
+        }
+        let count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM \"{table}\" WHERE project_id = ?1"),
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        if count > 0 {
+            non_empty.push((table, count));
+        }
+    }
+    Ok(non_empty)
 }

@@ -67,10 +67,30 @@ impl AgentService {
             let current_revision =
                 tokio::task::spawn_blocking(move || store.plan_revision_count(&revision_session))
                     .await??;
+            // Only a session-scoped compaction boundary is eligible for a
+            // manual checkpoint. Legacy agent-only or null-boundary events are
+            // ignored so a Worker trim cannot be attributed to the Leader.
             let latest = self
                 .engine
-                .latest_event_of_kind(session_id, "context.compacted")
-                .await?;
+                .recent_events_of_kind(session_id, "context.compacted", 1_000)
+                .await?
+                .into_iter()
+                .rev()
+                .find(|event| {
+                    let payload = &event.payload;
+                    let scope = payload.get("scope").and_then(serde_json::Value::as_str);
+                    let persistent = payload
+                        .get("persistent")
+                        .and_then(serde_json::Value::as_bool);
+                    if scope == Some("agent") || persistent == Some(false) {
+                        return false;
+                    }
+                    let through = payload
+                        .get("through_message_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|value| !value.is_empty());
+                    through || scope == Some("session") || persistent == Some(true)
+                });
             let (
                 mode,
                 summary,
@@ -157,7 +177,12 @@ impl AgentService {
                 provider: config.provider_name.clone(),
                 model: model_for(&config, spec.role),
                 prompt_prefix_hash: prefix_hash,
-                worktree_head: context_worktree_head(session.worktree.as_deref()),
+                worktree_head: {
+                    let worktree = session.worktree.clone();
+                    tokio::task::spawn_blocking(move || context_worktree_head(worktree.as_deref()))
+                        .await
+                        .unwrap_or_default()
+                },
                 tokens_before,
                 tokens_after,
                 structured_state,
@@ -257,45 +282,64 @@ impl AgentService {
         let project_root = PathBuf::from(&project.root);
         match worktree {
             Some(worktree) if worktree.is_dir() => {
-                let status = worktree::status_porcelain(&worktree);
-                let current = worktree::head_commit(&worktree);
-                match (status, current) {
-                    (Ok(status), Ok(current)) => {
-                        preflight.current_worktree_head = Some(current.clone());
-                        if !status.is_empty() {
-                            preflight.errors.push(
-                                "session worktree has uncommitted changes; commit or discard them before restoring context"
-                                    .to_string(),
-                            );
-                        }
-                        if !worktree_head.is_empty() {
-                            if !worktree::commit_exists(&project_root, &worktree_head) {
-                                preflight.errors.push(format!(
-                                    "checkpoint worktree head is missing: {worktree_head}"
-                                ));
-                            } else if worktree_head == current {
-                                preflight.worktree_descendant = true;
-                            } else {
-                                let ancestor = worktree::git_output(
-                                    &project_root,
-                                    &["merge-base", "--is-ancestor", &worktree_head, &current],
-                                )
-                                .is_ok();
-                                preflight.worktree_descendant = ancestor;
-                                if !ancestor {
-                                    preflight.errors.push(format!(
-                                        "current worktree head {current} is not a descendant of checkpoint head {worktree_head}"
+                // All git inspection runs off the Tokio worker thread.
+                let head_for_check = worktree_head.clone();
+                let root_for_check = project_root.clone();
+                let inspected = tokio::task::spawn_blocking(move || {
+                    let status = worktree::status_porcelain(&worktree);
+                    let current = worktree::head_commit(&worktree);
+                    match (status, current) {
+                        (Ok(status), Ok(current)) => {
+                            let mut errors = Vec::new();
+                            let mut descendant = false;
+                            if !status.is_empty() {
+                                errors.push(
+                                    "session worktree has uncommitted changes; commit or discard them before restoring context"
+                                        .to_string(),
+                                );
+                            }
+                            if !head_for_check.is_empty() {
+                                if !worktree::commit_exists(&root_for_check, &head_for_check) {
+                                    errors.push(format!(
+                                        "checkpoint worktree head is missing: {head_for_check}"
                                     ));
+                                } else if head_for_check == current {
+                                    descendant = true;
+                                } else {
+                                    let ancestor = worktree::git_output(
+                                        &root_for_check,
+                                        &["merge-base", "--is-ancestor", &head_for_check, &current],
+                                    )
+                                    .is_ok();
+                                    descendant = ancestor;
+                                    if !ancestor {
+                                        errors.push(format!(
+                                            "current worktree head {current} is not a descendant of checkpoint head {head_for_check}"
+                                        ));
+                                    }
                                 }
                             }
+                            Ok((Some(current), descendant, errors))
+                        }
+                        (Err(error), _) => {
+                            Err(anyhow!("could not inspect session worktree: {error:#}"))
+                        }
+                        (_, Err(error)) => {
+                            Err(anyhow!("could not read session worktree head: {error:#}"))
                         }
                     }
-                    (Err(error), _) => preflight
+                })
+                .await;
+                match inspected {
+                    Ok(Ok((current, descendant, errors))) => {
+                        preflight.current_worktree_head = current;
+                        preflight.worktree_descendant = descendant;
+                        preflight.errors.extend(errors);
+                    }
+                    Ok(Err(error)) => preflight.errors.push(format!("{error:#}")),
+                    Err(error) => preflight
                         .errors
-                        .push(format!("could not inspect session worktree: {error:#}")),
-                    (_, Err(error)) => preflight
-                        .errors
-                        .push(format!("could not read session worktree head: {error:#}")),
+                        .push(format!("worktree inspection task failed: {error}")),
                 }
             }
             Some(worktree) => preflight.errors.push(format!(
@@ -305,18 +349,7 @@ impl AgentService {
             None => preflight.errors.push("session has no worktree".to_string()),
         }
 
-        let budget = SessionBudget::new(
-            session.token_budget,
-            session.tokens_in + session.tokens_out,
-            AgentCaps {
-                managers: 1,
-                workers: 1,
-                labour: 1,
-            },
-        )
-        .with_cost(session.cost_budget_usd, session.cost_spent_usd)
-        .with_time(session.time_budget_secs)
-        .with_unlimited_flag(self.engine.unlimited_flag(&session.id, session.unlimited));
+        let budget = load_session_budget(&self.engine, session, None).await?;
         if budget.exhausted() {
             preflight.budget_exhausted = true;
             preflight
@@ -338,11 +371,10 @@ impl AgentService {
             // refused by the errors above, so estimate with a non-persisting
             // preview instead of materializing instruction state/events into an
             // archive that must not change.
-            let mode = if imported {
-                InstructionBuildMode::Preview
-            } else {
-                InstructionBuildMode::Materialize
-            };
+            // Preflight/detail is read-only: never materialize instruction
+            // state or emit events just to inspect a checkpoint. The actual
+            // restore path materializes the prompt separately when needed.
+            let mode = InstructionBuildMode::Preview;
             match build_session_prompt_context(&self.engine, config, session, project, mode).await {
                 Ok(prompt) => {
                     // A checkpoint prefix must describe the prompt that would be
@@ -503,6 +535,8 @@ impl AgentService {
                 "restored": true,
                 "restored_from_checkpoint": checkpoint_id_value.clone(),
                 "context_checkpoint_id": checkpoint_id_value.clone(),
+                "scope": "session",
+                "persistent": true,
             });
             let restored_payload = serde_json::json!({
                 "checkpoint_id": checkpoint_id_value,

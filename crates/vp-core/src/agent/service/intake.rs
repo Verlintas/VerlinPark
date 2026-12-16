@@ -1,6 +1,29 @@
 use super::*;
 
 impl AgentService {
+    async fn log_intake_write_failure(
+        &self,
+        session_id: &str,
+        operation: &str,
+        error: anyhow::Error,
+    ) {
+        tracing::error!(%error, session_id, operation, "intake status/event write failed");
+        if let Err(emit_error) = self
+            .engine
+            .append_event(
+                session_id,
+                "intake.status_write_failed",
+                serde_json::json!({
+                    "operation": operation,
+                    "detail": format!("{error:#}"),
+                }),
+            )
+            .await
+        {
+            tracing::error!(%emit_error, session_id, operation, "failed to emit intake.status_write_failed");
+        }
+    }
+
     /// Dispatch a standalone intake item immediately. Manual dispatch is a
     /// deliberate user action, so it bypasses the project's schedule toggle
     /// and parallel cap but still atomically claims the row and uses the same
@@ -68,7 +91,7 @@ impl AgentService {
         let plan = self.engine.intake_plan(&claimed);
         if let Err(error) = validate_team_plan(&plan, config.max_managers) {
             let next = self.intake_retry_at(&claimed).await;
-            let _ = self
+            if let Err(settle_error) = self
                 .engine
                 .settle_intake_task(
                     claimed.id.clone(),
@@ -77,7 +100,10 @@ impl AgentService {
                     Some(format!("plan validation failed: {error:#}")),
                     next,
                 )
-                .await;
+                .await
+            {
+                tracing::error!(%settle_error, intake_task_id = %claimed.id, "failed to settle invalid intake plan");
+            }
             return Err(error);
         }
         // Keep the complete operator brief on the session; a first-line
@@ -102,7 +128,8 @@ impl AgentService {
             Ok(session) => session,
             Err(error) => {
                 let next = self.intake_retry_at(&claimed).await;
-                self.engine
+                if let Err(settle_error) = self
+                    .engine
                     .settle_intake_task(
                         claimed.id.clone(),
                         "failed".to_string(),
@@ -110,7 +137,10 @@ impl AgentService {
                         Some(format!("could not create session: {error:#}")),
                         next,
                     )
-                    .await?;
+                    .await
+                {
+                    tracing::error!(%settle_error, intake_task_id = %claimed.id, "failed to settle intake after session creation failure");
+                }
                 return Err(error);
             }
         };
@@ -138,11 +168,19 @@ impl AgentService {
         .await;
         if let Err(error) = setup {
             let next = self.intake_retry_at(&claimed).await;
-            let _ = self
+            if let Err(status_error) = self
                 .engine
                 .update_session_status(&session.id, "failed")
+                .await
+            {
+                self.log_intake_write_failure(
+                    &session.id,
+                    "setup.update_session_status",
+                    status_error,
+                )
                 .await;
-            let _ = self
+            }
+            if let Err(emit_error) = self
                 .engine
                 .append_event(
                     &session.id,
@@ -152,8 +190,11 @@ impl AgentService {
                         "error": format!("{error:#}"),
                     }),
                 )
-                .await;
-            let _ = self
+                .await
+            {
+                tracing::error!(%emit_error, session_id = %session.id, "failed to emit intake.dispatch_failed");
+            }
+            if let Err(settle_error) = self
                 .engine
                 .settle_intake_task(
                     claimed.id.clone(),
@@ -162,18 +203,34 @@ impl AgentService {
                     Some(format!("could not prepare the task plan: {error:#}")),
                     next,
                 )
+                .await
+            {
+                self.log_intake_write_failure(
+                    &session.id,
+                    "setup.settle_intake_task",
+                    settle_error,
+                )
                 .await;
+            }
             return Err(error);
         }
         match self.resume_plan(&session.id).await {
             Ok(true) => {}
             Ok(false) => {
                 let next = self.intake_retry_at(&claimed).await;
-                let _ = self
+                if let Err(status_error) = self
                     .engine
                     .update_session_status(&session.id, "cancelled")
+                    .await
+                {
+                    self.log_intake_write_failure(
+                        &session.id,
+                        "deferred.update_session_status",
+                        status_error,
+                    )
                     .await;
-                let _ = self
+                }
+                if let Err(emit_error) = self
                     .engine
                     .append_event(
                         &session.id,
@@ -183,7 +240,10 @@ impl AgentService {
                             "reason": "resource_governor",
                         }),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(%emit_error, session_id = %session.id, "failed to emit intake.dispatch_deferred");
+                }
                 let updated = self
                     .engine
                     .settle_intake_task(
@@ -202,11 +262,19 @@ impl AgentService {
             }
             Err(error) => {
                 let next = self.intake_retry_at(&claimed).await;
-                let _ = self
+                if let Err(status_error) = self
                     .engine
                     .update_session_status(&session.id, "failed")
+                    .await
+                {
+                    self.log_intake_write_failure(
+                        &session.id,
+                        "resume.update_session_status",
+                        status_error,
+                    )
                     .await;
-                let _ = self
+                }
+                if let Err(emit_error) = self
                     .engine
                     .append_event(
                         &session.id,
@@ -216,7 +284,10 @@ impl AgentService {
                             "error": format!("{error:#}"),
                         }),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(%emit_error, session_id = %session.id, "failed to emit intake.dispatch_failed");
+                }
                 let updated = self
                     .engine
                     .settle_intake_task(

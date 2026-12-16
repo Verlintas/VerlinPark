@@ -241,7 +241,7 @@ enum CollabGraphBuilder {
         orchestration: OrchestrationSnapshot? = nil
     ) -> CollabGraphLayout {
         let planTasks = plan?.tasks ?? []
-        let taskByID = Dictionary(uniqueKeysWithValues: planTasks.map { ($0.id, $0) })
+        let taskByID = Dictionary(planTasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let departments = plan?.departments ?? []
         var statusMap = mergedStatuses(plan: plan, events: statuses, scheduled: scheduled)
         for task in orchestration?.tasks ?? [] {
@@ -250,16 +250,18 @@ enum CollabGraphBuilder {
         let activity = activityByAgent(events)
         let eventTaskMap = taskAssignmentFromEvents(events)
         let scheduledByTask = Dictionary(
-            uniqueKeysWithValues: scheduled.map { ($0.taskID, $0) }
+            scheduled.map { ($0.taskID, $0) },
+            uniquingKeysWith: { _, latest in latest }
         )
         let orchestrationByTask = Dictionary(
-            uniqueKeysWithValues: (orchestration?.tasks ?? []).map { ($0.taskId, $0) }
+            (orchestration?.tasks ?? []).map { ($0.taskId, $0) },
+            uniquingKeysWith: { _, latest in latest }
         )
 
         let realAgents = agents.filter {
             ["leader", "manager", "worker", "scout", "verifier", "labour"].contains($0.role)
         }
-        let agentByID = Dictionary(uniqueKeysWithValues: realAgents.map { ($0.id, $0) })
+        let agentByID = Dictionary(realAgents.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var childIDs: [String: [String]] = [:]
         var seeds: [String: NodeSeed] = [:]
@@ -594,7 +596,7 @@ enum CollabGraphBuilder {
                 size: seed.size
             )
         }
-        let nodeLookup = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let nodeLookup = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for index in nodes.indices {
             let id = nodes[index].id
             let children = childIDs[id] ?? []
@@ -612,7 +614,7 @@ enum CollabGraphBuilder {
             nodes: &nodes,
             childIDs: childIDs
         )
-        let nodeByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let nodeByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let edges = childIDs.flatMap { parent, children in
             children.compactMap { childID -> CollabGraphEdge? in
                 guard let parentNode = nodeByID[parent], let child = nodeByID[childID] else {
@@ -757,7 +759,10 @@ enum CollabGraphBuilder {
         nodes: inout [CollabGraphNode],
         childIDs: [String: [String]]
     ) -> CGSize {
-        let index = Dictionary(uniqueKeysWithValues: nodes.indices.map { (nodes[$0].id, $0) })
+        let index = Dictionary(
+            nodes.indices.map { (nodes[$0].id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var measured: [String: CGFloat] = [:]
         var depths: [String: Int] = [:]
         var levelWidths: [Int: CGFloat] = [:]

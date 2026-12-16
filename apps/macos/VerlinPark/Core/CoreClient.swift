@@ -173,6 +173,11 @@ actor CoreClient {
         disconnectHandler = handler
     }
 
+    /// Read-only connection state for the AppModel connect state machine.
+    var connectionIsEstablished: Bool {
+        isConnected
+    }
+
     /// Additive `event.gap` signal. Unknown/malformed gap payloads are dropped
     /// before reaching this callback.
     func setEventGapHandler(_ handler: @escaping @Sendable (EventGap) -> Void) {
@@ -5084,6 +5089,7 @@ actor CoreClient {
         maxLabour: Int,
         autoExpandWorkers: Bool = false,
         contextWindow: Int? = nil,
+        maxTurns: Int? = nil,
         approvalMode: String = AgentApprovalMode.smart.rawValue
     ) async throws -> AgentInfo {
         var params: [String: JSONValue] = [
@@ -5104,6 +5110,9 @@ actor CoreClient {
         }
         if let contextWindow {
             params["context_window"] = .number(Double(contextWindow))
+        }
+        if let maxTurns {
+            params["max_turns"] = .number(Double(maxTurns))
         }
         return try await request(method: "agent.configure", params: params)
             .decode(AgentInfo.self)

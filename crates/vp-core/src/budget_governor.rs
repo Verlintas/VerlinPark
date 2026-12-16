@@ -892,12 +892,15 @@ fn ratio_ceil(value: u64, ratio: f64) -> u64 {
     if basis_points == 0 {
         return 0;
     }
-    value.saturating_mul(basis_points).div_ceil(10_000)
+    let product = (value as u128).saturating_mul(basis_points as u128);
+    let rounded = product.div_ceil(10_000);
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 fn ratio_floor(value: u64, ratio: f64) -> u64 {
     let basis_points = scale_basis_points(ratio);
-    value.saturating_mul(basis_points) / 10_000
+    let product = (value as u128).saturating_mul(basis_points as u128);
+    u64::try_from(product / 10_000).unwrap_or(u64::MAX)
 }
 
 fn admission_hash(
@@ -1233,3 +1236,18 @@ fn bounded(value: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ratio_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn ratio_math_does_not_overflow_u64() {
+        assert_eq!(ratio_ceil(u64::MAX, 1.0), u64::MAX);
+        assert_eq!(ratio_floor(u64::MAX, 1.0), u64::MAX);
+        assert_eq!(ratio_ceil(u64::MAX, 0.5), u64::MAX / 2 + 1);
+        assert_eq!(ratio_floor(u64::MAX, 0.5), u64::MAX / 2);
+        assert_eq!(ratio_ceil(u64::MAX, 0.0), 0);
+        assert_eq!(ratio_floor(u64::MAX, 0.0), 0);
+    }
+}

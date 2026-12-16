@@ -15,11 +15,12 @@
 //! Header values are expanded from the daemon environment before use and are
 //! never logged.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use eventsource_stream::{Event as SseEvent, EventStreamError, Eventsource};
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::StreamExt;
+use futures_util::stream::{self, BoxStream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde_json::{Value, json};
@@ -29,10 +30,180 @@ use super::{McpSessionInfo, timeout_plain, transport};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-type SseStream =
-    BoxStream<'static, std::result::Result<SseEvent, EventStreamError<reqwest::Error>>>;
+#[derive(Debug, Clone)]
+struct McpSseEvent {
+    event: String,
+    data: String,
+}
+
+type SseStream = BoxStream<'static, std::result::Result<McpSseEvent, String>>;
+
+/// Bounded incremental SSE decoder (RM-2). Line and event sizes are checked
+/// as chunks arrive instead of after `eventsource_stream` has already
+/// allocated the full event.
+struct BoundedSseDecoder {
+    buffer: Vec<u8>,
+    event_name: String,
+    data_lines: Vec<String>,
+    ready: VecDeque<McpSseEvent>,
+    max_event_bytes: usize,
+    max_line_bytes: usize,
+}
+
+impl BoundedSseDecoder {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            event_name: String::new(),
+            data_lines: Vec::new(),
+            ready: VecDeque::new(),
+            max_event_bytes: MAX_SSE_EVENT_BYTES,
+            max_line_bytes: MAX_SSE_LINE_BYTES,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> std::result::Result<(), String> {
+        self.buffer.extend_from_slice(chunk);
+        loop {
+            let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') else {
+                if self.buffer.len() > self.max_line_bytes {
+                    return Err(format!(
+                        "MCP SSE line exceeds {} bytes",
+                        self.max_line_bytes
+                    ));
+                }
+                if self.data_lines.iter().map(String::len).sum::<usize>() + self.buffer.len()
+                    > self.max_event_bytes
+                {
+                    return Err(format!(
+                        "MCP SSE event exceeds {} bytes",
+                        self.max_event_bytes
+                    ));
+                }
+                return Ok(());
+            };
+            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8(line)
+                .map_err(|_| "MCP SSE line is not valid UTF-8".to_string())?;
+            self.process_line(&line)?;
+        }
+    }
+
+    fn finish(&mut self) -> std::result::Result<(), String> {
+        if !self.buffer.is_empty() {
+            let line = String::from_utf8(std::mem::take(&mut self.buffer))
+                .map_err(|_| "MCP SSE trailing line is not valid UTF-8".to_string())?;
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                self.process_line(line)?;
+            }
+        }
+        self.dispatch();
+        Ok(())
+    }
+
+    fn process_line(&mut self, line: &str) -> std::result::Result<(), String> {
+        if line.is_empty() {
+            self.dispatch();
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                if value.len() > 256 {
+                    return Err("MCP SSE event name exceeds 256 bytes".to_string());
+                }
+                self.event_name = value.to_string();
+            }
+            "data" => {
+                let total: usize =
+                    self.data_lines.iter().map(String::len).sum::<usize>() + value.len();
+                if total > self.max_event_bytes {
+                    return Err(format!(
+                        "MCP SSE event exceeds {} bytes",
+                        self.max_event_bytes
+                    ));
+                }
+                self.data_lines.push(value.to_string());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self) {
+        if self.data_lines.is_empty() {
+            self.event_name.clear();
+            return;
+        }
+        let event = std::mem::take(&mut self.event_name);
+        let data = std::mem::take(&mut self.data_lines).join("\n");
+        self.ready.push_back(McpSseEvent {
+            event: if event.is_empty() {
+                "message".to_string()
+            } else {
+                event
+            },
+            data,
+        });
+    }
+}
+
+fn bounded_sse_stream(response: Response) -> SseStream {
+    struct State {
+        response: Response,
+        decoder: BoundedSseDecoder,
+        eof: bool,
+    }
+    stream::unfold(
+        State {
+            response,
+            decoder: BoundedSseDecoder::new(),
+            eof: false,
+        },
+        |mut state| async move {
+            loop {
+                if let Some(event) = state.decoder.ready.pop_front() {
+                    return Some((Ok(event), state));
+                }
+                if state.eof {
+                    return None;
+                }
+                match state.response.chunk().await {
+                    Ok(Some(chunk)) => match state.decoder.push(&chunk) {
+                        Ok(()) => continue,
+                        Err(error) => return Some((Err(error), state)),
+                    },
+                    Ok(None) => {
+                        state.eof = true;
+                        match state.decoder.finish() {
+                            Ok(()) => continue,
+                            Err(error) => return Some((Err(error), state)),
+                        }
+                    }
+                    Err(error) => {
+                        state.eof = true;
+                        return Some((Err(format!("MCP SSE read failed: {error}")), state));
+                    }
+                }
+            }
+        },
+    )
+    .boxed()
+}
 
 /// MCP Streamable HTTP client session.
 pub(super) struct HttpSession {
@@ -271,7 +442,7 @@ impl HttpSession {
         expected: Option<Value>,
         handler: Option<super::elicitation::ServerRequestHandler>,
     ) -> Result<Option<Value>> {
-        let mut events = response.bytes_stream().eventsource();
+        let mut events = bounded_sse_stream(response);
         loop {
             let event = match timeout_plain("HTTP SSE response", events.next()).await? {
                 Some(Ok(event)) => event,
@@ -371,7 +542,7 @@ impl HttpSession {
         if let Ok(response) = tokio::time::timeout(ACK_TIMEOUT, request.send()).await
             && let Ok(response) = response
         {
-            let _ = tokio::time::timeout(ACK_TIMEOUT, response.bytes()).await;
+            let _ = tokio::time::timeout(ACK_TIMEOUT, read_body(response)).await;
         }
         Ok(())
     }
@@ -414,7 +585,7 @@ impl SseSession {
             client,
             post_url: endpoint.clone(),
             headers,
-            events: response.bytes_stream().eventsource().boxed(),
+            events: bounded_sse_stream(response),
             next_id: 1,
             alive: true,
             info: McpSessionInfo::default(),
@@ -585,7 +756,7 @@ impl SseSession {
             if !expect_response {
                 return Ok(None);
             }
-            let events = response.bytes_stream().eventsource();
+            let events = bounded_sse_stream(response);
             return self
                 .read_response_from(
                     events,
@@ -653,9 +824,7 @@ impl SseSession {
         handler: Option<super::elicitation::ServerRequestHandler>,
     ) -> Result<Option<Value>>
     where
-        S: futures_util::Stream<
-                Item = std::result::Result<SseEvent, EventStreamError<reqwest::Error>>,
-            > + Send,
+        S: futures_util::Stream<Item = std::result::Result<McpSseEvent, String>> + Send,
     {
         let mut events = std::pin::pin!(events);
         loop {
@@ -676,7 +845,17 @@ impl SseSession {
                     )));
                 }
             };
-            if !is_rpc_event(&event) || event.data.trim().is_empty() {
+            if !is_rpc_event(&event) {
+                continue;
+            }
+            if event.data.len() > MAX_SSE_EVENT_BYTES {
+                bail!(
+                    "MCP SSE {} event exceeds {} MiB",
+                    self.name,
+                    MAX_SSE_EVENT_BYTES / 1024 / 1024
+                );
+            }
+            if event.data.trim().is_empty() {
                 continue;
             }
             let value: Value = serde_json::from_str(&event.data)
@@ -735,7 +914,7 @@ impl SseSession {
         Ok(incoming.response)
     }
 
-    async fn next_event(&mut self) -> Result<SseEvent> {
+    async fn next_event(&mut self) -> Result<McpSseEvent> {
         match timeout_plain("SSE event", self.events.next()).await? {
             Some(Ok(event)) => Ok(event),
             Some(Err(error)) => {
@@ -756,7 +935,7 @@ impl SseSession {
     }
 }
 
-fn is_rpc_event(event: &SseEvent) -> bool {
+fn is_rpc_event(event: &McpSseEvent) -> bool {
     event.event.is_empty() || event.event == "message"
 }
 
@@ -823,6 +1002,11 @@ fn parse_endpoint(server: &McpServer) -> Result<Url> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!("MCP HTTP URL must use http or https");
     }
+    if url.scheme() == "http" && !super::is_loopback_host(&url) {
+        bail!(
+            "cleartext MCP http:// URLs are not allowed for non-loopback hosts; use https or a loopback endpoint"
+        );
+    }
     Ok(url)
 }
 
@@ -849,7 +1033,7 @@ fn http_client(endpoint: &Url) -> Result<Client> {
         .context("building MCP HTTP client")
 }
 
-async fn read_body(response: Response) -> Result<String> {
+async fn read_body(mut response: Response) -> Result<String> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_BODY_BYTES as u64)
@@ -859,14 +1043,106 @@ async fn read_body(response: Response) -> Result<String> {
             MAX_BODY_BYTES / 1024 / 1024
         );
     }
-    let bytes = timeout_plain("HTTP response body", response.bytes())
-        .await?
-        .map_err(|error| transport(format!("MCP HTTP response body failed: {error}")))?;
-    if bytes.len() > MAX_BODY_BYTES {
-        bail!(
-            "MCP HTTP response exceeds {} MiB",
-            MAX_BODY_BYTES / 1024 / 1024
-        );
+    let bytes = timeout_plain("HTTP response body", async move {
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                        bail!(
+                            "MCP HTTP response exceeds {} MiB",
+                            MAX_BODY_BYTES / 1024 / 1024
+                        );
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(transport(format!("MCP HTTP response body failed: {error}")));
+                }
+            }
+        }
+        Ok(bytes)
+    })
+    .await??;
+    String::from_utf8(bytes).context("MCP HTTP response is not UTF-8")
+}
+
+#[cfg(test)]
+mod bounded_transport_tests {
+    use super::*;
+
+    #[test]
+    fn rm2_sse_decoder_rejects_oversized_event_before_full_buffering() {
+        let mut decoder = BoundedSseDecoder::new();
+        let mut chunk = b"data: ".to_vec();
+        chunk.extend(std::iter::repeat_n(b'x', MAX_SSE_EVENT_BYTES + 128));
+        chunk.push(b'\n');
+        let error = decoder.push(&chunk).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
-    String::from_utf8(bytes.to_vec()).context("MCP HTTP response is not UTF-8")
+
+    #[test]
+    fn rm2_sse_decoder_rejects_oversized_unterminated_line() {
+        let mut decoder = BoundedSseDecoder::new();
+        // Chunks without a newline accumulate until the line cap is crossed.
+        let block = vec![b'y'; 64 * 1024];
+        let mut error = None;
+        for _ in 0..40 {
+            if let Err(item) = decoder.push(&block) {
+                error = Some(item);
+                break;
+            }
+        }
+        let error = error.expect("line cap must trigger");
+        assert!(error.contains("line exceeds"), "{error}");
+    }
+
+    #[test]
+    fn rm6_parse_endpoint_rejects_cleartext_non_loopback() {
+        let mut server = McpServer {
+            id: "s".into(),
+            name: "s".into(),
+            transport: vp_protocol::types::McpTransport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: Some("http://mcp.example.test/mcp".into()),
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+            created_at: String::new(),
+        };
+        assert!(parse_endpoint(&server).is_err());
+        server.url = Some("http://127.0.0.1:9000/mcp".into());
+        assert!(parse_endpoint(&server).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rm2_chunked_oversized_body_is_rejected_while_streaming() {
+        use axum::Router;
+        use axum::body::{Body, Bytes};
+        use axum::routing::get;
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+                let body_stream = tokio_stream::iter(
+                    (0..12)
+                        .map(move |_| Ok::<Bytes, std::io::Error>(chunk.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                Body::from_stream(body_stream)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let response = reqwest::get(format!("http://{address}/big")).await.unwrap();
+        assert!(response.content_length().is_none());
+        let error = read_body(response).await.unwrap_err().to_string();
+        assert!(error.contains("exceeds"), "{error}");
+        handle.abort();
+    }
 }

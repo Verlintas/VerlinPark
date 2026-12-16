@@ -47,12 +47,19 @@ impl AgentTool for LocalHttp {
         })
     }
 
-    async fn execute(&self, _context: &ToolContext, input: Value) -> Result<ToolOutput> {
+    async fn execute(&self, context: &ToolContext, input: Value) -> Result<ToolOutput> {
         let token = crate::preemption::current_token();
         if let Some(token) = &token
             && let Some(snapshot) = token.snapshot()
         {
             return Ok(crate::preemption::tool_output("local_http", &snapshot));
+        }
+        if !context.network_allowed {
+            return Ok(ToolOutput::error_coded(
+                "local_http",
+                crate::tooling::errors::ToolErrorCode::NETWORK_DENIED,
+                "network access is denied by the project shell policy",
+            ));
         }
         let request_id = format!("http_{}", &Uuid::now_v7().simple().to_string()[..12]);
         let method = input
@@ -486,6 +493,23 @@ mod tests {
                 .contains("secret")
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn respects_network_denied_policy() {
+        let dir = TempDir::new().unwrap();
+        let mut context = context(&dir);
+        context.network_allowed = false;
+        let output = LocalHttp
+            .execute(&context, json!({"url": "http://127.0.0.1:1/health"}))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        let failure = output.failure.expect("typed failure");
+        assert_eq!(
+            failure.code,
+            crate::tooling::errors::ToolErrorCode::NETWORK_DENIED
+        );
     }
 
     #[tokio::test]

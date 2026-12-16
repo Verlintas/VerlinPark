@@ -29,13 +29,32 @@ pub fn audit_cache_events(
     let continuity = crate::conversation::aggregate_continuity(cache_events, break_events);
     let calls_checked = aggregate.calls;
     let warm_calls_checked = aggregate.warm_calls;
-    let calls_with_read = cache_events
+    // Ordinary-call findings and totals exclude explicit warm requests; a
+    // large warm call must not inflate the ordinary hit ratio or hide a
+    // low-hit condition while not being counted in `calls_checked`.
+    let ordinary_events = cache_events
+        .iter()
+        .filter(|event| {
+            event
+                .payload
+                .get("warm")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        })
+        .collect::<Vec<_>>();
+    let ordinary_sum = |key: &str| -> u64 {
+        ordinary_events
+            .iter()
+            .map(|event| payload_u64(event, key))
+            .sum()
+    };
+    let calls_with_read = ordinary_events
         .iter()
         .filter(|event| payload_u64(event, "cache_read_tokens") > 0)
         .count() as u64;
-    let cache_read_tokens = sum_u64(cache_events, "cache_read_tokens");
-    let cache_write_tokens = sum_u64(cache_events, "cache_write_tokens");
-    let input_tokens = sum_u64(cache_events, "input_tokens");
+    let cache_read_tokens = ordinary_sum("cache_read_tokens");
+    let cache_write_tokens = ordinary_sum("cache_write_tokens");
+    let input_tokens = ordinary_sum("input_tokens");
     let hit_ratio =
         vp_protocol::types::cache_hit_ratio(input_tokens, cache_read_tokens, cache_write_tokens);
 
@@ -138,7 +157,7 @@ pub fn audit_cache_events(
 
     // 6. A one-hour TTL with no observed reads likely paid the higher write
     //    cost without a reuse. This is an observation, not a TTL fact.
-    let one_hour_calls = cache_events
+    let one_hour_calls = ordinary_events
         .iter()
         .filter(|event| payload_str(event, "cache_ttl") == Some("1h"))
         .count() as u64;
@@ -811,13 +830,6 @@ fn first_stable_section_change(prefix_events: &[Event]) -> Option<(String, Strin
     None
 }
 
-fn sum_u64(events: &[Event], key: &str) -> u64 {
-    events
-        .iter()
-        .map(|event| payload_u64(event, key))
-        .fold(0u64, u64::saturating_add)
-}
-
 fn distinct_hash(events: &[Event], key: &str) -> BTreeSet<String> {
     events
         .iter()
@@ -1454,5 +1466,59 @@ mod tests {
         assert!(!codes.contains(&"append_only_prefix_break"));
         assert_eq!(result.append_only_breaks, 0);
         assert_eq!(result.cache_epochs, 0);
+    }
+}
+
+#[cfg(test)]
+mod warm_exclusion_tests {
+    use super::*;
+
+    fn cache(payload: serde_json::Value) -> Event {
+        Event {
+            session_id: "ses-1".into(),
+            seq: 1,
+            kind: "context.cache".into(),
+            payload,
+            created_at: "2026-12-16T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn warm_calls_do_not_skew_ordinary_call_totals_or_low_hit_findings() {
+        let mut events = Vec::new();
+        for _ in 0..5 {
+            events.push(cache(serde_json::json!({
+                "input_tokens": 1000,
+                "cache_read_tokens": 100,
+                "cache_write_tokens": 0,
+                "project_hash": "p",
+                "tools_hash": "t",
+                "prompt_prefix_hash": "x",
+                "core_hash": "c",
+            })));
+        }
+        events.push(cache(serde_json::json!({
+            "warm": true,
+            "input_tokens": 100_000,
+            "cache_read_tokens": 100_000,
+            "cache_write_tokens": 0,
+            "project_hash": "p",
+            "tools_hash": "t",
+            "prompt_prefix_hash": "x",
+            "core_hash": "c",
+        })));
+        let result = audit_cache_events("ses-1", Some("anthropic"), None, &events, &[], &[], &[]);
+        assert_eq!(result.calls_checked, 5);
+        assert_eq!(result.warm_calls_checked, 1);
+        assert_eq!(result.input_tokens, 5_000);
+        assert_eq!(result.cache_read_tokens, 500);
+        assert!(result.hit_ratio < 0.2, "hit ratio {}", result.hit_ratio);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|finding| finding.code == "low_cache_hit_ratio"),
+            "a large warm call must not hide the ordinary low-hit finding"
+        );
     }
 }

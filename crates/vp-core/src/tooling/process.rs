@@ -83,9 +83,9 @@ impl AgentTool for ProcessTool {
         match action {
             "start" => start_process(context, session_id, supervisor, &input).await,
             "list" => list_processes(session_id, supervisor, &input),
-            "status" => status_process(session_id, supervisor, &input),
-            "logs" => logs_process(session_id, supervisor, &input),
-            "read" => legacy_read_process(session_id, supervisor, &input),
+            "status" => status_process(session_id, supervisor, &input).await,
+            "logs" => logs_process(session_id, supervisor, &input).await,
+            "read" => legacy_read_process(session_id, supervisor, &input).await,
             "wait" => wait_process(session_id, supervisor, &input).await,
             "stop" => stop_process(session_id, supervisor, &input).await,
             "signal" => signal_process(session_id, supervisor, &input),
@@ -193,23 +193,53 @@ async fn start_process(
                 ],
             }),
         )),
-        Err(error) => {
-            let message = error.to_string();
-            if message.contains("process limit") {
-                Ok(ToolOutput::error_coded(
-                    "process",
-                    ToolErrorCode::PROCESS_LIMIT,
-                    message,
-                ))
-            } else {
-                Ok(ToolOutput::error_coded(
-                    "process",
-                    ToolErrorCode::PROCESS_SPAWN_FAILED,
-                    message,
-                ))
-            }
-        }
+        Err(error) => Ok(map_process_error(
+            "process",
+            error,
+            ToolErrorCode::PROCESS_SPAWN_FAILED,
+        )),
     }
+}
+
+/// Map supervisor/tool errors onto stable typed codes instead of collapsing
+/// everything into one generic failure.
+fn map_process_error(tool: &str, error: anyhow::Error, fallback: ToolErrorCode) -> ToolOutput {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    let code = if lower.contains("unknown process id") {
+        ToolErrorCode::PROCESS_NOT_FOUND
+    } else if lower.contains("process limit") {
+        ToolErrorCode::PROCESS_LIMIT
+    } else if lower.contains("did not stop within") {
+        ToolErrorCode::PROCESS_STOP_TIMEOUT
+    } else if lower.contains("already gone") {
+        ToolErrorCode::PROCESS_LOST
+    } else if lower.contains("refusing to signal")
+        || lower.contains("pid was reused")
+        || lower.contains("identity evidence")
+    {
+        ToolErrorCode::PROCESS_UNKNOWN
+    } else if lower.contains("is required")
+        || lower.contains("must be")
+        || lower.contains("must not")
+        || lower.contains("exceeds")
+        || lower.contains("unsupported signal")
+        || lower.contains("invalid environment")
+        || lower.contains("environment variable")
+        || lower.contains("reserved")
+        || lower.contains("invalid wait pattern")
+        || lower.contains("belongs to a different session")
+        || lower.contains("cwd")
+    {
+        ToolErrorCode::INVALID_ARGUMENT
+    } else if lower.contains("sandbox is unavailable") {
+        ToolErrorCode::SHELL_SANDBOX_FAILED
+    } else if lower.contains("imported sessions") {
+        ToolErrorCode::PROCESS_FAILED
+    } else {
+        fallback
+    };
+    ToolOutput::error_coded(tool, code, message)
 }
 
 fn list_processes(
@@ -261,13 +291,22 @@ fn list_processes(
     ))
 }
 
-fn status_process(
+async fn status_process(
     session_id: &str,
-    supervisor: &crate::process_supervisor::ProcessSupervisor,
+    supervisor: &std::sync::Arc<crate::process_supervisor::ProcessSupervisor>,
     input: &Value,
 ) -> Result<ToolOutput> {
     let id = process_id(input)?;
-    let mut row = supervisor.get(session_id, id)?;
+    let mut row = match supervisor.get_async(session_id, id).await {
+        Ok(row) => row,
+        Err(error) => {
+            return Ok(map_process_error(
+                "process",
+                error,
+                ToolErrorCode::PROCESS_FAILED,
+            ));
+        }
+    };
     supervisor.touch(&mut row);
     let restart = if row.restart_attempts > 0 || row.state == "blocked" {
         format!(
@@ -303,9 +342,9 @@ fn status_process(
     ))
 }
 
-fn logs_process(
+async fn logs_process(
     session_id: &str,
-    supervisor: &crate::process_supervisor::ProcessSupervisor,
+    supervisor: &std::sync::Arc<crate::process_supervisor::ProcessSupervisor>,
     input: &Value,
 ) -> Result<ToolOutput> {
     let id = process_id(input)?;
@@ -316,14 +355,26 @@ fn logs_process(
         .get("from_end")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let result = supervisor.read_logs(
-        session_id,
-        id,
-        offset,
-        max_bytes.map(|value| value.min(u32::MAX as u64) as u32),
-        max_lines.map(|value| value.min(u32::MAX as u64) as u32),
-        from_end,
-    )?;
+    let result = match supervisor
+        .read_logs_async(
+            session_id,
+            id,
+            offset,
+            max_bytes.map(|value| value.min(u32::MAX as u64) as u32),
+            max_lines.map(|value| value.min(u32::MAX as u64) as u32),
+            from_end,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(map_process_error(
+                "process",
+                error,
+                ToolErrorCode::PROCESS_FAILED,
+            ));
+        }
+    };
     let mut text = String::new();
     if result.rotated {
         text.push_str("[older output was dropped by bounded rotation]\n");
@@ -355,9 +406,9 @@ fn logs_process(
     ))
 }
 
-fn legacy_read_process(
+async fn legacy_read_process(
     session_id: &str,
-    supervisor: &crate::process_supervisor::ProcessSupervisor,
+    supervisor: &std::sync::Arc<crate::process_supervisor::ProcessSupervisor>,
     input: &Value,
 ) -> Result<ToolOutput> {
     let id = process_id(input)?;
@@ -373,7 +424,19 @@ fn legacy_read_process(
         .unwrap_or(65_536)
         .min(u32::MAX as u64) as u32;
     let from_end = !reset && offset.is_none();
-    let result = supervisor.read_logs(session_id, id, offset, Some(max_bytes), None, from_end)?;
+    let result = match supervisor
+        .read_logs_async(session_id, id, offset, Some(max_bytes), None, from_end)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(map_process_error(
+                "process",
+                error,
+                ToolErrorCode::PROCESS_FAILED,
+            ));
+        }
+    };
     let text = if result.content.is_empty() {
         "(no new output)".to_string()
     } else {
@@ -407,7 +470,7 @@ fn legacy_read_process(
 
 async fn wait_process(
     session_id: &str,
-    supervisor: &crate::process_supervisor::ProcessSupervisor,
+    supervisor: &std::sync::Arc<crate::process_supervisor::ProcessSupervisor>,
     input: &Value,
 ) -> Result<ToolOutput> {
     let id = process_id(input)?;
@@ -416,13 +479,19 @@ async fn wait_process(
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 3_600);
-    let pattern = input
-        .get("pattern")
-        .and_then(Value::as_str)
-        .map(|pattern| {
-            Regex::new(pattern).map_err(|error| anyhow!("invalid wait pattern: {error}"))
-        })
-        .transpose()?;
+    let pattern = match input.get("pattern").and_then(Value::as_str) {
+        Some(pattern) => match Regex::new(pattern) {
+            Ok(pattern) => Some(pattern),
+            Err(error) => {
+                return Ok(ToolOutput::error_coded(
+                    "process",
+                    ToolErrorCode::INVALID_ARGUMENT,
+                    format!("invalid wait pattern: {error}"),
+                ));
+            }
+        },
+        None => None,
+    };
     let outcome = match crate::preemption::current_token() {
         Some(token) => {
             tokio::select! {
@@ -438,14 +507,33 @@ async fn wait_process(
                     snapshot.side_effects_unknown = false;
                     return Ok(crate::preemption::tool_output("process", &snapshot));
                 }
-                outcome = supervisor.wait(session_id, id, timeout_secs, pattern.as_ref()) => outcome?,
+                outcome = supervisor.wait(session_id, id, timeout_secs, pattern.as_ref()) => {
+                    match outcome {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            return Ok(map_process_error(
+                                "process",
+                                error,
+                                ToolErrorCode::PROCESS_FAILED,
+                            ));
+                        }
+                    }
+                }
             }
         }
-        None => {
-            supervisor
-                .wait(session_id, id, timeout_secs, pattern.as_ref())
-                .await?
-        }
+        None => match supervisor
+            .wait(session_id, id, timeout_secs, pattern.as_ref())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Ok(map_process_error(
+                    "process",
+                    error,
+                    ToolErrorCode::PROCESS_FAILED,
+                ));
+            }
+        },
     };
     if outcome.matched {
         return Ok(ToolOutput::ok_structured(
@@ -538,10 +626,10 @@ async fn stop_process(
                 "process": result.process,
             }),
         )),
-        Err(error) => Ok(ToolOutput::error_coded(
+        Err(error) => Ok(map_process_error(
             "process",
-            ToolErrorCode::PROCESS_STOP_TIMEOUT,
-            error.to_string(),
+            error,
+            ToolErrorCode::PROCESS_FAILED,
         )),
     }
 }
@@ -556,7 +644,16 @@ fn signal_process(
         .get("signal")
         .and_then(Value::as_str)
         .unwrap_or("TERM");
-    let sent = supervisor.signal(session_id, id, signal)?;
+    let sent = match supervisor.signal(session_id, id, signal) {
+        Ok(sent) => sent,
+        Err(error) => {
+            return Ok(map_process_error(
+                "process",
+                error,
+                ToolErrorCode::PROCESS_FAILED,
+            ));
+        }
+    };
     Ok(ToolOutput::ok_structured(
         format!("sent signal {signal} to {id}"),
         json!({
@@ -632,11 +729,50 @@ impl AgentTool for WaitFor {
                 "process_id requires a regex pattern",
             ));
         }
-        let compiled = pattern
-            .map(|pattern| {
-                Regex::new(pattern).map_err(|error| anyhow!("invalid wait pattern: {error}"))
-            })
-            .transpose()?;
+        if !context.network_allowed && (url.is_some() || port.is_some()) {
+            return Ok(ToolOutput::error_coded(
+                "wait_for",
+                ToolErrorCode::NETWORK_DENIED,
+                "network access is denied by the project shell policy",
+            ));
+        }
+        if let Some(url) = url
+            && !is_local_url(url)
+        {
+            return Ok(ToolOutput::error_coded(
+                "wait_for",
+                ToolErrorCode::NETWORK_DENIED,
+                "wait_for url must be localhost, 127.0.0.1, or [::1] without embedded credentials",
+            ));
+        }
+        let compiled = match pattern.map(Regex::new).transpose() {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return Ok(ToolOutput::error_coded(
+                    "wait_for",
+                    ToolErrorCode::INVALID_ARGUMENT,
+                    format!("invalid wait pattern: {error}"),
+                ));
+            }
+        };
+        let http_client = if url.is_some() {
+            match reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+            {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    return Ok(ToolOutput::error_coded(
+                        "wait_for",
+                        ToolErrorCode::WAIT_TIMEOUT,
+                        format!("building local HTTP client failed: {error}"),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         let started = std::time::Instant::now();
         let mut last_error = String::new();
@@ -657,35 +793,21 @@ impl AgentTool for WaitFor {
                     Err(error) => last_error = error.to_string(),
                 }
             }
-            if let Some(url) = url {
-                if !is_local_url(url) {
-                    return Ok(ToolOutput::error_coded(
-                        "wait_for",
-                        ToolErrorCode::NETWORK_DENIED,
-                        "wait_for url must be localhost, 127.0.0.1, or [::1]",
-                    ));
-                }
-                match reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(2))
-                    .build()
-                {
-                    Ok(client) => match client.get(url).send().await {
-                        Ok(response) => {
-                            let status = response.status().as_u16();
-                            return Ok(ToolOutput::ok_structured(
-                                format!("{url} responded {status}"),
-                                json!({
-                                    "ready": true,
-                                    "kind": "url",
-                                    "url": url,
-                                    "status": status,
-                                    "elapsed_ms": started.elapsed().as_millis() as u64,
-                                }),
-                            ));
-                        }
-                        Err(error) => last_error = error.to_string(),
-                    },
+            if let (Some(url), Some(client)) = (url, http_client.as_ref()) {
+                match client.get(url).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        return Ok(ToolOutput::ok_structured(
+                            format!("{url} responded {status}"),
+                            json!({
+                                "ready": true,
+                                "kind": "url",
+                                "url": url,
+                                "status": status,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }),
+                        ));
+                    }
                     Err(error) => last_error = error.to_string(),
                 }
             }
@@ -703,15 +825,29 @@ impl AgentTool for WaitFor {
                         ));
                     }
                 };
-                let mut row = supervisor.get(session_id, process_id)?;
-                let logs = supervisor.read_logs(
-                    session_id,
-                    process_id,
-                    None,
-                    Some(256 * 1024),
-                    None,
-                    true,
-                )?;
+                let mut row = match supervisor.get_async(session_id, process_id).await {
+                    Ok(row) => row,
+                    Err(error) => {
+                        return Ok(map_process_error(
+                            "wait_for",
+                            error,
+                            ToolErrorCode::PROCESS_FAILED,
+                        ));
+                    }
+                };
+                let logs = match supervisor
+                    .read_logs_async(session_id, process_id, None, Some(256 * 1024), None, true)
+                    .await
+                {
+                    Ok(logs) => logs,
+                    Err(error) => {
+                        return Ok(map_process_error(
+                            "wait_for",
+                            error,
+                            ToolErrorCode::PROCESS_FAILED,
+                        ));
+                    }
+                };
                 if pattern.is_match(&logs.content) {
                     supervisor.touch(&mut row);
                     return Ok(ToolOutput::ok_structured(
@@ -764,6 +900,9 @@ fn is_local_url(url: &str) -> bool {
         return false;
     };
     if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if url.username() != "" || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -871,8 +1010,13 @@ mod tests {
                 &context,
                 json!({"action": "status", "process_id": "proc_missing"}),
             )
-            .await;
-        assert!(unknown.is_err());
+            .await
+            .unwrap();
+        assert!(unknown.is_error);
+        assert_eq!(
+            unknown.failure.expect("typed failure").code,
+            ToolErrorCode::PROCESS_NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -932,5 +1076,88 @@ mod tests {
             .await
             .unwrap();
         assert!(!stopped.is_error, "{}", stopped.content);
+    }
+
+    #[test]
+    fn wait_for_url_rejects_embedded_credentials() {
+        assert!(is_local_url("http://127.0.0.1:3000/health"));
+        assert!(is_local_url("http://localhost:8080/path"));
+        assert!(is_local_url("http://[::1]:8080"));
+        assert!(!is_local_url("http://user:pass@localhost:8080"));
+        assert!(!is_local_url("http://user@127.0.0.1:8080"));
+        assert!(!is_local_url("https://example.com"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_url_rejects_credentials_and_denied_network() {
+        let dir = TempDir::new().unwrap();
+        let (data, store, session_id) = store_with_session(dir.path());
+        let context = context_for(dir.path(), data.path(), &store, &session_id);
+        let embedded = WaitFor
+            .execute(
+                &context,
+                json!({"url": "http://user:pass@127.0.0.1:9/health", "timeout_secs": 1}),
+            )
+            .await
+            .unwrap();
+        assert!(embedded.is_error);
+        assert_eq!(
+            embedded.failure.expect("typed failure").code,
+            ToolErrorCode::NETWORK_DENIED
+        );
+        let mut denied = context;
+        denied.network_allowed = false;
+        let output = WaitFor
+            .execute(
+                &denied,
+                json!({"url": "http://127.0.0.1:9/health", "timeout_secs": 1}),
+            )
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert_eq!(
+            output.failure.expect("typed failure").code,
+            ToolErrorCode::NETWORK_DENIED
+        );
+    }
+
+    #[tokio::test]
+    async fn process_errors_map_to_typed_codes() {
+        let dir = TempDir::new().unwrap();
+        let (data, store, session_id) = store_with_session(dir.path());
+        let context = context_for(dir.path(), data.path(), &store, &session_id);
+        let missing_stop = ProcessTool
+            .execute(
+                &context,
+                json!({"action": "stop", "process_id": "missing-id"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_stop.failure.expect("typed failure").code,
+            ToolErrorCode::PROCESS_NOT_FOUND
+        );
+        let missing_wait = ProcessTool
+            .execute(
+                &context,
+                json!({"action": "wait", "process_id": "missing-id", "timeout_secs": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_wait.failure.expect("typed failure").code,
+            ToolErrorCode::PROCESS_NOT_FOUND
+        );
+        let bad_regex = ProcessTool
+            .execute(
+                &context,
+                json!({"action": "wait", "process_id": "missing-id", "pattern": "("}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_regex.failure.expect("typed failure").code,
+            ToolErrorCode::INVALID_ARGUMENT
+        );
     }
 }

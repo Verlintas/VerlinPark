@@ -5,7 +5,6 @@
 //! messages, tool output, file contents, screen data, paths, or secrets.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -50,20 +49,42 @@ pub fn write_notice(data_dir: &Path, notice: &CustosNotice) -> Result<PathBuf> {
         .collect::<String>();
     let name = format!("{stamp}_{}.json", safe_component(&notice.notice_id)?);
     let path = dir.join(name);
-    let tmp = dir.join(".notice.tmp");
+    let tmp = dir.join(format!(
+        ".notice-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     {
-        let mut file = fs::File::create(&tmp)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         set_mode(&tmp, 0o600)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        if let Err(error) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
     }
-    fs::rename(&tmp, &path).with_context(|| format!("renaming {}", path.display()))?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("renaming {}", path.display()));
+    }
     Ok(path)
 }
 
 /// Read one outbox file for tests/diagnostics. Delivery is implemented by the
 /// daemon, not by Custos.
 pub fn read_notice(path: &Path) -> Result<CustosNotice> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        bail!("notice path is not a regular file");
+    }
+    if metadata.len() > MAX_NOTICE_BYTES as u64 {
+        bail!("notice exceeds {MAX_NOTICE_BYTES} bytes");
+    }
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let notice: CustosNotice = serde_json::from_slice(&bytes)?;
     if notice.schema != CUSTOS_NOTICE_SCHEMA {

@@ -346,7 +346,7 @@ struct CommandPaletteView: View {
                 keywords: "\($0.keywords) \($0.title) \($0.subtitle)"
             )
         }
-        let byID = Dictionary(uniqueKeysWithValues: sourceItems.map { ($0.id, $0) })
+        let byID = Dictionary(sourceItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return CommandPaletteRanker.rank(candidates, query: query, recents: recents)
             .compactMap { match in
                 guard let item = byID[match.id],
@@ -568,7 +568,8 @@ struct CommandPaletteView: View {
 
         let paletteSessions = model.allSessions.isEmpty ? model.sessions : model.allSessions
         let projectNames = Dictionary(
-            uniqueKeysWithValues: model.projects.map { ($0.id, $0.name) }
+            model.projects.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
         )
         for session in paletteSessions {
             let projectName = projectNames[session.projectId] ?? "project"

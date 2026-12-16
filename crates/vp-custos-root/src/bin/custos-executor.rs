@@ -213,8 +213,7 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
                 .parse::<u32>()
                 .map_err(|_| "--daemon-uid must be u32".to_string())
         })
-        .transpose()?
-        .unwrap_or(0);
+        .transpose()?;
     let layout = parse_root(&mut args)?;
     reject_leftovers(&args)?;
     if !yes {
@@ -280,6 +279,9 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
             passphrase_file,
             keyring_dir,
         };
+        let Some(daemon_uid) = daemon_uid else {
+            return Err("REC-02 requires --daemon-uid".to_string());
+        };
         let outcome = apply_local_verified_restore(
             &layout,
             0,
@@ -310,6 +312,9 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_REC_01 {
+        let Some(daemon_uid) = daemon_uid else {
+            return Err("REC-01 requires --daemon-uid".to_string());
+        };
         let outcome = apply_local_daemon_restart(
             &layout,
             0,
@@ -492,11 +497,64 @@ fn target(mut args: Vec<String>) -> Result<(), String> {
             }
             CustosActionTarget::Daemon(DaemonTarget {})
         }
-        RootAction::Rec01 | RootAction::Rec02 => {
+        RootAction::Rec01 => {
             if !take_switch(&mut args, "--daemon") {
                 return Err(format!("{action} requires --daemon"));
             }
-            CustosActionTarget::Daemon(DaemonTarget {})
+            let owner_uid = take_required(&mut args, "--daemon-uid")?
+                .parse::<u32>()
+                .map_err(|_| "--daemon-uid must be u32".to_string())?;
+            reject_leftovers(&args)?;
+            let target = CustosActionTarget::Daemon(DaemonTarget {});
+            let target_json =
+                String::from_utf8(target.canonical_json().map_err(|error| error.to_string())?)
+                    .map_err(|error| error.to_string())?;
+            let hash = vp_custos_root::action::daemon_restart_target_hash(&target, owner_uid)
+                .map_err(|error| error.to_string())?;
+            println!("target: {target_json}");
+            println!("target-hash: {hash}");
+            return Ok(());
+        }
+        RootAction::Rec02 => {
+            if !take_switch(&mut args, "--daemon") {
+                return Err(format!("{action} requires --daemon"));
+            }
+            let data_dir = PathBuf::from(take_required(&mut args, "--data-dir")?);
+            let vp_binary = PathBuf::from(take_required(&mut args, "--vp-binary")?);
+            let plist = PathBuf::from(take_required(&mut args, "--plist")?);
+            let backup_zip = take_optional(&mut args, "--backup-zip").map(PathBuf::from);
+            let repository = take_optional(&mut args, "--repository").map(PathBuf::from);
+            let snapshot = take_optional(&mut args, "--snapshot");
+            let passphrase_file = take_optional(&mut args, "--passphrase-file").map(PathBuf::from);
+            let keyring_dir = take_optional(&mut args, "--keyring-dir").map(PathBuf::from);
+            let owner_uid = take_optional(&mut args, "--daemon-uid")
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| "--daemon-uid must be u32".to_string())
+                })
+                .transpose()?
+                .unwrap_or(0);
+            reject_leftovers(&args)?;
+            let target = CustosActionTarget::Daemon(DaemonTarget {});
+            let request = vp_custos_root::action::RestoreRequest {
+                data_dir,
+                vp_binary,
+                plist,
+                backup_zip,
+                repository,
+                snapshot,
+                passphrase_file,
+                keyring_dir,
+            };
+            let target_json =
+                String::from_utf8(target.canonical_json().map_err(|error| error.to_string())?)
+                    .map_err(|error| error.to_string())?;
+            let hash = vp_custos_root::action::restore_target_hash(&target, &request, owner_uid)
+                .map_err(|error| error.to_string())?;
+            println!("target: {target_json}");
+            println!("target-hash: {hash}");
+            return Ok(());
         }
         RootAction::Self04 => {
             let service = match take_required(&mut args, "--service")?.as_str() {

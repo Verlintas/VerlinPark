@@ -824,7 +824,9 @@ fn ratio_ceil(value: u64, ratio: f64) -> u64 {
     if basis_points == 0 {
         return 0;
     }
-    value.saturating_mul(basis_points).div_ceil(10_000)
+    let product = (value as u128).saturating_mul(basis_points as u128);
+    let rounded = product.div_ceil(10_000);
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 fn multi_hash(

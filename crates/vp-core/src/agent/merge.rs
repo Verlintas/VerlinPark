@@ -298,12 +298,17 @@ pub(super) fn bounded_worker_changed_paths(spec: &AgentSpec, commit: &str) -> Ve
     } else {
         spec.base_commit.clone()
     };
-    crate::worktree::changed_paths(&spec.worktree, &base)
-        .unwrap_or_default()
-        .into_iter()
-        .take(64)
-        .map(|path| path.chars().take(240).collect())
-        .collect()
+    match crate::worktree::committed_diff_paths(&spec.worktree, &base, commit) {
+        Ok(paths) => paths
+            .into_iter()
+            .take(64)
+            .map(|path| path.chars().take(240).collect())
+            .collect(),
+        Err(error) => vec![format!(
+            "<changed-path evidence unavailable: {}>",
+            truncate_to(&format!("{error:#}"), 200)
+        )],
+    }
 }
 
 pub(super) async fn commit_worker(spec: &AgentSpec, name: &str) -> Result<Option<String>> {
@@ -312,30 +317,47 @@ pub(super) async fn commit_worker(spec: &AgentSpec, name: &str) -> Result<Option
     let write_scope = spec.write_scope.clone();
     let base_commit = spec.base_commit.clone();
     tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let committed = worktree::commit_all(&task_worktree, &message)?;
+        let head = match committed {
+            Some(commit) => commit,
+            None => {
+                // A resumed task may already have a committed branch even
+                // though its worktree is clean. Re-enter verification with
+                // that commit, but still enforce scope on its actual diff.
+                let head = worktree::head_commit(&task_worktree)?;
+                if head == base_commit {
+                    return Ok(None);
+                }
+                head
+            }
+        };
+        let base = if base_commit.trim().is_empty() {
+            format!("{head}^")
+        } else {
+            base_commit
+        };
+        let unsafe_entries = worktree::unsafe_commit_entries(&task_worktree, &base, &head)?;
+        if !unsafe_entries.is_empty() {
+            return Err(anyhow!(
+                "write scope violation: symlink or submodule entries are not allowed: {}",
+                unsafe_entries.join(", ")
+            ));
+        }
         if !write_scope.is_empty() {
-            let paths = worktree::changed_paths(&task_worktree, &base_commit)?;
+            let paths = worktree::committed_diff_paths(&task_worktree, &base, &head)?;
             let outside = paths
                 .iter()
-                .filter(|path| !path_in_scope(path, &write_scope))
+                .filter(|path| !worktree::path_in_scope_normalized(path, &write_scope))
                 .cloned()
                 .collect::<Vec<_>>();
             if !outside.is_empty() {
-                return Err(anyhow!("write scope violation: {}", outside.join(", ")));
+                return Err(anyhow!(
+                    "write scope violation in committed diff: {}",
+                    outside.join(", ")
+                ));
             }
         }
-        let committed = worktree::commit_all(&task_worktree, &message)?;
-        if committed.is_some() {
-            return Ok(committed);
-        }
-        // A resumed task may already have a committed branch even though its
-        // worktree is clean. Re-enter verification/integration with that commit
-        // instead of treating the task as a no-op.
-        let head = worktree::head_commit(&task_worktree)?;
-        if head == base_commit {
-            Ok(None)
-        } else {
-            Ok(Some(head))
-        }
+        Ok(Some(head))
     })
     .await?
 }
@@ -392,36 +414,51 @@ pub(super) async fn record_worker_commit_effect(
     };
     if let Err(error) = engine.record_settled_effect(receipt).await {
         tracing::warn!(%error, "failed to record the worker commit effect receipt");
+        if let Err(emit_error) = emit(
+            engine,
+            &session.id,
+            spec,
+            "effect.persistence_failed",
+            serde_json::json!({
+                "kind": "worker.commit",
+                "commit": commit,
+                "detail": truncate(&format!("{error:#}")),
+            }),
+        )
+        .await
+        {
+            tracing::error!(%emit_error, "failed to emit effect.persistence_failed");
+        }
     }
 }
 
-/// Record the deterministic Integrator's merge as `done` after the final
-/// lease check. The session HEAD is the postcondition; the entry commit is
-/// retained as the source identity.
+/// Record the deterministic Integrator's merge as `done`. The exact merge
+/// commit is the postcondition; a probe mismatch or persistence failure is an
+/// error the caller must reconcile, never a silent success.
 pub(super) async fn record_integration_merge_effect(
     engine: &Engine,
     session: &Session,
     spec: &AgentSpec,
     entry: &MergeQueueEntry,
-) {
+    merge_commit: &str,
+) -> Result<()> {
     let worktree_path = spec.session_worktree.clone();
-    let head = tokio::task::spawn_blocking(move || worktree::head_commit(&worktree_path)).await;
-    let head = match head {
-        Ok(Ok(head)) => head,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "integration merge head probe failed");
-            return;
+    let expected = merge_commit.to_string();
+    let head = tokio::task::spawn_blocking(move || -> Result<String> {
+        let head = worktree::head_commit(&worktree_path)?;
+        if head != expected {
+            anyhow::bail!(
+                "session HEAD moved from merge commit {expected} to {head} before effect persistence"
+            );
         }
-        Err(error) => {
-            tracing::warn!(%error, "integration merge head probe task failed");
-            return;
-        }
-    };
+        Ok(head)
+    })
+    .await??;
     let target = crate::effect::EffectTarget::new(
         crate::effect::kinds::GIT_MERGE,
         format!("{}:{}", spec.branch, entry.id),
     );
-    let request = match crate::effect::canonical_request_hash(
+    let request = crate::effect::canonical_request_hash(
         "integrator.merge",
         json!({
             "entry_id": entry.id,
@@ -430,13 +467,7 @@ pub(super) async fn record_integration_merge_effect(
             "merge_head": head,
             "attempt": entry.attempt,
         }),
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(%error, "failed to build the integration merge effect identity");
-            return;
-        }
-    };
+    )?;
     let mut receipt = crate::effect::runtime_receipt(
         &session.id,
         entry.task_id.as_deref(),
@@ -456,9 +487,8 @@ pub(super) async fn record_integration_merge_effect(
         note: Some(format!("merged queue entry {}", entry.id)),
         ..Default::default()
     };
-    if let Err(error) = engine.record_settled_effect(receipt).await {
-        tracing::warn!(%error, "failed to record the integration merge effect receipt");
-    }
+    engine.record_settled_effect(receipt).await?;
+    Ok(())
 }
 
 pub(super) async fn run_integration_command(
@@ -480,13 +510,30 @@ pub(super) async fn run_integration_command(
         let fingerprint = crate::test_cache::compute_input_fingerprint(&worktree, &[], &[]);
         if fingerprint.complete {
             let generation = crate::test_cache::full_impact_generation(&profile_hash);
-            let material = crate::test_cache::TestCacheKeyMaterial::resolved(
+            let mut material = crate::test_cache::TestCacheKeyMaterial::resolved(
                 "check",
                 &command,
                 &profile_hash,
                 &fingerprint.hash,
                 &generation,
             );
+            // The effective shell policy is part of the cache identity: a
+            // network/read-jail change must not reuse a prior command result.
+            material.environment.extend([
+                (
+                    "VERLINPARK_SHELL_NETWORK".to_string(),
+                    policy.network.clone(),
+                ),
+                (
+                    "VERLINPARK_SHELL_RESTRICT_HOME".to_string(),
+                    policy.restrict_home.to_string(),
+                ),
+                (
+                    "VERLINPARK_SHELL_READ_JAIL".to_string(),
+                    policy.read_jail.to_string(),
+                ),
+            ]);
+            material.environment.sort();
             let key = crate::test_cache::compute_cache_key(&material);
             let access =
                 crate::test_cache::TestCacheAccess::new(engine.store().clone(), project.id.clone());
@@ -510,10 +557,13 @@ pub(super) async fn run_integration_command(
                         hit.entry.id, hit.entry.inputs_hash
                     ));
                 }
-                return Err(anyhow!(
-                    "integration command cached failure (exit {}):\n{text}",
-                    hit.entry.exit_code
-                ));
+                // A cached failure is advisory only: run the integration
+                // command fresh instead of letting a stale failure block merges.
+                tracing::info!(
+                    session_id = %session.id,
+                    entry_id = %hit.entry.id,
+                    "integration cache hit was a prior failure; running fresh"
+                );
             }
             cache_key = Some(key);
             inputs_hash = Some(fingerprint.hash);
@@ -642,11 +692,57 @@ pub(super) async fn integrate_worker(
             Some(verifier_summary.to_string()),
         )
         .await?;
+    // Persist the Verifier approval on the local queue row so the Integrator
+    // fails closed unless the durable row records approval for this commit.
+    let entry = match engine
+        .set_merge_queue_verification(
+            &entry.id,
+            Some(true),
+            Some(verifier_summary.to_string()),
+            None,
+        )
+        .await
+    {
+        Ok(Some(updated)) => updated,
+        Ok(None) => {
+            let detail = format!(
+                "merge queue entry {} disappeared before recording Verifier approval",
+                entry.id
+            );
+            fail_merge_entry(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                &detail,
+                "verification_record_failed",
+            )
+            .await;
+            return Err(anyhow!(detail));
+        }
+        Err(error) => {
+            let detail = truncate(&format!(
+                "could not record Verifier approval on merge queue entry {}: {error:#}",
+                entry.id
+            ));
+            fail_merge_entry(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                &detail,
+                "verification_record_failed",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     process_merge_entry(engine, session, spec, &entry, integration_command).await
 }
 
 /// Serialize integration across processes with a runtime lease, then run the
-/// deterministic merge/check path.
+/// deterministic merge/check path. Any lease-acquisition failure settles the
+/// queued row as failed instead of stranding it.
 pub(super) async fn process_merge_entry(
     engine: &Engine,
     session: &Session,
@@ -654,13 +750,31 @@ pub(super) async fn process_merge_entry(
     entry: &MergeQueueEntry,
     integration_command: Option<&str>,
 ) -> Result<String> {
-    let lease = engine
+    let lease = match engine
         .acquire_runtime_lease(
             "integration",
             &session.id,
             std::time::Duration::from_secs(900),
         )
-        .await?;
+        .await
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            let detail = truncate(&format!(
+                "could not acquire the integration lease: {error:#}"
+            ));
+            fail_merge_entry(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                &detail,
+                "lease_acquire_failed",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let result = Box::pin(process_merge_entry_fenced(
         engine,
         session,
@@ -776,6 +890,21 @@ async fn fail_merge_entry(
                 entry_id,
                 "failed to mark merge queue entry failed; the row may need restart repair"
             );
+            if let Err(event_error) = emit(
+                engine,
+                session_id,
+                spec,
+                "integrator.status_write_failed",
+                serde_json::json!({
+                    "entry_id": entry_id,
+                    "intended_status": "failed",
+                    "detail": truncate(&format!("{error:#}")),
+                }),
+            )
+            .await
+            {
+                tracing::error!(%event_error, entry_id, "failed to emit integrator.status_write_failed");
+            }
         }
     }
     emit_integrator_finished(
@@ -791,8 +920,231 @@ async fn fail_merge_entry(
     .await;
 }
 
-async fn rollback_session_branch(worktree: PathBuf, base: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || worktree::reset_hard(&worktree, &base)).await?
+#[derive(Debug)]
+enum RollbackOutcome {
+    RolledBack { removed_untracked: usize },
+    Skipped { detail: String },
+    Failed { detail: String },
+}
+
+/// Fenced rollback of the session branch. Under the Git mutex it verifies that
+/// this generation still owns the integration lease and that HEAD equals the
+/// exact merge commit created by this attempt (or the pre-merge base when no
+/// commit exists). It never resets a concurrent owner's commit or discards
+/// pre-existing untracked files.
+async fn rollback_session_branch(
+    engine: &Engine,
+    lease: &RuntimeLeaseGuard,
+    worktree: PathBuf,
+    base: String,
+    expected_head: Option<String>,
+    untracked_before: HashSet<String>,
+) -> RollbackOutcome {
+    let git_lock = engine.git_mutex();
+    let store = engine.store().clone();
+    let lease_key = lease.lease_key.clone();
+    let owner = lease.owner_id.clone();
+    let token = lease.token().clone();
+    let result = tokio::task::spawn_blocking(move || -> RollbackOutcome {
+        let _guard = match git_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return RollbackOutcome::Failed {
+                    detail: "git mutex poisoned".to_string(),
+                };
+            }
+        };
+        if let Err(error) = store.assert_runtime_lease(&lease_key, &owner, &token) {
+            return RollbackOutcome::Skipped {
+                detail: format!(
+                    "integration lease was lost; refusing to reset the session branch: {error}"
+                ),
+            };
+        }
+        let actual = match worktree::head_commit(&worktree) {
+            Ok(head) => head,
+            Err(error) => {
+                return RollbackOutcome::Failed {
+                    detail: format!("could not read session HEAD: {error}"),
+                };
+            }
+        };
+        match expected_head {
+            Some(expected) if actual != expected => {
+                return RollbackOutcome::Skipped {
+                    detail: format!(
+                        "session HEAD moved from expected {expected} to {actual}; refusing to reset to {base}"
+                    ),
+                };
+            }
+            None if actual == base => {
+                return RollbackOutcome::RolledBack {
+                    removed_untracked: 0,
+                };
+            }
+            None => {
+                return RollbackOutcome::Skipped {
+                    detail: format!(
+                        "merge task failed and HEAD {actual} cannot be attributed to this attempt (expected pre-merge {base})"
+                    ),
+                };
+            }
+            _ => {}
+        }
+        if let Err(error) = worktree::reset_hard(&worktree, &base) {
+            return RollbackOutcome::Failed {
+                detail: format!("reset --hard {base} failed: {error}"),
+            };
+        }
+        let verified = match worktree::head_commit(&worktree) {
+            Ok(head) => head,
+            Err(error) => {
+                return RollbackOutcome::Failed {
+                    detail: format!("could not verify HEAD after reset: {error}"),
+                };
+            }
+        };
+        if verified != base {
+            return RollbackOutcome::Failed {
+                detail: format!("rollback left HEAD at {verified}, expected {base}"),
+            };
+        }
+        match worktree::remove_new_untracked_files(&worktree, &untracked_before) {
+            Ok(removed) => RollbackOutcome::RolledBack {
+                removed_untracked: removed.len(),
+            },
+            Err(error) => RollbackOutcome::Failed {
+                detail: format!(
+                    "rollback reset HEAD to {base} but untracked cleanup failed: {error}"
+                ),
+            },
+        }
+    })
+    .await;
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => RollbackOutcome::Failed {
+            detail: format!("rollback task failed: {error}"),
+        },
+    }
+}
+
+async fn emit_recovery_required(
+    engine: &Engine,
+    session_id: &str,
+    spec: &AgentSpec,
+    entry_id: &str,
+    context: &str,
+    expected_head: Option<&str>,
+    detail: &str,
+) {
+    let payload = serde_json::json!({
+        "entry_id": entry_id,
+        "context": context,
+        "expected_head": expected_head,
+        "detail": truncate(detail),
+    });
+    if let Err(error) = emit(
+        engine,
+        session_id,
+        spec,
+        "merge_queue.recovery_required",
+        payload,
+    )
+    .await
+    {
+        tracing::error!(%error, entry_id, "failed to emit merge_queue.recovery_required");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_and_describe(
+    engine: &Engine,
+    session_id: &str,
+    spec: &AgentSpec,
+    entry_id: &str,
+    context: &str,
+    lease: &RuntimeLeaseGuard,
+    worktree: PathBuf,
+    base: String,
+    expected_head: Option<String>,
+    untracked_before: HashSet<String>,
+    success: impl FnOnce(usize) -> String,
+    failure_prefix: impl FnOnce() -> String,
+) -> String {
+    let outcome = rollback_session_branch(
+        engine,
+        lease,
+        worktree,
+        base,
+        expected_head.clone(),
+        untracked_before,
+    )
+    .await;
+    match outcome {
+        RollbackOutcome::RolledBack { removed_untracked } => success(removed_untracked),
+        RollbackOutcome::Skipped { detail } => {
+            let message = format!("{}; rollback skipped: {detail}", failure_prefix());
+            emit_recovery_required(
+                engine,
+                session_id,
+                spec,
+                entry_id,
+                context,
+                expected_head.as_deref(),
+                &message,
+            )
+            .await;
+            message
+        }
+        RollbackOutcome::Failed { detail } => {
+            let message = format!("{}; rollback failed: {detail}", failure_prefix());
+            emit_recovery_required(
+                engine,
+                session_id,
+                spec,
+                entry_id,
+                context,
+                expected_head.as_deref(),
+                &message,
+            )
+            .await;
+            message
+        }
+    }
+}
+
+fn error_is_merge_conflict(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<worktree::GitMergeConflict>().is_some())
+}
+
+/// Verify that the integration command left the tracked worktree clean at the
+/// expected merge commit, and remove any untracked files it newly created.
+async fn verify_integration_command_post_state(
+    worktree: PathBuf,
+    expected_head: String,
+    untracked_before: HashSet<String>,
+) -> Result<usize> {
+    tokio::task::spawn_blocking(move || -> Result<usize> {
+        let head = worktree::head_commit(&worktree)?;
+        if head != expected_head {
+            anyhow::bail!(
+                "integration command changed session HEAD from {expected_head} to {head}"
+            );
+        }
+        let tracked = worktree::tracked_changes(&worktree)?;
+        if !tracked.is_empty() {
+            anyhow::bail!(
+                "integration command left uncommitted tracked changes: {}",
+                tracked.join(", ")
+            );
+        }
+        let removed = worktree::remove_new_untracked_files(&worktree, &untracked_before)?;
+        Ok(removed.len())
+    })
+    .await?
 }
 
 /// Merge and integration-check an existing queue entry under an already-held
@@ -809,10 +1161,57 @@ pub(super) async fn process_merge_entry_fenced(
     integration_command: Option<&str>,
     lease: &RuntimeLeaseGuard,
 ) -> Result<String> {
-    engine
+    if let Err(error) = engine
         .ensure_custos_merge_allowed(&session.id, &entry.branch, Some(&entry.id))
-        .await?;
-    let (_, project) = load_session_project(engine.store().clone(), &session.id).await?;
+        .await
+    {
+        let detail = truncate(&format!("{error:#}"));
+        fail_merge_entry(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            &detail,
+            "custos_blocked",
+        )
+        .await;
+        return Err(error);
+    }
+    let (_, project) = match load_session_project(engine.store().clone(), &session.id).await {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let detail = truncate(&format!("could not load session project: {error:#}"));
+            fail_merge_entry(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                &detail,
+                "session_load_failed",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let entry = match engine.get_merge_queue_entry(&entry.id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            let detail = format!("merge queue entry {} disappeared", entry.id);
+            emit_integrator_finished(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "failed",
+                &detail,
+                Some("entry_missing"),
+                None,
+            )
+            .await;
+            return Err(anyhow!(detail));
+        }
+        Err(error) => return Err(error),
+    };
     // Effects may have become unresolved while the entry waited in the queue.
     // Re-check under the integration lease; never merge incomplete work.
     if let Err(error) = engine
@@ -872,19 +1271,21 @@ pub(super) async fn process_merge_entry_fenced(
     let preflight = {
         let git_lock = git_lock.clone();
         let preflight_worktree = preflight_worktree.clone();
-        tokio::task::spawn_blocking(move || -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<(String, HashSet<String>)> {
             let _guard = git_lock.lock().map_err(|_| anyhow!("git mutex poisoned"))?;
             if !worktree::is_clean(&preflight_worktree)? {
                 return Err(anyhow!(
                     "session worktree has uncommitted tracked changes; refusing to integrate"
                 ));
             }
-            worktree::head_commit(&preflight_worktree)
+            let head = worktree::head_commit(&preflight_worktree)?;
+            let untracked = worktree::untracked_files(&preflight_worktree)?;
+            Ok((head, untracked))
         })
         .await?
     };
-    let preflight = match preflight {
-        Ok(commit) => commit,
+    let (preflight, untracked_before_merge) = match preflight {
+        Ok(value) => value,
         Err(error) => {
             let detail = truncate(&format!("merge preflight failed: {error}"));
             fail_merge_entry(
@@ -910,6 +1311,39 @@ pub(super) async fn process_merge_entry_fenced(
             &entry.id,
             &detail,
             "lease_lost_before_merge",
+        )
+        .await;
+        return Err(anyhow!(detail));
+    }
+    // Fail closed unless the durable row records Verifier approval for this
+    // commit, or an explicit remote policy opted out of verification. This is
+    // checked after the cheap lease fence so a stale owner never mutates the
+    // queue row.
+    let verifier_ok = match entry.verifier_approved {
+        Some(true) => true,
+        None if entry.source == MERGE_SOURCE_REMOTE
+            && entry.verifier_summary.is_none()
+            && entry.environment_caveat.is_some() =>
+        {
+            match engine.get_remote_integration_policy(&project.id).await {
+                Ok(policy) => !policy.require_verifier,
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+    if !verifier_ok {
+        let detail = truncate(&format!(
+            "merge queue entry {} has no recorded Verifier approval for commit {}",
+            entry.id, entry.commit
+        ));
+        fail_merge_entry(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            &detail,
+            "verifier_not_approved",
         )
         .await;
         return Err(anyhow!(detail));
@@ -977,7 +1411,7 @@ pub(super) async fn process_merge_entry_fenced(
     let fence_key = lease.lease_key.clone();
     let fence_owner = lease.owner_id.clone();
     let fence_token = lease.token().clone();
-    let merge_result = tokio::task::spawn_blocking(move || -> Result<String> {
+    let merge_result = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let _guard = git_lock.lock().map_err(|_| anyhow!("git mutex poisoned"))?;
         // Effect-boundary fence: this is the last read before the session
         // branch is mutated. A stale generation aborts without running merge.
@@ -993,15 +1427,18 @@ pub(super) async fn process_merge_entry_fenced(
             );
         }
         worktree::merge_commit(&merge_worktree, &merge_commit, &message)?;
-        Ok(actual_base)
+        let merged_head = worktree::head_commit(&merge_worktree)?;
+        if merged_head == actual_base {
+            anyhow::bail!("merge completed without creating a merge commit");
+        }
+        Ok((actual_base, merged_head))
     })
     .await;
-    let actual_base = match merge_result {
-        Ok(Ok(base)) => base,
+    let (actual_base, merged_head) = match merge_result {
+        Ok(Ok(value)) => value,
         Ok(Err(error)) => {
             let message = format!("{error:#}");
-            let conflict = message.to_lowercase().contains("conflict")
-                || message.contains("Automatic merge failed");
+            let conflict = error_is_merge_conflict(&error);
             let status = if conflict { "conflict" } else { "failed" };
             let detail = truncate(&if conflict {
                 format!("merge conflict: {message}")
@@ -1010,7 +1447,26 @@ pub(super) async fn process_merge_entry_fenced(
             });
             // A merge that did not produce a commit leaves the branch at the
             // pre-merge base; a failed or conflicting row is terminal.
-            let _ = set_merge_entry_status(engine, &entry.id, status, Some(detail.clone())).await;
+            if let Err(status_error) =
+                set_merge_entry_status(engine, &entry.id, status, Some(detail.clone())).await
+            {
+                tracing::error!(%status_error, entry_id = %entry.id, "failed to persist merge failure status");
+                let detail = truncate(&format!(
+                    "{detail}; failed to persist queue status {status}: {status_error}"
+                ));
+                emit_integrator_finished(
+                    engine,
+                    &session.id,
+                    spec,
+                    &entry.id,
+                    "failed",
+                    &detail,
+                    Some("status_write_failed"),
+                    Some(entry.attempt),
+                )
+                .await;
+                return Err(anyhow!(detail));
+            }
             emit_integrator_finished(
                 engine,
                 &session.id,
@@ -1025,20 +1481,29 @@ pub(super) async fn process_merge_entry_fenced(
             return Err(anyhow!(detail));
         }
         Err(error) => {
-            // The blocking merge task panicked or was cancelled. The branch
-            // state is unknown, so roll back to the exact pre-merge commit and
-            // fail the entry. Never leave it `merging`.
-            let detail =
-                match rollback_session_branch(spec.session_worktree.clone(), preflight.clone())
-                    .await
-                {
-                    Ok(()) => truncate(&format!(
-                        "merge worker failed: {error}; rolled back to {preflight}"
-                    )),
-                    Err(reset_error) => truncate(&format!(
-                        "merge worker failed: {error}; rollback failed: {reset_error}"
-                    )),
-                };
+            // The blocking merge task panicked or was cancelled and the branch
+            // state cannot be attributed to this attempt. Roll back only when
+            // ownership + expected state is proven under the Git mutex;
+            // otherwise emit reconciliation evidence and leave the worktree.
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "merge_worker_failed",
+                lease,
+                spec.session_worktree.clone(),
+                preflight.clone(),
+                None,
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "merge worker failed: {error}; rolled back to {preflight} (removed {removed} new untracked file(s))"
+                    ))
+                },
+                || format!("merge worker failed: {error}"),
+            )
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1052,20 +1517,29 @@ pub(super) async fn process_merge_entry_fenced(
         }
     };
 
-    // The row could expire during the merge itself. Roll the branch back to
-    // the pre-merge HEAD before touching the queue state so a newer owner
-    // never observes a half-finished integration from a stale generation.
+    // The row could expire during the merge itself. Only the generation that
+    // still owns the lease resets its own merge commit; a stale owner emits a
+    // reconciliation event and leaves the worktree untouched.
     if let Err(error) = lease.assert_held().await {
-        let detail =
-            match rollback_session_branch(spec.session_worktree.clone(), actual_base.clone()).await
-            {
-                Ok(()) => truncate(&format!(
-                    "integration lease lost after merge: {error}; rolled back to {actual_base}"
-                )),
-                Err(reset_error) => truncate(&format!(
-                    "integration lease lost after merge: {error}; rollback failed: {reset_error}"
-                )),
-            };
+        let detail = rollback_and_describe(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            "lease_lost_after_merge",
+            lease,
+            spec.session_worktree.clone(),
+            actual_base.clone(),
+            Some(merged_head.clone()),
+            untracked_before_merge.clone(),
+            |removed| {
+                truncate(&format!(
+                    "integration lease lost after merge: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                ))
+            },
+            || format!("integration lease lost after merge: {error}"),
+        )
+        .await;
         fail_merge_entry(
             engine,
             &session.id,
@@ -1083,19 +1557,31 @@ pub(super) async fn process_merge_entry_fenced(
     // the exact pre-merge commit before marking the task/entry failed.
     match merge_cancel_reason(engine, &session.id, entry.task_id.as_deref()).await {
         Ok(Some(reason)) => {
-            let detail =
-                match rollback_session_branch(spec.session_worktree.clone(), actual_base.clone())
-                    .await
-                {
-                    Ok(()) => truncate(&format!(
-                        "{reason}; merged commit {} was rolled back to {actual_base}",
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "cancelled_after_merge",
+                lease,
+                spec.session_worktree.clone(),
+                actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "{reason}; merged commit {} was rolled back to {actual_base} (removed {removed} new untracked file(s))",
                         truncate_to(&entry.commit, 12)
-                    )),
-                    Err(reset_error) => truncate(&format!(
-                        "{reason}; merged commit {} could not be rolled back: {reset_error}",
+                    ))
+                },
+                || {
+                    format!(
+                        "{reason}; merged commit {} could not be rolled back",
                         truncate_to(&entry.commit, 12)
-                    )),
-                };
+                    )
+                },
+            )
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1109,17 +1595,25 @@ pub(super) async fn process_merge_entry_fenced(
         }
         Ok(None) => {}
         Err(error) => {
-            let detail =
-                match rollback_session_branch(spec.session_worktree.clone(), actual_base.clone())
-                    .await
-                {
-                    Ok(()) => truncate(&format!(
-                        "cancel check failed after merge: {error}; rolled back to {actual_base}"
-                    )),
-                    Err(reset_error) => truncate(&format!(
-                        "cancel check failed after merge: {error}; rollback failed: {reset_error}"
-                    )),
-                };
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "cancel_check_failed",
+                lease,
+                spec.session_worktree.clone(),
+                actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "cancel check failed after merge: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                    ))
+                },
+                || format!("cancel check failed after merge: {error}"),
+            )
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1134,19 +1628,25 @@ pub(super) async fn process_merge_entry_fenced(
     }
 
     if let Err(error) = set_merge_entry_status(engine, &entry.id, "checking", None).await {
-        let detail = match rollback_session_branch(
+        let detail = rollback_and_describe(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            "checking_status_write_failed",
+            lease,
             spec.session_worktree.clone(),
             actual_base.clone(),
+            Some(merged_head.clone()),
+            untracked_before_merge.clone(),
+            |removed| {
+                truncate(&format!(
+                    "could not mark the merge entry checking: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                ))
+            },
+            || format!("could not mark the merge entry checking: {error}"),
         )
-        .await
-        {
-            Ok(()) => truncate(&format!(
-                "could not mark the merge entry checking: {error}; rolled back to {actual_base}"
-            )),
-            Err(reset_error) => truncate(&format!(
-                "could not mark the merge entry checking: {error}; rollback failed: {reset_error}"
-            )),
-        };
+        .await;
         fail_merge_entry(
             engine,
             &session.id,
@@ -1167,17 +1667,25 @@ pub(super) async fn process_merge_entry_fenced(
     let check_result = match check_result {
         Ok(result) => result,
         Err(error) => {
-            let detail =
-                match rollback_session_branch(spec.session_worktree.clone(), actual_base.clone())
-                    .await
-                {
-                    Ok(()) => truncate(&format!(
-                        "integration check task failed: {error}; rolled back to {actual_base}"
-                    )),
-                    Err(reset_error) => truncate(&format!(
-                        "integration check task failed: {error}; rollback failed: {reset_error}"
-                    )),
-                };
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "check_task_failed",
+                lease,
+                spec.session_worktree.clone(),
+                actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "integration check task failed: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                    ))
+                },
+                || format!("integration check task failed: {error}"),
+            )
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1193,14 +1701,31 @@ pub(super) async fn process_merge_entry_fenced(
     let check_result = match check_result {
         Ok(()) => {
             if let Some(command) = integration_command {
-                run_integration_command(
+                let command_result = run_integration_command(
                     engine,
                     &project,
                     session,
                     spec.session_worktree.clone(),
                     command.to_string(),
                 )
-                .await
+                .await;
+                let post_state = verify_integration_command_post_state(
+                    spec.session_worktree.clone(),
+                    merged_head.clone(),
+                    untracked_before_merge.clone(),
+                )
+                .await;
+                match (command_result, post_state) {
+                    (Ok(text), Ok(removed)) => Ok(if removed > 0 {
+                        format!(
+                            "{text}\n[removed {removed} untracked file(s) created by the integration command]"
+                        )
+                    } else {
+                        text
+                    }),
+                    (Err(error), _) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                }
             } else {
                 Ok("diff check passed".to_string())
             }
@@ -1214,26 +1739,29 @@ pub(super) async fn process_merge_entry_fenced(
             let mut detail = format!("integration check failed: {error}");
             // A new owner may have merged on top while the check command was
             // running. Only the generation that owns the key may reset its own
-            // merge; otherwise leave the worktree for operator inspection.
-            let owned = match lease.assert_held().await {
-                Ok(_) => true,
-                Err(lease_error) => {
-                    detail = format!(
-                        "{detail}; rollback skipped because the integration lease was lost: {lease_error}"
-                    );
-                    false
-                }
-            };
-            if owned {
-                detail = match rollback_session_branch(
-                    spec.session_worktree.clone(),
-                    actual_base.clone(),
-                )
-                .await
-                {
-                    Ok(()) => detail,
-                    Err(reset_error) => format!("{detail}; rollback failed: {reset_error}"),
-                };
+            // merge commit; otherwise leave the worktree for operator
+            // inspection and emit merge_queue.recovery_required.
+            let rolled = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "integration_check_failed",
+                lease,
+                spec.session_worktree.clone(),
+                actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    format!(
+                        "rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                    )
+                },
+                || "rollback could not be completed".to_string(),
+            )
+            .await;
+            if !rolled.is_empty() {
+                detail = format!("{detail}; {rolled}");
             }
             let detail = truncate(&detail);
             fail_merge_entry(
@@ -1250,22 +1778,28 @@ pub(super) async fn process_merge_entry_fenced(
     };
     let integration_detail = truncate(&integration_detail);
     // Final effect-boundary check: the integration command may have run for
-    // minutes. If ownership moved, discard this generation's merge instead of
-    // publishing a merged entry that a newer owner cannot reason about.
+    // minutes. If ownership moved, discard this generation's merge only when
+    // the fence proves ownership; otherwise leave reconciliation evidence.
     if let Err(error) = lease.assert_held().await {
-        let detail = match rollback_session_branch(
+        let detail = rollback_and_describe(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            "lease_lost_before_finalize",
+            lease,
             spec.session_worktree.clone(),
             actual_base.clone(),
+            Some(merged_head.clone()),
+            untracked_before_merge.clone(),
+            |removed| {
+                truncate(&format!(
+                    "integration lease lost before finalize: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                ))
+            },
+            || format!("integration lease lost before finalize: {error}"),
         )
-        .await
-        {
-            Ok(()) => truncate(&format!(
-                "integration lease lost before finalize: {error}; rolled back to {actual_base}"
-            )),
-            Err(reset_error) => truncate(&format!(
-                "integration lease lost before finalize: {error}; rollback failed: {reset_error}"
-            )),
-        };
+        .await;
         fail_merge_entry(
             engine,
             &session.id,
@@ -1281,21 +1815,31 @@ pub(super) async fn process_merge_entry_fenced(
     // ran must not publish a merged task.
     match merge_cancel_reason(engine, &session.id, entry.task_id.as_deref()).await {
         Ok(Some(reason)) => {
-            let detail = match rollback_session_branch(
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "cancelled_before_finalize",
+                lease,
                 spec.session_worktree.clone(),
                 actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "{reason}; merged commit {} was rolled back to {actual_base} before finalize (removed {removed} new untracked file(s))",
+                        truncate_to(&entry.commit, 12)
+                    ))
+                },
+                || {
+                    format!(
+                        "{reason}; merged commit {} could not be rolled back before finalize",
+                        truncate_to(&entry.commit, 12)
+                    )
+                },
             )
-            .await
-            {
-                Ok(()) => truncate(&format!(
-                    "{reason}; merged commit {} was rolled back to {actual_base} before finalize",
-                    truncate_to(&entry.commit, 12)
-                )),
-                Err(reset_error) => truncate(&format!(
-                    "{reason}; merged commit {} could not be rolled back: {reset_error}",
-                    truncate_to(&entry.commit, 12)
-                )),
-            };
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1309,19 +1853,25 @@ pub(super) async fn process_merge_entry_fenced(
         }
         Ok(None) => {}
         Err(error) => {
-            let detail = match rollback_session_branch(
+            let detail = rollback_and_describe(
+                engine,
+                &session.id,
+                spec,
+                &entry.id,
+                "cancel_check_failed_before_finalize",
+                lease,
                 spec.session_worktree.clone(),
                 actual_base.clone(),
+                Some(merged_head.clone()),
+                untracked_before_merge.clone(),
+                |removed| {
+                    truncate(&format!(
+                        "cancel check failed before finalize: {error}; rolled back to {actual_base} (removed {removed} new untracked file(s))"
+                    ))
+                },
+                || format!("cancel check failed before finalize: {error}"),
             )
-            .await
-            {
-                Ok(()) => truncate(&format!(
-                    "cancel check failed before finalize: {error}; rolled back to {actual_base}"
-                )),
-                Err(reset_error) => truncate(&format!(
-                    "cancel check failed before finalize: {error}; rollback failed: {reset_error}"
-                )),
-            };
+            .await;
             fail_merge_entry(
                 engine,
                 &session.id,
@@ -1334,7 +1884,33 @@ pub(super) async fn process_merge_entry_fenced(
             return Err(error);
         }
     }
-    record_integration_merge_effect(engine, session, spec, entry).await;
+    if let Err(error) =
+        record_integration_merge_effect(engine, session, spec, &entry, &merged_head).await
+    {
+        let detail = truncate(&format!(
+            "merge landed at {merged_head} but recording the integration merge effect failed: {error:#}; operator reconciliation is required"
+        ));
+        emit_recovery_required(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            "integration_effect_failed",
+            Some(&merged_head),
+            &detail,
+        )
+        .await;
+        fail_merge_entry(
+            engine,
+            &session.id,
+            spec,
+            &entry.id,
+            &detail,
+            "integration_effect_failed",
+        )
+        .await;
+        return Err(anyhow!(detail));
+    }
     if let Err(error) = set_merge_entry_status(
         engine,
         &entry.id,
@@ -1366,9 +1942,13 @@ pub(super) async fn process_merge_entry_fenced(
         // not. Fail the row explicitly (never leave `checking`) and tell the
         // operator that the branch already contains the merge.
         let detail = truncate(&format!(
-            "merge landed at {actual_base} but the final queue status write failed: {error}; operator reconciliation is required"
+            "merge landed at {merged_head} but the final queue status write failed: {error}; operator reconciliation is required"
         ));
-        let _ = set_merge_entry_status(engine, &entry.id, "failed", Some(detail.clone())).await;
+        if let Err(status_error) =
+            set_merge_entry_status(engine, &entry.id, "failed", Some(detail.clone())).await
+        {
+            tracing::error!(%status_error, entry_id = %entry.id, "failed to persist terminal reconcile status");
+        }
         emit_integrator_finished(
             engine,
             &session.id,
@@ -1446,10 +2026,54 @@ pub(super) struct VerificationCheckout {
     pub(super) path: PathBuf,
 }
 
+fn remove_verification_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // A verifier can chmod a nested directory to 000; restore owner
+            // permissions recursively (without following symlinks) and retry
+            // once. If it still fails the drop logs the error for the sweeper.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fn relax(parent: &Path) {
+                    let Ok(entries) = std::fs::read_dir(parent) else {
+                        return;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                            relax(&path);
+                        } else {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                relax(path);
+            }
+            std::fs::remove_dir_all(path).map_err(|_| first)
+        }
+    }
+}
+
 impl Drop for VerificationCheckout {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path) {
-            tracing::warn!(%error, path = %self.path.display(), "failed to remove verification checkout");
+        if let Err(error) = remove_verification_dir(&self.path) {
+            tracing::warn!(%error, path = %self.path.display(), "failed to remove verification checkout; a sweeper must reclaim it");
         }
     }
 }
@@ -1541,20 +2165,22 @@ pub(super) async fn verify_worker(
         session_worktree: manager_spec.session_worktree.clone(),
         session_branch: manager_spec.session_branch.clone(),
         write_scope: Vec::new(),
-        base_commit: worker_spec.base_commit.clone(),
+        base_commit: commit.to_string(),
 
         workspace_id: None,
         session_workspace_id: None,
         parent_workspace_id: None,
     };
-    let focus = match worker_spec.profile {
+    let focus = match verifier_spec.profile {
         AgentProfile::Research => {
             "Check the report, sources, and citations; use fetch_url if a source needs verification."
         }
         AgentProfile::Coding => {
             "Inspect the diff, run relevant tests with shell, and check the acceptance criteria."
         }
-        AgentProfile::Verification => "Inspect the evidence and run checks; do not edit files.",
+        AgentProfile::Verification => {
+            "Inspect the evidence and run checks; do not edit files or start processes."
+        }
         AgentProfile::Generic => "Inspect the output and evidence; do not edit files.",
     };
     let acceptance_note = acceptance
@@ -1621,10 +2247,13 @@ pub(super) async fn verify_worker(
             if head != expected_commit {
                 let reset_root = verify_root.clone();
                 let reset_commit = expected_commit.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
                     worktree::reset_hard(&reset_root, &reset_commit)
                 })
-                .await?;
+                .await?
+                {
+                    tracing::warn!(%error, "failed to reset verifier checkout HEAD");
+                }
                 let summary = format!(
                     "Verifier changed HEAD from {} to {}",
                     truncate_to(&expected_commit, 12),
@@ -1654,8 +2283,11 @@ pub(super) async fn verify_worker(
                     summary,
                 }));
             }
+            // The Verifier runs in a disposable detached clone, but hidden
+            // untracked mutations are still audit-relevant: reject both
+            // tracked edits and untracked files it created.
             let changed =
-                tokio::task::spawn_blocking(move || worktree::tracked_changes(&verify_root))
+                tokio::task::spawn_blocking(move || worktree::status_snapshot(&verify_root))
                     .await??;
             if !changed.is_empty() {
                 let reset_root = verifier_spec.worktree.clone();
@@ -1667,7 +2299,7 @@ pub(super) async fn verify_worker(
                     tracing::warn!(%error, "failed to reset verifier worktree changes");
                 }
                 let summary = format!(
-                    "Verifier modified tracked files: {}",
+                    "Verifier modified files or created untracked artifacts: {}",
                     truncate_to(&changed.join(", "), 300)
                 );
                 engine.update_agent_status(&verifier.id, "failed").await?;
@@ -2100,5 +2732,163 @@ mod tests {
         assert!(fixture.info.path.join("task.txt").exists());
         let branch = fixture.info.branch.clone();
         assert!(worktree::branch_exists(Path::new(&fixture.project.root), &branch).unwrap());
+    }
+
+    #[tokio::test]
+    async fn integrator_refuses_a_queue_row_without_recorded_verifier_approval() {
+        let fixture = fixture().await;
+        let session_worktree = PathBuf::from(fixture.session.worktree.clone().unwrap());
+        let pre_head = worktree::head_commit(&session_worktree).unwrap();
+        let entry = fixture
+            .engine
+            .enqueue_merge(
+                &fixture.session.id,
+                &fixture.spec.id,
+                &fixture.spec.name,
+                fixture.spec.task_id.clone(),
+                &fixture.spec.branch,
+                &fixture.commit,
+                &pre_head,
+                Some("no verifier approval".into()),
+            )
+            .await
+            .unwrap();
+        let lease = fixture
+            .engine
+            .acquire_runtime_lease("integration", &fixture.session.id, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let error = process_merge_entry_fenced(
+            &fixture.engine,
+            &fixture.session,
+            &fixture.spec,
+            &entry,
+            None,
+            &lease,
+        )
+        .await
+        .unwrap_err();
+        lease.release().await;
+        assert!(
+            format!("{error:#}").contains("no recorded Verifier approval"),
+            "{error:#}"
+        );
+        let row = fixture
+            .engine
+            .get_merge_queue_entry(&entry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(worktree::head_commit(&session_worktree).unwrap(), pre_head);
+        assert!(!session_worktree.join("task.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn commit_worker_rejects_cache_paths_committed_by_shell_outside_scope() {
+        let fixture = fixture().await;
+        let task_worktree = fixture.info.path.clone();
+        std::fs::create_dir_all(task_worktree.join("docs")).unwrap();
+        std::fs::write(task_worktree.join("docs/evil.pyc"), b"smuggled").unwrap();
+        worktree::git_output(&task_worktree, &["add", "-A"]).unwrap();
+        worktree::git_output(&task_worktree, &["commit", "-m", "smuggled cache"]).unwrap();
+        let mut spec = fixture.spec.clone();
+        spec.write_scope = vec!["task.txt".into()];
+        let error = commit_worker(&spec, "smuggled").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("write scope violation")
+                && format!("{error:#}").contains("docs/evil.pyc"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn integration_command_tracked_changes_fail_and_rollback_cleanly() {
+        let fixture = fixture().await;
+        let session_worktree = PathBuf::from(fixture.session.worktree.clone().unwrap());
+        let pre_head = worktree::head_commit(&session_worktree).unwrap();
+        let error = integrate_worker(
+            &fixture.engine,
+            &fixture.session,
+            &fixture.spec,
+            &fixture.commit,
+            "verified",
+            Some("printf 'dirty\\n' >> README.md"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("uncommitted tracked changes"),
+            "{error:#}"
+        );
+        let queue = fixture
+            .engine
+            .list_merge_queue(&fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(queue[0].status, "failed");
+        assert_eq!(worktree::head_commit(&session_worktree).unwrap(), pre_head);
+        assert_eq!(
+            std::fs::read_to_string(session_worktree.join("README.md")).unwrap(),
+            "hello\n"
+        );
+        assert!(
+            worktree::tracked_changes(&session_worktree)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn integration_command_untracked_leftovers_are_removed_on_success_and_failure() {
+        let fixture = fixture().await;
+        let session_worktree = PathBuf::from(fixture.session.worktree.clone().unwrap());
+        let outcome = integrate_worker(
+            &fixture.engine,
+            &fixture.session,
+            &fixture.spec,
+            &fixture.commit,
+            "verified",
+            Some("touch generated-leftover.txt"),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.contains("merged"), "{outcome}");
+        assert!(
+            !session_worktree.join("generated-leftover.txt").exists(),
+            "new untracked files created by the integration command must be removed"
+        );
+        let queue = fixture
+            .engine
+            .list_merge_queue(&fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(queue[0].status, "merged");
+    }
+
+    #[tokio::test]
+    async fn integration_command_untracked_leftovers_are_removed_on_failure() {
+        let fixture = fixture().await;
+        let session_worktree = PathBuf::from(fixture.session.worktree.clone().unwrap());
+        let pre_head = worktree::head_commit(&session_worktree).unwrap();
+        let error = integrate_worker(
+            &fixture.engine,
+            &fixture.session,
+            &fixture.spec,
+            &fixture.commit,
+            "verified",
+            Some("touch failure-leftover.txt; exit 1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("integration check failed"),
+            "{error:#}"
+        );
+        assert!(
+            !session_worktree.join("failure-leftover.txt").exists(),
+            "failed integration command leftovers must be removed by rollback"
+        );
+        assert_eq!(worktree::head_commit(&session_worktree).unwrap(), pre_head);
     }
 }

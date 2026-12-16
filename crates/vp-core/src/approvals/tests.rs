@@ -161,6 +161,76 @@ fn escalate_template_forces_a_human_without_approving() {
     );
     assert!(matches!(evaluation.decision, ApprovalDecision::Ask { .. }));
     assert_eq!(evaluation.source, ApprovalDecisionSource::TemplateEscalate);
+    let strict = evaluate(
+        &[template("escalate", "run_project_task", "escalate")],
+        &[],
+        "run_project_task",
+        &json!({"kind": "test"}),
+        RiskLevel::WorkspaceWrite,
+        ApprovalMode::Strict,
+        false,
+    );
+    assert!(matches!(strict.decision, ApprovalDecision::Ask { .. }));
+    assert_eq!(strict.source, ApprovalDecisionSource::TemplateEscalate);
+}
+
+#[test]
+fn escalate_template_denies_immediately_in_unattended() {
+    let evaluation = evaluate(
+        &[template("escalate", "run_project_task", "escalate")],
+        &[],
+        "run_project_task",
+        &json!({"kind": "test"}),
+        RiskLevel::WorkspaceWrite,
+        ApprovalMode::Unattended,
+        false,
+    );
+    assert!(matches!(evaluation.decision, ApprovalDecision::Deny { .. }));
+    assert_eq!(evaluation.source, ApprovalDecisionSource::TemplateEscalate);
+    assert!(
+        evaluation.decision.reason().contains("unattended"),
+        "{}",
+        evaluation.decision.reason()
+    );
+}
+
+#[test]
+fn high_risk_escalate_templates_match_every_risk_level() {
+    for risk in [RiskLevel::HostState, RiskLevel::Destructive] {
+        let mut configured = template("escalate-high", "shell", "escalate");
+        configured.risk_levels = vec![risk.as_str().to_string()];
+        let smart = evaluate(
+            &[configured.clone()],
+            &[],
+            "shell",
+            &json!({"command": "osascript -e 'tell application \"Finder\" to quit'"}),
+            risk,
+            ApprovalMode::Smart,
+            false,
+        );
+        assert!(matches!(smart.decision, ApprovalDecision::Ask { .. }));
+        assert_eq!(smart.source, ApprovalDecisionSource::TemplateEscalate);
+
+        let unattended = evaluate(
+            &[configured],
+            &[],
+            "shell",
+            &json!({"command": "osascript -e 'tell application \"Finder\" to quit'"}),
+            risk,
+            ApprovalMode::Unattended,
+            false,
+        );
+        assert!(matches!(unattended.decision, ApprovalDecision::Deny { .. }));
+        assert_eq!(unattended.source, ApprovalDecisionSource::TemplateEscalate);
+    }
+    assert_eq!(
+        validate_risk_levels(
+            &["destructive".to_string()],
+            ApprovalTemplateAction::Escalate
+        )
+        .unwrap(),
+        vec!["destructive".to_string()]
+    );
 }
 
 #[test]

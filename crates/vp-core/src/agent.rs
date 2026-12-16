@@ -780,6 +780,53 @@ pub(in crate::agent) async fn arm_session_preemption(
     Ok(())
 }
 
+/// Build the run-local [`SessionBudget`] from the persisted effective budget
+/// view. Every run/manual-entry path shares this helper so Auto effective
+/// limits, operator top-ups, unlimited toggles, cumulative wall-clock state,
+/// and scaling slots reach manual compaction, cache warm, restore preflight,
+/// plan resume, and journal snapshots — not only the top-level run loop.
+pub(in crate::agent) async fn load_session_budget(
+    engine: &Engine,
+    session: &Session,
+    config: Option<&AgentConfig>,
+) -> Result<SessionBudget> {
+    let status = engine.session_budget(&session.id).await?;
+    let (managers, workers, labour) = config
+        .map(|config| (config.max_managers, config.max_workers, config.max_labour))
+        .unwrap_or((4, 6, 12));
+    let mut budget = SessionBudget::new(
+        session.token_budget,
+        session.tokens_in + session.tokens_out,
+        AgentCaps {
+            managers,
+            workers,
+            labour,
+        },
+    )
+    .with_cost(session.cost_budget_usd, session.cost_spent_usd)
+    .with_time(session.time_budget_secs)
+    .with_unlimited_flag(engine.unlimited_flag(&session.id, session.unlimited))
+    .with_scaling_slots(engine.scaling_slots(
+        &session.id,
+        &session.project_id,
+        workers,
+        labour,
+    ));
+    let elapsed_secs = status
+        .state
+        .as_ref()
+        .map(|state| state.elapsed_secs)
+        .unwrap_or(0);
+    if elapsed_secs > 0 {
+        budget = budget.with_cumulative_elapsed(elapsed_secs);
+    }
+    budget.apply_status(&status);
+    if status.remaining_secs.is_some() {
+        budget.set_remaining_time(status.remaining_secs);
+    }
+    Ok(budget)
+}
+
 /// Daemon-wide session admission with explicit priority. Higher priority runs
 /// are admitted first; ties prefer a different session/project from the last
 /// admitted one so one project cannot monopolize all slots.
@@ -1125,15 +1172,24 @@ pub(in crate::agent) async fn pause_for_resource_block(
                 .get("rescue")
                 .and_then(|rescue| rescue.get("grant_id"))
                 .and_then(|value| value.as_str())
-                && let Err(error) = engine.consume_rescue_grant(&session.id, grant_id).await
             {
-                tracing::error!(
-                    %error,
-                    session_id = %session.id,
-                    grant_id,
-                    "failed to persist rescue grant receipt; stopping the turn"
-                );
-                return Ok(false);
+                match engine.consume_rescue_grant(&session.id, grant_id).await {
+                    Ok(true) => {}
+                    // Another concurrent boundary consumed, or the grant
+                    // expired/stopped matching after the decision was built.
+                    // Re-evaluate the governor instead of proceeding on a
+                    // released reserve without a one-shot receipt.
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            session_id = %session.id,
+                            grant_id,
+                            "failed to persist rescue grant receipt; stopping the turn"
+                        );
+                        return Ok(false);
+                    }
+                }
             }
             return Ok(true);
         };
@@ -1172,14 +1228,20 @@ pub(in crate::agent) async fn pause_for_resource_block(
                 }),
             )
             .await?;
-        control.pause();
-        // Operator decision time must not consume the wall-clock budget or
-        // race a preemption timer armed before the pause.
-        if !budget.is_clock_paused() {
-            budget.pause_clock();
+        {
+            let finalized = control.finalized.lock().await;
+            if finalized.is_some() {
+                return Ok(false);
+            }
+            control.pause();
+            // Operator decision time must not consume the wall-clock budget or
+            // race a preemption timer armed before the pause.
+            if !budget.is_clock_paused() {
+                budget.pause_clock();
+            }
+            control.arm_preemption_deadline(None, control.preemption_policy());
+            engine.update_session_status(&session.id, "paused").await?;
         }
-        control.arm_preemption_deadline(None, control.preemption_policy());
-        engine.update_session_status(&session.id, "paused").await?;
         let resumed = wait_for_task_resume(engine, &session.id, spec, control).await?;
         budget.resume_clock();
         control.arm_preemption_deadline(budget.wall_clock_deadline(), control.preemption_policy());
@@ -1188,7 +1250,9 @@ pub(in crate::agent) async fn pause_for_resource_block(
         }
         // Repair the pause/resume status race: an operator resume can land
         // between `control.pause()` and the status write above.
-        engine.update_session_status(&session.id, "running").await?;
+        if !control.is_paused() && !control.is_cancelled() && !control.is_preempted() {
+            engine.update_session_status(&session.id, "running").await?;
+        }
         // Re-evaluate before the provider call. A resume without a resource
         // change (no top-up, unchanged attention cap) must not bypass the
         // block; a real resource change releases it. This loop is operator
@@ -1197,15 +1261,22 @@ pub(in crate::agent) async fn pause_for_resource_block(
 }
 
 async fn wait_for_cancel(control: &RunControl) {
-    if control.is_cancelled() || control.is_preempted() {
-        return;
-    }
+    // Subscribe before checking the current value so a cancellation between
+    // an initial check and subscribing cannot be lost. If it already fired,
+    // the borrowed value is true immediately; otherwise the receiver was
+    // registered before the check and will observe every later send.
     let mut cancelled = control.subscribe();
     let preempt = control.preempt.clone();
+    if *cancelled.borrow() || control.is_cancelled() || control.is_preempted() {
+        return;
+    }
     tokio::select! {
         _ = async {
             loop {
-                if cancelled.changed().await.is_err() || control.is_cancelled() {
+                if cancelled.changed().await.is_err() {
+                    break;
+                }
+                if *cancelled.borrow() || control.is_cancelled() {
                     break;
                 }
             }
@@ -1353,7 +1424,6 @@ impl AgentRole {
                         | "remote_read"
                         | "remote_list"
                         | "remote_git"
-                        | "remote_exec"
                 ) || (profile == AgentProfile::Research
                     && matches!(name, "fetch_url" | "web_search"))
             }
@@ -1871,6 +1941,39 @@ fn limit_increased<T: PartialOrd + Copy>(previous: Option<T>, next: Option<T>) -
     }
 }
 
+/// Runtime-enforced token limit: the effective allowance, independently capped
+/// by a retained hard cap. A hard-cap-only legacy/fixed row still enforces the
+/// cap at pre-flight instead of being unbounded.
+fn effective_token_limit(status: &SessionBudgetStatus) -> Option<u64> {
+    match (status.effective_token_budget, status.hard_token_cap) {
+        (Some(effective), Some(hard)) => Some(effective.min(hard)),
+        (Some(effective), None) => Some(effective),
+        (None, Some(hard)) => Some(hard),
+        (None, None) => None,
+    }
+}
+
+fn effective_cost_limit(status: &SessionBudgetStatus) -> Option<f64> {
+    match (status.effective_cost_budget_usd, status.hard_cost_cap_usd) {
+        (Some(effective), Some(hard)) => Some(effective.min(hard)),
+        (Some(effective), None) => Some(effective),
+        (None, Some(hard)) => Some(hard),
+        (None, None) => None,
+    }
+}
+
+fn effective_time_limit(status: &SessionBudgetStatus) -> Option<u64> {
+    match (
+        status.effective_time_budget_secs,
+        status.hard_wall_clock_secs,
+    ) {
+        (Some(effective), Some(hard)) => Some(effective.min(hard)),
+        (Some(effective), None) => Some(effective),
+        (None, Some(hard)) => Some(hard),
+        (None, None) => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AgentCaps {
     managers: usize,
@@ -1880,11 +1983,17 @@ struct AgentCaps {
 
 struct BudgetState {
     spent: u64,
+    /// Persisted spend reconciled from the session row (other agents, service
+    /// runs, unlimited/unbounded calls, or external usage records). Kept
+    /// separate from local settled spend so `max(local, persisted)` avoids both
+    /// under-counting and double-counting a call persisted just before settle.
+    persisted_tokens: u64,
     /// Tokens held by in-flight provider calls. Reservations count against the
     /// limit before the request starts, so concurrent agents cannot all pass
     /// the same pre-flight check and overshoot by a full batch.
     reserved_tokens: u64,
     cost_spent: f64,
+    persisted_cost_spent: f64,
     reserved_cost: f64,
     managers: usize,
     workers: usize,
@@ -1938,8 +2047,10 @@ impl SessionBudget {
             scaling_slots: None,
             state: Mutex::new(BudgetState {
                 spent,
+                persisted_tokens: 0,
                 reserved_tokens: 0,
                 cost_spent: 0.0,
+                persisted_cost_spent: 0.0,
                 reserved_cost: 0.0,
                 managers: 0,
                 workers: 0,
@@ -2009,13 +2120,15 @@ impl SessionBudget {
     }
 
     /// Apply a persisted effective-budget view after an operator top-up or an
-    /// auto extension. Token/cost spend, reservations, and the cumulative
-    /// wall-clock base are deliberately preserved.
+    /// auto extension. Local settled spend, reservations, and the cumulative
+    /// wall-clock base are deliberately preserved; persisted spend is
+    /// reconciled separately so calls made while unlimited or token-unbounded
+    /// (and external usage records) count against a later enforced limit.
     fn apply_status(&self, status: &SessionBudgetStatus) {
         let next = BudgetLimits {
-            token: status.effective_token_budget,
-            cost: status.effective_cost_budget_usd,
-            time: status.effective_time_budget_secs.map(Duration::from_secs),
+            token: effective_token_limit(status),
+            cost: effective_cost_limit(status),
+            time: effective_time_limit(status).map(Duration::from_secs),
         };
         let previous = self.limits_snapshot();
         if let Ok(mut limits) = self.limits.lock() {
@@ -2023,6 +2136,10 @@ impl SessionBudget {
         }
         self.unlimited.store(status.unlimited, Ordering::SeqCst);
         if let Ok(mut state) = self.state.lock() {
+            state.persisted_tokens = state.persisted_tokens.max(status.spent_tokens);
+            if status.spent_cost_usd.is_finite() && status.spent_cost_usd > 0.0 {
+                state.persisted_cost_spent = state.persisted_cost_spent.max(status.spent_cost_usd);
+            }
             if limit_increased(previous.token, next.token) {
                 state.warned_tokens = false;
             }
@@ -2072,7 +2189,8 @@ impl SessionBudget {
         let cost_limit = self.cost_limit();
         if let Ok(mut state) = self.state.lock() {
             state.cost_spent += cost.max(0.0);
-            return !unlimited && cost_limit.is_some_and(|limit| state.cost_spent >= limit);
+            let effective = state.cost_spent.max(state.persisted_cost_spent);
+            return !unlimited && cost_limit.is_some_and(|limit| effective > limit);
         }
         true
     }
@@ -2086,9 +2204,9 @@ impl SessionBudget {
             return Some("tokens");
         }
         if let Ok(state) = self.state.lock()
-            && limits
-                .cost
-                .is_some_and(|limit| state.cost_spent + state.reserved_cost >= limit)
+            && limits.cost.is_some_and(|limit| {
+                state.cost_spent.max(state.persisted_cost_spent) + state.reserved_cost >= limit
+            })
         {
             return Some("cost");
         }
@@ -2105,14 +2223,14 @@ impl SessionBudget {
         let limits = self.limits_snapshot();
         let mut state = self.state.lock().ok()?;
         if let Some(limit) = limits.token
-            && state.spent >= limit.saturating_mul(8) / 10
+            && state.spent.max(state.persisted_tokens) >= limit.saturating_mul(8) / 10
             && !state.warned_tokens
         {
             state.warned_tokens = true;
             return Some("tokens");
         }
         if let Some(limit) = limits.cost
-            && state.cost_spent + state.reserved_cost >= limit * 0.8
+            && state.cost_spent.max(state.persisted_cost_spent) + state.reserved_cost >= limit * 0.8
             && !state.warned_cost
         {
             state.warned_cost = true;
@@ -2129,7 +2247,10 @@ impl SessionBudget {
     }
 
     fn spent(&self) -> u64 {
-        self.state.lock().map(|state| state.spent).unwrap_or(0)
+        self.state
+            .lock()
+            .map(|state| state.spent.max(state.persisted_tokens))
+            .unwrap_or(0)
     }
 
     fn reserved_tokens(&self) -> u64 {
@@ -2146,7 +2267,7 @@ impl SessionBudget {
     fn cost_spent(&self) -> f64 {
         self.state
             .lock()
-            .map(|state| state.cost_spent)
+            .map(|state| state.cost_spent.max(state.persisted_cost_spent))
             .unwrap_or(0.0)
     }
 
@@ -2277,7 +2398,7 @@ impl SessionBudget {
         let state = self.state.lock().ok()?;
         Some(
             limit
-                .saturating_sub(state.spent)
+                .saturating_sub(state.spent.max(state.persisted_tokens))
                 .saturating_sub(state.reserved_tokens),
         )
     }
@@ -2288,7 +2409,10 @@ impl SessionBudget {
         }
         let limit = self.token_limit()?;
         let mut state = self.state.lock().ok()?;
-        let committed = state.spent.saturating_add(state.reserved_tokens);
+        let committed = state
+            .spent
+            .max(state.persisted_tokens)
+            .saturating_add(state.reserved_tokens);
         if committed.saturating_add(amount) > limit {
             return None;
         }
@@ -2331,7 +2455,7 @@ impl SessionBudget {
             return Ok(None);
         }
         let mut state = self.state.lock().map_err(|_| ())?;
-        let committed = state.cost_spent + state.reserved_cost;
+        let committed = state.cost_spent.max(state.persisted_cost_spent) + state.reserved_cost;
         if committed + estimate > limit {
             return Err(());
         }
@@ -2674,7 +2798,13 @@ impl AutoBudgetRuntime {
             .pause(engine, session, control, budget, reason, status, details)
             .await
         {
-            let _ = engine.update_agent_status(&spec.id, "failed").await;
+            if let Err(status_error) = engine.update_agent_status(&spec.id, "failed").await {
+                tracing::warn!(
+                    %status_error,
+                    agent_id = %spec.id,
+                    "failed to mark the agent failed after an auto-budget pause error"
+                );
+            }
             return Err(error);
         }
         // Stop the active wall clock before the wait. The guard keeps repeated
@@ -2692,13 +2822,20 @@ impl AutoBudgetRuntime {
         if !resumed {
             return Ok(false);
         }
-        if engine
-            .list_agents(&session.id)
-            .await?
-            .iter()
-            .any(|agent| agent.id == spec.id)
-        {
-            engine.update_agent_status(&spec.id, "running").await?;
+        // Repair the auto-pause/operator-resume status race. The serialized
+        // pause writes `paused` under `finalized`; an operator resume can still
+        // land immediately after that lock is released, so re-assert the
+        // running projection when the run is active again.
+        if !control.is_paused() && !control.is_cancelled() && !control.is_preempted() {
+            engine.update_session_status(&session.id, "running").await?;
+            if engine
+                .list_agents(&session.id)
+                .await?
+                .iter()
+                .any(|agent| agent.id == spec.id)
+            {
+                engine.update_agent_status(&spec.id, "running").await?;
+            }
         }
         if self.owns_turns {
             self.clear_paused_after_operator_resume(engine, &session.id)
@@ -2729,6 +2866,16 @@ impl AutoBudgetRuntime {
         self.state.elapsed_secs = self.state.elapsed_secs.max(budget.elapsed_secs());
         if let Some(status) = status {
             self.state.last_forecast = Some(status.forecast.clone());
+        }
+        // Serialize the pause state transition and the persisted status with
+        // operator pause/resume/finalize (all take `control.finalized`). Without
+        // this lock an operator resume can write `running` and then be
+        // overwritten by this pause's `paused` status write.
+        let finalized = control.finalized.lock().await;
+        if finalized.is_some() {
+            anyhow::bail!(
+                "run was already finalized before the auto-budget pause could be recorded"
+            );
         }
         control.pause();
         // A non-owner runtime (Worker/Labour/Verifier) must never write its
@@ -2772,6 +2919,7 @@ impl AutoBudgetRuntime {
             )
             .await?;
         engine.update_session_status(&session.id, "paused").await?;
+        drop(finalized);
         Ok(())
     }
 
@@ -3005,6 +3153,7 @@ impl AutoBudgetRuntime {
     pub(in crate::agent) async fn ensure_request_fits(
         &mut self,
         engine: &Engine,
+        config: &AgentConfig,
         session: &Session,
         spec: &AgentSpec,
         control: &RunControl,
@@ -3072,59 +3221,42 @@ impl AutoBudgetRuntime {
                 }
             }
 
-            if !self.owns_turns {
-                if let Some(remaining) = status.remaining_cost_usd {
-                    let estimate = status.forecast.avg_cost_usd_per_call;
-                    let available = (remaining - budget.reserved_cost()).max(0.0);
-                    let short = if estimate.is_finite() && estimate > 0.0 {
-                        // The forecast is the average of recent calls, so one
-                        // more call at that average is the conservative fit.
-                        available + f64::EPSILON < estimate
-                    } else {
-                        // No usable price sample: only an exhausted cost
-                        // budget is an unambiguous cap hit.
-                        available <= 0.0
-                    };
-                    if short {
-                        if status.hard_cost_cap_usd.is_none() {
-                            let details = self.request_fit_pause_details(
-                                &["cost"],
-                                needed,
-                                &status,
-                                budget.reserved_tokens(),
-                            );
-                            if !self
-                                .pause_and_wait(
-                                    engine,
-                                    session,
-                                    spec,
-                                    control,
-                                    budget,
-                                    "budget_cap",
-                                    Some(&status),
-                                    details,
-                                )
-                                .await?
-                            {
-                                return Ok(false);
-                            }
-                            continue;
-                        }
-                        let required = if estimate.is_finite() && estimate > 0.0 {
-                            (estimate - available).max(0.01)
-                        } else {
-                            0.01
-                        };
-                        request.requested_cost_extension_usd = Some(required);
-                        missing.push("cost");
-                    }
-                }
-                if let Some(remaining) = status.remaining_secs
-                    && remaining < MIN_CHILD_REQUEST_TIME_RUNWAY_SECS
-                {
-                    if status.hard_wall_clock_secs.is_none() {
+            // Cost and wall-clock request-fit applies to every role, including
+            // the top-level Leader. The before-turn runway extension can miss
+            // the first call of a fresh Auto session (no forecast cost sample
+            // yet) or a hard cap reached between boundary checks, which would
+            // otherwise turn into a generic BudgetExceeded instead of an
+            // Auto extension/pause.
+            let prices = role_prices(config, spec.role);
+            let request_cost_estimate = usage_cost(input_estimate, min_output, 0, 0, prices);
+            if let Some(remaining) = status.remaining_cost_usd {
+                let forecast = status.forecast.avg_cost_usd_per_call;
+                let forecast = if forecast.is_finite() && forecast > 0.0 {
+                    forecast
+                } else {
+                    0.0
+                };
+                let estimate = forecast.max(if request_cost_estimate.is_finite() {
+                    request_cost_estimate.max(0.0)
+                } else {
+                    0.0
+                });
+                let available = (remaining - budget.reserved_cost()).max(0.0);
+                let short = if estimate > 0.0 {
+                    // The forecast is the average of recent calls and the
+                    // request cost estimate covers the first call before any
+                    // forecast exists; one more call must fit the stricter of
+                    // the two.
+                    available + f64::EPSILON < estimate
+                } else {
+                    // No usable price sample: only an exhausted cost budget is
+                    // an unambiguous cap hit.
+                    available <= 0.0
+                };
+                if short {
+                    if status.hard_cost_cap_usd.is_none() {
                         let details = self.request_fit_pause_details(
-                            &["time"],
+                            &["cost"],
                             needed,
                             &status,
                             budget.reserved_tokens(),
@@ -3146,10 +3278,54 @@ impl AutoBudgetRuntime {
                         }
                         continue;
                     }
-                    request.requested_wall_clock_extension_secs =
-                        Some(MIN_CHILD_REQUEST_TIME_RUNWAY_SECS - remaining);
-                    missing.push("time");
+                    let required = if estimate > 0.0 {
+                        (estimate - available).max(0.01)
+                    } else {
+                        0.01
+                    };
+                    request.requested_cost_extension_usd = Some(required);
+                    missing.push("cost");
                 }
+            }
+            // The top-level Leader owns the cumulative runway extension in
+            // `before_turn`; request-fit only guards the last second between
+            // boundary checks so a slow decision cannot start a call with an
+            // already-expired clock. Child roles still need a fixed runway
+            // because they never run the Leader turn state machine.
+            let min_time_runway = if self.owns_turns {
+                1
+            } else {
+                MIN_CHILD_REQUEST_TIME_RUNWAY_SECS
+            };
+            if let Some(remaining) = status.remaining_secs
+                && remaining < min_time_runway
+            {
+                if status.hard_wall_clock_secs.is_none() {
+                    let details = self.request_fit_pause_details(
+                        &["time"],
+                        needed,
+                        &status,
+                        budget.reserved_tokens(),
+                    );
+                    if !self
+                        .pause_and_wait(
+                            engine,
+                            session,
+                            spec,
+                            control,
+                            budget,
+                            "budget_cap",
+                            Some(&status),
+                            details,
+                        )
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                request.requested_wall_clock_extension_secs = Some(min_time_runway - remaining);
+                missing.push("time");
             }
 
             if missing.is_empty() {
@@ -3654,7 +3830,7 @@ impl TokenReservation<'_> {
             && self
                 .budget
                 .token_limit()
-                .is_some_and(|limit| state.spent >= limit)
+                .is_some_and(|limit| state.spent.max(state.persisted_tokens) > limit)
     }
 }
 
@@ -3688,7 +3864,7 @@ impl CostReservation<'_> {
             && self
                 .budget
                 .cost_limit()
-                .is_some_and(|limit| state.cost_spent >= limit)
+                .is_some_and(|limit| state.cost_spent.max(state.persisted_cost_spent) > limit)
     }
 }
 
@@ -4077,6 +4253,7 @@ impl PlanBudgetScope {
         }
     }
 
+    #[allow(dead_code)]
     fn requests(
         &self,
         session_id: &str,
@@ -4085,6 +4262,34 @@ impl PlanBudgetScope {
         project: (u64, f64),
         input_price: f64,
         output_price: f64,
+    ) -> Vec<ScopeRequest> {
+        self.requests_with_prices(
+            session_id,
+            task,
+            department,
+            project,
+            input_price,
+            output_price,
+            input_price,
+            input_price,
+        )
+    }
+
+    /// Scope reservations with the full input-side price set. Cache-read and
+    /// cache-write tokens are billed separately by `usage_cost`; reservations
+    /// conservatively price all input at the highest configured input-side
+    /// price so a cache-writing call cannot overshoot a scope cost cap.
+    #[allow(clippy::too_many_arguments)]
+    fn requests_with_prices(
+        &self,
+        session_id: &str,
+        task: (u64, f64),
+        department: (u64, f64),
+        project: (u64, f64),
+        input_price: f64,
+        output_price: f64,
+        cache_read_price: f64,
+        cache_write_price: f64,
     ) -> Vec<ScopeRequest> {
         let mut requests = Vec::new();
         if (self.task_tokens.is_some() || self.task_cost.is_some())
@@ -4102,6 +4307,8 @@ impl PlanBudgetScope {
                 },
                 input_price_per_m: input_price,
                 output_price_per_m: output_price,
+                cache_read_price_per_m: cache_read_price,
+                cache_write_price_per_m: cache_write_price,
             });
         }
         if (self.department_tokens.is_some() || self.department_cost.is_some())
@@ -4119,6 +4326,8 @@ impl PlanBudgetScope {
                 },
                 input_price_per_m: input_price,
                 output_price_per_m: output_price,
+                cache_read_price_per_m: cache_read_price,
+                cache_write_price_per_m: cache_write_price,
             });
         }
         if (self.project_tokens.is_some() || self.project_cost.is_some())
@@ -4136,6 +4345,8 @@ impl PlanBudgetScope {
                 },
                 input_price_per_m: input_price,
                 output_price_per_m: output_price,
+                cache_read_price_per_m: cache_read_price,
+                cache_write_price_per_m: cache_write_price,
             });
         }
         requests
@@ -4382,3 +4593,138 @@ mod auto_budget_runtime_tests;
 #[cfg(test)]
 #[path = "agent/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod budget_accounting_hardening {
+    use super::*;
+
+    fn caps() -> AgentCaps {
+        AgentCaps {
+            managers: 1,
+            workers: 1,
+            labour: 1,
+        }
+    }
+
+    fn status(
+        mode: vp_protocol::types::BudgetMode,
+        effective_token: Option<u64>,
+        hard_token: Option<u64>,
+        spent_tokens: u64,
+        unlimited: bool,
+    ) -> SessionBudgetStatus {
+        SessionBudgetStatus {
+            session_id: "ses-budget".into(),
+            mode,
+            unlimited,
+            effective_token_budget: effective_token,
+            effective_cost_budget_usd: None,
+            effective_time_budget_secs: None,
+            hard_token_cap: hard_token,
+            hard_cost_cap_usd: None,
+            hard_wall_clock_secs: None,
+            spent_tokens,
+            spent_cost_usd: 0.0,
+            elapsed_secs: 0,
+            remaining_tokens: effective_token.map(|budget| budget.saturating_sub(spent_tokens)),
+            remaining_cost_usd: None,
+            remaining_secs: None,
+            policy: None,
+            state: None,
+            forecast: Default::default(),
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn unlimited_spend_reconciles_when_switching_to_a_fixed_limit() {
+        let budget = SessionBudget::new(None, 0, caps());
+        budget.apply_status(&status(BudgetMode::Unlimited, None, None, 0, true));
+        // Calls made while unlimited are persisted by the usage ledger but
+        // never take a local reservation. The next status refresh reconciles
+        // that persisted spend before a fixed limit is enforced.
+        budget.apply_status(&status(BudgetMode::Unlimited, None, None, 500, true));
+        assert_eq!(budget.spent(), 500);
+        assert!(budget.available_tokens().is_none());
+
+        budget.apply_status(&status(BudgetMode::Fixed, Some(600), None, 500, false));
+        assert_eq!(budget.token_limit(), Some(600));
+        assert_eq!(budget.available_tokens(), Some(100));
+        assert!(budget.reserve_tokens(101).is_none());
+        assert!(budget.reserve_tokens(100).is_some());
+    }
+
+    #[test]
+    fn token_unbounded_fixed_spend_reconciles_when_a_limit_is_added() {
+        let budget = SessionBudget::new(None, 0, caps());
+        budget.apply_status(&status(BudgetMode::Fixed, None, None, 0, false));
+        budget.apply_status(&status(BudgetMode::Fixed, None, None, 700, false));
+        assert_eq!(budget.spent(), 700);
+        budget.apply_status(&status(BudgetMode::Fixed, Some(1_000), None, 700, false));
+        assert_eq!(budget.available_tokens(), Some(300));
+        assert!(budget.reserve_tokens(301).is_none());
+        assert!(budget.reserve_tokens(300).is_some());
+    }
+
+    #[test]
+    fn hard_cap_is_an_independent_ceiling_for_fixed_and_hard_only_rows() {
+        let budget = SessionBudget::new(None, 0, caps());
+        budget.apply_status(&status(
+            BudgetMode::Fixed,
+            Some(100_000),
+            Some(1_000),
+            0,
+            false,
+        ));
+        assert_eq!(budget.token_limit(), Some(1_000));
+        budget.apply_status(&status(BudgetMode::Fixed, None, Some(800), 0, false));
+        assert_eq!(budget.token_limit(), Some(800));
+    }
+
+    #[test]
+    fn exact_fit_usage_is_not_treated_as_exceeded() {
+        let budget = SessionBudget::new(None, 0, caps());
+        budget.apply_status(&status(BudgetMode::Fixed, Some(100), None, 0, false));
+        let reservation = budget.reserve_tokens(100).expect("exact fit admitted");
+        assert!(
+            !reservation.settle(100),
+            "an exact-fit response is preserved; only the next call is blocked"
+        );
+        assert!(budget.exhausted(), "the next call boundary stops");
+        assert!(budget.reserve_tokens(1).is_none());
+
+        let cost_budget = SessionBudget::new(None, 0, caps()).with_cost(Some(10.0), 0.0);
+        assert!(!cost_budget.add_cost(10.0));
+        assert_eq!(cost_budget.exceeded_reason(), Some("cost"));
+        assert!(cost_budget.add_cost(0.01));
+    }
+}
+
+#[cfg(test)]
+mod runtime_context_loop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_for_cancel_never_loses_an_already_observed_cancellation() {
+        let control = RunControl::new();
+        control.cancel();
+        tokio::time::timeout(Duration::from_millis(200), wait_for_cancel(&control))
+            .await
+            .expect("already-cancelled control must return immediately");
+
+        // Repeatedly race a cancellation against a fresh waiter. The waiter
+        // subscribes before checking the borrowed value, so every iteration
+        // must complete promptly regardless of interleaving.
+        for _ in 0..200 {
+            let control = Arc::new(RunControl::new());
+            let waiter_control = control.clone();
+            let waiter = tokio::spawn(async move { wait_for_cancel(&waiter_control).await });
+            tokio::task::yield_now().await;
+            control.cancel();
+            tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect("wait_for_cancel lost a wakeup")
+                .expect("waiter task panicked");
+        }
+    }
+}

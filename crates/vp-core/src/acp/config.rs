@@ -297,6 +297,17 @@ fn is_loopback_host(url: &reqwest::Url) -> bool {
         .unwrap_or(false)
 }
 
+fn is_env_var_reference(value: &str) -> bool {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|remaining| remaining.strip_suffix('}'))
+    else {
+        return false;
+    };
+    validate_env_name(inner.trim()).is_ok()
+}
+
 fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
     if env.len() > 64
         || env.iter().any(|(key, value)| {
@@ -310,7 +321,28 @@ fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
     {
         bail!("ACP agent environment is limited to 64 valid variables of 16 KiB each");
     }
+    for (key, value) in env {
+        if crate::mcp::is_sensitive_env_key(key) && !is_env_var_reference(value) {
+            bail!(
+                "ACP environment variable {key} looks credential-like; use a ${{ENV_VAR}} reference instead of storing a secret"
+            );
+        }
+        if value.contains("${") {
+            validate_env_references(value)
+                .map_err(|error| anyhow!("ACP environment variable {key}: {error}"))?;
+        }
+    }
     Ok(())
+}
+
+/// Mask legacy literal credential-like environment values on read-only list
+/// responses; `${ENV_VAR}` references are returned as references.
+pub(crate) fn redact_env_map(env: &mut BTreeMap<String, String>) {
+    for (key, value) in env.iter_mut() {
+        if crate::mcp::is_sensitive_env_key(key) && !is_env_var_reference(value) {
+            *value = "[redacted]".to_string();
+        }
+    }
 }
 
 /// Validate an environment variable *name* used for auth or header indirection.
@@ -504,7 +536,7 @@ mod tests {
             name: "  gemini  ".into(),
             command: " npx ".into(),
             args: vec!["-y".into(), "gemini".into()],
-            env: BTreeMap::from([("API_KEY".into(), "value".into())]),
+            env: BTreeMap::from([("API_KEY".into(), "${GEMINI_API_KEY}".into())]),
             enabled: true,
             auto_approve: false,
             timeout_secs: 900,
@@ -880,5 +912,48 @@ mod tests {
         let headers = BTreeMap::from([("x-token".into(), "${TOKEN".into())]);
         assert!(validate_headers(&headers).is_err());
         assert!(expand_env_references("${TOKEN", |_| None).is_err());
+    }
+
+    #[test]
+    fn stdio_env_requires_env_reference_for_credential_like_values() {
+        let mut config = AcpAgentConfig {
+            name: "local".into(),
+            command: "npx".into(),
+            args: Vec::new(),
+            env: BTreeMap::from([("API_KEY".into(), "literal-secret".into())]),
+            enabled: true,
+            auto_approve: false,
+            timeout_secs: 900,
+            transport: AcpTransport::Stdio,
+            endpoint: None,
+            auth_header_env: None,
+            headers: BTreeMap::new(),
+            connect_timeout_secs: 30,
+            allow_remote: false,
+        };
+        let error = validate_agent_config(config.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("${ENV_VAR}"), "{error}");
+        config
+            .env
+            .insert("API_KEY".into(), "${GEMINI_API_KEY}".into());
+        config.env.insert("LOG_LEVEL".into(), "debug".into());
+        let validated = validate_agent_config(config.clone()).unwrap();
+        assert_eq!(validated.env["API_KEY"], "${GEMINI_API_KEY}");
+        assert_eq!(validated.env["LOG_LEVEL"], "debug");
+        redact_env_map(&mut config.env);
+        assert_eq!(config.env["API_KEY"], "${GEMINI_API_KEY}");
+    }
+
+    #[test]
+    fn list_redaction_masks_legacy_literal_secret_env() {
+        let mut env = BTreeMap::from([
+            ("API_KEY".into(), "legacy-secret".into()),
+            ("LOG_LEVEL".into(), "debug".into()),
+        ]);
+        redact_env_map(&mut env);
+        assert_eq!(env["API_KEY"], "[redacted]");
+        assert_eq!(env["LOG_LEVEL"], "debug");
     }
 }

@@ -5,103 +5,40 @@ impl Engine {
         let store = self.store.clone();
         let id = session_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<ReplayData> {
-            let session = store
-                .get_session(&id)?
-                .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
-            let messages = store.list_messages(&id)?;
-            let plan = store.get_team_plan(&id)?;
-            let todos = store.list_todos(&id)?;
-            let agents = store.list_agents(&id)?;
-            let approvals = store.list_approvals(Some(&id))?;
-            let queue = store.list_merge_queue(&id)?;
-            let agent_messages = store.list_agent_messages(&id, None, false)?;
-            let artifacts = store.list_artifacts(&id)?;
-            let usage = store.list_usage_entries(&id)?;
-            let memories = store.list_session_memories(&id)?;
-            let memory_conflicts = store.list_session_memory_conflicts(&id)?;
-            let questions = store.list_session_questions(&id)?;
-            let progress = store.list_progress_rows(&id)?;
-            let tasks = store.list_plan_tasks(None, Some(&id))?;
-            let steering = store.list_steering(&id, None, Some(2_000))?;
-            let continuations = store.list_session_continuations(&id, None, Some(2_000))?;
-            let gates = store.list_gates(&id, None, 500)?;
-            let recoveries = store.list_orchestration_recoveries(None, Some(&id))?;
-            let notes = store.list_coordination_notes(&id, 2_000)?;
-            let decisions = store.list_orchestration_decisions(&id, 2_000)?;
-            let scaling_decisions = store.list_all_scaling_decisions(&id)?;
-            let runs = store.list_all_session_runs(&id)?;
-            let run_steps = store.list_session_run_steps(&id)?;
-            let run_checkpoints = store.list_session_run_checkpoints(&id)?;
-            let context_checkpoints = store.list_context_checkpoints(&id, 10_000)?;
-            let processes = store.list_supervised_processes(&id, true, 500)?;
-            let test_results = store.list_test_results(
-                &session.project_id,
-                Some(&id),
-                None,
-                None,
-                true,
-                10_000,
-                &vp_protocol::now_rfc3339(),
-            )?;
-            let remote_test_evidence = store.list_remote_test_evidence_for_session(&id)?;
-            let instructions = store.list_instruction_states_for_session(&id)?;
-            let contracts = store.list_contracts_for_session(&id)?;
-            let contract_usage = store.list_contract_usage_for_session(&id)?;
-            let effects = store.list_effect_receipts(&id, None, true, 500)?;
-            let policy_snapshots = store.list_policy_snapshots(&session.project_id, 10_000)?;
-            let plan_runtime_snapshot = store.get_plan_runtime_snapshot(&id)?;
-            let prompt_prefix_observations =
-                store.list_prompt_prefix_observations(&session.project_id, &id)?;
-            let prompt_prefix_aggregates =
-                store.list_prompt_prefix_aggregates(&session.project_id, 1_000)?;
-            let epochs = prompt_prefix_observations
-                .iter()
-                .map(|row| row.cache_epoch.clone())
-                .collect::<Vec<_>>();
-            let prompt_prefix_inconsistent_epochs =
-                store.prompt_prefix_inconsistent_epochs(&session.project_id, &epochs)?;
-            let events = store.list_all_events(&id)?;
-            Ok(ReplayData {
-                session,
-                messages,
-                plan,
-                todos,
-                agents,
-                approvals,
-                queue,
-                agent_messages,
-                artifacts,
-                usage,
-                memories,
-                memory_conflicts,
-                questions,
-                progress,
-                tasks,
-                steering,
-                continuations,
-                gates,
-                recoveries,
-                notes,
-                decisions,
-                scaling_decisions,
-                runs,
-                run_steps,
-                run_checkpoints,
-                context_checkpoints,
-                processes,
-                test_results,
-                remote_test_evidence,
-                instructions,
-                contracts,
-                contract_usage,
-                effects,
-                policy_snapshots,
-                plan_runtime_snapshot,
-                prompt_prefix_observations,
-                prompt_prefix_aggregates,
-                prompt_prefix_inconsistent_epochs,
-                events,
-            })
+            // ST-5: load every projection and the event stream from one
+            // consistent point-in-time SQLite snapshot (`VACUUM INTO`) instead
+            // of ~35 independent lock acquisitions that can interleave with a
+            // concurrent writer and produce a torn replay view.
+            let snapshot_dir = std::env::temp_dir().join(format!(
+                "verlinpark-replay-snapshot-{}",
+                uuid::Uuid::now_v7().simple()
+            ));
+            std::fs::create_dir_all(&snapshot_dir).with_context(|| {
+                format!(
+                    "creating replay snapshot directory {}",
+                    snapshot_dir.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let result = (|| -> Result<ReplayData> {
+                let database = store.data_dir().join("verlinpark.db");
+                let snapshot_db = snapshot_dir.join("verlinpark.db");
+                vp_store::snapshot_database(&database, &snapshot_db)?;
+                let snapshot_store = vp_store::Store::open(&snapshot_dir)?;
+                load_replay_data_from_store(&snapshot_store, &id)
+            })();
+            if let Err(error) = std::fs::remove_dir_all(&snapshot_dir) {
+                tracing::warn!(
+                    %error,
+                    dir = %snapshot_dir.display(),
+                    "failed to remove replay snapshot directory"
+                );
+            }
+            result
         })
         .await?
     }
@@ -535,7 +472,9 @@ impl Engine {
         let mut artifacts = HashMap::<String, ExpectedArtifact>::new();
         for event in &data.events {
             match event.kind.as_str() {
-                "artifact.published" => {
+                "artifact.published"
+                | "artifact.version_published"
+                | "artifact.version_restored" => {
                     let Some(id) = event
                         .payload
                         .get("artifact_id")
@@ -543,83 +482,75 @@ impl Engine {
                     else {
                         continue;
                     };
+                    let previous = artifacts.get(id).map(|expected| &expected.artifact);
+                    let payload_text = |key: &str, fallback: &str| {
+                        event
+                            .payload
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                previous.map(|artifact| match key {
+                                    "agent_id" => artifact.agent_id.clone(),
+                                    "agent_name" => artifact.agent_name.clone(),
+                                    "name" => artifact.name.clone(),
+                                    "kind" => artifact.kind.clone(),
+                                    "mime_type" => artifact.mime_type.clone(),
+                                    "content" => artifact.content.clone(),
+                                    "storage" => artifact.storage.clone(),
+                                    "compression" => artifact.compression.clone(),
+                                    "sha256" => artifact.sha256.clone(),
+                                    _ => fallback.to_string(),
+                                })
+                            })
+                            .unwrap_or_else(|| fallback.to_string())
+                    };
                     let full = event.payload.get("mime_type").is_some()
                         && event.payload.get("sha256").is_some()
                         && event.payload.get("content").is_some();
                     let has_storage = event.payload.get("storage").is_some();
                     let has_size = event.payload.get("size_bytes").is_some();
+                    let provenance = event
+                        .payload
+                        .get("provenance")
+                        .filter(|value| !value.is_null())
+                        .and_then(|value| {
+                            serde_json::from_value::<vp_protocol::types::ArtifactProvenance>(
+                                value.clone(),
+                            )
+                            .ok()
+                        })
+                        .or_else(|| previous.and_then(|artifact| artifact.provenance.clone()));
                     let artifact = Artifact {
                         id: id.to_string(),
                         session_id: data.session.id.clone(),
-                        agent_id: event
-                            .payload
-                            .get("agent_id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        agent_name: event
-                            .payload
-                            .get("agent_name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string(),
+                        agent_id: payload_text("agent_id", "unknown"),
+                        agent_name: payload_text("agent_name", "unknown"),
                         task_id: event
                             .payload
                             .get("task_id")
                             .and_then(serde_json::Value::as_str)
-                            .map(str::to_string),
-                        name: event
-                            .payload
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        kind: event
-                            .payload
-                            .get("kind")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        mime_type: event
-                            .payload
-                            .get("mime_type")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        content: event
-                            .payload
-                            .get("content")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        storage: event
-                            .payload
-                            .get("storage")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("inline")
-                            .to_string(),
-                        compression: event
-                            .payload
-                            .get("compression")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("none")
-                            .to_string(),
+                            .map(str::to_string)
+                            .or_else(|| previous.and_then(|artifact| artifact.task_id.clone())),
+                        name: payload_text("name", "unknown"),
+                        kind: payload_text("kind", "unknown"),
+                        mime_type: payload_text("mime_type", ""),
+                        content: payload_text("content", ""),
+                        storage: payload_text("storage", "inline"),
+                        compression: payload_text("compression", "none"),
                         size_bytes: event
                             .payload
                             .get("size_bytes")
                             .and_then(serde_json::Value::as_u64)
+                            .or_else(|| previous.map(|artifact| artifact.size_bytes))
                             .unwrap_or(0),
-                        sha256: event
-                            .payload
-                            .get("sha256")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
+                        sha256: payload_text("sha256", ""),
                         path: event
                             .payload
                             .get("path")
                             .and_then(serde_json::Value::as_str)
-                            .map(str::to_string),
+                            .map(str::to_string)
+                            .or_else(|| previous.and_then(|artifact| artifact.path.clone())),
                         data_base64: None,
                         version: event
                             .payload
@@ -627,17 +558,10 @@ impl Engine {
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(1)
                             .clamp(1, u32::MAX as u64) as u32,
-                        provenance: event
-                            .payload
-                            .get("provenance")
-                            .filter(|value| !value.is_null())
-                            .and_then(|value| {
-                                serde_json::from_value::<vp_protocol::types::ArtifactProvenance>(
-                                    value.clone(),
-                                )
-                                .ok()
-                            }),
-                        created_at: event.created_at.clone(),
+                        provenance,
+                        created_at: previous
+                            .map(|artifact| artifact.created_at.clone())
+                            .unwrap_or_else(|| event.created_at.clone()),
                     };
                     artifacts.insert(
                         id.to_string(),
@@ -681,6 +605,7 @@ impl Engine {
         let expected = &expected.artifact;
         expected.id == projected.id
             && expected.session_id == projected.session_id
+            && expected.version == projected.version
             && expected.agent_id == projected.agent_id
             && expected.agent_name == projected.agent_name
             && expected.name == projected.name
@@ -902,4 +827,104 @@ impl Engine {
         // used by `session.progress` after a repair.
         Some(items)
     }
+}
+
+fn load_replay_data_from_store(store: &vp_store::Store, id: &str) -> Result<ReplayData> {
+    let session = store
+        .get_session(id)?
+        .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
+    let messages = store.list_messages(id)?;
+    let plan = store.get_team_plan(id)?;
+    let todos = store.list_todos(id)?;
+    let agents = store.list_agents(id)?;
+    let approvals = store.list_approvals(Some(id))?;
+    let queue = store.list_merge_queue(id)?;
+    let agent_messages = store.list_agent_messages(id, None, false)?;
+    let artifacts = store.list_artifacts(id)?;
+    let usage = store.list_usage_entries(id)?;
+    let memories = store.list_session_memories(id)?;
+    let memory_conflicts = store.list_session_memory_conflicts(id)?;
+    let questions = store.list_session_questions(id)?;
+    let progress = store.list_progress_rows(id)?;
+    let tasks = store.list_plan_tasks(None, Some(id))?;
+    let steering = store.list_steering(id, None, Some(2_000))?;
+    let continuations = store.list_session_continuations(id, None, Some(2_000))?;
+    let gates = store.list_gates(id, None, 500)?;
+    let recoveries = store.list_orchestration_recoveries(None, Some(id))?;
+    let notes = store.list_coordination_notes(id, 2_000)?;
+    let decisions = store.list_orchestration_decisions(id, 2_000)?;
+    let scaling_decisions = store.list_all_scaling_decisions(id)?;
+    let runs = store.list_all_session_runs(id)?;
+    let run_steps = store.list_session_run_steps(id)?;
+    let run_checkpoints = store.list_session_run_checkpoints(id)?;
+    let context_checkpoints = store.list_context_checkpoints(id, 10_000)?;
+    let processes = store.list_supervised_processes(id, true, 500)?;
+    let test_results = store.list_test_results(
+        &session.project_id,
+        Some(id),
+        None,
+        None,
+        true,
+        10_000,
+        &vp_protocol::now_rfc3339(),
+    )?;
+    let remote_test_evidence = store.list_remote_test_evidence_for_session(id)?;
+    let instructions = store.list_instruction_states_for_session(id)?;
+    let contracts = store.list_contracts_for_session(id)?;
+    let contract_usage = store.list_contract_usage_for_session(id)?;
+    let effects = store.list_effect_receipts(id, None, true, 500)?;
+    let policy_snapshots = store.list_policy_snapshots(&session.project_id, 10_000)?;
+    let plan_runtime_snapshot = store.get_plan_runtime_snapshot(id)?;
+    let prompt_prefix_observations =
+        store.list_prompt_prefix_observations(&session.project_id, id)?;
+    let prompt_prefix_aggregates =
+        store.list_prompt_prefix_aggregates(&session.project_id, 1_000)?;
+    let epochs = prompt_prefix_observations
+        .iter()
+        .map(|row| row.cache_epoch.clone())
+        .collect::<Vec<_>>();
+    let prompt_prefix_inconsistent_epochs =
+        store.prompt_prefix_inconsistent_epochs(&session.project_id, &epochs)?;
+    let events = store.list_all_events(id)?;
+    Ok(ReplayData {
+        session,
+        messages,
+        plan,
+        todos,
+        agents,
+        approvals,
+        queue,
+        agent_messages,
+        artifacts,
+        usage,
+        memories,
+        memory_conflicts,
+        questions,
+        progress,
+        tasks,
+        steering,
+        continuations,
+        gates,
+        recoveries,
+        notes,
+        decisions,
+        scaling_decisions,
+        runs,
+        run_steps,
+        run_checkpoints,
+        context_checkpoints,
+        processes,
+        test_results,
+        remote_test_evidence,
+        instructions,
+        contracts,
+        contract_usage,
+        effects,
+        policy_snapshots,
+        plan_runtime_snapshot,
+        prompt_prefix_observations,
+        prompt_prefix_aggregates,
+        prompt_prefix_inconsistent_epochs,
+        events,
+    })
 }

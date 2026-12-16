@@ -231,7 +231,7 @@ async fn anthropic_agent_run_emits_four_breakpoints_and_cache_telemetry() {
     assert_eq!(cache.payload["theoretical_max_hit_ratio"], 0.0);
     assert!(cache.payload["message_prefix_hash"].as_str().is_some());
     assert_eq!(cache.payload["message_prefix_count"], 1);
-    assert!(cache.payload["append_only"].is_null());
+    assert_eq!(cache.payload["append_only"], false);
     assert!(cache.payload["cache_epoch"].as_str().is_some());
     assert!(cache.payload["cache_epoch_source"].as_str().is_some());
     assert!(cache.payload["core_hash"].as_str().is_some());
@@ -342,7 +342,9 @@ async fn second_agent_turn_proves_append_only_and_tail_delta_attribution() {
         .unwrap();
     service.start(&session.id, "first turn").await.unwrap();
     wait_for_idle(&engine, &session.id).await;
-    service.start(&session.id, "second turn").await.unwrap();
+    // Reuse the same prompt so the stable system/context head does not change;
+    // the second request only appends messages and must stay append-only.
+    service.start(&session.id, "first turn").await.unwrap();
     wait_for_idle(&engine, &session.id).await;
 
     let events = engine
@@ -357,7 +359,7 @@ async fn second_agent_turn_proves_append_only_and_tail_delta_attribution() {
     let first = cache_events[0];
     let second = cache_events[1];
     assert_eq!(first.payload["miss_reason"], "first_call");
-    assert!(first.payload["append_only"].is_null());
+    assert_eq!(first.payload["append_only"], false);
     assert_eq!(second.payload["append_only"], true);
     assert_eq!(second.payload["miss_reason"], "tail_delta");
     assert_eq!(second.payload["cache_miss_tokens"], 200);
@@ -393,7 +395,7 @@ async fn second_agent_turn_proves_append_only_and_tail_delta_attribution() {
     assert_eq!(calls.returned, 2);
     assert_eq!(calls.calls[0].at, second.created_at);
     assert_eq!(calls.calls[0].append_only, Some(true));
-    assert_eq!(calls.calls[1].append_only, None);
+    assert_eq!(calls.calls[1].append_only, Some(false));
 
     let tail_only = engine
         .session_cache_calls(&SessionCacheCallsParams {

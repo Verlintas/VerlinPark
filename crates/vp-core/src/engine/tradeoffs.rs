@@ -401,27 +401,31 @@ fn has_reserve_pressure(
     budget: &vp_protocol::types::SessionBudgetStatus,
     contract: &vp_protocol::types::RunContractView,
 ) -> bool {
+    use crate::engine::resources::{
+        COMPLETION_RESERVE_COST_CAP_USD, COMPLETION_RESERVE_TIME_CAP_SECS,
+        COMPLETION_RESERVE_TOKEN_CAP, completion_reserve, enforced_cost_cap, enforced_time_cap,
+        enforced_token_cap,
+    };
+    if budget.unlimited {
+        return false;
+    }
+    let ratio = contract.completion_reserve_ratio;
     let token_pressure = budget.remaining_tokens.is_some_and(|remaining| {
-        budget
-            .hard_token_cap
-            .or(budget.effective_token_budget)
-            .is_some_and(|hard| {
-                remaining < ((hard as f64) * contract.completion_reserve_ratio) as u64
-            })
+        enforced_token_cap(budget).is_some_and(|hard| {
+            (remaining as f64)
+                < completion_reserve(hard as f64, ratio, COMPLETION_RESERVE_TOKEN_CAP)
+        })
     });
     let cost_pressure = budget.remaining_cost_usd.is_some_and(|remaining| {
-        budget
-            .hard_cost_cap_usd
-            .or(budget.effective_cost_budget_usd)
-            .is_some_and(|hard| hard > 0.0 && remaining < hard * contract.completion_reserve_ratio)
+        enforced_cost_cap(budget).is_some_and(|hard| {
+            remaining < completion_reserve(hard, ratio, COMPLETION_RESERVE_COST_CAP_USD)
+        })
     });
     let time_pressure = budget.remaining_secs.is_some_and(|remaining| {
-        budget
-            .hard_wall_clock_secs
-            .or(budget.effective_time_budget_secs)
-            .is_some_and(|hard| {
-                hard > 0 && (remaining as f64) < hard as f64 * contract.completion_reserve_ratio
-            })
+        enforced_time_cap(budget).is_some_and(|hard| {
+            (remaining as f64)
+                < completion_reserve(hard as f64, ratio, COMPLETION_RESERVE_TIME_CAP_SECS)
+        })
     });
     token_pressure || cost_pressure || time_pressure
 }
@@ -561,7 +565,7 @@ mod tests {
             &contract
         ));
         assert!(has_reserve_pressure(
-            &budget(Some(10_000), Some(9_000), Some(10.0), Some(1.0)),
+            &budget(Some(10_000), Some(9_000), Some(10.0), Some(0.5)),
             &contract
         ));
         assert!(!has_reserve_pressure(

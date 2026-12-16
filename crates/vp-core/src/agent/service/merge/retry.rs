@@ -1,5 +1,9 @@
 use super::*;
 
+/// A `queued` row older than this with no live integration lease is provably
+/// stranded by an early error and may be retried explicitly.
+const STALE_QUEUED_MERGE_SECS: u64 = 30;
+
 impl AgentService {
     pub async fn retry_merge(&self, entry_id: &str) -> Result<MergeQueueEntry> {
         let entry = self
@@ -9,12 +13,30 @@ impl AgentService {
             .ok_or_else(|| anyhow!("merge queue entry not found: {entry_id}"))?;
         let (session, _) =
             load_session_project(self.engine.store().clone(), &entry.session_id).await?;
-        crate::ensure_session_quiescent(&session, "retry a merge")?;
+        if session.status == "imported" {
+            anyhow::bail!("imported sessions are read-only archives");
+        }
         if session.status == "landed" {
             anyhow::bail!("session is already landed");
         }
+        crate::ensure_session_quiescent(&session, "retry a merge")?;
+        self.engine
+            .ensure_custos_merge_allowed(&entry.session_id, &entry.branch, Some(&entry.id))
+            .await?;
         self.begin_operation(&entry.session_id)?;
+        let previous_status = match self
+            .begin_persisted_operation_status(&entry.session_id, "retry a merge")
+            .await
+        {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.end_operation(&entry.session_id);
+                return Err(error);
+            }
+        };
         let result = self.retry_merge_inner(entry_id).await;
+        self.restore_operation_status(&entry.session_id, &previous_status)
+            .await;
         self.end_operation(&entry.session_id);
         result
     }
@@ -28,11 +50,43 @@ impl AgentService {
             .get_merge_queue_entry(entry_id)
             .await?
             .ok_or_else(|| anyhow!("merge queue entry not found: {entry_id}"))?;
-        if !matches!(entry.status.as_str(), "conflict" | "failed" | "interrupted") {
+        let queued_stale = entry.status == "queued";
+        if !matches!(entry.status.as_str(), "conflict" | "failed" | "interrupted") && !queued_stale
+        {
             return Err(anyhow!(
-                "merge queue entry is {}, only conflict/failed/interrupted can be retried",
+                "merge queue entry is {}, only conflict/failed/interrupted (or provably stale queued) can be retried",
                 entry.status
             ));
+        }
+        if queued_stale {
+            // Guard: never retry a queued row while another process holds an
+            // active integration/operation lease for the session.
+            let leases = self.engine.list_runtime_leases().await?;
+            if let Some(lease) = leases.iter().find(|lease| {
+                lease.session_id.as_deref() == Some(entry.session_id.as_str())
+                    && matches!(lease.kind.as_str(), "integration" | "operation" | "merge")
+            }) {
+                return Err(anyhow!(
+                    "queued merge entry {} still has an active {} lease ({})",
+                    entry.id,
+                    lease.kind,
+                    lease.lease_key
+                ));
+            }
+            let updated_at = time::OffsetDateTime::parse(
+                &entry.updated_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|_| anyhow!("merge queue entry has an unparsable updated_at"))?;
+            let age = (time::OffsetDateTime::now_utc() - updated_at)
+                .whole_seconds()
+                .max(0) as u64;
+            if age < STALE_QUEUED_MERGE_SECS {
+                return Err(anyhow!(
+                    "queued merge entry {} is only {age}s old; wait at least {STALE_QUEUED_MERGE_SECS}s with no active integration lease before retrying it",
+                    entry.id
+                ));
+            }
         }
         let config = self
             .config
@@ -64,6 +118,10 @@ impl AgentService {
             .branch
             .clone()
             .ok_or_else(|| anyhow!("session has no branch"))?;
+        let original_worktree = agent_worktree.clone();
+        let original_head =
+            tokio::task::spawn_blocking(move || worktree::head_commit(&original_worktree))
+                .await??;
 
         let rebase_worktree = agent_worktree.clone();
         let rebase_onto = session_branch.clone();
@@ -73,6 +131,14 @@ impl AgentService {
         .await?;
         if let Err(error) = rebase {
             let detail = truncate(&format!("rebase failed: {error:#}"));
+            self.engine
+                .set_merge_queue_verification(
+                    &entry.id,
+                    Some(false),
+                    Some(detail.clone()),
+                    entry.environment_caveat.clone(),
+                )
+                .await?;
             self.engine
                 .update_merge_queue_entry(&entry.id, "conflict", Some(detail.clone()))
                 .await?;
@@ -85,20 +151,6 @@ impl AgentService {
         let base_worktree = session_worktree.clone();
         let base_commit =
             tokio::task::spawn_blocking(move || worktree::head_commit(&base_worktree)).await??;
-        if entry.source == MERGE_SOURCE_REMOTE
-            && let Some(reference) = entry.imported_ref.clone()
-        {
-            let project_root = PathBuf::from(&project.root);
-            let commit_for_ref = commit.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::remote_integration::update_import_ref(
-                    &project_root,
-                    &reference,
-                    &commit_for_ref,
-                )
-            })
-            .await??;
-        }
 
         let profile = agent
             .profile
@@ -204,51 +256,158 @@ impl AgentService {
             true,
             &verifier_provenance_for_entry(&entry),
         )
-        .await?;
+        .await;
         let verifier_summary = match verification {
-            VerificationOutcome::Approved(verdict) => verdict.summary,
-            VerificationOutcome::Rejected(verdict) => {
+            Ok(VerificationOutcome::Approved(verdict)) => verdict.summary,
+            Ok(VerificationOutcome::Rejected(verdict)) => {
                 let detail = truncate(&format!("retry rejected by Verifier: {}", verdict.summary));
-                self.engine
-                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
-                    .await?;
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
                 return Err(anyhow!(detail));
             }
-            VerificationOutcome::Cancelled => {
+            Ok(VerificationOutcome::Cancelled) => {
                 let detail = "retry verification cancelled".to_string();
-                self.engine
-                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
-                    .await?;
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
                 return Err(anyhow!(detail));
             }
-            VerificationOutcome::BudgetExceeded(stop) => {
+            Ok(VerificationOutcome::BudgetExceeded(stop)) => {
                 let detail = truncate(&format!("retry verification stopped: {}", stop.summary()));
-                self.engine
-                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
-                    .await?;
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
                 return Err(anyhow!(detail));
             }
-            VerificationOutcome::Error(error) => {
+            Ok(VerificationOutcome::Error(error)) => {
                 let detail = truncate(&format!("retry verification failed: {error}"));
-                self.engine
-                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
-                    .await?;
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
                 return Err(anyhow!(detail));
+            }
+            Err(error) => {
+                let detail = truncate(&format!("retry verification could not run: {error:#}"));
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
+                return Err(error);
             }
         };
-        let Some(entry) = self
-            .engine
-            .retry_merge_queue_entry(
-                &entry.id,
-                &commit,
-                &base_commit,
-                Some(format!(
-                    "rebased onto the current session branch; verified: {verifier_summary}"
-                )),
-            )
+        // Only after approval may the imported ref move to the rebased commit.
+        if entry.source == MERGE_SOURCE_REMOTE
+            && let Some(reference) = entry.imported_ref.clone()
+        {
+            let project_root = PathBuf::from(&project.root);
+            let commit_for_ref = commit.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                crate::remote_integration::update_import_ref(
+                    &project_root,
+                    &reference,
+                    &commit_for_ref,
+                )
+            })
             .await?
-        else {
+            {
+                let detail = truncate(&format!("could not update imported ref: {error:#}"));
+                restore_failed_retry(
+                    &self.engine,
+                    &session.id,
+                    &entry,
+                    &agent_worktree,
+                    &original_head,
+                    &detail,
+                )
+                .await?;
+                return Err(anyhow!(detail));
+            }
+        }
+        let retry_detail = Some(format!(
+            "rebased onto the current session branch; verified: {verifier_summary}"
+        ));
+        let retried = if queued_stale {
+            self.engine
+                .retry_stale_queued_merge_entry(
+                    &entry.id,
+                    &commit,
+                    &base_commit,
+                    retry_detail,
+                    STALE_QUEUED_MERGE_SECS,
+                )
+                .await?
+        } else {
+            self.engine
+                .retry_merge_queue_entry(&entry.id, &commit, &base_commit, retry_detail)
+                .await?
+        };
+        let Some(entry) = retried else {
+            restore_failed_retry(
+                &self.engine,
+                &session.id,
+                &entry,
+                &agent_worktree,
+                &original_head,
+                "merge queue entry can no longer be retried",
+            )
+            .await?;
             return Err(anyhow!("merge queue entry can no longer be retried"));
+        };
+        let entry = match self
+            .engine
+            .set_merge_queue_verification(
+                &entry.id,
+                Some(true),
+                Some(verifier_summary.clone()),
+                entry.environment_caveat.clone(),
+            )
+            .await
+        {
+            Ok(Some(updated)) => updated,
+            Ok(None) => {
+                let detail = "merge queue entry disappeared after verification".to_string();
+                self.engine
+                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
+                    .await?;
+                return Err(anyhow!(detail));
+            }
+            Err(error) => {
+                let detail = truncate(&format!("could not persist verifier approval: {error:#}"));
+                self.engine
+                    .update_merge_queue_entry(&entry.id, "failed", Some(detail.clone()))
+                    .await?;
+                return Err(error);
+            }
         };
 
         let spec = AgentSpec {
@@ -304,4 +463,57 @@ impl AgentService {
         }
         Ok(merged)
     }
+}
+
+/// Restore the pre-retry worker branch and clear stale Verifier approval when
+/// a retried rebase is rejected or cannot be verified. The durable queue row
+/// keeps its prior commit identity instead of pointing at an unverified rebase.
+async fn restore_failed_retry(
+    engine: &Engine,
+    session_id: &str,
+    entry: &MergeQueueEntry,
+    worker_worktree: &Path,
+    original_head: &str,
+    detail: &str,
+) -> Result<()> {
+    let git_lock = engine.git_mutex();
+    let worktree_path = worker_worktree.to_path_buf();
+    let head = original_head.to_string();
+    let reset = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _guard = git_lock.lock().map_err(|_| anyhow!("git mutex poisoned"))?;
+        worktree::reset_hard(&worktree_path, &head)?;
+        let actual = worktree::head_commit(&worktree_path)?;
+        if actual != head {
+            anyhow::bail!("reset left HEAD at {actual}, expected {head}");
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = reset {
+        tracing::error!(%error, entry_id = %entry.id, "failed to restore worker branch after failed retry");
+        let _ = engine
+            .append_event(
+                session_id,
+                "merge_queue.recovery_required",
+                json!({
+                    "entry_id": entry.id,
+                    "operation": "retry_reset_worker_branch",
+                    "expected_head": original_head,
+                    "detail": truncate(&format!("{error:#}")),
+                }),
+            )
+            .await;
+    }
+    engine
+        .set_merge_queue_verification(
+            &entry.id,
+            Some(false),
+            Some(detail.to_string()),
+            entry.environment_caveat.clone(),
+        )
+        .await?;
+    engine
+        .update_merge_queue_entry(&entry.id, "failed", Some(detail.to_string()))
+        .await?;
+    Ok(())
 }

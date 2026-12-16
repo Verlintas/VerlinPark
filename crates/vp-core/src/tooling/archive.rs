@@ -328,6 +328,65 @@ fn list_zip(
     Ok(())
 }
 
+/// Incremental decompressed-byte budget for tar containers (RM-7). It errors
+/// as soon as the tar stream tries to read past the limit instead of letting
+/// `tar::Archive` skip/extract an arbitrarily large compressed payload.
+struct BoundedTarReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: Read> BoundedTarReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedTarReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::other(format!(
+                    "ARCHIVE_LIMIT:decompressed bytes exceed {}",
+                    self.limit
+                ))),
+            };
+        }
+        let allowed = buf.len().min(self.remaining as usize);
+        let read = self.inner.read(&mut buf[..allowed])?;
+        self.remaining = self.remaining.saturating_sub(read as u64);
+        Ok(read)
+    }
+}
+
+fn tar_decompressed_budget(limits: &ArchiveLimits) -> u64 {
+    // Payload budget plus tar header/padding slack for the allowed entries.
+    limits
+        .max_total_bytes
+        .saturating_add(
+            (limits.max_entries as u64)
+                .saturating_add(8)
+                .saturating_mul(1024),
+        )
+        .min(u64::MAX / 2)
+}
+
+fn tar_read_error(context: &str, error: impl std::fmt::Display) -> ArchiveError {
+    let message = error.to_string();
+    if message.contains("ARCHIVE_LIMIT") {
+        ArchiveError::LimitExceeded("total_uncompressed_bytes")
+    } else {
+        malformed_tar(context, message)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list_tar(
     bytes: &[u8],
@@ -342,7 +401,8 @@ fn list_tar(
 ) -> Result<(), ArchiveError> {
     match format {
         ArchiveFormat::Tar => {
-            let archive = tar::Archive::new(Cursor::new(bytes));
+            let reader = BoundedTarReader::new(Cursor::new(bytes), tar_decompressed_budget(limits));
+            let archive = tar::Archive::new(reader);
             list_tar_entries(
                 archive,
                 limits,
@@ -356,7 +416,8 @@ fn list_tar(
         }
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
-            let archive = tar::Archive::new(decoder);
+            let reader = BoundedTarReader::new(decoder, tar_decompressed_budget(limits));
+            let archive = tar::Archive::new(reader);
             list_tar_entries(
                 archive,
                 limits,
@@ -385,7 +446,7 @@ fn list_tar_entries<R: Read>(
 ) -> Result<(), ArchiveError> {
     let iterator = archive
         .entries()
-        .map_err(|error| malformed_tar("entry iterator", error))?;
+        .map_err(|error| tar_read_error("entry iterator", error))?;
     for entry in iterator {
         *entry_count += 1;
         if *entry_count > limits.max_entries {
@@ -393,7 +454,7 @@ fn list_tar_entries<R: Read>(
             warnings.insert("entry_count_truncated".to_string());
             break;
         }
-        let entry = entry.map_err(|error| malformed_tar("entry", error))?;
+        let entry = entry.map_err(|error| tar_read_error("entry", error))?;
         let header = entry.header();
         let entry_type = header.entry_type();
         let kind = tar_entry_kind(entry_type);
@@ -717,7 +778,8 @@ pub fn extract_archive_to_scratch(
     match listing.format {
         ArchiveFormat::Zip => extract_zip(bytes, &selected, &listing, limits, &canonical_root),
         ArchiveFormat::Tar => {
-            let archive = tar::Archive::new(Cursor::new(bytes));
+            let reader = BoundedTarReader::new(Cursor::new(bytes), tar_decompressed_budget(limits));
+            let archive = tar::Archive::new(reader);
             extract_tar(
                 archive,
                 listing.format,
@@ -729,7 +791,8 @@ pub fn extract_archive_to_scratch(
         }
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
-            let archive = tar::Archive::new(decoder);
+            let reader = BoundedTarReader::new(decoder, tar_decompressed_budget(limits));
+            let archive = tar::Archive::new(reader);
             extract_tar(
                 archive,
                 listing.format,
@@ -882,11 +945,11 @@ fn extract_tar<R: Read>(
 ) -> Result<ArchiveExtraction, ArchiveError> {
     let iterator = archive
         .entries()
-        .map_err(|error| malformed_tar("entry iterator", error))?;
+        .map_err(|error| tar_read_error("entry iterator", error))?;
     let mut extracted = Vec::new();
     let mut total = 0u64;
     for entry in iterator {
-        let mut entry = entry.map_err(|error| malformed_tar("entry", error))?;
+        let mut entry = entry.map_err(|error| tar_read_error("entry", error))?;
         let header = entry.header();
         let entry_type = header.entry_type();
         let kind = tar_entry_kind(entry_type);
@@ -1626,5 +1689,26 @@ mod tests {
         let flags = u16::from_le_bytes([bytes[central_flags], bytes[central_flags + 1]]) | 1;
         bytes[central_flags..central_flags + 2].copy_from_slice(&flags.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn tar_gz_bomb_aborts_incrementally_within_decompressed_budget() {
+        // A highly compressible 16 MiB payload compresses to a few KiB. With a
+        // 64 KiB total budget, listing must abort with LIMIT_EXCEEDED instead
+        // of decompressing and materializing the full payload.
+        let payload = vec![b'x'; 16 * 1024 * 1024];
+        let bytes = gzip_tar(&[("bomb.bin", &payload)]);
+        assert!(bytes.len() < payload.len() / 100);
+        let mut tight = limits();
+        tight.max_total_bytes = 64 * 1024;
+        let started = std::time::Instant::now();
+        let error = list_archive(&bytes, &tight).unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::ARCHIVE_LIMIT_EXCEEDED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let scratch = TempDir::new().unwrap();
+        let error =
+            extract_archive_to_scratch(&bytes, &ArchiveSelection::All, &tight, scratch.path())
+                .unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::ARCHIVE_LIMIT_EXCEEDED);
     }
 }

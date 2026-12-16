@@ -73,7 +73,7 @@ impl AgentService {
             let spec = stable_agent_spec(&session, agent, role, task_kind);
             let surface = resolve_tool_surface(&self.engine, &session, &spec).await;
             let dynamic_mcp =
-                collect_dynamic_mcp_tools(&self.engine, spec.role, &session.project_id, None).await;
+                collect_preview_mcp_tools(&self.engine, spec.role, &session.project_id).await;
             let frozen = frozen_tool_bundle_with_surface(&config, &spec, &dynamic_mcp, surface);
             let tools = if include_tools {
                 frozen

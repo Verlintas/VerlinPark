@@ -425,6 +425,21 @@ impl ComputerManager {
                 ));
             }
         };
+        // Re-check Presence after waiting on the GUI lease and immediately
+        // before helper dispatch: Presence may have locked while this action
+        // was queued behind another surface.
+        if let Some(message) = crate::presence::locked_action_error(&self.data_dir, &action, &input)
+        {
+            let mut outcome = GuiActionOutcome::new(action.clone());
+            outcome.result = "error".to_string();
+            outcome.error_code = Some("PRESENCE_LOCKED".to_string());
+            engine.gui_finish_action(&ticket, outcome).await;
+            return Ok(ToolOutput::error_coded(
+                "computer",
+                crate::tooling::errors::ToolErrorCode::PRESENCE_LOCKED,
+                message,
+            ));
+        }
         let mut outcome = GuiActionOutcome::new(action.clone());
         let output = self
             .run_action(
@@ -482,6 +497,15 @@ impl ComputerManager {
                 );
             }
         };
+        if let Some(message) = crate::presence::locked_action_error(&self.data_dir, action, input) {
+            outcome.result = "error".to_string();
+            outcome.error_code = Some("PRESENCE_LOCKED".to_string());
+            return ToolOutput::error_coded(
+                "computer",
+                crate::tooling::errors::ToolErrorCode::PRESENCE_LOCKED,
+                message,
+            );
+        }
         let deadline = action_deadline(action, input);
         let started = std::time::Instant::now();
         let token = crate::preemption::current_token();
@@ -851,12 +875,14 @@ impl ComputerManager {
                     bail!("computer type text contains a NUL character");
                 }
                 let mut params = json!({"text": text});
-                if let Some(reference) = string_param(input, "ref", 64) {
-                    validate_ref(&reference)?;
-                    attach_ref_generation(&reference, &mut params);
+                let reference = string_param(input, "ref", 64);
+                if let Some(reference) = &reference {
+                    validate_ref(reference)?;
+                    attach_ref_generation(reference, &mut params);
                     params["ref"] = json!(reference);
                 }
                 apply_window_target(input, &mut params)?;
+                require_input_binding(input, "type", reference.is_some())?;
                 Ok(params)
             }
             "key" => {
@@ -876,6 +902,7 @@ impl ComputerManager {
                     "allow_destructive": destructive,
                 });
                 apply_window_target(input, &mut params)?;
+                require_input_binding(input, "key", false)?;
                 Ok(params)
             }
             "scroll" => {
@@ -894,12 +921,14 @@ impl ComputerManager {
                     bail!("scroll unit must be line or pixel");
                 }
                 let mut params = json!({"dx": dx, "dy": dy, "unit": unit});
-                if let Some(reference) = string_param(input, "ref", 64) {
-                    validate_ref(&reference)?;
-                    attach_ref_generation(&reference, &mut params);
+                let reference = string_param(input, "ref", 64);
+                if let Some(reference) = &reference {
+                    validate_ref(reference)?;
+                    attach_ref_generation(reference, &mut params);
                     params["ref"] = json!(reference);
                 }
                 apply_window_target(input, &mut params)?;
+                require_input_binding(input, "scroll", reference.is_some())?;
                 Ok(params)
             }
             "drag" => {
@@ -1844,6 +1873,23 @@ fn attach_ref_generation(reference: &str, params: &mut Value) {
     }
 }
 
+fn require_input_binding(input: &Value, action: &str, allow_ref: bool) -> Result<()> {
+    let has_ref =
+        allow_ref && string_param(input, "ref", 64).is_some_and(|value| !value.trim().is_empty());
+    let has_window_id = input.get("window_id").is_some_and(|value| !value.is_null());
+    let has_pid = input.get("pid").is_some_and(|value| !value.is_null());
+    let has_bundle =
+        string_param(input, "bundle_id", 200).is_some_and(|value| !value.trim().is_empty());
+    let has_title =
+        string_param(input, "window_title", 200).is_some_and(|value| !value.trim().is_empty());
+    if has_ref || has_window_id || has_pid || has_bundle || has_title {
+        return Ok(());
+    }
+    bail!(
+        "{action} requires ref or an explicit window target (window_id, bundle_id, pid, window_title)"
+    )
+}
+
 fn apply_window_target(input: &Value, params: &mut Value) -> Result<()> {
     if let Some(bundle_id) = string_param(input, "bundle_id", 200) {
         params["bundle_id"] = json!(bundle_id);
@@ -2457,31 +2503,10 @@ fn find_helper_binary() -> Result<PathBuf> {
             candidates.push(parent.join(HELPER_BINARY));
         }
     }
-    if let Ok(current) = std::env::current_dir() {
-        candidates.push(
-            current
-                .join("apps/macos/build/Build/Products/Debug")
-                .join(HELPER_BINARY),
-        );
-        candidates.push(
-            current
-                .join("apps/macos/build/Build/Products/Release")
-                .join(HELPER_BINARY),
-        );
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(root) = manifest.parent().and_then(Path::parent) {
-        candidates.push(
-            root.join("apps/macos/build/Build/Products/Debug")
-                .join(HELPER_BINARY),
-        );
-        candidates.push(
-            root.join("apps/macos/build/Build/Products/Release")
-                .join(HELPER_BINARY),
-        );
-    }
-    let path_env = std::env::var_os("PATH");
-    find_helper_binary_in(explicit.as_deref(), candidates, path_env.as_deref())
+    // Production discovery never searches PATH, the current working directory,
+    // or a compile-time source tree: the helper inherits the user's
+    // Accessibility/CGEvent/ScreenCapture authority.
+    find_helper_binary_in(explicit.as_deref(), candidates, None)
 }
 
 fn find_helper_binary_in(
@@ -2517,11 +2542,21 @@ fn find_helper_binary_in(
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.is_file()
-            && std::fs::metadata(path)
-                .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
+        use std::os::unix::fs::MetadataExt;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return false;
+        }
+        if metadata.mode() & 0o022 != 0 || metadata.mode() & 0o111 == 0 {
+            return false;
+        }
+        // The helper must be owned by the daemon's effective user; a helper
+        // planted by another account is rejected.
+        // SAFETY: geteuid has no preconditions and does not touch memory.
+        let euid = unsafe { libc::geteuid() };
+        metadata.uid() == euid
     }
     #[cfg(not(unix))]
     {
@@ -2643,10 +2678,17 @@ mod tests {
         let data = TempDir::new().unwrap();
         let (manager, _data) = manager();
         let target = target("ses", data.path());
+        assert!(
+            manager
+                .params_for("type", &target, &json!({"text": "hello"}))
+                .is_err(),
+            "type requires a ref or explicit window target"
+        );
         let typed = manager
-            .params_for("type", &target, &json!({"text": "hello"}))
+            .params_for("type", &target, &json!({"text": "hello", "window_id": 9}))
             .unwrap();
         assert_eq!(typed["text"], "hello");
+        assert_eq!(typed["window_id"], 9);
         assert!(
             manager
                 .params_for(
@@ -2661,8 +2703,18 @@ mod tests {
                 .params_for("type", &target, &json!({"text": "bad\u{0}"}))
                 .is_err()
         );
+        assert!(
+            manager
+                .params_for("key", &target, &json!({"key": "q", "modifiers": ["cmd"]}))
+                .is_err(),
+            "key requires an explicit window target"
+        );
         let key = manager
-            .params_for("key", &target, &json!({"key": "q", "modifiers": ["cmd"]}))
+            .params_for(
+                "key",
+                &target,
+                &json!({"key": "q", "modifiers": ["cmd"], "window_id": 9}),
+            )
             .unwrap();
         assert_eq!(key["key"], "q");
         assert_eq!(key["modifiers"], json!(["command"]));
@@ -2712,11 +2764,17 @@ mod tests {
         let data = TempDir::new().unwrap();
         let (manager, _data) = manager();
         let target = target("ses", data.path());
+        assert!(
+            manager
+                .params_for("scroll", &target, &json!({"dx": 5, "dy": -3}))
+                .is_err(),
+            "scroll requires a ref or explicit window target"
+        );
         let scroll = manager
             .params_for(
                 "scroll",
                 &target,
-                &json!({"dx": 5, "dy": -3, "unit": "pixel"}),
+                &json!({"dx": 5, "dy": -3, "unit": "pixel", "window_id": 9}),
             )
             .unwrap();
         assert_eq!(scroll["dx"], 5);
@@ -4064,7 +4122,7 @@ done
             .action(
                 &engine,
                 &target,
-                json!({"action": "key", "key": "q", "modifiers": ["cmd"]}),
+                json!({"action": "key", "key": "q", "modifiers": ["cmd"], "window_id": 9}),
             )
             .await
             .unwrap();
@@ -4148,11 +4206,9 @@ done
             "updated_at": vp_protocol::now_rfc3339(),
             "generation": 4,
         });
-        std::fs::write(
-            run.join("presence.json"),
-            serde_json::to_vec(&payload).unwrap(),
-        )
-        .unwrap();
+        let path = run.join("presence.json");
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn write_snapshot_helper(path: &Path) {

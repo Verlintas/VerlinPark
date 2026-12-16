@@ -107,12 +107,57 @@ impl Engine {
             if !terminal {
                 continue;
             }
-            let session_age = time::OffsetDateTime::parse(
+            // Retention age is based on last activity, not creation time: a
+            // long-lived session that was used recently must not be swept the
+            // moment it becomes idle. Latest event timestamp (when present) and
+            // worktree modification time are conservatively newer activity.
+            let activity_store = self.store.clone();
+            let session_id_for_activity = session.id.clone();
+            let latest_event_at = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                Ok(activity_store
+                    .recent_events(&session_id_for_activity, 1)?
+                    .last()
+                    .map(|event| event.created_at.clone()))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            let mut last_activity = time::OffsetDateTime::parse(
                 &session.created_at,
                 &time::format_description::well_known::Rfc3339,
             )
-            .map(|created| (now - created).whole_seconds().max(0) as u64)
-            .unwrap_or(0);
+            .unwrap_or(now);
+            {
+                let candidate = latest_event_at.as_deref();
+                if let Some(candidate) = candidate
+                    && let Ok(parsed) = time::OffsetDateTime::parse(
+                        candidate,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    && parsed > last_activity
+                {
+                    last_activity = parsed;
+                }
+            }
+            if let Some(path) = session.worktree.clone() {
+                let probe = PathBuf::from(path);
+                if let Ok(Ok(modified)) = tokio::task::spawn_blocking(move || {
+                    std::fs::metadata(&probe).and_then(|meta| meta.modified())
+                })
+                .await
+                    && let Ok(offset) = time::OffsetDateTime::from_unix_timestamp_nanos(
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as i128,
+                    )
+                    && offset > last_activity
+                {
+                    last_activity = offset;
+                }
+            }
+            let session_age = (now - last_activity).whole_seconds().max(0) as u64;
             let retains = !(keep_failed
                 && matches!(session.status.as_str(), "failed" | "cancelled"))
                 && session_age >= older_than_secs;
@@ -217,10 +262,17 @@ impl Engine {
             crate::tooling::lsp::stop_lsp_servers(&path);
             self.stop_session_browsers(&session.id).await;
             self.stop_session_computers(&session.id).await;
+            let git_lock = self.git_lock.clone();
             match tokio::task::spawn_blocking({
                 let root = project_root.clone();
                 let path = path.clone();
-                move || worktree::remove_worktree(&root, &path)
+                let git_lock = git_lock.clone();
+                move || {
+                    let _guard = git_lock
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
+                    worktree::remove_worktree(&root, &path)
+                }
             })
             .await?
             {
@@ -234,15 +286,72 @@ impl Engine {
                     {
                         reason = format!("{reason}; scratch cleanup failed: {error}");
                     }
-                    if delete_branches
-                        && let Err(error) = tokio::task::spawn_blocking({
+                    if delete_branches {
+                        let branch_head = tokio::task::spawn_blocking({
                             let root = project_root.clone();
                             let branch = branch.clone();
-                            move || worktree::delete_branch(&root, &branch)
+                            let git_lock = git_lock.clone();
+                            move || -> Result<String> {
+                                let _guard = git_lock
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
+                                worktree::git_output(
+                                    &root,
+                                    &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+                                )
+                            }
+                        })
+                        .await?;
+                        let branch_safe = match branch_head {
+                            Ok(head) => {
+                                // Never delete a branch whose current head is not
+                                // the merged commit recorded on a queue row or an
+                                // ancestor of the session head.
+                                let probe = PathBuf::from(&project_root);
+                                let probe_head = head.clone();
+                                let queue_store = self.store.clone();
+                                let sid = session.id.clone();
+                                let br = branch.clone();
+                                let recorded = tokio::task::spawn_blocking(move || {
+                                    queue_store.list_merge_queue(&sid).map(|queue| {
+                                        queue.into_iter().any(|entry| {
+                                            entry.status == "merged"
+                                                && entry.branch == br
+                                                && entry.commit == probe_head
+                                        })
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(false);
+                                recorded
+                                    || session.branch.as_deref().is_some_and(|session_branch| {
+                                        worktree::is_ancestor(&probe, &branch, session_branch)
+                                            .unwrap_or(false)
+                                    })
+                            }
+                            Err(_) => false,
+                        };
+                        if !branch_safe {
+                            reason = format!(
+                                "{reason}; branch delete skipped: branch head is not a recorded merged commit or ancestor of the session head"
+                            );
+                        } else if let Err(error) = tokio::task::spawn_blocking({
+                            let root = project_root.clone();
+                            let branch = branch.clone();
+                            let git_lock = git_lock.clone();
+                            move || -> Result<()> {
+                                let _guard = git_lock
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
+                                worktree::delete_branch(&root, &branch)
+                            }
                         })
                         .await?
-                    {
-                        reason = format!("removed worktree; branch delete failed: {error}");
+                        {
+                            reason = format!("removed worktree; branch delete failed: {error}");
+                        }
                     }
                     removed += 1;
                     entries.push(WorktreeCleanupEntry {
@@ -299,11 +408,16 @@ impl Engine {
         let session_id = session.id.clone();
         let queue =
             tokio::task::spawn_blocking(move || store.list_merge_queue(&session_id)).await??;
-        let merged_branches = queue
-            .iter()
-            .filter(|entry| entry.status == "merged")
-            .map(|entry| entry.branch.clone())
-            .collect::<std::collections::HashSet<_>>();
+        let mut merged_commits: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        for entry in queue.iter().filter(|entry| entry.status == "merged") {
+            merged_commits
+                .entry(entry.branch.clone())
+                .or_default()
+                .insert(entry.commit.clone());
+        }
         let task_root = self
             .store
             .data_dir()
@@ -364,12 +478,27 @@ impl Engine {
                 ));
                 continue;
             }
-            let age = time::OffsetDateTime::parse(
+            let mut last_activity = time::OffsetDateTime::parse(
                 &agent.created_at,
                 &time::format_description::well_known::Rfc3339,
             )
-            .map(|created| (now - created).whole_seconds().max(0) as u64)
-            .unwrap_or(0);
+            .unwrap_or(now);
+            let mtime_probe = path.clone();
+            if let Ok(Ok(modified)) = tokio::task::spawn_blocking(move || {
+                std::fs::metadata(&mtime_probe).and_then(|meta| meta.modified())
+            })
+            .await
+                && let Ok(offset) = time::OffsetDateTime::from_unix_timestamp_nanos(
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as i128,
+                )
+                && offset > last_activity
+            {
+                last_activity = offset;
+            }
+            let age = (now - last_activity).whole_seconds().max(0) as u64;
             if age < older_than_secs {
                 skipped += 1;
                 entries.push(task_entry(
@@ -381,11 +510,35 @@ impl Engine {
                 continue;
             }
             let branch = agent.branch.clone().unwrap_or_default();
+            let branch_head = if branch.is_empty() {
+                None
+            } else {
+                let probe = path.clone();
+                let branch_probe = branch.clone();
+                tokio::task::spawn_blocking(move || {
+                    worktree::git_output(
+                        &probe,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            &format!("{branch_probe}^{{commit}}"),
+                        ],
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            };
             let merged = !branch.is_empty()
-                && (merged_branches.contains(&branch)
-                    || session_head.as_deref().is_some_and(|head| {
-                        worktree::is_ancestor(&path, &branch, head).unwrap_or(false)
-                    }));
+                && (branch_head.as_ref().is_some_and(|head| {
+                    merged_commits
+                        .get(&branch)
+                        .is_some_and(|commits| commits.contains(head))
+                }) || session_head.as_deref().is_some_and(|session_head| {
+                    branch_head.as_deref().is_some_and(|head| {
+                        worktree::is_ancestor(&path, head, session_head).unwrap_or(false)
+                    }) || worktree::is_ancestor(&path, &branch, session_head).unwrap_or(false)
+                }));
             if !merged {
                 skipped += 1;
                 entries.push(task_entry(
@@ -426,25 +579,55 @@ impl Engine {
                     .await;
                 stopped_processes = true;
             }
+            let git_lock = self.git_lock.clone();
             match tokio::task::spawn_blocking({
                 let root = project_root.to_path_buf();
                 let path = path.clone();
-                move || worktree::remove_worktree(&root, &path)
+                let git_lock = git_lock.clone();
+                move || {
+                    let _guard = git_lock
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
+                    worktree::remove_worktree(&root, &path)
+                }
             })
             .await?
             {
                 Ok(()) => {
                     let mut reason = "removed task worktree".to_string();
-                    if delete_branches
-                        && !branch.is_empty()
-                        && let Err(error) = tokio::task::spawn_blocking({
+                    if delete_branches && !branch.is_empty() {
+                        let delete_safe = match branch_head.as_deref() {
+                            Some(head) => {
+                                merged_commits
+                                    .get(&branch)
+                                    .is_some_and(|commits| commits.contains(&head.to_string()))
+                                    || session_head.as_deref().is_some_and(|session_head| {
+                                        worktree::is_ancestor(project_root, head, session_head)
+                                            .unwrap_or(false)
+                                    })
+                            }
+                            None => false,
+                        };
+                        if !delete_safe {
+                            reason = format!(
+                                "{reason}; branch delete skipped: branch head is not a recorded merged commit or ancestor of the session head"
+                            );
+                        } else if let Err(error) = tokio::task::spawn_blocking({
                             let root = project_root.to_path_buf();
                             let branch = branch.clone();
-                            move || worktree::delete_branch(&root, &branch)
+                            let git_lock = git_lock.clone();
+                            move || -> Result<()> {
+                                let _guard = git_lock
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("git mutex poisoned"))?;
+                                worktree::delete_branch(&root, &branch)
+                            }
                         })
                         .await?
-                    {
-                        reason = format!("removed task worktree; branch delete failed: {error}");
+                        {
+                            reason =
+                                format!("removed task worktree; branch delete failed: {error}");
+                        }
                     }
                     removed += 1;
                     entries.push(WorktreeCleanupEntry {

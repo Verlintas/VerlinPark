@@ -312,10 +312,25 @@ pub fn recover_install_rotation(
     let current = load_public_key(&layout.install_key_public(), expected_uid)?;
     let current_id = key_id_for_public_key(&current);
     if current_id == journal.old_key_id {
-        // The key swap never committed. Discard the stale journal and let the
-        // caller start a fresh rotation.
-        clear_journal(layout)?;
-        return Ok(RotationRecovery::NotCommitted);
+        // The public key still points at the old key. Inspect the seed: a seed
+        // that was already replaced with the pending new key is a half-applied
+        // interrupt, not an uncommitted rotation. Fail closed and retain the
+        // journal instead of discarding the only record of the pending key.
+        let seed = read_seed(&record.install_key_seed, expected_uid, 0o400)?;
+        let seed_public = MarkerKey::from_seed(seed)?.public_key_bytes();
+        let seed_id = key_id_for_public_key(&seed_public);
+        if seed_id == journal.old_key_id {
+            clear_journal(layout)?;
+            return Ok(RotationRecovery::NotCommitted);
+        }
+        if seed_id == journal.new_key_id {
+            return Err(KeyRotationJournalError::Invalid(
+                "install seed was replaced with the pending new key but the public key is still old; journal retained for recovery".into(),
+            ));
+        }
+        return Err(KeyRotationJournalError::Invalid(
+            "install seed matches neither the old nor the pending new key; journal retained".into(),
+        ));
     }
     if current_id != journal.new_key_id
         || record.install_key_id != journal.new_key_id
@@ -323,6 +338,13 @@ pub fn recover_install_rotation(
     {
         return Err(KeyRotationJournalError::Invalid(
             "published install key/record does not match the pending rotation".into(),
+        ));
+    }
+    let new_seed = read_seed(&record.install_key_seed, expected_uid, 0o400)?;
+    let new_public = MarkerKey::from_seed(new_seed)?.public_key_bytes();
+    if new_public != journal.new_public_bytes()? {
+        return Err(KeyRotationJournalError::Invalid(
+            "install seed does not match the pending new public key; journal retained".into(),
         ));
     }
     if let Ok(Some(history)) = crate::key_history::load(layout, expected_uid)
@@ -336,13 +358,6 @@ pub fn recover_install_rotation(
             old_key_id: journal.old_key_id,
             new_key_id: journal.new_key_id,
         });
-    }
-    let new_seed = read_seed(&record.install_key_seed, expected_uid, 0o400)?;
-    let new_public = MarkerKey::from_seed(new_seed)?.public_key_bytes();
-    if new_public != journal.new_public_bytes()? {
-        return Err(KeyRotationJournalError::Invalid(
-            "install seed does not match the pending new key".into(),
-        ));
     }
     let old_public = journal.old_public_bytes()?;
     let old_history = journal.old_history.clone().ok_or_else(|| {
@@ -375,6 +390,8 @@ pub fn recover_install_rotation(
 pub fn recover_role_rotation(
     layout: &RootLayout,
     record: &InstallRecord,
+    expected_role: Role,
+    role_uid_override: Option<u32>,
     expected_uid: u32,
     now_unix: i64,
     ownership: &dyn Ownership,
@@ -403,14 +420,37 @@ pub fn recover_role_rotation(
             _ => None,
         })
         .ok_or_else(|| KeyRotationJournalError::Invalid("unknown journal role".into()))?;
+    if role != expected_role {
+        return Err(KeyRotationJournalError::Invalid(format!(
+            "pending key rotation journal is for role {} but recovery was requested for {}",
+            role.as_str(),
+            expected_role.as_str()
+        )));
+    }
     let installed = record
         .role(role)
         .ok_or_else(|| KeyRotationJournalError::Invalid("role is not installed".into()))?;
     let current = load_public_key(&installed.public_key_path, expected_uid)?;
     let current_id = key_id_for_public_key(&current);
     if current_id == journal.old_key_id {
-        clear_journal(layout)?;
-        return Ok(RotationRecovery::NotCommitted);
+        let role_uid = role_uid_override.unwrap_or(installed.uid);
+        let seed = read_seed(&installed.private_key_path, role_uid, 0o400)?;
+        let seed_public = crate::intent::Ed25519Signer::from_seed(role, seed)
+            .map_err(|_| KeyRotationJournalError::Invalid("role seed is invalid".into()))?
+            .public_key_bytes();
+        let seed_id = key_id_for_public_key(&seed_public);
+        if seed_id == journal.old_key_id {
+            clear_journal(layout)?;
+            return Ok(RotationRecovery::NotCommitted);
+        }
+        if seed_id == journal.new_key_id {
+            return Err(KeyRotationJournalError::Invalid(
+                "role seed was replaced with the pending new key but the public key is still old; journal retained for recovery".into(),
+            ));
+        }
+        return Err(KeyRotationJournalError::Invalid(
+            "role seed matches neither the old nor the pending new key; journal retained".into(),
+        ));
     }
     if current_id != journal.new_key_id {
         return Err(KeyRotationJournalError::Invalid(
@@ -418,6 +458,17 @@ pub fn recover_role_rotation(
         ));
     }
     let new_public = journal.new_public_bytes()?;
+    let role_uid = role_uid_override.unwrap_or(installed.uid);
+    let installed_seed = read_seed(&installed.private_key_path, role_uid, 0o400)?;
+    let installed_seed_public = crate::intent::Ed25519Signer::from_seed(role, installed_seed)
+        .map_err(|_| KeyRotationJournalError::Invalid("role seed is invalid".into()))?
+        .public_key_bytes();
+    if installed_seed_public != new_public {
+        return Err(KeyRotationJournalError::Invalid(
+            "installed role seed does not match the pending new public key; journal retained"
+                .into(),
+        ));
+    }
     let history = crate::key_history::load(layout, expected_uid)?;
     let already = history
         .as_ref()

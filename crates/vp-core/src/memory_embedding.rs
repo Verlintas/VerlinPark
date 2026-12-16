@@ -65,7 +65,8 @@ pub const MAX_EMBEDDING_INDEX_ATTEMPTS: u32 = 5;
 pub const MAX_EMBEDDING_HTTP_ATTEMPTS: u32 = 3;
 /// A response larger than this is rejected without parsing. 8 MiB is enough
 /// for 64 vectors at 8,192 dimensions plus JSON overhead.
-pub const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_EMBEDDING_ERROR_BYTES: usize = 8 * 1024;
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Inputs above this count are rejected even if the policy is hand-edited.
 pub const MAX_EMBEDDING_BATCH: u32 = 64;
 
@@ -510,17 +511,9 @@ impl EmbeddingClient {
         });
         let response = self.send_with_retry(&body).await?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| EmbeddingError::Http(sanitize_embedding_error(&error.to_string())))?;
-        if bytes.len() > MAX_EMBEDDING_RESPONSE_BYTES {
-            return Err(EmbeddingError::Parse(format!(
-                "embedding response exceeds {MAX_EMBEDDING_RESPONSE_BYTES} bytes"
-            )));
-        }
+        let bytes = read_bounded_embedding_body(response, MAX_EMBEDDING_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            let body = sanitize_embedding_error(&String::from_utf8_lossy(&bytes));
+            let body = self.sanitize(&String::from_utf8_lossy(&bytes));
             return Err(EmbeddingError::Status {
                 status: status.as_u16(),
                 body,
@@ -529,6 +522,19 @@ impl EmbeddingClient {
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|error| EmbeddingError::Parse(format!("invalid JSON: {error}")))?;
         parse_embedding_response(value, texts, self.dimensions)
+    }
+
+    /// Redact both known provider token patterns and the exact configured API
+    /// key (if any) from provider error text (RM-22).
+    fn sanitize(&self, text: &str) -> String {
+        let mut sanitized = text.to_string();
+        if let Some(api_key) = self.api_key.as_deref()
+            && api_key.len() >= 4
+            && sanitized.contains(api_key)
+        {
+            sanitized = sanitized.replace(api_key, "[redacted]");
+        }
+        sanitize_embedding_error(&sanitized)
     }
 
     async fn send_with_retry(&self, body: &Value) -> Result<reqwest::Response, EmbeddingError> {
@@ -545,10 +551,13 @@ impl EmbeddingClient {
                     let status = response.status();
                     if !retryable_status(status.as_u16()) || attempt >= MAX_EMBEDDING_HTTP_ATTEMPTS
                     {
-                        let body = response.text().await.unwrap_or_default();
+                        let raw = read_bounded_embedding_body(response, MAX_EMBEDDING_ERROR_BYTES)
+                            .await
+                            .unwrap_or_default();
+                        let body = self.sanitize(&String::from_utf8_lossy(&raw));
                         return Err(EmbeddingError::Status {
                             status: status.as_u16(),
-                            body: sanitize_embedding_error(&body),
+                            body,
                         });
                     }
                     let delay = retry_after(&response)
@@ -571,6 +580,42 @@ impl EmbeddingClient {
             }
         }
     }
+}
+
+/// Read a response body incrementally with a hard cap so chunked/oversized
+/// embedding responses are never buffered in full (RM-22).
+async fn read_bounded_embedding_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, EmbeddingError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(EmbeddingError::Parse(format!(
+            "embedding response exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(EmbeddingError::Parse(format!(
+                        "embedding response exceeds {max_bytes} bytes"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(EmbeddingError::Http(sanitize_embedding_error(
+                    &error.to_string(),
+                )));
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 fn parse_embedding_response(
@@ -1669,5 +1714,42 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1, "redirect target must not be requested");
         assert_eq!(requests[0].url.path(), "/embeddings");
+    }
+
+    #[test]
+    fn rm22_sanitize_redacts_configured_api_key_literal() {
+        let mut client = EmbeddingClient {
+            client: reqwest::Client::new(),
+            endpoint: "https://example.test".into(),
+            model: "m".into(),
+            dimensions: 8,
+            api_key: Some("custom-secret-xyz".into()),
+            retry_base: Duration::from_millis(1),
+        };
+        let sanitized = client.sanitize("provider echoed custom-secret-xyz in error");
+        assert!(!sanitized.contains("custom-secret-xyz"));
+        assert!(sanitized.contains("[redacted]"));
+        client.api_key = None;
+    }
+
+    #[tokio::test]
+    async fn rm22_error_body_is_bounded_and_redacted() {
+        let server = MockServer::start().await;
+        let huge = format!("error details {}", "custom-echoed-secret ".repeat(20_000));
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(huge))
+            .mount(&server)
+            .await;
+        let mut client = client(&server);
+        client.api_key = Some("custom-echoed-secret".into());
+        let error = client.embed(&["x".to_string()]).await.unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("custom-echoed-secret"), "{message}");
+        assert!(
+            message.len() <= MAX_EMBEDDING_ERROR_BYTES + 512,
+            "len={}",
+            message.len()
+        );
     }
 }

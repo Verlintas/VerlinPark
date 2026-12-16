@@ -275,3 +275,35 @@
 | 11 code quality | **Not production-ready；内部 owner-controlled 可用但需收口** | QC-1 静默吞错、QC-2 巨型文件/治理、QC-3 发布门禁、QC-4/5 手工验证 |
 
 **结论：** VerlinPark 的设计意图、测试密度、文档诚实度明显强于一般原型；但本次审计发现 **5 个 CRITICAL + ~70 个 HIGH**，其中多项直接破坏 ADE 的核心承诺（事件溯源一致性、隔离执行、Verifier/merge 门禁、预算不可超支、多 Agent 上下文正确性、CUSTOS root 恢复安全、Presence 隐私锁定）。在 P0/P1 修复并通过回归测试 + 真实机器/VM 验收之前，不应宣称“长期生产就绪”，也不应开启大规模无人值守或不可信仓库的自动运行。
+
+---
+
+## 七、修复进展（2026-12-17）
+
+本轮已完成一批 P0/P1 修复，ADR 0292–0300 记录设计，详细边界以各 ADR 为准。**不是所有审计项都已修复**，未修复项如实列在下面。
+
+**已修复并带回归测试的主要项：**
+- **审批/无人值守（ADR-0292）**：Unattended External 交一次有界 supervisor 审批且不阻塞人工；HostState/Destructive/asset-risk/escalate 立即拒绝；asset-risk fail-closed；`tool_help`/`mcp task_cancel`/`remote_write`/`computer` 分类修正；`experimental_tools` 执行层强制；cancel 中断 token-observing 工具；approval/question 等待丢唤醒；review 审计/脱敏/partial usage 结算；CUSTOS Unattended in-process start/resume 门禁。
+- **Shell 并行与后台（ADR-0293/0300）**：`shell background:true` 走 durable ProcessSupervisor，`shell parallel:true` 与扩展只读工具集（fetch/web/sources/documents/archive/media/tool_help 等）进入有界并行快路径，补齐 alias/schema/contract/approval/effect/journal/ToolFailureGuard 与取消清理；修复 shell 后台子进程 pipe 挂起、token 超时误分类、process 孤儿/后代清理/boot 计数/output path/cap 竞态/typed errors，`fetch_url`/`local_http`/`wait_for` 遵守 `network_allowed`。
+- **Merge/Verifier/worktree（ADR-0294）**：并行 workspace claim 回退独立 worktree；Git hooks 禁用与 sanitized env；回滚 lease+HEAD fence；queued 行结算/受保护重试；commit 级 write-scope（含 cache 路径/大小写/symlink/gitlink/glob 拒绝）；integration command 后状态检查与清理；Verifier 审批持久化且 Integrator fail-closed；CUSTOS containment 覆盖 land；Verifier 移除 remote_exec 并限制 process/local_http 为只读动作；retention/test-cache/intake/plan abort 等修复。
+- **持久化/回放/擦除（ADR-0296）**：repair/import 保留 identity/workspace 绑定并识别 binding 事件；逻辑擦除写 erasure ledger + 重写 manifest，db-rebuild 不复活；GUI prune/mirror 原子且 restore-log 支持严格递增 seq 缺口；畸形 payload fail-closed；replay 使用 `VACUUM INTO` 快照；repair 保留 artifact 历史/request；manifest diff 派生 predicate；db-rebuild 单 session 隔离；崩溃恢复校验 merge HEAD；`remove_project` guard 完整。
+- **CUSTOS/安全（ADR-0295）**：REC-02 全部参数进入签名绑定；本地 root 动作 action-id 校验、副作用前一次性 receipt/audit、失败回滚；daemon apply 原子 reservation；轮换 journal 与 key-history fail-closed；Presence stale/symlink/owner/mode/代际 fail-closed；audit head anchor；vault/notice/installer 校验；computer helper target 绑定。
+- **Providers/Remote/MCP/媒体（ADR-0297）**：Anthropic/OpenAI HTTP 禁用重定向；JSON/header/query secret redaction；Anthropic complete-input tool 解析；provider 错误/SSE/参数有界；MCP stdio 有界行读取、HTTP/SSE 流式上限、ACP 响应上限；stdio env `${ENV_VAR}` 与 list 脱敏；MCP 明文 HTTP 仅 loopback；tar.gz 解压预算；remote 进程组/有界捕获/inflight/并发上限；browser/PDF/ffmpeg/embedding 上限。
+- **预算/Governor/Rescue（ADR-0298）**：effects 规则加 `!unlimited`；持久化 spent 对账与 unlimited→fixed 防超支；fixed 压力用 effective cap；rescue grant 并发重检；scope cost 预留计入 cache price（body.rs 已接线）；fixed hard cap 校验与 top-up 单调；attention 计入 pending questions、bottleneck 含 tokens、exact-fit 语义一致、rescue 拒绝 blocked effects、critical-path cancelled 依赖一致、ratio u128。
+- **Runtime/Context（ADR-0300）**：子 Agent `conversation_ids` 对齐与私有副本压缩；只有顶层 Leader 写 session compaction 边界；缺 boundary fail-closed；delivery-gate nudge 与 trim state 修复；cancel 丢唤醒/并行 batch 初始检查；Auto pause/resume 串行化；plan-resume 错误路径与 journal；手动 compact/warm/restore 使用 effective budget；compaction/warm cancel/preempt、usage/cost 结算、失败回退；canonical 续传 hash 命名空间化（raw_* 保留）；bound identity prompt、MCP preview TOFU 对齐；部分抽离 body.rs 以守住 3k 模块治理。
+- **Swift/Presence/Computer helper（ADR-0299）**：摄像头中断/帧看门狗 fail-closed、单人脸录入、Keychain 原子更新、状态写入失败上报；会话切换清空并按 session 过滤 events/transcript；审批详情不再明文持久化/进通知；单飞重连与终端竞态；重复 ID 安全字典；helper target 校验。
+
+**验证（2026-12-17）：**
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过（仅既有 manifest unused-dependency 警告，不是 clippy error）。
+- `cargo test --workspace --no-fail-fast`：**5,364 passed / 0 failed / 6 ignored**。
+- `swiftformat --lint` 通过；`xcodebuild ... test`：app **692** + helper **138** 通过，0 failures。
+- 新增 ADR 0292–0300；新增审计回归 integration tests（`audit_unattended_approvals`、`merge_worktree_audit_regressions`、`persistence_replay_hardening`、`audit_runtime_context` 等）与大量 inline tests。
+
+**仍未修复 / 仍需后续验收的明确项：**
+- 审计报告中的多数 MEDIUM/LOW 项（各报告第 2/3 节）未逐条修复；包括未覆盖的 Provider/Context 低优先级项（PC-19/20/29/30 等）、RM-14/16/21/24 残余、MG 残余（无后台 merge-queue drainer、verify-checkout sweeper、remote orphan sweep；空 write scope 仍为 legacy unrestricted；单 `delegate` 路径未套 MG-1 batch claim）。
+- MG-11 只移除了 Verifier 的 `remote_exec` 并限制 `process`/`local_http` 动作为只读；Verifier 仍保留 `shell`/`run_project_task` 在隔离 checkout 内运行（未做只读文件系统沙箱）；`data/verify` 清理仍是无 sweeper 的显式清理。
+- 审批：supervisor prompt injection 风险仍是“单次无工具 + 明确 untrusted 提示 + 严格 asset gate”的启发式边界；review USD 预扣、部分 medium 项未做。
+- Provider ambiguous connect/timeout 重试仍开启（可能重复计费，已在 ADR-0297 记录）；media/document parser 仍未 Seatbelt 隔离；PDF 超时只 detach blocking thread。
+- Swift 未提升 `SWIFT_STRICT_CONCURRENCY`/hardened runtime；UI 自动化仍缺；部分低优先级 UI/localization 未改。
+- CUSTOS 新的参数绑定/一次性 receipt/restore 回滚/轮换恢复改动**尚未在 disposable VM 中重新 drill**（只有 Rust 单元测试；之前的 VM drill 对应旧实现），也尚未在主机安装验收；Presence 真机多屏/摄像头占用 smoke 仍待做。
+- live provider DeepSeek/Anthropic 真实验证未在本轮重跑；72h soak、Scenario 8 live GUI pass、release preflight full（含 backup drill/bench/DMG）未在本轮重跑；Developer ID 签名/公证仍缺失。

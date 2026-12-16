@@ -127,16 +127,18 @@ impl CriticalPathError {
     }
 }
 
-/// Completed and skipped tasks no longer consume remaining path weight.
+/// Completed, skipped, and cancelled tasks no longer consume remaining path
+/// weight and satisfy dependency edges for critical-path/allocation views. A
+/// removed cancelled dependency is therefore not an unknown-task error.
 pub fn is_terminal_status(status: &str) -> bool {
-    matches!(status, "completed" | "skipped")
+    matches!(status, "completed" | "skipped" | "cancelled")
 }
 
 /// Tasks that contribute remaining path weight. Cancelled work is excluded
 /// because an operator explicitly abandoned it; failed/blocked/interrupted work
 /// remains because it is retryable and may still block the plan.
 pub fn is_remaining_status(status: &str) -> bool {
-    !is_terminal_status(status) && status != "cancelled"
+    !is_terminal_status(status)
 }
 
 /// Weight of one task. Declared token budgets win. Otherwise priority is
@@ -576,6 +578,14 @@ mod tests {
         let status = statuses(&[("cancelled", "cancelled"), ("failed", "failed")]);
         let path = path(&plan, &status, 1, None).unwrap();
         assert_eq!(path.task_ids, vec!["failed"]);
+    }
+
+    #[test]
+    fn removed_cancelled_dependency_is_treated_as_satisfied() {
+        let plan = plan(vec![task("open", 1, &["gone"], Some(5_000))]);
+        let status = statuses(&[("gone", "cancelled")]);
+        let path = path(&plan, &status, 1, None).unwrap();
+        assert_eq!(path.task_ids, vec!["open"]);
     }
 
     #[test]

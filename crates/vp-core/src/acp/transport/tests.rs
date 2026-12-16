@@ -356,3 +356,35 @@ fn request_helpers_extract_methods_ids_and_sessions() {
     };
     assert_eq!(response_session_id(response).as_deref(), Some("s2"));
 }
+
+#[tokio::test]
+async fn rm3_direct_http_responses_are_bounded_while_streaming() {
+    use axum::Router;
+    use axum::body::{Body, Bytes};
+    use axum::routing::get;
+    let app = Router::new().route(
+        "/big",
+        get(|| async {
+            let chunk = Bytes::from(vec![b'x'; 1024]);
+            let body_stream = tokio_stream::iter(
+                (0..8)
+                    .map(move |_| Ok::<Bytes, std::io::Error>(chunk.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            Body::from_stream(body_stream)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let response = reqwest::get(format!("http://{address}/big")).await.unwrap();
+    assert!(response.content_length().is_none());
+    let error = read_bounded_response_text(response, 2_048, "ACP test response")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exceeded 2048 bytes"), "{error}");
+    handle.abort();
+}

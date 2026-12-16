@@ -1,5 +1,59 @@
 use super::*;
 
+/// Blob files are written to a private temporary name while the import
+/// transaction is open and only moved into their content-addressed final path
+/// after the transaction commits. A failed/rolled-back import therefore never
+/// leaves orphan blobs in `artifacts/blobs` (ST-17).
+#[derive(Default)]
+struct StagedBlobFiles {
+    entries: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl StagedBlobFiles {
+    fn stage(&mut self, temp: PathBuf, final_path: PathBuf) {
+        self.entries.push((temp, final_path));
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        for (temp, final_path) in self.entries.drain(..) {
+            if final_path.is_file() {
+                if let Err(error) = std::fs::remove_file(&temp)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error, temp = %temp.display(), "failed to remove staged artifact blob");
+                }
+                continue;
+            }
+            std::fs::rename(&temp, &final_path).with_context(|| {
+                format!(
+                    "moving staged artifact blob {} to {}",
+                    temp.display(),
+                    final_path.display()
+                )
+            })?;
+            paths::ensure_private_file(&final_path)?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedBlobFiles {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (temp, _) in self.entries.drain(..) {
+            if let Err(error) = std::fs::remove_file(&temp)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, temp = %temp.display(), "failed to remove staged artifact blob after import failure");
+            }
+        }
+    }
+}
+
 impl Store {
     pub fn import_session_bundle(&self, bundle: &SessionBundle) -> Result<Event> {
         validate_session_bundle(bundle)?;
@@ -21,6 +75,7 @@ impl Store {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let mut staged_blobs = StagedBlobFiles::default();
 
         let existing_root: Option<String> = tx
             .query_row(
@@ -769,7 +824,7 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let plan_runtime_snapshot_json = bundle
+        let plan_runtime_snapshot_json = match bundle
             .events
             .iter()
             .rev()
@@ -785,11 +840,15 @@ impl Store {
                     .get("runtime_snapshot")
                     .or_else(|| event.payload.get("snapshot"))
                     .cloned()
-            })
-            .and_then(|snapshot| {
-                serde_json::from_value::<vp_protocol::runtime::RuntimeSnapshot>(snapshot).ok()
-            })
-            .and_then(|snapshot| serde_json::to_string(&snapshot).ok());
+            }) {
+            Some(snapshot) => {
+                let snapshot =
+                    serde_json::from_value::<vp_protocol::runtime::RuntimeSnapshot>(snapshot)
+                        .context("bundle plan runtime snapshot is malformed")?;
+                Some(serde_json::to_string(&snapshot)?)
+            }
+            None => None,
+        };
         tx.execute(
             "INSERT INTO sessions
              (id, project_id, goal, status, priority, worktree, branch, token_budget,
@@ -921,8 +980,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO agents
                  (id, session_id, role, name, title, profile, parent_id, worktree, branch, status, model, created_at,
-                  task_id, department)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  task_id, department, identity_id, workspace_id, parent_workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     agent.id,
                     agent.session_id,
@@ -937,7 +996,10 @@ impl Store {
                     agent.model,
                     agent.created_at,
                     agent.task_id,
-                    agent.department
+                    agent.department,
+                    agent.identity_id,
+                    agent.workspace_id,
+                    agent.parent_workspace_id
                 ],
             )?;
         }
@@ -1089,7 +1151,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO merge_queue
                  (id, session_id, agent_id, agent_name, task_id, branch, commit_hash, base_commit, pre_merge_commit, status, attempt, detail, source, remote_host, remote_branch, bundle_sha256, imported_ref, verifier_approved, verifier_summary, environment_caveat, remote_test_evidence_id, remote_test_digest, remote_test_status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
                 params![
                     entry.id,
                     entry.session_id,
@@ -1099,6 +1161,7 @@ impl Store {
                     entry.branch,
                     entry.commit,
                     entry.base_commit,
+                    entry.pre_merge_commit,
                     entry.status,
                     entry.attempt as i64,
                     entry.detail,
@@ -1170,8 +1233,21 @@ impl Store {
                     let file = dir.join(format!("{sha256}.zst"));
                     if !file.is_file() {
                         let compressed = zstd::stream::encode_all(&data[..], 3)?;
-                        std::fs::write(&file, compressed)?;
-                        paths::ensure_private_file(&file)?;
+                        let temp =
+                            dir.join(format!(".{sha256}.zst.import-{}", Uuid::now_v7().simple()));
+                        {
+                            let mut staged = OpenOptions::new()
+                                .create_new(true)
+                                .write(true)
+                                .open(&temp)
+                                .with_context(|| {
+                                    format!("creating staged artifact blob {}", temp.display())
+                                })?;
+                            staged.write_all(&compressed)?;
+                            staged.sync_all()?;
+                        }
+                        paths::ensure_private_file(&temp)?;
+                        staged_blobs.stage(temp, file.clone());
                     }
                     (
                         String::new(),
@@ -1195,8 +1271,8 @@ impl Store {
                 "INSERT INTO artifacts
                  (id, session_id, agent_id, agent_name, task_id, name, kind,
                   mime_type, content, storage, compression, size_bytes, sha256, path,
-                  provenance, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                  version, provenance, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     artifact.id,
                     artifact.session_id,
@@ -1212,6 +1288,7 @@ impl Store {
                     size_bytes as i64,
                     sha256,
                     path,
+                    artifact.version as i64,
                     encode_artifact_provenance(artifact.provenance.as_ref())?,
                     artifact.created_at
                 ],
@@ -1407,6 +1484,7 @@ impl Store {
             }),
         )?;
         tx.commit()?;
+        staged_blobs.commit()?;
         for event in &bundle.events {
             if let Err(error) = self.append_event_mirror(event) {
                 tracing::warn!(%error, "failed to append event mirror");

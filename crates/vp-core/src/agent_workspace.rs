@@ -25,7 +25,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use vp_protocol::types::{
@@ -414,21 +413,24 @@ pub fn merge_labour_commit(
             format!("Labour commit does not exist: {commit}"),
         ));
     }
-    let diff_paths = worktree::git_output(
-        worker_worktree,
-        &["diff", "--name-only", &pre_merge, commit],
-    )?;
-    let mut paths = diff_paths
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
+    let paths = worktree::committed_diff_paths(worker_worktree, &pre_merge, commit)?;
+    let unsafe_entries = worktree::unsafe_commit_entries(worker_worktree, &pre_merge, commit)?;
+    if !unsafe_entries.is_empty() {
+        return Ok(LabourMergeOutcome {
+            merged: false,
+            pre_merge: pre_merge.clone(),
+            post_merge: pre_merge,
+            paths,
+            conflicts: Vec::new(),
+            detail: format!(
+                "write scope violation: symlink or submodule entries are not allowed: {}",
+                truncate(&unsafe_entries.join(", "), 600)
+            ),
+        });
+    }
     let outside = paths
         .iter()
-        .filter(|path| !crate::agent::path_in_scope(path, write_scope))
+        .filter(|path| !worktree::path_in_scope_normalized(path, write_scope))
         .cloned()
         .collect::<Vec<_>>();
     if !outside.is_empty() {
@@ -444,45 +446,73 @@ pub fn merge_labour_commit(
             ),
         });
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worker_worktree)
-        .args(["merge", "--no-ff", commit, "-m", message])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("merging Labour commit")?;
+    let output = worktree::git_output_raw(
+        worker_worktree,
+        &["merge", "--no-ff", commit, "-m", message],
+    )
+    .context("merging Labour commit")?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() { stdout } else { stderr };
         let conflicts = worktree::conflicted_paths(worker_worktree).unwrap_or_default();
-        let _ = worktree::git_output(worker_worktree, &["merge", "--abort"]);
+        let abort_error = worktree::git_output(worker_worktree, &["merge", "--abort"]).err();
         let reset = worktree::reset_hard(worker_worktree, &pre_merge);
         let post_merge = worktree::head_commit(worker_worktree).unwrap_or_default();
-        let detail = match reset {
-            Ok(()) if post_merge == pre_merge => {
-                format!("Labour merge failed and was rolled back: {detail}")
-            }
-            Ok(()) => format!(
-                "Labour merge failed and rollback left HEAD at {post_merge} (expected {pre_merge}): {detail}"
-            ),
-            Err(error) => format!(
-                "Labour merge failed; rollback to {pre_merge} failed: {error}; git said: {detail}"
-            ),
-        };
+        let mut problems = Vec::new();
+        if let Some(error) = abort_error {
+            problems.push(format!("merge --abort failed: {error}"));
+        }
+        if let Err(error) = &reset {
+            problems.push(format!("reset to {pre_merge} failed: {error}"));
+        }
+        if post_merge != pre_merge {
+            problems.push(format!("HEAD is {post_merge}, expected {pre_merge}"));
+        }
+        if !problems.is_empty() {
+            return Err(workspace_error(
+                agent_workspace_codes::WORKSPACE_LAND_ROLLBACK_FAILED,
+                truncate(
+                    &format!(
+                        "Labour merge failed and rollback could not be proven: {}; git said: {detail}",
+                        problems.join("; ")
+                    ),
+                    2_000,
+                ),
+            ));
+        }
         return Ok(LabourMergeOutcome {
             merged: false,
             pre_merge,
             post_merge,
             paths,
             conflicts,
-            detail: truncate(&detail, 2_000),
+            detail: truncate(
+                &format!("Labour merge failed and was rolled back: {detail}"),
+                2_000,
+            ),
         });
     }
     let post_merge = worktree::head_commit(worker_worktree)?;
     if let Err(error) = worktree::check_merged_diff(worker_worktree, &pre_merge) {
-        let _ = worktree::reset_hard(worker_worktree, &pre_merge);
+        let reset = worktree::reset_hard(worker_worktree, &pre_merge);
         let post = worktree::head_commit(worker_worktree).unwrap_or_default();
+        if let Err(reset_error) = reset {
+            return Err(workspace_error(
+                agent_workspace_codes::WORKSPACE_LAND_ROLLBACK_FAILED,
+                format!(
+                    "internal integration check failed: {error}; rollback to {pre_merge} failed: {reset_error}"
+                ),
+            ));
+        }
+        if post != pre_merge {
+            return Err(workspace_error(
+                agent_workspace_codes::WORKSPACE_LAND_ROLLBACK_FAILED,
+                format!(
+                    "internal integration check failed: {error}; rollback left HEAD at {post}, expected {pre_merge}"
+                ),
+            ));
+        }
         return Ok(LabourMergeOutcome {
             merged: false,
             pre_merge: pre_merge.clone(),
@@ -495,15 +525,7 @@ pub fn merge_labour_commit(
             ),
         });
     }
-    let merged_paths = worktree::git_output(
-        worker_worktree,
-        &["diff", "--name-only", &pre_merge, &post_merge],
-    )?
-    .lines()
-    .map(str::trim)
-    .filter(|line| !line.is_empty())
-    .map(str::to_string)
-    .collect::<Vec<_>>();
+    let merged_paths = worktree::committed_diff_paths(worker_worktree, &pre_merge, &post_merge)?;
     Ok(LabourMergeOutcome {
         merged: true,
         pre_merge,
@@ -575,13 +597,11 @@ pub fn land_component_branch(
     if skipped_commits.is_empty() {
         // Every workspace commit is accepted: keep the deterministic merge
         // shape so a normal land remains one --no-ff commit.
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(component_worktree)
-            .args(["merge", "--no-ff", workspace_branch, "-m", message])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .context("landing workspace branch")?;
+        let output = worktree::git_output_raw(
+            component_worktree,
+            &["merge", "--no-ff", workspace_branch, "-m", message],
+        )
+        .context("landing workspace branch")?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -626,19 +646,18 @@ pub fn land_component_branch(
         .cloned()
         .collect::<Vec<_>>();
     for commit in &ordered {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(component_worktree)
-            .args(["cherry-pick", "-x", commit])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+        let output = worktree::git_output_raw(component_worktree, &["cherry-pick", "-x", commit])
             .context("landing accepted workspace commit")?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let detail = if stderr.is_empty() { stdout } else { stderr };
             let conflicts = worktree::conflicted_paths(component_worktree).unwrap_or_default();
-            let _ = worktree::git_output(component_worktree, &["cherry-pick", "--abort"]);
+            if let Err(abort_error) =
+                worktree::git_output(component_worktree, &["cherry-pick", "--abort"])
+            {
+                tracing::warn!(%abort_error, "workspace cherry-pick abort reported an error during rollback");
+            }
             rollback_component_branch(
                 component_worktree,
                 &previous,
@@ -684,16 +703,32 @@ fn rollback_component_branch(
     previous: &str,
     context: &str,
 ) -> Result<()> {
-    let _ = worktree::git_output(component_worktree, &["cherry-pick", "--abort"]);
-    let _ = worktree::git_output(component_worktree, &["merge", "--abort"]);
+    let cherry_abort = worktree::git_output(component_worktree, &["cherry-pick", "--abort"]).err();
+    let merge_abort = worktree::git_output(component_worktree, &["merge", "--abort"]).err();
     let reset = worktree::reset_hard(component_worktree, previous);
     let head = worktree::head_commit(component_worktree).unwrap_or_default();
     if reset.is_ok() && head == previous {
         return Ok(());
     }
+    let reset_detail = reset
+        .err()
+        .map(|error| format!("; reset failed: {error}"))
+        .unwrap_or_default();
+    let abort_detail = [cherry_abort, merge_abort]
+        .into_iter()
+        .flatten()
+        .map(|error| error.to_string())
+        .collect::<Vec<_>>();
+    let abort_note = if abort_detail.is_empty() {
+        String::new()
+    } else {
+        format!("; abort errors: {}", abort_detail.join("; "))
+    };
     Err(workspace_error(
         agent_workspace_codes::WORKSPACE_LAND_ROLLBACK_FAILED,
-        format!("{context}; rollback verification failed: HEAD is {head}, expected {previous}"),
+        format!(
+            "{context}; rollback verification failed: HEAD is {head}, expected {previous}{reset_detail}{abort_note}"
+        ),
     ))
 }
 

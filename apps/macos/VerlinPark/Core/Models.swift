@@ -3889,6 +3889,7 @@ struct AgentInfo: Codable, Sendable {
     let roleModels: RoleModels
     let capacity: CapacityInfo?
     let contextWindow: Int?
+    var maxTurns: Int? = nil
     let approvalMode: String?
 
     enum CodingKeys: String, CodingKey {
@@ -3899,6 +3900,7 @@ struct AgentInfo: Codable, Sendable {
         case roleModels = "role_models"
         case capacity
         case contextWindow = "context_window"
+        case maxTurns = "max_turns"
         case approvalMode = "approval_mode"
     }
 
@@ -7088,6 +7090,26 @@ struct ProgramMilestoneCounts: Codable, Hashable, Sendable {
         case cancelled
     }
 
+    init(
+        pending: Int = 0,
+        ready: Int = 0,
+        running: Int = 0,
+        verifying: Int = 0,
+        completed: Int = 0,
+        failed: Int = 0,
+        blocked: Int = 0,
+        cancelled: Int = 0
+    ) {
+        self.pending = pending
+        self.ready = ready
+        self.running = running
+        self.verifying = verifying
+        self.completed = completed
+        self.failed = failed
+        self.blocked = blocked
+        self.cancelled = cancelled
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         pending = try container.decodeIfPresent(Int.self, forKey: .pending) ?? 0
@@ -7133,10 +7155,7 @@ struct ProgramListEntry: Codable, Identifiable, Hashable, Sendable {
 }
 
 extension ProgramMilestoneCounts {
-    static let empty = try! JSONDecoder().decode(
-        ProgramMilestoneCounts.self,
-        from: Data("{}".utf8)
-    )
+    static let empty = ProgramMilestoneCounts()
 }
 
 struct ProgramListResult: Codable, Sendable {

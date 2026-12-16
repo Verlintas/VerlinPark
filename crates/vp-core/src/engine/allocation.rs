@@ -17,6 +17,11 @@ use vp_protocol::types::{
 
 use crate::critical_path::{CriticalPathInput, compute_critical_path, is_remaining_status};
 use crate::engine::envelopes::EffectiveBudget;
+use crate::engine::resources::{
+    COMPLETION_RESERVE_COST_CAP_USD, COMPLETION_RESERVE_TIME_CAP_SECS,
+    COMPLETION_RESERVE_TOKEN_CAP, completion_reserve, enforced_cost_cap, enforced_time_cap,
+    enforced_token_cap,
+};
 
 pub(crate) const MAX_ALLOCATION_TASKS: usize = 100;
 pub(crate) const MAX_ALLOCATION_RECOMMENDATIONS: usize = 12;
@@ -176,6 +181,13 @@ impl Engine {
         let queue = self.task_queue(None, Some(session.id.clone())).await?.tasks;
         let stalls = self.session_stalls(&session.id).await?;
         let approvals = self.list_approvals(Some(session.id.clone())).await?;
+        let pending_questions = self
+            .list_questions(Some(session.id.clone()))
+            .await?
+            .questions
+            .into_iter()
+            .filter(|question| question.status == "pending")
+            .count() as u32;
         let effects = self.session_effects(&session.id, None, false, 200).await?;
         let diagnosis = self
             .session_diagnosis(vp_protocol::diagnosis::SessionDiagnosisParams {
@@ -293,6 +305,7 @@ impl Engine {
             &feasibility,
             &queue,
             &approvals,
+            pending_questions,
             &effects,
             &diagnosis,
             &stalls,
@@ -312,17 +325,13 @@ impl Engine {
             profile: contract.profile,
             readiness,
             envelope: AllocationEnvelope {
-                token_budget: budget.hard_token_cap.or(budget.effective_token_budget),
+                token_budget: enforced_token_cap(&budget),
                 spent_tokens: budget.spent_tokens,
                 remaining_tokens: budget.remaining_tokens,
-                cost_budget_usd: budget
-                    .hard_cost_cap_usd
-                    .or(budget.effective_cost_budget_usd),
+                cost_budget_usd: enforced_cost_cap(&budget),
                 spent_cost_usd: budget.spent_cost_usd,
                 remaining_cost_usd: budget.remaining_cost_usd,
-                time_budget_secs: budget
-                    .hard_wall_clock_secs
-                    .or(budget.effective_time_budget_secs),
+                time_budget_secs: enforced_time_cap(&budget),
                 remaining_secs: budget.remaining_secs,
                 completion_reserve_ratio: contract.completion_reserve_ratio,
             },
@@ -714,39 +723,48 @@ fn allocation_feasibility(
             .to_string(),
         _ => "mixed".to_string(),
     };
-    let hard_token = budget.hard_token_cap.or(budget.effective_token_budget);
-    let reserve_tokens = hard_token.map(|hard| {
-        ((hard as f64) * contract.completion_reserve_ratio)
-            .round()
-            .max(0.0) as u64
+    let hard_token = enforced_token_cap(budget);
+    let token_reserve_f64 = hard_token.map(|hard| {
+        completion_reserve(
+            hard as f64,
+            contract.completion_reserve_ratio,
+            COMPLETION_RESERVE_TOKEN_CAP,
+        )
     });
+    let reserve_tokens = token_reserve_f64.map(|reserve| reserve.round().max(0.0) as u64);
     let headroom_tokens = budget
         .remaining_tokens
         .map(|remaining| remaining.saturating_sub(reserve_tokens.unwrap_or(0)));
-    let cost_budget = budget
-        .hard_cost_cap_usd
-        .or(budget.effective_cost_budget_usd);
+    let cost_budget = enforced_cost_cap(budget);
     let cost_remaining = budget.remaining_cost_usd;
     // A USD cap alone is not price evidence. Only a positive observed cost (or
     // a positive estimate derived from configured prices) enables a cost
     // feasibility claim; otherwise the preview honestly says unconfigured.
     let cost_configured = usage.cost_usd > 0.0 || any_cost || any_cost_p90;
-    let hard_time = budget
-        .hard_wall_clock_secs
-        .or(budget.effective_time_budget_secs);
+    let hard_time = enforced_time_cap(budget);
     let mut pressure_dimensions = Vec::new();
-    if let (Some(hard), Some(remaining)) = (hard_token, budget.remaining_tokens)
-        && (remaining as f64) < hard as f64 * contract.completion_reserve_ratio
+    if let (Some(reserve), Some(remaining)) = (token_reserve_f64, budget.remaining_tokens)
+        && (remaining as f64) < reserve
     {
         pressure_dimensions.push("tokens".to_string());
     }
     if let (Some(hard), Some(remaining)) = (cost_budget, budget.remaining_cost_usd)
-        && remaining < hard * contract.completion_reserve_ratio
+        && remaining
+            < completion_reserve(
+                hard,
+                contract.completion_reserve_ratio,
+                COMPLETION_RESERVE_COST_CAP_USD,
+            )
     {
         pressure_dimensions.push("money".to_string());
     }
     if let (Some(hard), Some(remaining)) = (hard_time, budget.remaining_secs)
-        && (remaining as f64) < hard as f64 * contract.completion_reserve_ratio
+        && (remaining as f64)
+            < completion_reserve(
+                hard as f64,
+                contract.completion_reserve_ratio,
+                COMPLETION_RESERVE_TIME_CAP_SECS,
+            )
     {
         pressure_dimensions.push("time".to_string());
     }
@@ -786,7 +804,11 @@ fn allocation_feasibility(
             if let (Some(cap), Some(remaining_cost)) = (cost_budget, cost_remaining)
                 && cap > 0.0
             {
-                let reserve_cost = cap * contract.completion_reserve_ratio;
+                let reserve_cost = completion_reserve(
+                    cap,
+                    contract.completion_reserve_ratio,
+                    COMPLETION_RESERVE_COST_CAP_USD,
+                );
                 let cost_headroom = (remaining_cost - reserve_cost).max(0.0);
                 if remaining_cost < reserve_cost {
                     feasible = false;
@@ -845,6 +867,7 @@ fn allocation_recommendations(
     feasibility: &AllocationFeasibility,
     queue: &[ScheduledTask],
     approvals: &[Approval],
+    pending_questions: u32,
     effects: &vp_protocol::types::SessionEffectsResult,
     diagnosis: &vp_protocol::diagnosis::SessionDiagnosisResult,
     stalls: &vp_protocol::types::SessionStallsResult,
@@ -870,6 +893,12 @@ fn allocation_recommendations(
         .iter()
         .filter(|approval| approval.status == "pending")
         .count() as u32;
+    let pending_interrupts = approvals
+        .iter()
+        .filter(|approval| approval.status == "pending")
+        .map(|approval| approval_risk_weight(approval.approval_risk.as_deref()))
+        .fold(0u32, u32::saturating_add)
+        .saturating_add(pending_questions.saturating_mul(2));
     let no_progress = budget
         .state
         .as_ref()
@@ -941,20 +970,22 @@ fn allocation_recommendations(
             );
         }
     }
-    if pending_approvals > contract.attention_cap {
+    if pending_interrupts >= contract.attention_cap {
         push(
             "reduce_interrupts",
             format!(
-                "{pending_approvals} pending approval(s) exceed the attention cap {}",
+                "weighted pending attention ({pending_interrupts} interrupt(s) from {pending_approvals} approval(s), {pending_questions} question(s)) meets or exceeds the attention cap {}",
                 contract.attention_cap
             ),
             "high",
             None,
         );
-    } else if pending_approvals > 0 {
+    } else if pending_interrupts > 0 {
         push(
             "reduce_interrupts",
-            format!("{pending_approvals} pending approval(s) need operator attention"),
+            format!(
+                "weighted pending attention ({pending_interrupts} interrupt(s) from {pending_approvals} approval(s), {pending_questions} question(s)) needs operator attention"
+            ),
             "medium",
             None,
         );
@@ -1590,6 +1621,35 @@ mod tests {
     }
 
     #[test]
+    fn allocation_reserve_caps_large_budgets_like_the_governor() {
+        let estimates = HashMap::from([(
+            "T1".to_string(),
+            TaskEstimate {
+                p50_tokens: Some(10_000),
+                p90_tokens: Some(10_000),
+                p50_cost_usd: None,
+                p90_cost_usd: None,
+                observed_calls: 0,
+                source: Some(EstimateSource::PlanEnvelope),
+            },
+        )]);
+        // 4M budget with 500k remaining: governor reserve is capped at 200k,
+        // so the preview must not report reserve pressure or a 800k reserve.
+        let session_budget = budget(Some(4_000_000), Some(4_000_000), 3_500_000, Some(500_000));
+        let feasibility = allocation_feasibility(
+            &session_budget,
+            &contract(0.2),
+            &UsageTotals::default(),
+            &estimates,
+            &["T1".to_string()],
+            &BTreeSet::from(["T1".to_string()]),
+        );
+        assert_eq!(feasibility.reserve_tokens, Some(200_000));
+        assert!(feasibility.pressure_dimensions.is_empty());
+        assert!(feasibility.feasible, "{feasibility:?}");
+    }
+
+    #[test]
     fn feasibility_reports_reserve_headroom_unbounded_and_cost_unconfigured() {
         let estimates = HashMap::from([(
             "T1".to_string(),
@@ -1812,7 +1872,9 @@ mod tests {
         let mut pressured = budget(Some(10_000), Some(10_000), 9_000, Some(1_000));
         pressured.effective_cost_budget_usd = Some(10.0);
         pressured.hard_cost_cap_usd = Some(10.0);
-        pressured.remaining_cost_usd = Some(1.0);
+        // The governor caps the proportional USD reserve at $0.75, so $0.50
+        // remaining is under pressure while $1.00 would not be.
+        pressured.remaining_cost_usd = Some(0.5);
         pressured.effective_time_budget_secs = Some(3_600);
         pressured.hard_wall_clock_secs = Some(3_600);
         pressured.remaining_secs = Some(100);

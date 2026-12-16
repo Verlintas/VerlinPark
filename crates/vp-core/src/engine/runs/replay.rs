@@ -752,7 +752,10 @@ impl Engine {
             .filter_map(|event| {
                 let agent = if event.kind == "agent.snapshot" {
                     serde_json::from_value::<AgentRecord>(event.payload.clone()).ok()?
-                } else if event.kind == "agent.updated" {
+                } else if matches!(
+                    event.kind.as_str(),
+                    "agent.updated" | "agent.identity_binding" | "agent.workspace_binding"
+                ) {
                     serde_json::from_value::<AgentRecord>(event.payload.get("agent")?.clone())
                         .ok()?
                 } else {
@@ -969,10 +972,13 @@ impl Engine {
         for warning in &repair.artifact_warnings {
             tracing::warn!(session_id, %warning, "artifact replay warning");
         }
+        let expected_seq = data.events.last().map(|event| event.seq).unwrap_or(0);
         let store = self.store.clone();
         let id = session_id.to_string();
-        tokio::task::spawn_blocking(move || store.repair_session_projections(&id, &repair))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            store.repair_session_projections_checked(&id, &repair, expected_seq)
+        })
+        .await??;
         let expected_usage = Self::expected_usage_entries(&data);
         let usage_store = self.store.clone();
         let usage_id = session_id.to_string();

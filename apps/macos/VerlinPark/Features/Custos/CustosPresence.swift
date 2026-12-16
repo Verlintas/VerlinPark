@@ -30,12 +30,15 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let queue = DispatchQueue(label: "com.verlintas.custos.presence.camera")
     private let context = CIContext(options: nil)
     private let faceRequest = VNDetectFaceLandmarksRequest()
+    private let callbackLock = NSLock()
+    private let frameLock = NSLock()
     private var configured = false
     private var frameIndex = 0
     private var running = false
-
-    var onFrame: (@Sendable (PresenceFrame) -> Void)?
-    var onError: (@Sendable (String) -> Void)?
+    private var lastFrameTimestamp: Date?
+    private var observerTokens: [NSObjectProtocol] = []
+    private var onFrame: (@Sendable (PresenceFrame) -> Void)?
+    private var onError: (@Sendable (String) -> Void)?
 
     static var authorizationStatus: AVAuthorizationStatus {
         AVCaptureDevice.authorizationStatus(for: .video)
@@ -45,10 +48,45 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         CustosFaceEmbedder.shared.isAvailable
     }
 
+    /// Timestamp of the newest sample buffer delivered by the capture session.
+    /// Read from the main actor for the frame watchdog; written on the camera
+    /// queue under a lock.
+    var lastFrameDate: Date? {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return lastFrameTimestamp
+    }
+
+    /// Callbacks are installed once before the session starts. Guarding the
+    /// storage avoids a data race between the main actor and camera queue.
+    func setCallbacks(
+        onFrame: @escaping @Sendable (PresenceFrame) -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        callbackLock.lock()
+        self.onFrame = onFrame
+        self.onError = onError
+        callbackLock.unlock()
+    }
+
+    private func emitFrame(_ frame: PresenceFrame) {
+        callbackLock.lock()
+        let handler = onFrame
+        callbackLock.unlock()
+        handler?(frame)
+    }
+
+    private func emitError(_ message: String) {
+        callbackLock.lock()
+        let handler = onError
+        callbackLock.unlock()
+        handler?(message)
+    }
+
     func start() async -> Bool {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         guard granted else {
-            onError?(
+            emitError(
                 "Camera permission was denied. Enable it in System Settings → Privacy & Security → Camera."
             )
             return false
@@ -57,16 +95,24 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         queue.sync {
             do {
                 try configureIfNeeded()
+                frameLock.lock()
+                lastFrameTimestamp = nil
+                frameLock.unlock()
+                running = true
                 if !session.isRunning {
                     session.startRunning()
                 }
-                running = true
+                if !session.isRunning {
+                    running = false
+                    failure = "Camera unavailable: the capture session did not start."
+                }
             } catch {
+                running = false
                 failure = "Camera unavailable: \(error.localizedDescription)"
             }
         }
         if let failure {
-            onError?(failure)
+            emitError(failure)
             return false
         }
         return true
@@ -79,6 +125,9 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 session.stopRunning()
             }
             running = false
+            frameLock.lock()
+            lastFrameTimestamp = nil
+            frameLock.unlock()
         }
     }
 
@@ -113,6 +162,58 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         session.addOutput(output)
         session.commitConfiguration()
         configured = true
+        installObservers()
+    }
+
+    /// Interruption, runtime errors, and device disconnects previously stopped
+    /// frame delivery silently while the UI stayed ACTIVE and the state file
+    /// kept advertising `locked: false`. Report all three so the model fails
+    /// closed and publishes a non-active, locked state.
+    private func installObservers() {
+        guard observerTokens.isEmpty else { return }
+        let center = NotificationCenter.default
+        let events: [(Notification.Name, String)] = [
+            (
+                AVCaptureSession.wasInterruptedNotification,
+                "Camera interrupted (another app may be using it, or the system put it to sleep)."
+            ),
+            (
+                AVCaptureSession.runtimeErrorNotification,
+                "Camera runtime error."
+            ),
+            (
+                AVCaptureDevice.wasDisconnectedNotification,
+                "Camera device was disconnected."
+            ),
+        ]
+        for (name, message) in events {
+            let token = center.addObserver(
+                forName: name,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let self else { return }
+                let detail: String = if let error = notification
+                    .userInfo?[AVCaptureSessionErrorKey] as? NSError,
+                    !error.localizedDescription.isEmpty
+                {
+                    "\(message) \(error.localizedDescription)"
+                } else {
+                    message
+                }
+                queue.async {
+                    guard self.running else { return }
+                    self.emitError(detail)
+                }
+            }
+            observerTokens.append(token)
+        }
+    }
+
+    deinit {
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     func captureOutput(
@@ -121,30 +222,34 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         from _: AVCaptureConnection
     ) {
         guard running, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let now = Date()
+        frameLock.lock()
+        lastFrameTimestamp = now
+        frameLock.unlock()
         frameIndex += 1
         if frameIndex % 3 != 0 {
             return
         }
-        analyze(pixelBuffer)
+        analyze(pixelBuffer, capturedAt: now)
     }
 
-    private func analyze(_ pixelBuffer: CVPixelBuffer) {
+    private func analyze(_ pixelBuffer: CVPixelBuffer, capturedAt: Date) {
         guard CustosFaceEmbedder.shared.isAvailable else {
-            onFrame?(PresenceFrame(faces: [], largestFace: nil, capturedAt: Date()))
+            emitFrame(PresenceFrame(faces: [], largestFace: nil, capturedAt: capturedAt))
             return
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
             try handler.perform([faceRequest])
         } catch {
-            onError?("Face detection failed: \(error.localizedDescription)")
+            emitError("Face detection failed: \(error.localizedDescription)")
             return
         }
         let observations = (faceRequest.results ?? []).sorted {
             $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height
         }
         guard !observations.isEmpty else {
-            onFrame?(PresenceFrame(faces: [], largestFace: nil, capturedAt: Date()))
+            emitFrame(PresenceFrame(faces: [], largestFace: nil, capturedAt: capturedAt))
             return
         }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -164,7 +269,7 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             guard let embedding = CustosFaceEmbedder.shared.embed(alignedFace: aligned) else { continue }
             faces.append(PresenceFace(boundingBox: box, embedding: embedding, area: area, image: aligned))
         }
-        onFrame?(PresenceFrame(faces: faces, largestFace: largestFace, capturedAt: Date()))
+        emitFrame(PresenceFrame(faces: faces, largestFace: largestFace, capturedAt: capturedAt))
     }
 
     private static func alignedFace(
@@ -684,6 +789,134 @@ enum PresenceMath {
         }
         return best
     }
+
+    /// Decodes the legacy single-owner embedding format (raw little-endian
+    /// `Float` bytes). Rejects payloads that are not an exact multiple of the
+    /// Float size instead of rebinding arbitrary bytes.
+    static func decodeLegacyEmbedding(_ data: Data) -> [Float]? {
+        let stride = MemoryLayout<Float>.size
+        guard data.count >= stride, data.count % stride == 0 else { return nil }
+        let count = data.count / stride
+        var values = [Float](repeating: 0, count: count)
+        _ = values.withUnsafeMutableBytes { raw in
+            data.copyBytes(to: raw)
+        }
+        return values.isEmpty ? nil : values
+    }
+}
+
+enum PresenceEnrollmentDecision: Equatable {
+    case accept([Float])
+    case noFace
+    case multipleFaces(Int)
+    case noEmbedding
+}
+
+extension PresenceMath {
+    /// Enrollment accepts exactly one detected face per frame. A bystander or
+    /// poster in the frame rejects the frame and clears the collected samples
+    /// instead of being averaged into the owner's embedding.
+    static func enrollmentDecision(for faces: [PresenceFace]) -> PresenceEnrollmentDecision {
+        if faces.isEmpty {
+            return .noFace
+        }
+        guard faces.count == 1 else { return .multipleFaces(faces.count) }
+        let embedding = faces[0].embedding
+        return embedding.isEmpty ? .noEmbedding : .accept(embedding)
+    }
+}
+
+// MARK: - Face persistence
+
+protocol PresenceFaceStoring: AnyObject {
+    func loadAuthorizedFaces(maxFaces: Int) -> [[Float]]
+    func saveAuthorizedFaces(_ faces: [[Float]]) -> Bool
+    func deleteAuthorizedFaces() -> Bool
+}
+
+/// Keychain-backed enrollment store. Replacing the enrolled faces uses an
+/// atomic `SecItemUpdate` (falling back to `SecItemAdd` when no item exists),
+/// so a failed write can never delete the previous enrollment first.
+final class KeychainPresenceFaceStore: PresenceFaceStoring {
+    let service = "com.verlintas.VerlinPark.CustosPresence"
+    /// Legacy single-owner account; read once for migration, never written again.
+    let legacyOwnerAccount = "owner-embedding-v2"
+    /// Current multi-face account: JSON-encoded `[[Float]]`.
+    let authorizedFacesAccount = "authorized-faces-v1"
+
+    func loadAuthorizedFaces(maxFaces: Int) -> [[Float]] {
+        if let data = keychainData(account: authorizedFacesAccount),
+           let decoded = try? JSONDecoder().decode([[Float]].self, from: data)
+        {
+            return Array(decoded.filter { !$0.isEmpty }.prefix(maxFaces))
+        }
+        guard let legacy = loadLegacyOwnerEmbedding(), !legacy.isEmpty else { return [] }
+        let migrated = [legacy]
+        // Best effort: if the migration write fails the in-memory owner still
+        // protects this run and the legacy item remains readable next launch.
+        _ = saveAuthorizedFaces(migrated)
+        return migrated
+    }
+
+    func saveAuthorizedFaces(_ faces: [[Float]]) -> Bool {
+        guard let data = try? JSONEncoder().encode(faces) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: authorizedFacesAccount,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        guard updateStatus == errSecItemNotFound else { return false }
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Deletes both the current and the legacy account. `errSecItemNotFound` is
+    /// treated as success so a cleared store stays clear.
+    func deleteAuthorizedFaces() -> Bool {
+        let current = deleteKeychainItem(account: authorizedFacesAccount)
+        let legacy = deleteKeychainItem(account: legacyOwnerAccount)
+        return current && legacy
+    }
+
+    private func deleteKeychainItem(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private func keychainData(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data
+        else { return nil }
+        return data
+    }
+
+    private func loadLegacyOwnerEmbedding() -> [Float]? {
+        guard let data = keychainData(account: legacyOwnerAccount) else { return nil }
+        return PresenceMath.decodeLegacyEmbedding(data)
+    }
 }
 
 // MARK: - Model
@@ -717,27 +950,43 @@ final class CustosPresenceModel {
     private(set) var authorizedFaceCount = 0
     private(set) var isEnrolling = false
     private(set) var lastError: String?
+    private(set) var stateWriteError: String?
     private(set) var liveFaceCount = 0
     private(set) var liveUnknownCount = 0
     private(set) var liveClosestMatch: Float = 0
+    /// True when Presence could not watch the camera (start failure, camera
+    /// interruption/runtime error, device disconnect, or frame stall). The
+    /// published state fails closed (`locked: true`) while this is set.
+    private(set) var failClosedActive = false
+    /// Mirrors `PresenceInputShield.active` so SwiftUI observes changes.
+    private(set) var inputShieldActive = false
+    private(set) var cameraAuthorizationStatus: AVAuthorizationStatus = PresenceCamera.authorizationStatus
+    private(set) var accessibilityPermissionGranted = PresenceInputShield.hasAccessibility
 
     @ObservationIgnored private let camera = PresenceCamera()
     @ObservationIgnored private let lock = PresenceLockController()
     @ObservationIgnored private let inputShield = PresenceInputShield()
     @ObservationIgnored private var unlockContext: LAContext?
-    @ObservationIgnored private let keychainService = "com.verlintas.VerlinPark.CustosPresence"
-    /// Legacy single-owner account; read once for migration, never written again.
-    @ObservationIgnored private let legacyOwnerAccount = "owner-embedding-v2"
-    /// Current multi-face account: JSON-encoded `[[Float]]`.
-    @ObservationIgnored private let authorizedFacesAccount = "authorized-faces-v1"
+    @ObservationIgnored private let faceStore: any PresenceFaceStoring
     @ObservationIgnored private var authorizedEmbeddings: [[Float]] = []
     @ObservationIgnored private var unknownSince: Date?
     @ObservationIgnored private var enrollSamples: [[Float]] = []
     @ObservationIgnored private var pauseTask: Task<Void, Never>?
+    @ObservationIgnored private var enrollTask: Task<Void, Never>?
     @ObservationIgnored private var lockDate: Date?
     @ObservationIgnored private var lockImages: [CGImage] = []
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var cameraWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var publishRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var frameTask: Task<Void, Never>?
+    @ObservationIgnored private var errorTask: Task<Void, Never>?
+    @ObservationIgnored private var frameContinuation: AsyncStream<PresenceFrame>.Continuation?
+    @ObservationIgnored private var errorContinuation: AsyncStream<String>.Continuation?
+    @ObservationIgnored private var activationObserver: NSObjectProtocol?
+    @ObservationIgnored private var enabledAt: Date?
+    @ObservationIgnored private var isEnabling = false
+    @ObservationIgnored private var isAttemptingUnlock = false
 
     /// ArcFace-family cosine threshold for every authorized face. The real
     /// face-embedding model separates identities far better than a generic image
@@ -748,17 +997,55 @@ final class CustosPresenceModel {
 
     /// Upper bound on enrolled people. Each entry is one averaged 512-D
     /// embedding, so the Keychain item stays small.
-    private let maxAuthorizedFaces = 10
+    static let maxAuthorizedFaces = 10
+    /// No sample buffer at all for this long after enabling is a stalled camera.
+    static let cameraStartupGrace: TimeInterval = 8
+    /// No sample buffer for this long while active is a stalled camera.
+    static let cameraStallTimeout: TimeInterval = 3
 
-    init() {
-        authorizedEmbeddings = loadAuthorizedFaces()
+    init(faceStore: (any PresenceFaceStoring)? = nil) {
+        let store = faceStore ?? KeychainPresenceFaceStore()
+        self.faceStore = store
+        authorizedEmbeddings = store.loadAuthorizedFaces(maxFaces: Self.maxAuthorizedFaces)
         authorizedFaceCount = authorizedEmbeddings.count
         hasEnrollment = !authorizedEmbeddings.isEmpty
-        camera.onFrame = { [weak self] frame in
-            Task { @MainActor in self?.handle(frame) }
+
+        // Coalesce frames/errors through newest-1 streams so a slow main actor
+        // cannot accumulate an unbounded backlog of CGImages.
+        let framePair = AsyncStream<PresenceFrame>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        frameContinuation = framePair.continuation
+        frameTask = Task { @MainActor [weak self] in
+            for await frame in framePair.stream {
+                guard let self else { break }
+                handle(frame)
+            }
         }
-        camera.onError = { [weak self] message in
-            Task { @MainActor in self?.handleCameraError(message) }
+        let errorPair = AsyncStream<String>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        errorContinuation = errorPair.continuation
+        errorTask = Task { @MainActor [weak self] in
+            for await message in errorPair.stream {
+                guard let self else { break }
+                handleCameraError(message)
+            }
+        }
+        camera.setCallbacks(
+            onFrame: { [continuation = framePair.continuation] frame in
+                continuation.yield(frame)
+            },
+            onError: { [continuation = errorPair.continuation] message in
+                continuation.yield(message)
+            }
+        )
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshCameraAuthorization() }
         }
     }
 
@@ -766,24 +1053,21 @@ final class CustosPresenceModel {
         state.word
     }
 
-    var inputShieldActive: Bool {
-        inputShield.active
-    }
-
     var accessibilityTrusted: Bool {
-        PresenceInputShield.hasAccessibility
+        accessibilityPermissionGranted
     }
 
     func grantAccessibility() {
         PresenceInputShield.requestAccessibility()
+        refreshCameraAuthorization()
     }
 
     var cameraAuthorization: AVAuthorizationStatus {
-        PresenceCamera.authorizationStatus
+        cameraAuthorizationStatus
     }
 
     var cameraAuthorizationLabel: String {
-        switch cameraAuthorization {
+        switch cameraAuthorizationStatus {
         case .authorized: "AUTHORIZED"
         case .denied: "DENIED"
         case .restricted: "RESTRICTED"
@@ -792,9 +1076,15 @@ final class CustosPresenceModel {
         }
     }
 
-    /// The setup window reads the system TCC status directly; no prompt or
-    /// polling is triggered here.
-    func refreshCameraAuthorization() {}
+    /// Re-reads TCC/Accessibility state into observable properties so the setup
+    /// window updates after the operator returns from System Settings.
+    func refreshCameraAuthorization() {
+        cameraAuthorizationStatus = PresenceCamera.authorizationStatus
+        accessibilityPermissionGranted = PresenceInputShield.hasAccessibility
+        if inputShieldActive {
+            inputShieldActive = inputShield.active
+        }
+    }
 
     func openCameraSettings() {
         guard let url = URL(
@@ -804,6 +1094,7 @@ final class CustosPresenceModel {
     }
 
     func start() {
+        refreshCameraAuthorization()
         if hasEnrollment {
             statusLine = "Enrolled. Enable Presence from the Custos menu."
         }
@@ -811,16 +1102,25 @@ final class CustosPresenceModel {
     }
 
     func enable() async {
-        guard state != .active, state != .locked else { return }
+        guard state != .active, state != .locked, !isEnabling else { return }
+        isEnabling = true
+        defer { isEnabling = false }
         lastError = nil
+        camera.stop()
         let started = await camera.start()
         guard started else {
             state = PresenceCamera.authorizationStatus == .denied ? .permissionDenied : .unavailable
+            failClosedActive = true
             statusLine = lastError ?? "The camera could not be started."
+            publishState()
             return
         }
+        refreshCameraAuthorization()
         state = .active
+        failClosedActive = false
         unknownSince = nil
+        enabledAt = Date()
+        CustosFaceEmbedder.shared.reloadModel()
         if !camera.modelAvailable {
             lastError = "Face-embedding model not installed. Presence cannot recognize faces; put FaceEmbedding.mlmodelc under Application Support/VerlinPark/models."
             statusLine = "Active, but the face-embedding model is missing. Face locking is unavailable."
@@ -831,6 +1131,7 @@ final class CustosPresenceModel {
         }
         publishState()
         startHeartbeat()
+        startCameraWatchdog()
     }
 
     var faceModelAvailable: Bool {
@@ -840,10 +1141,15 @@ final class CustosPresenceModel {
     func pause(minutes: Int) async {
         guard await authenticate("Pause CUSTOS Presence") else { return }
         pauseTask?.cancel()
+        cancelEnrollment()
+        clearUnlockContext()
+        stopCameraWatchdog()
         camera.stop()
         inputShield.stop()
+        inputShieldActive = false
         lock.hide()
         state = .paused
+        failClosedActive = false
         statusLine = "Paused for \(minutes) minute\(minutes == 1 ? "" : "s")."
         stopHeartbeat()
         publishState()
@@ -859,10 +1165,15 @@ final class CustosPresenceModel {
         guard await authenticate("Disable CUSTOS Presence") else { return }
         pauseTask?.cancel()
         pauseTask = nil
+        cancelEnrollment()
+        clearUnlockContext()
+        stopCameraWatchdog()
         camera.stop()
         inputShield.stop()
+        inputShieldActive = false
         lock.hide()
         state = .off
+        failClosedActive = false
         statusLine = "Presence is off."
         stopHeartbeat()
         publishState()
@@ -871,10 +1182,22 @@ final class CustosPresenceModel {
         lockDate = nil
     }
 
+    private func cancelEnrollment() {
+        enrollTask?.cancel()
+        enrollTask = nil
+        isEnrolling = false
+        enrollSamples = []
+    }
+
+    private func clearUnlockContext() {
+        unlockContext?.invalidate()
+        unlockContext = nil
+    }
+
     func enroll() async {
         guard await authenticate("Enroll an authorized CUSTOS Presence face") else { return }
-        guard authorizedEmbeddings.count < maxAuthorizedFaces else {
-            lastError = "The limit of \(maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
+        guard authorizedEmbeddings.count < Self.maxAuthorizedFaces else {
+            lastError = "The limit of \(Self.maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
             statusLine = lastError ?? "Enrollment failed."
             return
         }
@@ -882,12 +1205,14 @@ final class CustosPresenceModel {
             await enable()
         }
         guard state == .active else { return }
+        enrollTask?.cancel()
         enrollSamples = []
         lastError = nil
         isEnrolling = true
         statusLine = "Hold still: capturing face samples…"
-        Task { [weak self] in
+        enrollTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
             self?.finishEnrollment()
         }
     }
@@ -901,16 +1226,82 @@ final class CustosPresenceModel {
         await attemptUnlock()
     }
 
+    // MARK: Internal test seams
+
+    func testingActivate(enrollment: [[Float]] = []) {
+        cancelEnrollment()
+        authorizedEmbeddings = enrollment
+        authorizedFaceCount = enrollment.count
+        hasEnrollment = !enrollment.isEmpty
+        state = .active
+        failClosedActive = false
+        enabledAt = nil
+        isEnrolling = false
+        enrollSamples = []
+    }
+
+    func testingSetState(_ newState: State, failClosed: Bool = false) {
+        state = newState
+        failClosedActive = failClosed
+    }
+
+    func testingBeginEnrollment(samples: [[Float]] = []) {
+        isEnrolling = true
+        enrollSamples = samples
+    }
+
+    func testingIngest(_ faces: [PresenceFace]) {
+        handle(PresenceFrame(faces: faces, largestFace: nil, capturedAt: Date()))
+    }
+
+    func testingFinishEnrollment() {
+        finishEnrollment()
+    }
+
+    func testingCancelEnrollment() {
+        cancelEnrollment()
+    }
+
+    var testingEnrollSamples: [[Float]] {
+        enrollSamples
+    }
+
+    var testingIsEnrolling: Bool {
+        isEnrolling
+    }
+
+    var testingAuthorizedEmbeddings: [[Float]] {
+        authorizedEmbeddings
+    }
+
+    func testingPublishState() -> Bool {
+        publishState()
+    }
+
     private func handle(_ frame: PresenceFrame) {
         guard state == .active else { return }
+        if let enabledAt, frame.capturedAt < enabledAt {
+            return
+        }
         if isEnrolling {
-            setLive(faceCount: frame.faces.count, unknown: 0, closest: liveClosestMatch)
-            for face in frame.faces where !face.embedding.isEmpty {
-                enrollSamples.append(face.embedding)
+            switch PresenceMath.enrollmentDecision(for: frame.faces) {
+            case let .accept(embedding):
+                setLive(faceCount: 1, unknown: 0, closest: liveClosestMatch)
+                enrollSamples.append(embedding)
                 if enrollSamples.count >= 20 {
                     finishEnrollment()
-                    break
                 }
+            case let .multipleFaces(count):
+                setLive(faceCount: count, unknown: 0, closest: 0)
+                enrollSamples = []
+                lastError = "Multiple faces detected (\(count)). Only one person may enroll; clear the area and try again."
+                statusLine = lastError ?? "Enrollment requires one person in frame."
+            case .noFace:
+                setLive(faceCount: 0, unknown: 0, closest: 0)
+                statusLine = "No face detected. Face the camera in good light."
+            case .noEmbedding:
+                setLive(faceCount: frame.faces.count, unknown: 0, closest: 0)
+                statusLine = "Face detected, but the embedding could not be computed. Face the camera and try again."
             }
             return
         }
@@ -964,8 +1355,15 @@ final class CustosPresenceModel {
     }
 
     private func finishEnrollment() {
-        guard isEnrolling else { return }
+        // Enrollment completion must not outlive a disable/pause or run while
+        // Presence is no longer actively watching the camera.
+        guard isEnrolling, state == .active else {
+            isEnrolling = false
+            enrollSamples = []
+            return
+        }
         isEnrolling = false
+        enrollTask = nil
         guard enrollSamples.count >= 5 else {
             enrollSamples = []
             lastError = "Not enough face samples. Face the camera in good light and try again."
@@ -987,8 +1385,8 @@ final class CustosPresenceModel {
             statusLine = lastError ?? "Enrollment skipped."
             return
         }
-        guard authorizedEmbeddings.count < maxAuthorizedFaces else {
-            lastError = "The limit of \(maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
+        guard authorizedEmbeddings.count < Self.maxAuthorizedFaces else {
+            lastError = "The limit of \(Self.maxAuthorizedFaces) authorized faces is reached. Clear enrolled faces to start over."
             statusLine = lastError ?? "Enrollment failed."
             return
         }
@@ -996,7 +1394,7 @@ final class CustosPresenceModel {
         updated.append(average)
         // Fail closed: never accept a face that could not be persisted, otherwise
         // it would silently disappear on the next launch.
-        guard saveAuthorizedFaces(updated) else {
+        guard faceStore.saveAuthorizedFaces(updated) else {
             lastError = "The authorized faces could not be stored in the Keychain."
             statusLine = lastError ?? "Enrollment failed."
             return
@@ -1007,7 +1405,9 @@ final class CustosPresenceModel {
         lastError = nil
         statusLine = "Face \(updated.count) enrolled. Presence is active."
         publishState()
-        startHeartbeat()
+        if state == .active {
+            startHeartbeat()
+        }
     }
 
     /// Removes every enrolled face after an explicit operator authorization.
@@ -1015,7 +1415,7 @@ final class CustosPresenceModel {
     /// stale item can only re-appear after a restart, never during this run.
     func clearAuthorizedFaces() async {
         guard await authenticate("Clear enrolled CUSTOS Presence faces") else { return }
-        let deleted = deleteAuthorizedFaces()
+        let deleted = faceStore.deleteAuthorizedFaces()
         authorizedEmbeddings = []
         authorizedFaceCount = 0
         hasEnrollment = false
@@ -1027,6 +1427,7 @@ final class CustosPresenceModel {
             lastError = "The enrolled faces were cleared in memory but the Keychain item could not be removed."
             statusLine = lastError ?? "Enrolled faces cleared."
         }
+        publishState()
     }
 
     private func showLock(images: [CGImage]) {
@@ -1044,6 +1445,7 @@ final class CustosPresenceModel {
             Task { @MainActor in await self?.attemptUnlock() }
         }
         inputShield.start()
+        inputShieldActive = inputShield.active
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
             await self?.attemptUnlock()
@@ -1060,7 +1462,9 @@ final class CustosPresenceModel {
     /// Arms the embedded biometric view. The Touch ID icon lives in our own
     /// overlay, so a successful match does not raise the system alert sheet.
     func attemptUnlock() async {
-        guard state == .locked else { return }
+        guard state == .locked, !isAttemptingUnlock else { return }
+        isAttemptingUnlock = true
+        defer { isAttemptingUnlock = false }
         guard let context = unlockContext,
               context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         else {
@@ -1092,34 +1496,82 @@ final class CustosPresenceModel {
 
     private func completeUnlock() {
         inputShield.stop()
+        inputShieldActive = false
         lock.hide()
         lockImages = []
         lockDate = nil
         unknownSince = nil
-        unlockContext = nil
+        clearUnlockContext()
         state = .active
+        failClosedActive = false
+        enabledAt = Date()
         statusLine = "Unlocked. Watching for unauthorized faces."
         publishState()
         startHeartbeat()
+        startCameraWatchdog()
     }
 
     private func handleCameraError(_ message: String) {
+        handleCameraFailure(message)
+    }
+
+    /// Fail closed on camera interruption, runtime errors, device disconnect,
+    /// or a stalled frame stream: publish a locked state instead of silently
+    /// staying ACTIVE with `locked: false`.
+    private func handleCameraFailure(_ message: String) {
+        if state == .permissionDenied || state == .unavailable {
+            lastError = message
+            statusLine = "Presence unavailable: \(message)"
+            return
+        }
+        guard state == .active || state == .locked else { return }
         lastError = message
-        statusLine = message
         if state == .active {
+            cancelEnrollment()
+            stopCameraWatchdog()
+            camera.stop()
             state = .unavailable
+            failClosedActive = true
+            statusLine = "Presence stopped working: \(message) Screen protection is locked down. Disable and enable Presence to resume."
+            publishState()
+            startHeartbeat()
+        } else {
+            statusLine = "Locked. Camera error: \(message)"
+            publishState()
         }
     }
 
-    private var presenceDataDirectory: URL {
-        if let path = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"] {
-            return URL(fileURLWithPath: path, isDirectory: true)
+    private func startCameraWatchdog() {
+        stopCameraWatchdog()
+        cameraWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                guard state == .active else { continue }
+                let now = Date()
+                let last = camera.lastFrameDate
+                let reference = last ?? enabledAt ?? now
+                let limit = last == nil ? Self.cameraStartupGrace : Self.cameraStallTimeout
+                if now.timeIntervalSince(reference) > limit {
+                    let detail = last == nil
+                        ? "no camera frame was delivered after starting"
+                        : "no camera frame for \(Int(limit)) seconds"
+                    handleCameraFailure("Camera stalled (\(detail)).")
+                    return
+                }
+            }
         }
-        let base = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first ?? URL(fileURLWithPath: NSHomeDirectory())
-        return base.appendingPathComponent("VerlinPark", isDirectory: true)
+    }
+
+    private func stopCameraWatchdog() {
+        cameraWatchdogTask?.cancel()
+        cameraWatchdogTask = nil
+    }
+
+    /// One shared data-directory resolution with the Custos socket client, so
+    /// relative, empty, and `~` values match the daemon's path.
+    private var presenceDataDirectory: URL {
+        CustosPaths.dataDirectory()
     }
 
     private var presenceStateURL: URL {
@@ -1130,7 +1582,8 @@ final class CustosPresenceModel {
         stopHeartbeat()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                self?.publishState()
+                guard let self, state != .off, state != .paused else { return }
+                publishState()
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -1141,28 +1594,81 @@ final class CustosPresenceModel {
         heartbeatTask = nil
     }
 
-    private func publishState() {
+    /// Published lock flag. Any fail-closed posture (camera stalled, runtime
+    /// error, interrupted, start failure) must publish `locked: true`.
+    static func publishedLocked(state: State, failClosedActive: Bool) -> Bool {
+        state == .locked || failClosedActive
+    }
+
+    private func publishRetry() {
+        publishRetryTask?.cancel()
+        publishRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled else { return }
+            if state != .off, state != .paused {
+                publishState()
+            }
+        }
+    }
+
+    static func existingGeneration(from data: Data) -> UInt64 {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = object["generation"] as? NSNumber
+        else { return 0 }
+        return value.uint64Value
+    }
+
+    @discardableResult
+    private func publishState() -> Bool {
+        if generation == 0,
+           let existing = try? Data(contentsOf: presenceStateURL)
+        {
+            // Keep the published generation monotonic across app restarts; the
+            // daemon rejects a regressed generation as untrusted.
+            generation = Self.existingGeneration(from: existing)
+        }
         generation &+= 1
-        let payload: [String: Any] = [
+        let locked = Self.publishedLocked(state: state, failClosedActive: failClosedActive)
+        let frameDate = camera.lastFrameDate
+        var payload: [String: Any] = [
             "schema": "verlinpark.custos_presence/v1",
-            "locked": state == .locked,
+            "locked": locked,
             "state": state.rawValue,
             "generation": generation,
             "updated_at": ISO8601DateFormatter().string(from: Date()),
+            "camera_ok": !failClosedActive && state != .permissionDenied && state != .unavailable,
+            "fail_closed": failClosedActive,
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        if let frameDate {
+            payload["last_frame_at"] = ISO8601DateFormatter().string(from: frameDate)
+        }
         let url = presenceStateURL
         let directory = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try? data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: url.path
-        )
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let manager = FileManager.default
+            try manager.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try data.write(to: url, options: .atomic)
+            try manager.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: url.path
+            )
+            stateWriteError = nil
+            return true
+        } catch {
+            let message = "CUSTOS Presence could not write \(url.path): \(error.localizedDescription)"
+            stateWriteError = message
+            lastError = message
+            if state != .off, state != .paused {
+                statusLine = "Presence state could not be published; the daemon may not see the lock. \(error.localizedDescription)"
+                publishRetry()
+            }
+            return false
+        }
     }
 
     private func authenticate(_ reason: String) async -> Bool {
@@ -1245,77 +1751,5 @@ final class CustosPresenceModel {
             }
             return context.makeImage()
         }
-    }
-
-    /// Reads the multi-face Keychain item. When it is absent (first launch after
-    /// the single-owner build), the legacy raw-Float owner embedding is migrated
-    /// into the new JSON account as the first authorized face.
-    private func loadAuthorizedFaces() -> [[Float]] {
-        if let data = keychainData(account: authorizedFacesAccount),
-           let decoded = try? JSONDecoder().decode([[Float]].self, from: data)
-        {
-            return Array(decoded.filter { !$0.isEmpty }.prefix(maxAuthorizedFaces))
-        }
-        guard let legacy = loadLegacyOwnerEmbedding(), !legacy.isEmpty else { return [] }
-        let migrated = [legacy]
-        // Best effort: if the migration write fails the in-memory owner still
-        // protects this run and the legacy item remains readable next launch.
-        _ = saveAuthorizedFaces(migrated)
-        return migrated
-    }
-
-    private func saveAuthorizedFaces(_ faces: [[Float]]) -> Bool {
-        guard let data = try? JSONEncoder().encode(faces) else { return false }
-        _ = deleteKeychainItem(account: authorizedFacesAccount)
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: authorizedFacesAccount,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-    }
-
-    /// Deletes both the current and the legacy account. `errSecItemNotFound` is
-    /// treated as success so a cleared store stays clear.
-    private func deleteAuthorizedFaces() -> Bool {
-        let current = deleteKeychainItem(account: authorizedFacesAccount)
-        let legacy = deleteKeychainItem(account: legacyOwnerAccount)
-        return current && legacy
-    }
-
-    private func deleteKeychainItem(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    private func keychainData(account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
-        else { return nil }
-        return data
-    }
-
-    /// Legacy single-owner format: raw little-endian `Float` bytes.
-    private func loadLegacyOwnerEmbedding() -> [Float]? {
-        guard let data = keychainData(account: legacyOwnerAccount), data.count >= 4 else { return nil }
-        let values = data.withUnsafeBytes { raw in
-            Array(raw.bindMemory(to: Float.self))
-        }
-        return values.isEmpty ? nil : values
     }
 }

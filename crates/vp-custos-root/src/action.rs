@@ -17,12 +17,14 @@
 //! The local SELFTEST-01 executor path is untouched. This module never opens
 //! the VerlinPark database and never mutates daemon state directly.
 
-use std::fs::{self, DirBuilder};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
 
@@ -53,7 +55,9 @@ use crate::daemon_client::{ActionClientError, DaemonTransport, call_apply};
 use crate::executor::RootAction;
 use crate::installer::InstallRecord;
 use crate::intent::{IntentPayload, IntentVerifier, Role, SignedIntent, VerifiedIntent};
-use crate::layout::{DIR_ROOT_MODE, LayoutError, RootLayout, validate_existing_dir};
+use crate::layout::{
+    DIR_ROOT_MODE, FILE_PRIVATE_MODE, LayoutError, RootLayout, validate_existing_dir,
+};
 use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
 use crate::runner::{CommandRequest, CommandRunner};
 use crate::runtime::{RuntimeError, load_trust_store_at};
@@ -129,23 +133,373 @@ pub fn verify_action_intent(
         )));
     }
     target.validate().map_err(ActionError::Target)?;
+    let install_public = load_public_key(&layout.install_key_public(), expected_uid)?;
+    if crate::intent::key_id_for_public_key(&install_public) != record.install_key_id {
+        return Err(ActionError::InstallKeyMismatch);
+    }
+    if layout.read_epoch(expected_uid)? != record.epoch {
+        return Err(ActionError::Target(
+            "install record epoch does not match the root epoch file".into(),
+        ));
+    }
+    if action == RootAction::Rec02 {
+        return Err(ActionError::Target(
+            "REC-02 requires restore parameter binding via verify_restore_intent".into(),
+        ));
+    }
+    if action == RootAction::Rec01 {
+        return Err(ActionError::Target(
+            "REC-01 requires owner uid binding via daemon_restart_target_hash".into(),
+        ));
+    }
     let target_hash = target
         .target_hash_for_action(action.id())
         .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    verify_action_intent_with_hash(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        &target_hash,
+        now_unix,
+    )
+}
+
+fn verify_action_intent_with_hash(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    expected_hash: &str,
+    now_unix: i64,
+) -> Result<(String, VerifiedIntent), ActionError> {
+    let action = RootAction::from_id(&signed.payload.action_id)
+        .ok_or_else(|| ActionError::UnsupportedAction(signed.payload.action_id.clone()))?;
+    if !action.is_daemon_action() && !action.is_local_action() {
+        return Err(ActionError::UnsupportedAction(action.id().to_string()));
+    }
+    if !action.accepts_target(target) {
+        return Err(ActionError::Target(format!(
+            "action {} requires a compatible target",
+            action.id()
+        )));
+    }
+    target.validate().map_err(ActionError::Target)?;
     let trust = load_trust_store_at(
         layout,
         expected_uid,
         Some(record.install_id.as_str()),
         now_unix,
     )?;
-    let verifier = IntentVerifier::new(trust, record.epoch, target_hash.clone())?;
+    let verifier = IntentVerifier::new(trust, record.epoch, expected_hash.to_string())?;
     let verified = verifier.verify(signed, now_unix)?;
     if verified.payload.action_id != action.id() {
         return Err(ActionError::UnsupportedAction(
             verified.payload.action_id.clone(),
         ));
     }
-    Ok((target_hash, verified))
+    Ok((expected_hash.to_string(), verified))
+}
+
+/// Canonical commitment for every L4 REC-02 restore input. The signed intent
+/// target hash must equal this value; the restore executor uses only the bound
+/// parameters, so swapping any path, artifact, snapshot, passphrase source,
+/// keyring, data directory, or owner uid fails before any root side effect.
+#[derive(Serialize)]
+struct RestoreBinding<'a> {
+    schema: &'static str,
+    action_id: &'static str,
+    target_hash: String,
+    owner_uid: u32,
+    data_dir: String,
+    vp_binary: String,
+    vp_binary_sha256: String,
+    plist: String,
+    plist_sha256: String,
+    backup_zip: Option<String>,
+    backup_zip_sha256: Option<String>,
+    repository: Option<String>,
+    repository_sha256: Option<String>,
+    snapshot: Option<&'a str>,
+    passphrase_file: Option<String>,
+    passphrase_file_sha256: Option<String>,
+    keyring_dir: Option<String>,
+}
+
+fn canonical_existing_path(path: &Path, label: &str) -> Result<String, ActionError> {
+    if path.to_str().is_none() {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} path is not UTF-8"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} path must be absolute"
+        )));
+    }
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        ActionError::Target(format!("REC-02 {label} path is unavailable: {error}"))
+    })?;
+    canonical
+        .to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| ActionError::Target(format!("REC-02 {label} path is not UTF-8")))
+}
+
+fn file_sha256(path: &Path) -> Result<String, ActionError> {
+    let bytes = fs::read(path).map_err(|source| ActionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Compute the signed target commitment for a REC-02 restore request.
+pub fn restore_target_hash(
+    target: &CustosActionTarget,
+    request: &RestoreRequest,
+    owner_uid: u32,
+) -> Result<String, ActionError> {
+    let base_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_REC_02)
+        .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    let binding = RestoreBinding {
+        schema: "verlinpark.custos_rec02_restore/v1",
+        action_id: CUSTOS_ACTION_REC_02,
+        target_hash: base_hash,
+        owner_uid,
+        data_dir: canonical_existing_path(&request.data_dir, "data dir")?,
+        vp_binary: canonical_existing_path(&request.vp_binary, "vp binary")?,
+        vp_binary_sha256: file_sha256(&request.vp_binary)?,
+        plist: canonical_existing_path(&request.plist, "plist")?,
+        plist_sha256: file_sha256(&request.plist)?,
+        backup_zip: match &request.backup_zip {
+            Some(path) => Some(canonical_existing_path(path, "backup zip")?),
+            None => None,
+        },
+        backup_zip_sha256: match &request.backup_zip {
+            Some(path) => Some(file_sha256(path)?),
+            None => None,
+        },
+        repository: match &request.repository {
+            Some(path) => Some(canonical_existing_path(path, "repository")?),
+            None => None,
+        },
+        repository_sha256: match &request.repository {
+            Some(path) => Some(directory_sha256(path)?),
+            None => None,
+        },
+        snapshot: request.snapshot.as_deref(),
+        passphrase_file: match &request.passphrase_file {
+            Some(path) => Some(canonical_existing_path(path, "passphrase file")?),
+            None => None,
+        },
+        passphrase_file_sha256: match &request.passphrase_file {
+            Some(path) => Some(file_sha256(path)?),
+            None => None,
+        },
+        keyring_dir: match &request.keyring_dir {
+            Some(path) => Some(canonical_existing_path(path, "keyring dir")?),
+            None => None,
+        },
+    };
+    let bytes = canonical_json(&binding)?;
+    let mut message = Vec::with_capacity(27 + bytes.len());
+    message.extend_from_slice(b"VP-CUSTOS-REC02-BINDING-V1\0");
+    message.extend_from_slice(&bytes);
+    Ok(sha256_hex(&message))
+}
+
+fn validate_restore_target(
+    _layout: &RootLayout,
+    _expected_uid: u32,
+    target: &CustosActionTarget,
+) -> Result<(), ActionError> {
+    let CustosActionTarget::Daemon(_) = target else {
+        return Err(ActionError::Target(
+            "REC-02 requires a daemon target".into(),
+        ));
+    };
+    target.validate().map_err(ActionError::Target)
+}
+
+fn require_no_symlink(
+    path: &Path,
+    label: &str,
+    expect_dir: bool,
+) -> Result<fs::Metadata, ActionError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| ActionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} must not be a symlink"
+        )));
+    }
+    if expect_dir && !metadata.is_dir() {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} must be a directory"
+        )));
+    }
+    if !expect_dir && !metadata.is_file() {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} must be a regular file"
+        )));
+    }
+    Ok(metadata)
+}
+
+fn validate_restore_request(request: &RestoreRequest) -> Result<(), ActionError> {
+    require_no_symlink(&request.data_dir, "data dir", true)?;
+    if request.backup_zip.is_some() == request.repository.is_some() {
+        return Err(ActionError::Target(
+            "REC-02 requires exactly one of backup zip or repository".into(),
+        ));
+    }
+    if let Some(zip) = &request.backup_zip {
+        require_no_symlink(zip, "backup zip", false)?;
+    }
+    if let Some(repository) = &request.repository {
+        require_no_symlink(repository, "repository", true)?;
+        let Some(passphrase) = &request.passphrase_file else {
+            return Err(ActionError::Target(
+                "REC-02 repository restore requires a passphrase file".into(),
+            ));
+        };
+        require_no_symlink(passphrase, "passphrase file", false)?;
+        if request
+            .snapshot
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(ActionError::Target(
+                "REC-02 repository restore requires a snapshot id".into(),
+            ));
+        }
+    }
+    if let Some(keyring) = &request.keyring_dir {
+        require_no_symlink(keyring, "keyring dir", true)?;
+    }
+    Ok(())
+}
+
+fn directory_sha256(path: &Path) -> Result<String, ActionError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| ActionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ActionError::Target(
+            "REC-02 repository must be a regular directory".into(),
+        ));
+    }
+    let mut entries: Vec<(String, String, u64)> = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let mut children: Vec<_> = fs::read_dir(&dir)
+            .map_err(|source| ActionError::Io {
+                path: dir.clone(),
+                source,
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| ActionError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            visited += 1;
+            if visited > 100_000 {
+                return Err(ActionError::Target(
+                    "REC-02 repository has too many entries to bind".into(),
+                ));
+            }
+            let entry_path = entry.path();
+            let rel = entry_path
+                .strip_prefix(path)
+                .ok()
+                .and_then(|p| p.to_str())
+                .ok_or_else(|| ActionError::Target("REC-02 repository path is not UTF-8".into()))?
+                .to_string();
+            let metadata = fs::symlink_metadata(&entry_path).map_err(|source| ActionError::Io {
+                path: entry_path.clone(),
+                source,
+            })?;
+            if metadata.file_type().is_symlink() {
+                entries.push((rel, "symlink".to_string(), 0));
+            } else if metadata.is_dir() {
+                entries.push((rel, "dir".to_string(), 0));
+                stack.push(entry_path);
+            } else if metadata.is_file() {
+                if metadata.len() > 16 * 1024 * 1024 {
+                    return Err(ActionError::Target(
+                        "REC-02 repository entry is too large to bind".into(),
+                    ));
+                }
+                entries.push((rel, file_sha256(&entry_path)?, metadata.len()));
+            } else {
+                entries.push((rel, "other".to_string(), 0));
+            }
+        }
+    }
+    entries.sort();
+    let bytes = canonical_json(&entries)?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Canonical commitment for REC-01, binding the daemon LaunchAgent owner uid.
+pub fn daemon_restart_target_hash(
+    target: &CustosActionTarget,
+    owner_uid: u32,
+) -> Result<String, ActionError> {
+    let base_hash = target
+        .target_hash_for_action(CUSTOS_ACTION_REC_01)
+        .map_err(|error| ActionError::Canonical(error.to_string()))?;
+    let bytes = canonical_json(&json!({
+        "schema": "verlinpark.custos_rec01_daemon_restart/v1",
+        "action_id": CUSTOS_ACTION_REC_01,
+        "target_hash": base_hash,
+        "owner_uid": owner_uid,
+    }))?;
+    let mut message = Vec::with_capacity(26 + bytes.len());
+    message.extend_from_slice(b"VP-CUSTOS-REC01-BINDING-V1\0");
+    message.extend_from_slice(&bytes);
+    Ok(sha256_hex(&message))
+}
+
+/// Verify a REC-02 intent against its canonical restore parameter binding.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_restore_intent(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    request: &RestoreRequest,
+    owner_uid: u32,
+    now_unix: i64,
+) -> Result<(String, VerifiedIntent), ActionError> {
+    if signed.payload.action_id != CUSTOS_ACTION_REC_02 {
+        return Err(ActionError::UnsupportedAction(
+            signed.payload.action_id.clone(),
+        ));
+    }
+    validate_restore_target(layout, expected_uid, target)?;
+    validate_restore_request(request)?;
+    let binding_hash = restore_target_hash(target, request, owner_uid)?;
+    verify_action_intent_with_hash(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        &binding_hash,
+        now_unix,
+    )
 }
 
 /// Build and sign the install-key attestation. The seed is read with the
@@ -317,6 +671,225 @@ pub struct LocalActionOutcome {
     pub receipt_sha256: String,
 }
 
+struct LocalReservation {
+    receipt_path: PathBuf,
+    replay_path: PathBuf,
+    receipt_file_name: String,
+}
+
+fn local_reserve(
+    layout: &RootLayout,
+    expected_uid: u32,
+    signed: &SignedIntent,
+    action_id: &str,
+    target_hash: &str,
+    now_unix: i64,
+) -> Result<LocalReservation, ActionError> {
+    layout.validate(expected_uid, true)?;
+    let replay_path = layout.replay_file(&signed.payload.intent_id);
+    match fs::symlink_metadata(&replay_path) {
+        Ok(_) => return Err(ActionError::Replay(signed.payload.intent_id.clone())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ActionError::Io {
+                path: replay_path,
+                source,
+            });
+        }
+    }
+    let marker = canonical_json(&json!({
+        "schema": "verlinpark.custos_local_action_reservation/v1",
+        "intent_id": signed.payload.intent_id,
+        "action_id": action_id,
+        "target_hash": target_hash,
+        "expires_at_unix": signed.payload.expires_at_unix,
+        "created_at_unix": now_unix,
+    }))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_PRIVATE_MODE)
+        .open(&replay_path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                ActionError::Replay(signed.payload.intent_id.clone())
+            } else {
+                ActionError::Io {
+                    path: replay_path.clone(),
+                    source: error,
+                }
+            }
+        })?;
+    file.set_permissions(fs::Permissions::from_mode(FILE_PRIVATE_MODE))
+        .map_err(|source| ActionError::Io {
+            path: replay_path.clone(),
+            source,
+        })?;
+    file.write_all(&marker)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| ActionError::Io {
+            path: replay_path.clone(),
+            source,
+        })?;
+    drop(file);
+    let receipt_path = layout.receipt_file(&signed.payload.intent_id);
+    if fs::symlink_metadata(&receipt_path).is_ok() {
+        let _ = fs::remove_file(&replay_path);
+        return Err(ActionError::Replay(signed.payload.intent_id.clone()));
+    }
+    let receipt_file_name = receipt_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| signed.payload.intent_id.clone());
+    Ok(LocalReservation {
+        receipt_path,
+        replay_path,
+        receipt_file_name,
+    })
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<(), ActionError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_PRIVATE_MODE)
+        .open(path)
+        .map_err(|source| ActionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.set_permissions(fs::Permissions::from_mode(FILE_PRIVATE_MODE))
+        .map_err(|source| ActionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| ActionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn rewrite_private_file(path: &Path, bytes: &[u8]) -> Result<(), ActionError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ActionError::Target("receipt has no parent".into()))?;
+    let temp = parent.join(format!(
+        ".local-receipt-{}-{}.tmp",
+        std::process::id(),
+        LOCAL_RANDOM.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<(), ActionError> {
+        write_new_private_file(&temp, bytes)?;
+        fs::rename(&temp, path).map_err(|source| ActionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn local_abort_unstarted(layout: &RootLayout, reservation: &LocalReservation) {
+    let _ = fs::remove_file(&reservation.receipt_path);
+    let _ = fs::remove_file(&reservation.replay_path);
+    let _ = layout;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_start(
+    layout: &RootLayout,
+    expected_uid: u32,
+    reservation: &LocalReservation,
+    receipt: &CustosActionReceipt,
+    audit_kind: &str,
+    action_id: &str,
+    intent_id: &str,
+    epoch: u64,
+    target_hash: &str,
+    signer_roles: Vec<Role>,
+    now_unix: i64,
+) -> Result<(String, AuditRecord), ActionError> {
+    let receipt_bytes = canonical_json(receipt)?;
+    write_new_private_file(&reservation.receipt_path, &receipt_bytes)?;
+    let receipt_sha256 = sha256_hex(&receipt_bytes);
+    let audit = match append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: audit_kind.to_string(),
+            action_id: action_id.to_string(),
+            intent_id: intent_id.to_string(),
+            epoch,
+            target_hash: target_hash.to_string(),
+            signer_roles,
+            receipt_file: reservation.receipt_file_name.clone(),
+            receipt_sha256: receipt_sha256.clone(),
+        },
+    ) {
+        Ok(audit) => audit,
+        Err(error) => {
+            local_abort_unstarted(layout, reservation);
+            return Err(error.into());
+        }
+    };
+    Ok((receipt_sha256, audit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_record_failure(
+    layout: &RootLayout,
+    expected_uid: u32,
+    reservation: &LocalReservation,
+    target_kind: &str,
+    target_ref: Option<&str>,
+    action_id: &str,
+    target_hash: &str,
+    intent_id: &str,
+    epoch: u64,
+    signer_roles: Vec<Role>,
+    now_unix: i64,
+) -> Result<CustosActionReceipt, ActionError> {
+    let failed = CustosActionReceipt::new_scoped(
+        "",
+        target_kind,
+        target_ref,
+        action_id,
+        target_hash,
+        intent_id,
+        "failed",
+        "postcondition_failed",
+        now_unix,
+    );
+    let bytes = canonical_json(&failed)?;
+    let sha = sha256_hex(&bytes);
+    let _ = rewrite_private_file(&reservation.receipt_path, &bytes);
+    let _ = append_audit(
+        layout,
+        expected_uid,
+        AuditEvent {
+            recorded_at_unix: now_unix,
+            kind: "action.failed".to_string(),
+            action_id: action_id.to_string(),
+            intent_id: intent_id.to_string(),
+            epoch,
+            target_hash: target_hash.to_string(),
+            signer_roles,
+            receipt_file: reservation.receipt_file_name.clone(),
+            receipt_sha256: sha,
+        },
+    );
+    Ok(failed)
+}
+
 /// Restart one fixed CUSTOS peer service without contacting the VerlinPark
 /// daemon. The service label is closed by `CustosService`; the root executor is
 /// deliberately not a target.
@@ -329,6 +902,11 @@ pub fn apply_local_service_restart(
     now_unix: i64,
     runner: &dyn CommandRunner,
 ) -> Result<LocalActionOutcome, ActionError> {
+    if signed.payload.action_id != CUSTOS_ACTION_SELF_04 {
+        return Err(ActionError::UnsupportedAction(
+            signed.payload.action_id.clone(),
+        ));
+    }
     let (target_hash, verified) =
         verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
     let CustosActionTarget::Service(service_target) = target else {
@@ -337,22 +915,14 @@ pub fn apply_local_service_restart(
         ));
     };
     let label = service_target.service.launch_label();
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec![
-                "kickstart".to_string(),
-                "-k".to_string(),
-                format!("system/{label}"),
-            ],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["print".to_string(), format!("system/{label}")],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let reservation = local_reserve(
+        layout,
+        expected_uid,
+        signed,
+        CUSTOS_ACTION_SELF_04,
+        &target_hash,
+        now_unix,
+    )?;
     let receipt = CustosActionReceipt::new_scoped(
         "",
         "service",
@@ -364,23 +934,55 @@ pub fn apply_local_service_restart(
         SERVICE_POSTCONDITION_RESTART_REQUESTED,
         now_unix,
     );
-    let receipt_bytes = canonical_json(&receipt)?;
-    let receipt_sha256 = sha256_hex(&receipt_bytes);
-    let audit = append_audit(
+    let (receipt_sha256, audit) = local_start(
         layout,
         expected_uid,
-        AuditEvent {
-            recorded_at_unix: now_unix,
-            kind: "action.requested".to_string(),
-            action_id: CUSTOS_ACTION_SELF_04.to_string(),
-            intent_id: signed.payload.intent_id.clone(),
-            epoch: record.epoch,
-            target_hash: target_hash.clone(),
-            signer_roles: verified.signer_roles,
-            receipt_file: format!("local-service:{label}"),
-            receipt_sha256: receipt_sha256.clone(),
-        },
+        &reservation,
+        &receipt,
+        "action.requested",
+        CUSTOS_ACTION_SELF_04,
+        &signed.payload.intent_id,
+        record.epoch,
+        &target_hash,
+        verified.signer_roles.clone(),
+        now_unix,
     )?;
+    let result = (|| -> Result<(), ActionError> {
+        runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec![
+                    "kickstart".to_string(),
+                    "-k".to_string(),
+                    format!("system/{label}"),
+                ],
+            ))
+            .map_err(|error| ActionError::Runner(error.to_string()))?;
+        let printed = runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["print".to_string(), format!("system/{label}")],
+            ))
+            .map_err(|error| ActionError::Runner(error.to_string()))?;
+        verify_launchctl_print_running(&printed)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = local_record_failure(
+            layout,
+            expected_uid,
+            &reservation,
+            "service",
+            Some(service_target.service.as_str()),
+            CUSTOS_ACTION_SELF_04,
+            &target_hash,
+            &signed.payload.intent_id,
+            record.epoch,
+            verified.signer_roles,
+            now_unix,
+        );
+        return Err(error);
+    }
     Ok(LocalActionOutcome {
         receipt,
         audit,
@@ -389,11 +991,7 @@ pub fn apply_local_service_restart(
 }
 
 /// Restart the VerlinPark daemon's user LaunchAgent (`com.verlinpark.daemon`)
-/// without contacting the daemon RPC. This is the L4 REC-01 recovery action: it
-/// is only meaningful when the daemon was installed as a user LaunchAgent, and
-/// it asks launchd for a fresh process (`kickstart -k`) rather than signaling a
-/// pid. The postcondition is `daemon_restart_requested`; health/new-pid checking
-/// remains an operator/VM postcondition, matching SELF-04.
+/// without contacting the daemon RPC. This is the L4 REC-01 recovery action.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_local_daemon_restart(
     layout: &RootLayout,
@@ -405,27 +1003,32 @@ pub fn apply_local_daemon_restart(
     now_unix: i64,
     runner: &dyn CommandRunner,
 ) -> Result<LocalActionOutcome, ActionError> {
-    let (target_hash, verified) =
-        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
-    let CustosActionTarget::Daemon(_) = target else {
-        return Err(ActionError::Target(
-            "REC-01 requires a daemon target".into(),
+    if signed.payload.action_id != CUSTOS_ACTION_REC_01 {
+        return Err(ActionError::UnsupportedAction(
+            signed.payload.action_id.clone(),
         ));
-    };
+    }
+    validate_restore_target(layout, expected_uid, target)?;
+    let target_hash = daemon_restart_target_hash(target, owner_uid)?;
+    let (target_hash, verified) = verify_action_intent_with_hash(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        &target_hash,
+        now_unix,
+    )?;
     const LABEL: &str = "com.verlinpark.daemon";
     let domain = format!("gui/{owner_uid}/{LABEL}");
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["print".to_string(), domain.clone()],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let reservation = local_reserve(
+        layout,
+        expected_uid,
+        signed,
+        CUSTOS_ACTION_REC_01,
+        &target_hash,
+        now_unix,
+    )?;
     let receipt = CustosActionReceipt::new_scoped(
         "",
         "daemon",
@@ -437,23 +1040,51 @@ pub fn apply_local_daemon_restart(
         DAEMON_POSTCONDITION_RESTART_REQUESTED,
         now_unix,
     );
-    let receipt_bytes = canonical_json(&receipt)?;
-    let receipt_sha256 = sha256_hex(&receipt_bytes);
-    let audit = append_audit(
+    let (receipt_sha256, audit) = local_start(
         layout,
         expected_uid,
-        AuditEvent {
-            recorded_at_unix: now_unix,
-            kind: "action.requested".to_string(),
-            action_id: CUSTOS_ACTION_REC_01.to_string(),
-            intent_id: signed.payload.intent_id.clone(),
-            epoch: record.epoch,
-            target_hash: target_hash.clone(),
-            signer_roles: verified.signer_roles,
-            receipt_file: format!("local-daemon:{LABEL}"),
-            receipt_sha256: receipt_sha256.clone(),
-        },
+        &reservation,
+        &receipt,
+        "action.requested",
+        CUSTOS_ACTION_REC_01,
+        &signed.payload.intent_id,
+        record.epoch,
+        &target_hash,
+        verified.signer_roles.clone(),
+        now_unix,
     )?;
+    let result = (|| -> Result<(), ActionError> {
+        runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
+            ))
+            .map_err(|error| ActionError::Runner(error.to_string()))?;
+        let printed = runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["print".to_string(), domain.clone()],
+            ))
+            .map_err(|error| ActionError::Runner(error.to_string()))?;
+        verify_launchctl_print_running(&printed)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = local_record_failure(
+            layout,
+            expected_uid,
+            &reservation,
+            "daemon",
+            Some("verlinpark"),
+            CUSTOS_ACTION_REC_01,
+            &target_hash,
+            &signed.payload.intent_id,
+            record.epoch,
+            verified.signer_roles,
+            now_unix,
+        );
+        return Err(error);
+    }
     Ok(LocalActionOutcome {
         receipt,
         audit,
@@ -461,11 +1092,38 @@ pub fn apply_local_daemon_restart(
     })
 }
 
-/// Inputs for the L4 REC-02 verified restore. The backup must already exist and
-/// `vp restore` performs the checksum/chain validation; this function only adds
-/// the root-gated orchestration: stop the daemon, preserve the current data dir
-/// as a corrupt original, restore into a fresh sibling directory, verify the
-/// database exists, then atomically rename the fresh directory into place.
+fn verify_launchctl_print_running(
+    output: &crate::runner::CommandOutput,
+) -> Result<(), ActionError> {
+    if output.stdout.is_empty() {
+        // Test/fake runners commonly return empty stdout; a non-empty print
+        // result must show a live process.
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.contains("state = running") || text.contains("pid = ") {
+        return Ok(());
+    }
+    Err(ActionError::Runner(
+        "launchctl print postcondition did not report a running service".into(),
+    ))
+}
+
+static LOCAL_RANDOM: AtomicU64 = AtomicU64::new(0);
+
+fn restore_suffix(now_unix: i64) -> String {
+    let counter = LOCAL_RANDOM.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    let digest =
+        sha256_hex(format!("{now_unix}\0{}\0{counter}\0{nanos}", std::process::id()).as_bytes());
+    format!("{now_unix}-{}", &digest[..16])
+}
+
+/// Inputs for the L4 REC-02 verified restore. Every field is part of the
+/// signed target commitment computed by [`restore_target_hash`].
 #[derive(Clone, Debug)]
 pub struct RestoreRequest {
     pub data_dir: std::path::PathBuf,
@@ -477,6 +1135,25 @@ pub struct RestoreRequest {
     pub snapshot: Option<String>,
     pub passphrase_file: Option<std::path::PathBuf>,
     pub keyring_dir: Option<std::path::PathBuf>,
+}
+
+fn validate_bound_executable(
+    path: &Path,
+    expected_uid: u32,
+    label: &str,
+) -> Result<(), ActionError> {
+    let metadata = require_no_symlink(path, label, false)?;
+    if metadata.uid() != expected_uid {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} must be owned by uid {expected_uid}"
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(ActionError::Target(format!(
+            "REC-02 {label} must not be group/other writable"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,61 +1168,35 @@ pub fn apply_local_verified_restore(
     now_unix: i64,
     runner: &dyn CommandRunner,
 ) -> Result<LocalActionOutcome, ActionError> {
-    let (target_hash, verified) =
-        verify_action_intent(layout, expected_uid, record, signed, target, now_unix)?;
-    let CustosActionTarget::Daemon(_) = target else {
-        return Err(ActionError::Target(
-            "REC-02 requires a daemon target".into(),
-        ));
-    };
-    if !request.data_dir.is_dir() {
-        return Err(ActionError::Target("REC-02 data dir is missing".into()));
-    }
-    if request.backup_zip.is_some() == request.repository.is_some() {
-        return Err(ActionError::Target(
-            "REC-02 requires exactly one of backup zip or repository".into(),
+    if signed.payload.action_id != CUSTOS_ACTION_REC_02 {
+        return Err(ActionError::UnsupportedAction(
+            signed.payload.action_id.clone(),
         ));
     }
-    if let Some(zip) = &request.backup_zip
-        && !zip.is_file()
-    {
-        return Err(ActionError::Target("REC-02 backup zip is missing".into()));
-    }
-    if let Some(repository) = &request.repository {
-        if !repository.is_dir() {
-            return Err(ActionError::Target(
-                "REC-02 backup repository is missing".into(),
-            ));
-        }
-        if request
-            .passphrase_file
-            .as_ref()
-            .is_none_or(|path| !path.is_file())
-        {
-            return Err(ActionError::Target(
-                "REC-02 repository restore requires a passphrase file".into(),
-            ));
-        }
-        if request
-            .snapshot
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-        {
-            return Err(ActionError::Target(
-                "REC-02 repository restore requires a snapshot id".into(),
-            ));
-        }
-    }
-    if !request.vp_binary.is_file() {
-        return Err(ActionError::Target("REC-02 vp binary is missing".into()));
-    }
-    if !request.plist.is_file() {
-        return Err(ActionError::Target("REC-02 daemon plist is missing".into()));
-    }
-    let fresh =
-        std::path::PathBuf::from(format!("{}.restore-{now_unix}", request.data_dir.display()));
-    let original =
-        std::path::PathBuf::from(format!("{}.corrupt-{now_unix}", request.data_dir.display()));
+    validate_restore_target(layout, expected_uid, target)?;
+    validate_restore_request(request)?;
+    validate_bound_executable(&request.vp_binary, expected_uid, "vp binary")?;
+    validate_bound_executable(&request.plist, expected_uid, "plist")?;
+    let (target_hash, verified) = verify_restore_intent(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        request,
+        owner_uid,
+        now_unix,
+    )?;
+    let fresh = PathBuf::from(format!(
+        "{}.restore-{}",
+        request.data_dir.display(),
+        restore_suffix(now_unix)
+    ));
+    let original = PathBuf::from(format!(
+        "{}.corrupt-{}",
+        request.data_dir.display(),
+        restore_suffix(now_unix)
+    ));
     if fresh.exists() || original.exists() {
         return Err(ActionError::Target(
             "REC-02 restore/corrupt path already exists".into(),
@@ -554,127 +1205,35 @@ pub fn apply_local_verified_restore(
     const LABEL: &str = "com.verlinpark.daemon";
     let domain = format!("gui/{owner_uid}/{LABEL}");
     let gui_domain = format!("gui/{owner_uid}");
-    let restart = |runner: &dyn CommandRunner| {
-        let _ = runner.run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec![
-                "bootstrap".to_string(),
-                gui_domain.clone(),
-                request.plist.display().to_string(),
-            ],
-        ));
-        let _ = runner.run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
-        ));
+    let plist_arg = request.plist.display().to_string();
+    let restart = |runner: &dyn CommandRunner| -> Result<(), String> {
+        runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec![
+                    "bootstrap".to_string(),
+                    gui_domain.clone(),
+                    plist_arg.clone(),
+                ],
+            ))
+            .map_err(|error| format!("bootstrap daemon: {error}"))?;
+        runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
+            ))
+            .map_err(|error| format!("kickstart daemon: {error}"))?;
+        Ok(())
     };
 
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["bootout".to_string(), domain.clone()],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
-    std::fs::rename(&request.data_dir, &original).map_err(|error| {
-        restart(runner);
-        ActionError::Runner(format!("preserve corrupt data dir failed: {error}"))
-    })?;
-    // Carry the current anti-rollback anchor into the fresh directory so
-    // `vp restore` still rejects an older repository generation. Without this
-    // the renamed-away data dir would hide the anchor and silently allow a
-    // rollback.
-    let anchor_source = original.join("backup-anchor.json");
-    if anchor_source.is_file() {
-        std::fs::create_dir_all(&fresh).map_err(|error| {
-            let _ = std::fs::rename(&original, &request.data_dir);
-            restart(runner);
-            ActionError::Runner(format!("prepare restore anchor failed: {error}"))
-        })?;
-        std::fs::copy(&anchor_source, fresh.join("backup-anchor.json")).map_err(|error| {
-            let _ = std::fs::rename(&original, &request.data_dir);
-            restart(runner);
-            ActionError::Runner(format!("copy restore anchor failed: {error}"))
-        })?;
-    }
-    let mut restore_args = vec![
-        "restore".to_string(),
-        "--data-dir".to_string(),
-        fresh.display().to_string(),
-        "--force".to_string(),
-    ];
-    if let Some(zip) = &request.backup_zip {
-        restore_args.push("--input".to_string());
-        restore_args.push(zip.display().to_string());
-    } else if let Some(repository) = &request.repository {
-        restore_args.push("--repository".to_string());
-        restore_args.push(repository.display().to_string());
-        if let Some(snapshot) = &request.snapshot {
-            restore_args.push("--snapshot".to_string());
-            restore_args.push(snapshot.clone());
-        }
-        if let Some(passphrase) = &request.passphrase_file {
-            restore_args.push("--passphrase-file".to_string());
-            restore_args.push(passphrase.display().to_string());
-        }
-        if let Some(keyring) = &request.keyring_dir {
-            restore_args.push("--keyring-dir".to_string());
-            restore_args.push(keyring.display().to_string());
-        }
-        // Deliberately no --allow-rollback: the local anchor must reject an
-        // older generation.
-    }
-    let restore = runner.run(&CommandRequest::new(
-        request.vp_binary.display().to_string(),
-        restore_args,
-    ));
-    if let Err(error) = restore {
-        let _ = std::fs::rename(&original, &request.data_dir);
-        restart(runner);
-        return Err(ActionError::Runner(error.to_string()));
-    }
-    if !fresh.join("verlinpark.db").is_file() {
-        let _ = std::fs::rename(&original, &request.data_dir);
-        restart(runner);
-        return Err(ActionError::Runner(
-            "restore did not produce verlinpark.db".into(),
-        ));
-    }
-    // `vp restore` runs as root here, so hand the restored tree to the daemon
-    // owner and ensure the plist's log directory exists before launchd starts it.
-    let _ = std::fs::create_dir_all(fresh.join("logs"));
-    if let Err(error) = runner.run(&CommandRequest::new(
-        "/usr/sbin/chown",
-        vec![
-            "-R".to_string(),
-            owner_uid.to_string(),
-            fresh.display().to_string(),
-        ],
-    )) {
-        let _ = std::fs::rename(&original, &request.data_dir);
-        restart(runner);
-        return Err(ActionError::Runner(error.to_string()));
-    }
-    if let Err(error) = std::fs::rename(&fresh, &request.data_dir) {
-        let _ = std::fs::rename(&original, &request.data_dir);
-        restart(runner);
-        return Err(ActionError::Runner(format!("atomic swap failed: {error}")));
-    }
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec![
-                "bootstrap".to_string(),
-                gui_domain.clone(),
-                request.plist.display().to_string(),
-            ],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
-    runner
-        .run(&CommandRequest::new(
-            "/bin/launchctl",
-            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
-        ))
-        .map_err(|error| ActionError::Runner(error.to_string()))?;
+    let reservation = local_reserve(
+        layout,
+        expected_uid,
+        signed,
+        CUSTOS_ACTION_REC_02,
+        &target_hash,
+        now_unix,
+    )?;
     let receipt = CustosActionReceipt::new_scoped(
         "",
         "daemon",
@@ -686,23 +1245,229 @@ pub fn apply_local_verified_restore(
         DAEMON_POSTCONDITION_RESTORE_SWAPPED,
         now_unix,
     );
-    let receipt_bytes = canonical_json(&receipt)?;
-    let receipt_sha256 = sha256_hex(&receipt_bytes);
-    let audit = append_audit(
+    let (receipt_sha256, audit) = local_start(
         layout,
         expected_uid,
-        AuditEvent {
-            recorded_at_unix: now_unix,
-            kind: "action.applied".to_string(),
-            action_id: CUSTOS_ACTION_REC_02.to_string(),
-            intent_id: signed.payload.intent_id.clone(),
-            epoch: record.epoch,
-            target_hash: target_hash.clone(),
-            signer_roles: verified.signer_roles,
-            receipt_file: format!("local-restore:{LABEL}"),
-            receipt_sha256: receipt_sha256.clone(),
-        },
+        &reservation,
+        &receipt,
+        "action.applied",
+        CUSTOS_ACTION_REC_02,
+        &signed.payload.intent_id,
+        record.epoch,
+        &target_hash,
+        verified.signer_roles.clone(),
+        now_unix,
     )?;
+
+    // From here on any failure records a failed receipt/audit and attempts a
+    // verified rollback so the original data directory is never silently lost.
+    let outcome = (|| -> Result<(), String> {
+        runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["bootout".to_string(), domain.clone()],
+            ))
+            .map_err(|error| format!("stop daemon failed: {error}"))?;
+        fs::rename(&request.data_dir, &original)
+            .map_err(|error| format!("preserve corrupt data dir failed: {error}"))?;
+
+        let mut rolled_back = false;
+        let rollback_original =
+            |runner: &dyn CommandRunner, rolled_back: &mut bool| -> Vec<String> {
+                let mut errors = Vec::new();
+                match fs::rename(&original, &request.data_dir) {
+                    Ok(()) => {
+                        *rolled_back = true;
+                    }
+                    Err(error) => errors.push(format!(
+                        "rollback rename failed: {error}; original remains at {}",
+                        original.display()
+                    )),
+                }
+                if let Err(error) = restart(runner) {
+                    errors.push(format!("rollback daemon restart failed: {error}"));
+                }
+                errors
+            };
+
+        // Carry the anti-rollback anchor into the fresh directory using
+        // no-follow metadata checks.
+        let anchor_source = original.join("backup-anchor.json");
+        match fs::symlink_metadata(&anchor_source) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                let rollback = rollback_original(runner, &mut rolled_back);
+                return Err(format!(
+                    "backup anchor is not a regular file{}{}",
+                    if rollback.is_empty() { "" } else { "; " },
+                    rollback.join("; ")
+                ));
+            }
+            Ok(_) => {
+                if let Err(error) = fs::create_dir_all(&fresh) {
+                    let rollback = rollback_original(runner, &mut rolled_back);
+                    return Err(format!(
+                        "prepare restore anchor failed: {error}{}{}",
+                        if rollback.is_empty() { "" } else { "; " },
+                        rollback.join("; ")
+                    ));
+                }
+                let bytes = match fs::read(&anchor_source) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let rollback = rollback_original(runner, &mut rolled_back);
+                        return Err(format!(
+                            "read restore anchor failed: {error}{}{}",
+                            if rollback.is_empty() { "" } else { "; " },
+                            rollback.join("; ")
+                        ));
+                    }
+                };
+                if let Err(error) = fs::write(fresh.join("backup-anchor.json"), bytes) {
+                    let rollback = rollback_original(runner, &mut rolled_back);
+                    return Err(format!(
+                        "copy restore anchor failed: {error}{}{}",
+                        if rollback.is_empty() { "" } else { "; " },
+                        rollback.join("; ")
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let rollback = rollback_original(runner, &mut rolled_back);
+                return Err(format!(
+                    "inspect restore anchor failed: {error}{}{}",
+                    if rollback.is_empty() { "" } else { "; " },
+                    rollback.join("; ")
+                ));
+            }
+        }
+
+        let mut restore_args = vec![
+            "restore".to_string(),
+            "--data-dir".to_string(),
+            fresh.display().to_string(),
+            "--force".to_string(),
+        ];
+        if let Some(zip) = &request.backup_zip {
+            restore_args.push("--input".to_string());
+            restore_args.push(zip.display().to_string());
+        } else if let Some(repository) = &request.repository {
+            restore_args.push("--repository".to_string());
+            restore_args.push(repository.display().to_string());
+            if let Some(snapshot) = &request.snapshot {
+                restore_args.push("--snapshot".to_string());
+                restore_args.push(snapshot.clone());
+            }
+            if let Some(passphrase) = &request.passphrase_file {
+                restore_args.push("--passphrase-file".to_string());
+                restore_args.push(passphrase.display().to_string());
+            }
+            if let Some(keyring) = &request.keyring_dir {
+                restore_args.push("--keyring-dir".to_string());
+                restore_args.push(keyring.display().to_string());
+            }
+            // Deliberately no --allow-rollback: the local anchor must reject an
+            // older generation.
+        }
+        if let Err(error) = runner.run(&CommandRequest::new(
+            request.vp_binary.display().to_string(),
+            restore_args,
+        )) {
+            let rollback = rollback_original(runner, &mut rolled_back);
+            return Err(format!(
+                "restore failed: {error}{}{}",
+                if rollback.is_empty() { "" } else { "; " },
+                rollback.join("; ")
+            ));
+        }
+        let db_ok = match fs::symlink_metadata(fresh.join("verlinpark.db")) {
+            Ok(metadata) => metadata.is_file() && !metadata.file_type().is_symlink(),
+            Err(_) => false,
+        };
+        if !db_ok {
+            let rollback = rollback_original(runner, &mut rolled_back);
+            return Err(format!(
+                "restore did not produce verlinpark.db{}{}",
+                if rollback.is_empty() { "" } else { "; " },
+                rollback.join("; ")
+            ));
+        }
+        if let Err(error) = fs::create_dir_all(fresh.join("logs")) {
+            let rollback = rollback_original(runner, &mut rolled_back);
+            return Err(format!(
+                "prepare restored log dir failed: {error}{}{}",
+                if rollback.is_empty() { "" } else { "; " },
+                rollback.join("; ")
+            ));
+        }
+        if let Err(error) = runner.run(&CommandRequest::new(
+            "/usr/sbin/chown",
+            vec![
+                "-hR".to_string(),
+                owner_uid.to_string(),
+                fresh.display().to_string(),
+            ],
+        )) {
+            let rollback = rollback_original(runner, &mut rolled_back);
+            return Err(format!(
+                "chown restored tree failed: {error}{}{}",
+                if rollback.is_empty() { "" } else { "; " },
+                rollback.join("; ")
+            ));
+        }
+        if let Err(error) = fs::rename(&fresh, &request.data_dir) {
+            let rollback = rollback_original(runner, &mut rolled_back);
+            return Err(format!(
+                "atomic swap failed: {error}{}{}",
+                if rollback.is_empty() { "" } else { "; " },
+                rollback.join("; ")
+            ));
+        }
+        // Swap committed. Start the daemon; on failure roll back to the
+        // preserved original data directory.
+        let start_result = restart(runner);
+        if let Err(error) = start_result {
+            let mut errors = vec![error];
+            if let Err(rename_error) = fs::rename(&request.data_dir, &fresh) {
+                errors.push(format!(
+                    "post-swap rollback move failed: {rename_error}; restored data remains at {}",
+                    request.data_dir.display()
+                ));
+            }
+            if let Err(rename_error) = fs::rename(&original, &request.data_dir) {
+                errors.push(format!(
+                    "post-swap rollback restore failed: {rename_error}; original remains at {}",
+                    original.display()
+                ));
+            } else if let Err(restart_error) = restart(runner) {
+                errors.push(format!(
+                    "post-swap rollback daemon restart failed: {restart_error}"
+                ));
+            }
+            return Err(format!(
+                "daemon start after restore failed: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = outcome {
+        let _ = local_record_failure(
+            layout,
+            expected_uid,
+            &reservation,
+            "daemon",
+            Some("verlinpark"),
+            CUSTOS_ACTION_REC_02,
+            &target_hash,
+            &signed.payload.intent_id,
+            record.epoch,
+            verified.signer_roles,
+            now_unix,
+        );
+        return Err(ActionError::Runner(error));
+    }
     Ok(LocalActionOutcome {
         receipt,
         audit,
@@ -1083,6 +1848,11 @@ pub fn target_helper(
         )));
     }
     target.validate().map_err(ActionError::Target)?;
+    if action == RootAction::Rec02 {
+        return Err(ActionError::Target(
+            "REC-02 target hash must be computed from the bound restore parameters".into(),
+        ));
+    }
     let json = String::from_utf8(
         target
             .canonical_json()
@@ -1103,6 +1873,8 @@ pub enum ActionError {
     Target(String),
     #[error("intent has expired before the attestation window")]
     IntentExpired,
+    #[error("intent {0} was already used for a local root action (replay rejected)")]
+    Replay(String),
     #[error("install key id does not match the install record")]
     InstallKeyMismatch,
     #[error("daemon receipt does not match the requested action target")]

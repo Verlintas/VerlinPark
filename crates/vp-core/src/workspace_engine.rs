@@ -503,6 +503,44 @@ impl Engine {
             ));
         }
         let store = self.store.clone();
+        // Preflight CUSTOS merge containment and active session operations
+        // before acquiring the Git mutex or mutating the component branch.
+        let pre_store = self.store.clone();
+        let pre_params = params.clone();
+        let (pre_workspace, pre_session) = tokio::task::spawn_blocking(
+            move || -> Result<(vp_protocol::types::AgentWorkspace, vp_protocol::types::Session)> {
+                let workspace = pre_store
+                    .get_agent_workspace(&pre_params.workspace_id)?
+                    .ok_or_else(|| {
+                        agent_workspace::workspace_error(
+                            agent_workspace_codes::WORKSPACE_NOT_FOUND,
+                            format!("workspace not found: {}", pre_params.workspace_id),
+                        )
+                    })?;
+                let session_id = pre_params
+                    .session_id
+                    .clone()
+                    .or_else(|| workspace.last_session_id.clone())
+                    .ok_or_else(|| {
+                        agent_workspace::workspace_error(
+                            agent_workspace_codes::WORKSPACE_INVALID,
+                            "workspace has no session to land",
+                        )
+                    })?;
+                let session = pre_store.get_session(&session_id)?.ok_or_else(|| {
+                    agent_workspace::workspace_error(
+                        agent_workspace_codes::WORKSPACE_NOT_FOUND,
+                        format!("session not found: {session_id}"),
+                    )
+                })?;
+                Ok((workspace, session))
+            },
+        )
+        .await??;
+        self.ensure_custos_merge_allowed(&pre_session.id, &pre_workspace.branch, None)
+            .await?;
+        self.ensure_no_active_session_operation(&pre_session.id, "land a Worker workspace")
+            .await?;
         let git_lock = self.git_lock.clone();
         let data_dir = self.store.data_dir().to_path_buf();
         tokio::task::spawn_blocking(move || {

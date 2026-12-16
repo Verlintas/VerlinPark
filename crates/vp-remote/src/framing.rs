@@ -58,6 +58,27 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     value: &T,
     max_frame_bytes: usize,
 ) -> io::Result<()> {
+    write_frame_with_request_id(writer, value, max_frame_bytes, None).await
+}
+
+/// Write an RPC response frame, preserving the original request id when a
+/// response exceeds the frame limit (RM-13). Without the id the client drops
+/// the error as an unmatched notification and the request waits until timeout.
+pub async fn write_response_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &vp_protocol::rpc::RpcResponse,
+    max_frame_bytes: usize,
+) -> io::Result<()> {
+    let request_id = response.id.clone();
+    write_frame_with_request_id(writer, response, max_frame_bytes, request_id).await
+}
+
+async fn write_frame_with_request_id<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    max_frame_bytes: usize,
+    request_id: Option<serde_json::Value>,
+) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -74,7 +95,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
             ),
         );
         bytes = serde_json::to_vec(&vp_protocol::rpc::RpcResponse::error(
-            None,
+            request_id,
             error.to_rpc_error(),
         ))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
@@ -160,5 +181,30 @@ mod final_frame_tests {
         let frame = read_frame(&mut server, 4096).await.unwrap().unwrap();
         assert_eq!(frame, br#"{"final":true}"#);
         assert!(read_frame(&mut server, 4096).await.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+    use vp_protocol::rpc::RpcResponse;
+
+    #[tokio::test]
+    async fn oversized_response_error_preserves_request_id() {
+        let mut output = Vec::new();
+        let response = RpcResponse::success(
+            Some(serde_json::json!("req-42")),
+            serde_json::json!({"pad": "x".repeat(10_000)}),
+        );
+        write_response_frame(&mut output, &response, 1024)
+            .await
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(frame["id"], serde_json::json!("req-42"));
+        assert!(frame["error"].is_object(), "{frame}");
+        assert!(
+            frame.to_string().contains("OUTPUT_LIMIT") || frame.to_string().contains("limit"),
+            "{frame}"
+        );
     }
 }

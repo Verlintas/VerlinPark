@@ -856,7 +856,14 @@ impl AgentTool for FetchUrl {
         })
     }
 
-    async fn execute(&self, _context: &ToolContext, input: Value) -> Result<ToolOutput> {
+    async fn execute(&self, context: &ToolContext, input: Value) -> Result<ToolOutput> {
+        if !context.network_allowed {
+            return Ok(ToolOutput::error_coded(
+                "fetch_url",
+                crate::tooling::errors::ToolErrorCode::NETWORK_DENIED,
+                "network access is denied by the project shell policy",
+            ));
+        }
         let raw_url = input
             .get("url")
             .and_then(Value::as_str)
@@ -1896,6 +1903,116 @@ pub(crate) async fn sandboxed_command(context: &ToolContext) -> Result<Command> 
     Ok(process)
 }
 
+/// Start a shell command as a durable daemon-supervised background process.
+/// This delegates to the same `ProcessSupervisor` used by `process action=start`
+/// so the row, Seatbelt sandbox, output caps, identity evidence, and restart
+/// reconciliation are identical.
+async fn execute_background_shell(
+    context: &ToolContext,
+    command: &str,
+    input: &Value,
+) -> Result<ToolOutput> {
+    if let Some(snapshot) = crate::preemption::current_token().and_then(|token| token.snapshot()) {
+        return Ok(crate::preemption::tool_output("shell", &snapshot));
+    }
+    let (Some(session_id), Some(supervisor)) = (
+        context.session_id.as_deref(),
+        context.process_supervisor.as_ref(),
+    ) else {
+        return Ok(ToolOutput::error_coded(
+            "shell",
+            crate::tooling::errors::ToolErrorCode::PROCESS_FAILED,
+            "background shell requires an agent session with durable process supervision; run it from an agent turn or use background:false",
+        ));
+    };
+    if command.trim().is_empty() {
+        return Ok(ToolOutput::error_coded(
+            "shell",
+            crate::tooling::errors::ToolErrorCode::INVALID_ARGUMENT,
+            "command is required",
+        ));
+    }
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    if let Some(name) = name.as_deref()
+        && name.chars().count() > 200
+    {
+        return Ok(ToolOutput::error_coded(
+            "shell",
+            crate::tooling::errors::ToolErrorCode::INVALID_ARGUMENT,
+            "background process name exceeds 200 characters",
+        ));
+    }
+    let spec = crate::process_supervisor::StartSpec {
+        command: command.to_string(),
+        name,
+        ..crate::process_supervisor::StartSpec::default()
+    };
+    match supervisor.start(session_id, context, &spec).await {
+        Ok(row) => {
+            let id = row.id.clone();
+            let next_actions = vec![
+                format!("process action=status process_id={id}"),
+                format!("process action=logs process_id={id}"),
+                format!("process action=wait process_id={id} pattern=<ready>"),
+                format!("process action=stop process_id={id}"),
+                format!("process action=signal process_id={id} signal=TERM"),
+            ];
+            Ok(ToolOutput::ok_structured(
+                format!(
+                    "started background {} ({}) · {} · pid {}\nUse process action=status|logs|wait|stop|signal with process_id={}",
+                    row.id,
+                    row.name,
+                    row.state,
+                    row.pid.unwrap_or(0),
+                    row.id
+                ),
+                json!({
+                    "background": true,
+                    "process_id": row.id,
+                    "name": row.name,
+                    "command": row.command,
+                    "pid": row.pid,
+                    "status": row.state,
+                    "state": row.state,
+                    "started_at": row.started_at,
+                    "idle_ttl_secs": row.idle_ttl_secs,
+                    "max_output_bytes": row.max_output_bytes,
+                    "max_output_lines": row.max_output_lines,
+                    "process": row,
+                    "instructions": format!(
+                        "Use the process tool with process_id={id}: action=status|logs|wait|stop|signal. The process runs under the same sandbox and durable supervision as process action=start."
+                    ),
+                    "next_actions": next_actions,
+                }),
+            ))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let code = if message.contains("process limit") {
+                crate::tooling::errors::ToolErrorCode::PROCESS_LIMIT
+            } else if message.contains("is required")
+                || message.contains("must be")
+                || message.contains("exceeds")
+                || message.contains("environment variable")
+                || message.contains("invalid environment")
+                || message.contains("reserved")
+            {
+                crate::tooling::errors::ToolErrorCode::INVALID_ARGUMENT
+            } else if message.contains("imported sessions") {
+                crate::tooling::errors::ToolErrorCode::PROCESS_FAILED
+            } else {
+                crate::tooling::errors::ToolErrorCode::PROCESS_SPAWN_FAILED
+            };
+            Ok(ToolOutput::error_coded("shell", code, message))
+        }
+    }
+}
+
 #[async_trait]
 impl AgentTool for Shell {
     fn name(&self) -> &'static str {
@@ -1911,7 +2028,10 @@ impl AgentTool for Shell {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command to run with the user's shell"},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 900},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 900, "description": "Foreground command timeout; applies to foreground shell only (not background processes)"},
+                "background": {"type": "boolean", "description": "Start the command as a durable daemon-supervised background process and return immediately with its id; inspect/stop it with the process tool."},
+                "name": {"type": "string", "description": "Optional short name for a background process"},
+                "parallel": {"type": "boolean", "description": "Allow this shell call to run concurrently with other shell calls in the same turn when every sibling also sets parallel:true. Only valid for non-host/destructive commands; results are returned in original call order."},
                 "effect_probe": {
                     "type": "object",
                     "description": "Optional explicit postcondition probe. A raw shell command settles as unknown unless this is declared. Supported kinds: file_hash {path, sha256}, file_absent {path}, git_head {commit}, git_branch {branch}."
@@ -1926,6 +2046,13 @@ impl AgentTool for Shell {
             .get("command")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("command is required"))?;
+        if input
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return execute_background_shell(context, command, &input).await;
+        }
         if !Path::new(SANDBOX_EXEC).is_file() {
             return Ok(ToolOutput::error_coded(
                 "shell",
@@ -1945,16 +2072,56 @@ impl AgentTool for Shell {
             {
                 Ok(captured) => captured,
                 Err(error) => {
-                    let code = if error.to_string().contains("timed out") {
-                        crate::tooling::errors::ToolErrorCode::COMMAND_TIMEOUT
-                    } else {
-                        crate::tooling::errors::ToolErrorCode::COMMAND_FAILED
-                    };
-                    return Ok(ToolOutput::error_coded("shell", code, error.to_string())
+                    if let Some(timeout) = error.downcast_ref::<ShellTimeoutError>() {
+                        let mut text = format!("{}\n", timeout);
+                        if !timeout.stdout.is_empty() {
+                            text.push_str("[partial output before timeout]\n");
+                            text.push_str(&timeout.stdout);
+                            if !timeout.stdout.ends_with('\n') {
+                                text.push('\n');
+                            }
+                        }
+                        if !timeout.stderr.is_empty() {
+                            text.push_str("[stderr]\n");
+                            text.push_str(&timeout.stderr);
+                            if !timeout.stderr.ends_with('\n') {
+                                text.push('\n');
+                            }
+                        }
+                        let output = ToolOutput::error_coded(
+                            "shell",
+                            crate::tooling::errors::ToolErrorCode::COMMAND_TIMEOUT,
+                            timeout.to_string(),
+                        )
+                        .with_structured(json!({
+                            "ok": false,
+                            "command": command,
+                            "exit_code": -1,
+                            "timed_out": true,
+                            "timeout_secs": timeout.timeout_secs,
+                            "stdout": timeout.stdout,
+                            "stderr": timeout.stderr,
+                            "stdout_truncated": timeout.stdout_truncated,
+                            "stderr_truncated": timeout.stderr_truncated,
+                            "elapsed_ms": timeout.duration_ms,
+                        }))
                         .with_failure_evidence(format!(
-                            "elapsed_ms={}",
-                            started.elapsed().as_millis() as u64
-                        )));
+                            "elapsed_ms={}; timeout_secs={}",
+                            timeout.duration_ms, timeout.timeout_secs
+                        ));
+                        let mut output = output;
+                        output.content = format!("{}\n{}", output.content, text);
+                        return Ok(output);
+                    }
+                    return Ok(ToolOutput::error_coded(
+                        "shell",
+                        crate::tooling::errors::ToolErrorCode::COMMAND_FAILED,
+                        error.to_string(),
+                    )
+                    .with_failure_evidence(format!(
+                        "elapsed_ms={}",
+                        started.elapsed().as_millis() as u64
+                    )));
                 }
             };
         if let Some(snapshot) = captured.preempted.take() {
@@ -2082,6 +2249,32 @@ pub(crate) async fn run_sandboxed_login_shell(
     Ok((captured.exit_code, text))
 }
 
+/// Typed foreground-shell timeout. Callers that only need an error string see
+/// `command timed out after Ns`; `Shell::execute` downcasts to keep partial
+/// output and map the failure to `COMMAND_TIMEOUT` without string matching.
+#[derive(Debug)]
+pub(crate) struct ShellTimeoutError {
+    pub timeout_secs: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub duration_ms: u64,
+}
+
+impl std::fmt::Display for ShellTimeoutError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "command timed out after {}s", self.timeout_secs)
+    }
+}
+
+impl std::error::Error for ShellTimeoutError {}
+
+/// How long the reader tasks may take to reach EOF after the tracked shell has
+/// exited. Descendants that inherit stdout/stderr keep the pipes open; we never
+/// wait on them indefinitely.
+const SHELL_READER_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 async fn run_sandboxed_shell_with_captured(
     context: &ToolContext,
     program: &str,
@@ -2112,16 +2305,31 @@ async fn run_sandboxed_shell_with_captured(
         .ok_or_else(|| anyhow!("shell stderr pipe is unavailable"))?;
     let stdout_buffer = Arc::new(Mutex::new(ShellBuffer::default()));
     let stderr_buffer = Arc::new(Mutex::new(ShellBuffer::default()));
-    let stdout_task = tokio::spawn(read_capped_stream_shared(
+    let mut stdout_task = tokio::spawn(read_capped_stream_shared(
         stdout,
         Arc::clone(&stdout_buffer),
     ));
-    let stderr_task = tokio::spawn(read_capped_stream_shared(
+    let mut stderr_task = tokio::spawn(read_capped_stream_shared(
         stderr,
         Arc::clone(&stderr_buffer),
     ));
     let token = crate::preemption::current_token();
-    let status = match token {
+    let timeout_error = |stdout_buffer: &Arc<Mutex<ShellBuffer>>,
+                         stderr_buffer: &Arc<Mutex<ShellBuffer>>|
+     -> anyhow::Error {
+        let stdout = snapshot_shell_buffer(stdout_buffer);
+        let stderr = snapshot_shell_buffer(stderr_buffer);
+        ShellTimeoutError {
+            timeout_secs: timeout_duration.as_secs(),
+            stdout: stdout.text,
+            stderr: stderr.text,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            duration_ms: started.elapsed().as_millis() as u64,
+        }
+        .into()
+    };
+    let status = match token.as_ref() {
         Some(token) if token.is_preempted() => {
             terminate_shell_group(&mut child, pid, token.grace()).await;
             stdout_task.abort();
@@ -2145,7 +2353,17 @@ async fn run_sandboxed_shell_with_captured(
         }
         Some(token) => {
             tokio::select! {
-                result = timeout(timeout_duration, child.wait()) => result??,
+                result = timeout(timeout_duration, child.wait()) => match result {
+                    Ok(status) => status?,
+                    Err(_) => {
+                        // Graceful TERM -> KILL on the whole group, then keep the
+                        // partial output already captured in the shared buffers.
+                        terminate_shell_group(&mut child, pid, token.grace()).await;
+                        stdout_task.abort();
+                        stderr_task.abort();
+                        return Err(timeout_error(&stdout_buffer, &stderr_buffer));
+                    }
+                },
                 _ = token.cancelled() => {
                     let grace = token.grace();
                     terminate_shell_group(&mut child, pid, grace).await;
@@ -2175,24 +2393,64 @@ async fn run_sandboxed_shell_with_captured(
         None => match timeout(timeout_duration, child.wait()).await {
             Ok(status) => status?,
             Err(_) => {
-                let _ = child.kill().await;
-                // Do not await the readers: a background process may still hold
-                // the pipe open, and waiting would delay process-group cleanup.
+                terminate_shell_group(&mut child, pid, vp_providers::ToolGrace::default()).await;
                 stdout_task.abort();
                 stderr_task.abort();
-                return Err(anyhow!(
-                    "command timed out after {}s",
-                    timeout_duration.as_secs()
-                ));
+                return Err(timeout_error(&stdout_buffer, &stderr_buffer));
             }
         },
     };
-    stdout_task
+    // The tracked shell exited. Descendants may still hold stdout/stderr open
+    // (for example `sleep 60 &`), so reader joins are bounded and observe the
+    // preemption token. If they do not finish, terminate the whole process
+    // group and abort the readers instead of hanging the tool future.
+    let drain_deadline = tokio::time::Instant::now() + SHELL_READER_DRAIN_GRACE;
+    let readers_finished;
+    if let Some(token) = token.as_ref() {
+        tokio::select! {
+            joined = tokio::time::timeout_at(drain_deadline, async {
+                let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+            }) => {
+                readers_finished = joined.is_ok();
+            }
+            _ = token.cancelled() => {
+                terminate_descendant_group(pid, token.grace()).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let stdout = snapshot_shell_buffer(&stdout_buffer);
+                let stderr = snapshot_shell_buffer(&stderr_buffer);
+                return Ok(ShellCapture {
+                    exit_code: -1,
+                    stdout: stdout.text,
+                    stderr: stderr.text,
+                    stdout_truncated: stdout.truncated,
+                    stderr_truncated: stderr.truncated,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    preempted: Some(token.snapshot().unwrap_or_else(|| {
+                        crate::preemption::fallback_snapshot(
+                            crate::preemption::Phase::Tool,
+                            Some("shell"),
+                        )
+                    })),
+                });
+            }
+        }
+    } else {
+        readers_finished = tokio::time::timeout_at(drain_deadline, async {
+            let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+        })
         .await
-        .map_err(|error| anyhow!("shell stdout reader failed: {error}"))?;
-    stderr_task
-        .await
-        .map_err(|error| anyhow!("shell stderr reader failed: {error}"))?;
+        .is_ok();
+    }
+    if !readers_finished {
+        let grace = token
+            .as_ref()
+            .map(|token| token.grace())
+            .unwrap_or_default();
+        terminate_descendant_group(pid, grace).await;
+        stdout_task.abort();
+        stderr_task.abort();
+    }
     let stdout = snapshot_shell_buffer(&stdout_buffer);
     let stderr = snapshot_shell_buffer(&stderr_buffer);
     Ok(ShellCapture {
@@ -2204,6 +2462,68 @@ async fn run_sandboxed_shell_with_captured(
         duration_ms: started.elapsed().as_millis() as u64,
         preempted: None,
     })
+}
+
+/// Terminate processes remaining in a shell's process group after the tracked
+/// shell itself has exited: bounded TERM -> KILL. No-op when the group is gone.
+async fn terminate_descendant_group(pid: i32, grace: vp_providers::ToolGrace) {
+    #[cfg(unix)]
+    {
+        if !process_group_alive(pid) {
+            return;
+        }
+        // SAFETY: negative pid targets the process group created with
+        // process_group(0).
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        let escalation = grace
+            .kill_escalation
+            .min(Duration::from_millis(500))
+            .max(Duration::from_millis(50));
+        let deadline = tokio::time::Instant::now() + escalation;
+        while tokio::time::Instant::now() < deadline {
+            if !process_group_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if process_group_alive(pid) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let kill_deadline = tokio::time::Instant::now()
+            + grace
+                .grace
+                .min(Duration::from_millis(500))
+                .max(Duration::from_millis(50));
+        while tokio::time::Instant::now() < kill_deadline {
+            if !process_group_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, grace);
+    }
+}
+
+fn process_group_alive(pgid: i32) -> bool {
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(-pgid, 0) == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
 }
 
 /// Bounded TERM → KILL escalation for one shell process group. `grace` is the
@@ -3120,6 +3440,246 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         tokio::time::sleep(Duration::from_millis(2200)).await;
         assert!(!root.join("marker").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shell_schema_exposes_background_parallel_and_name() {
+        let schema = Shell.schema();
+        let properties = &schema["properties"];
+        assert_eq!(properties["background"]["type"], "boolean");
+        assert_eq!(properties["parallel"]["type"], "boolean");
+        assert_eq!(properties["name"]["type"], "string");
+        assert!(
+            properties["timeout_secs"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("foreground")
+        );
+        let (dir, context) = ctx();
+        let output = Shell
+            .execute(
+                &context,
+                json!({"command": "printf 'parallel-ok\\n'", "parallel": true}),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error, "{}", output.content);
+        assert!(output.content.contains("parallel-ok"), "{}", output.content);
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_url_respects_network_denied_policy() {
+        let (_dir, mut context) = ctx();
+        context.network_allowed = false;
+        let output = FetchUrl
+            .execute(&context, json!({"url": "https://example.com"}))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert!(
+            output.content.contains("NETWORK_DENIED"),
+            "{}",
+            output.content
+        );
+        let failure = output.failure.expect("typed failure");
+        assert_eq!(
+            failure.code,
+            crate::tooling::errors::ToolErrorCode::NETWORK_DENIED
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shell_background_without_supervision_context_is_a_typed_error() {
+        let (_dir, context) = ctx();
+        let output = Shell
+            .execute(
+                &context,
+                json!({"command": "printf 'must-not-run > marker'", "background": true}),
+            )
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        let failure = output.failure.expect("typed failure");
+        assert_eq!(
+            failure.code,
+            crate::tooling::errors::ToolErrorCode::PROCESS_FAILED
+        );
+        assert!(!context.root.join("marker").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shell_background_starts_supervised_process_and_can_be_stopped() {
+        use crate::process_supervisor::ProcessSupervisor;
+        use crate::tooling::process::ProcessTool;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("worktree");
+        std::fs::create_dir(&root).unwrap();
+        let data = TempDir::new().unwrap();
+        let store = vp_store::Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(root.to_string_lossy().as_ref(), None)
+            .unwrap();
+        let session = store
+            .create_session(&project.id, "background shell test")
+            .unwrap();
+        let supervisor = std::sync::Arc::new(ProcessSupervisor::new(store.clone()));
+        let context = ToolContext {
+            root: root.clone(),
+            project_root: root.clone(),
+            sandbox_root: data.path().join("sandbox").join(&session.id),
+            secret_roots: Vec::new(),
+            network_allowed: true,
+            home: dir.path().join("home"),
+            restrict_home: false,
+            read_jail: false,
+            git_branch: None,
+            remote: None,
+            session_id: Some(session.id.clone()),
+            agent_id: None,
+            task_id: None,
+            process_supervisor: Some(supervisor.clone()),
+            test_cache: None,
+        };
+        let started = std::time::Instant::now();
+        let output = Shell
+            .execute(
+                &context,
+                json!({
+                    "command": "printf 'bg-ready\\n'; sleep 30",
+                    "background": true,
+                    "name": "bg-test"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error, "{}", output.content);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "background shell blocked for {:?}",
+            started.elapsed()
+        );
+        let structured = output.structured.expect("structured");
+        assert_eq!(structured["background"], true);
+        let id = structured["process_id"].as_str().unwrap().to_string();
+        assert_eq!(structured["status"], "running");
+        assert!(
+            output.content.contains("process action=status")
+                && output.content.contains(&format!("process_id={id}")),
+            "{}",
+            output.content
+        );
+        let row = supervisor.get(&session.id, &id).unwrap();
+        assert_eq!(row.state, "running");
+        assert!(row.pid.unwrap() > 0);
+        let stopped = ProcessTool
+            .execute(
+                &context,
+                json!({"action": "stop", "process_id": id, "grace_secs": 2}),
+            )
+            .await
+            .unwrap();
+        assert!(!stopped.is_error, "{}", stopped.content);
+        let row = supervisor.get(&session.id, &id).unwrap();
+        assert_eq!(row.state, "stopped");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shell_token_timeout_returns_command_timeout_with_partial_output() {
+        let (dir, context) = ctx();
+        let token = crate::preemption::Token::disabled();
+        let output = crate::preemption::scope_token(
+            token,
+            Shell.execute(
+                &context,
+                json!({
+                    "command": "printf 'partial-line\\n'; sleep 5",
+                    "timeout_secs": 1
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(output.is_error, "{}", output.content);
+        let failure = output.failure.expect("typed failure");
+        assert_eq!(
+            failure.code,
+            crate::tooling::errors::ToolErrorCode::COMMAND_TIMEOUT
+        );
+        assert!(output.content.contains("timed out"), "{}", output.content);
+        assert!(
+            output.content.contains("partial-line"),
+            "partial output retained: {}",
+            output.content
+        );
+        let structured = output.structured.unwrap();
+        assert_eq!(structured["timed_out"], true);
+        assert_eq!(structured["timeout_secs"], 1);
+        drop(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shell_preemption_does_not_hang_on_pipe_holding_background_child() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("worktree");
+        std::fs::create_dir(&root).unwrap();
+        let context = ToolContext {
+            root: root.clone(),
+            project_root: root.clone(),
+            sandbox_root: dir.path().join("sandbox"),
+            home: dir.path().join("home"),
+            restrict_home: false,
+            read_jail: false,
+            git_branch: None,
+            secret_roots: Vec::new(),
+            network_allowed: true,
+            remote: None,
+            session_id: None,
+            agent_id: None,
+            task_id: None,
+            process_supervisor: None,
+            test_cache: None,
+        };
+        let token = crate::preemption::Token::disabled();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.trigger(
+                crate::preemption::Reason::Explicit,
+                crate::preemption::Phase::Tool,
+                true,
+            );
+        });
+        let started = std::time::Instant::now();
+        let output = crate::preemption::scope_token(
+            token,
+            Shell.execute(
+                &context,
+                json!({
+                    "command": "(sleep 1; echo survived > marker) & printf 'started\\n'; exit 0",
+                    "timeout_secs": 30
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shell waited on a pipe-holding child for {:?}",
+            started.elapsed()
+        );
+        assert!(output.is_error, "{}", output.content);
+        assert!(output.content.contains("PREEMPTED"), "{}", output.content);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(
+            !root.join("marker").exists(),
+            "background child survived shell preemption"
+        );
     }
 
     #[tokio::test]

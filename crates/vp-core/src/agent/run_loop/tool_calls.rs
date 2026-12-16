@@ -91,6 +91,8 @@ async fn reject_tool_arguments(
             )
             .await?;
         conversation_ids.push(Some(stored.id));
+    } else {
+        conversation_ids.push(None);
     }
     if let Some(loop_stop) = tool_failure_guard.observe(call_name, &output) {
         emit(
@@ -255,19 +257,47 @@ pub(super) async fn execute_tool_calls(
         // A name that is neither advertised nor a known registry/special/MCP
         // tool can never execute. Reject it as a naming error before the risk
         // broker turns it into an External approval request, and suggest only
-        // names from the current surface.
-        let known_tool = tools.iter().any(|tool| tool.name == call.name)
-            || crate::tool_bundle::catalog_entry(&call.name).is_some()
+        // names from the current surface. Capability-gated built-ins that are
+        // not actually advertised/allowed on this surface are also rejected
+        // here; `tool_search` promotions respect the same capability surface.
+        let catalog_tool = crate::tool_bundle::catalog_entry(&call.name).is_some();
+        let capability_allowed = !catalog_tool || surface.capabilities.allows_tool(&call.name);
+        let known_tool = (tools.iter().any(|tool| tool.name == call.name)
+            || catalog_tool
             || config.tools.get(&call.name).is_some()
             || dynamic_mcp_tools
                 .iter()
-                .any(|binding| binding.exposed_name == call.name);
+                .any(|binding| binding.exposed_name == call.name))
+            && capability_allowed;
         if !known_tool {
             let available = tools
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>();
             let hint = crate::tooling::schema::unknown_tool_hint(&call.name, &available);
+            let experimental_gated = catalog_tool
+                && matches!(call.name.as_str(), "run_script" | "computer")
+                && !surface.capabilities.experimental_tools_enabled;
+            let (code, reason, hint) = if experimental_gated {
+                (
+                    crate::tooling::errors::ToolErrorCode::PERMISSION_DENIED,
+                    format!(
+                        "experimental tool '{}' requires explicit project consent (ProjectRunPolicy.experimental_tools is disabled)",
+                        call.name
+                    ),
+                    "Enable the project's experimental tools policy (and install any packaged helper) before using this tool; ask the operator to opt in.".to_string(),
+                )
+            } else {
+                (
+                    crate::tooling::errors::ToolErrorCode::TOOL_NOT_AVAILABLE,
+                    format!(
+                        "tool '{}' is not available to {}",
+                        call.name,
+                        spec.role.as_str()
+                    ),
+                    hint,
+                )
+            };
             reject_tool_arguments(
                 engine,
                 config,
@@ -276,12 +306,8 @@ pub(super) async fn execute_tool_calls(
                 top_level,
                 &call_id,
                 &call.name,
-                crate::tooling::errors::ToolErrorCode::TOOL_NOT_AVAILABLE,
-                format!(
-                    "tool '{}' is not available to {}",
-                    call.name,
-                    spec.role.as_str()
-                ),
+                code,
+                reason,
                 hint,
                 tool_failure_guard,
                 conversation,
@@ -502,9 +528,20 @@ pub(super) async fn execute_tool_calls(
             output
         } else if let Some(mut output) = duplicate {
             if let Some(receipt) = &effect_duplicate {
-                annotate_effect_output(&mut output, receipt);
+                // A resumed write whose receipt is UNKNOWN must keep the
+                // blocked-effect contract (reconcile before retry), not
+                // report the journaled success as an executable replay.
+                if receipt.state == EffectState::Unknown {
+                    let mut blocked = effect_blocked_output(&call.name, receipt);
+                    annotate_effect_output(&mut blocked, receipt);
+                    blocked
+                } else {
+                    annotate_effect_output(&mut output, receipt);
+                    output
+                }
+            } else {
+                output
             }
-            output
         } else if let Some(reason) = denied_reason {
             ToolOutput::error_coded(
                 call.name.as_str(),
@@ -558,6 +595,7 @@ pub(super) async fn execute_tool_calls(
                 session,
                 spec,
                 control,
+                Some(budget),
                 journal,
                 &input,
                 tools,
@@ -1265,7 +1303,14 @@ pub(super) async fn execute_tool_calls(
                     ToolOutput::ok(format!("User answered: {answer}"))
                 }
                 QuestionOutcome::Cancelled => {
-                    let _ = engine.close_question(&item.id, "cancelled").await;
+                    if let Err(error) = engine.close_question(&item.id, "cancelled").await {
+                        tracing::warn!(
+                            %error,
+                            question_id = %item.id,
+                            session_id = %session.id,
+                            "failed to close question after cancellation"
+                        );
+                    }
                     journal
                         .question_completed(engine, &question_step, "cancelled")
                         .await?;
@@ -1273,7 +1318,14 @@ pub(super) async fn execute_tool_calls(
                     return Ok(Some(LoopOutcome::Cancelled));
                 }
                 QuestionOutcome::TimedOut => {
-                    let _ = engine.close_question(&item.id, "expired").await;
+                    if let Err(error) = engine.close_question(&item.id, "expired").await {
+                        tracing::warn!(
+                            %error,
+                            question_id = %item.id,
+                            session_id = %session.id,
+                            "failed to close question after timeout"
+                        );
+                    }
                     journal
                         .question_completed(engine, &question_step, "timed_out")
                         .await?;
@@ -2074,17 +2126,25 @@ pub(super) async fn execute_tool_calls(
             )
             .await?;
             let mut cancel_rx = control.subscribe();
-            if control.is_cancelled() {
+            if *cancel_rx.borrow() || control.is_cancelled() {
                 return Ok(Some(LoopOutcome::Cancelled));
             }
             let observes_token = crate::preemption::tool_observes_token(&call.name);
             let result = if observes_token {
+                // Cooperative cancellation must interrupt token-observing tools
+                // too. Dropping the scoped future stops the tool's await point;
+                // the preemption token still handles wall-clock/tool deadlines
+                // and explicit preemption for these tools.
                 let name = call.name.clone();
                 let context = tool_context.clone();
-                tool_token
-                    .scoped(Box::pin(async move { tool.execute(&context, input).await }))
-                    .await
-                    .map_err(|error| (name, error))
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        return Ok(Some(LoopOutcome::Cancelled));
+                    }
+                    result = tool_token.scoped(Box::pin(async move {
+                        tool.execute(&context, input).await
+                    })) => result.map_err(|error| (name, error)),
+                }
             } else {
                 let context = tool_context.clone();
                 tokio::select! {
@@ -2108,7 +2168,7 @@ pub(super) async fn execute_tool_calls(
             };
             match result {
                 Ok(output) => output,
-                Err((_name, error)) => ToolOutput::error(format!("tool error: {error}")),
+                Err((_name, error)) => ToolOutput::from_tool_error(&call.name, &error),
             }
         } else {
             let available = tools
@@ -2196,6 +2256,8 @@ pub(super) async fn execute_tool_calls(
                 )
                 .await?;
             conversation_ids.push(Some(stored.id));
+        } else {
+            conversation_ids.push(None);
         }
         if let Some(loop_stop) = tool_failure_guard.observe(&call.name, &output) {
             emit(
@@ -2256,6 +2318,8 @@ pub(super) async fn execute_tool_calls(
                         )
                         .await?;
                     conversation_ids.push(Some(stored.id));
+                } else {
+                    conversation_ids.push(None);
                 }
                 conversation.push(ChatMessage::tool(remaining_id.clone(), skipped.content));
             }

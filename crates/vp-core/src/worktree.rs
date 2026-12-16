@@ -1,8 +1,139 @@
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use uuid::Uuid;
+
+/// Structured merge-conflict signal. The Integrator inspects the error chain
+/// for this type instead of classifying failures by substring matching.
+#[derive(Debug, Clone)]
+pub struct GitMergeConflict {
+    pub paths: Vec<String>,
+}
+
+impl std::fmt::Display for GitMergeConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "merge conflict in {} path(s): {}",
+            self.paths.len(),
+            self.paths.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for GitMergeConflict {}
+
+/// Build a `git` command with repository hooks/fsmonitor/pager disabled and a
+/// minimal sanitized environment. Every local Git mutation in the daemon goes
+/// through this helper so a repository hook or inherited provider/daemon
+/// secret cannot execute with daemon authority.
+pub(crate) fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    let path = std::env::var_os("PATH")
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".into());
+    let home = std::env::var_os("HOME");
+    let tmpdir = std::env::var_os("TMPDIR");
+    let lang = std::env::var_os("LANG");
+    let lc_all = std::env::var_os("LC_ALL");
+    command
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.pager=cat")
+        .arg("-C")
+        .arg(root)
+        .args(args);
+    command.env_clear();
+    command.env("PATH", path);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    if let Some(tmpdir) = tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
+    if let Some(lang) = lang {
+        command.env("LANG", lang);
+    }
+    if let Some(lc_all) = lc_all {
+        command.env("LC_ALL", lc_all);
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_AUTHOR_NAME", "VerlinPark")
+        .env("GIT_AUTHOR_EMAIL", "verlinpark@localhost")
+        .env("GIT_COMMITTER_NAME", "VerlinPark")
+        .env("GIT_COMMITTER_EMAIL", "verlinpark@localhost")
+        .stdin(Stdio::null());
+    command
+}
+
+/// Build a sanitized/hook-free Git command with an alternate index file.
+pub(crate) fn git_command_with_index(root: &Path, index: &Path, args: &[&str]) -> Command {
+    let mut command = git_command(root, args);
+    command.env("GIT_INDEX_FILE", index);
+    command
+}
+
+/// Sanitized/hook-free Git runner returning the raw process output. Callers
+/// that need NUL-delimited or binary output use this directly.
+pub(crate) fn git_output_raw(root: &Path, args: &[&str]) -> Result<Output> {
+    git_command(root, args).output().context("running git")
+}
+
+fn git_output_text(root: &Path, args: &[&str]) -> Result<String> {
+    let output = git_output_raw(root, args)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        bail!("git {} failed: {detail}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn parse_nul_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for part in bytes.split(|byte| *byte == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let path = std::str::from_utf8(part)
+            .map_err(|_| anyhow!("git returned a path that is not valid UTF-8"))?;
+        paths.push(path.to_string());
+    }
+    Ok(paths)
+}
+
+/// Validate a branch/ref argument before it is passed to Git argv. Generated
+/// `verlinpark/...` refs plus normal user branches pass; option-like or
+/// malformed refs fail closed.
+pub fn validate_git_ref(reference: &str) -> Result<()> {
+    if reference.is_empty()
+        || reference.len() > 240
+        || reference.starts_with('-')
+        || reference.starts_with('/')
+        || reference.ends_with('/')
+        || reference.ends_with('.')
+        || reference.ends_with(".lock")
+        || reference.contains("..")
+        || reference.contains("@{")
+        || reference.contains("//")
+        || reference.contains('\\')
+        || reference.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[')
+        })
+    {
+        bail!("unsafe git ref: {reference}");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct WorktreeInfo {
@@ -173,12 +304,9 @@ pub fn checkpoint_ref_exists(project_root: &Path, session_id: &str, checkpoint_i
         return false;
     };
     let reference = format!("refs/verlinpark/checkpoints/{session_id}/{checkpoint_id}");
-    Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["rev-parse", "--verify", "--quiet", &reference])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    git_command(&root, &["rev-parse", "--verify", "--quiet", &reference])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
@@ -203,17 +331,10 @@ pub fn commit_exists(project_root: &Path, commit: &str) -> bool {
     let Ok(root) = project_root.canonicalize() else {
         return false;
     };
-    Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{commit}^{{commit}}"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    let verify = format!("{commit}^{{commit}}");
+    git_command(&root, &["rev-parse", "--verify", "--quiet", &verify])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
@@ -230,11 +351,8 @@ pub fn delete_checkpoint_ref(
         .canonicalize()
         .with_context(|| format!("resolving project root {}", project_root.display()))?;
     let reference = format!("refs/verlinpark/checkpoints/{session_id}/{checkpoint_id}");
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["rev-parse", "--verify", "--quiet", &reference])
-        .stdout(std::process::Stdio::null())
+    let status = git_command(&root, &["rev-parse", "--verify", "--quiet", &reference])
+        .stdout(Stdio::null())
         .status()
         .context("checking for an existing checkpoint ref")?;
     if status.success() {
@@ -283,17 +401,7 @@ pub fn snapshot_worktree(
 }
 
 fn git_output_with_index(root: &Path, index: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_INDEX_FILE", index)
-        .env("GIT_AUTHOR_NAME", "VerlinPark")
-        .env("GIT_AUTHOR_EMAIL", "verlinpark@localhost")
-        .env("GIT_COMMITTER_NAME", "VerlinPark")
-        .env("GIT_COMMITTER_EMAIL", "verlinpark@localhost")
+    let output = git_command_with_index(root, index, args)
         .output()
         .context("running git")?;
     if !output.status.success() {
@@ -364,6 +472,15 @@ pub fn create_task(
     };
 
     if path.join(".git").is_file() {
+        let current = git_output(&path, &["branch", "--show-current"]).unwrap_or_default();
+        if current.trim() != branch {
+            return Err(anyhow!(
+                "existing task worktree {} is on branch '{}', expected '{}'",
+                path.display(),
+                current.trim(),
+                branch
+            ));
+        }
         return Ok(WorktreeInfo {
             path,
             branch,
@@ -410,20 +527,126 @@ pub fn create_task(
     })
 }
 
+/// All paths changed in the worktree relative to `base`, including generated
+/// cache artifacts and untracked non-ignored files. Write-scope enforcement
+/// consumes this full list; only automatic staging filters caches.
 pub fn changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>> {
-    let tracked = git_output(worktree, &["diff", "--name-only", base])?;
-    let untracked = git_output(worktree, &["ls-files", "--others", "--exclude-standard"])?;
-    let mut paths = tracked
-        .lines()
-        .chain(untracked.lines())
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .filter(|path| !is_generated_cache_artifact(path))
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
+    let tracked = git_output_raw(worktree, &["diff", "--name-only", "-z", base])?;
+    let untracked = git_output_raw(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let mut paths = Vec::new();
+    paths.extend(parse_nul_paths(&tracked.stdout)?);
+    paths.extend(parse_nul_paths(&untracked.stdout)?);
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Paths touched by the actual committed diff `base..head`. This is the
+/// authoritative write-scope check input, including cache paths and commits
+/// made by the Worker's own shell.
+pub fn committed_diff_paths(worktree: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let output = git_output_raw(worktree, &["diff", "--name-only", "-z", base, head])?;
+    let mut paths = parse_nul_paths(&output.stdout)?;
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Detect symlink (120000) or gitlink/submodule (160000) entries introduced or
+/// changed by `base..head`. Scope checks are lexical, so these entries fail
+/// closed instead of bypassing path ownership.
+pub fn unsafe_commit_entries(worktree: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let output = git_output_raw(worktree, &["diff", "--raw", "-z", base, head])?;
+    let mut parts = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|p| !p.is_empty())
+        .peekable();
+    let mut unsafe_paths = Vec::new();
+    while let Some(meta) = parts.next() {
+        let meta = std::str::from_utf8(meta)
+            .map_err(|_| anyhow!("git diff --raw returned non-UTF-8 metadata"))?;
+        let fields = meta.split_whitespace().collect::<Vec<_>>();
+        let Some(old_mode) = fields.first().map(|value| value.trim_start_matches(':')) else {
+            continue;
+        };
+        let new_mode = fields.get(1).copied().unwrap_or_default();
+        let status = fields.get(4).copied().unwrap_or_default();
+        // Renames/copies carry two paths in the NUL stream.
+        let first_path = parts.next();
+        let second_path = if status.starts_with('R') || status.starts_with('C') {
+            parts.next()
+        } else {
+            None
+        };
+        let touched =
+            matches!(new_mode, "120000" | "160000") || matches!(old_mode, "120000" | "160000");
+        if touched {
+            for raw in [first_path, second_path].into_iter().flatten() {
+                if let Ok(path) = std::str::from_utf8(raw)
+                    && !path.is_empty()
+                {
+                    unsafe_paths.push(path.to_string());
+                }
+            }
+        }
+    }
+    unsafe_paths.sort();
+    unsafe_paths.dedup();
+    Ok(unsafe_paths)
+}
+
+/// Case-insensitive scope match used by local write-scope enforcement on
+/// case-insensitive filesystems (macOS/Windows). Globs are intentionally not
+/// supported; exact `*`/`**` means unrestricted.
+pub fn path_in_scope_normalized(path: &str, scopes: &[String]) -> bool {
+    if scopes.is_empty() {
+        return true;
+    }
+    let path = path.trim_start_matches("./").to_lowercase();
+    scopes.iter().any(|scope| {
+        let scope = scope
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches("/**")
+            .trim_end_matches('/')
+            .to_lowercase();
+        scope == "*" || scope == "**" || path == scope || path.starts_with(&format!("{scope}/"))
+    })
+}
+
+/// Reject unsupported glob scope semantics. Exact `*`/`**` is the explicit
+/// unrestricted form; any other wildcard is unsupported by the lexical matcher
+/// and fails closed at task/delegation setup.
+pub fn validate_scope_entries(scopes: &[String], require_non_empty: bool) -> Result<()> {
+    if require_non_empty && scopes.is_empty() {
+        bail!("coding tasks require an explicit non-empty write_scope");
+    }
+    for scope in scopes {
+        let normalized = scope.trim().trim_start_matches("./");
+        if normalized.is_empty()
+            || normalized.contains("..")
+            || normalized.starts_with('/')
+            || normalized.starts_with('~')
+        {
+            bail!("invalid write scope: {scope}");
+        }
+        let stripped = normalized.trim_end_matches("/**").trim_end_matches('/');
+        if matches!(stripped, "*" | "**") {
+            continue;
+        }
+        if stripped.contains('*')
+            || stripped.contains('?')
+            || stripped.contains('[')
+            || stripped.contains(']')
+        {
+            bail!("unsupported glob write scope: {scope}");
+        }
+    }
+    Ok(())
 }
 
 pub fn commit_all(worktree: &Path, message: &str) -> Result<Option<String>> {
@@ -431,10 +654,9 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<Option<String>> {
     if status.trim().is_empty() {
         return Ok(None);
     }
-    // Python/pytest caches are generated artifacts, not task output. Staging
-    // them makes an otherwise clean Worker commit fail write-scope integration
-    // (for example `app/__pycache__/calc.pyc` for a task scoped to
-    // `app/calc.py`). Keep them out of the commit and leave them untracked.
+    // Python/pytest caches are generated artifacts, not task output. Keep
+    // them out of the automatic commit and leave them untracked. Enforcement
+    // still inspects the full commit diff if a Worker stages them manually.
     run_git(
         worktree,
         &[
@@ -449,22 +671,12 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<Option<String>> {
             ":(exclude)**/.ruff_cache/**",
         ],
     )?;
-    let staged = git_output(worktree, &["diff", "--cached", "--name-only"])?;
-    if staged.trim().is_empty() {
+    let staged = git_output_raw(worktree, &["diff", "--cached", "--name-only", "-z"])?;
+    if parse_nul_paths(&staged.stdout)?.is_empty() {
         return Ok(None);
     }
-    run_git(worktree, &["commit", "-m", message])?;
+    run_git(worktree, &["commit", "--no-verify", "-m", message])?;
     Ok(Some(git_output(worktree, &["rev-parse", "HEAD"])?))
-}
-
-fn is_generated_cache_artifact(path: &str) -> bool {
-    path.ends_with(".pyc")
-        || path.split('/').any(|component| {
-            matches!(
-                component,
-                "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
-            )
-        })
 }
 
 /// Merge an exact commit, not a mutable branch name. Callers should use this
@@ -472,6 +684,22 @@ fn is_generated_cache_artifact(path: &str) -> bool {
 /// what the Integrator integrates.
 pub fn is_clean(worktree: &Path) -> Result<bool> {
     Ok(tracked_changes(worktree)?.is_empty())
+}
+
+fn abort_merge_result(worktree: &Path, cause: anyhow::Error, context: &str) -> anyhow::Error {
+    let conflicts = conflicted_paths(worktree).unwrap_or_default();
+    let abort_error = run_git(worktree, &["merge", "--abort"]).err();
+    let error = if !conflicts.is_empty() {
+        anyhow!(GitMergeConflict { paths: conflicts })
+    } else {
+        cause
+    };
+    match abort_error {
+        Some(abort_error) => error.context(format!(
+            "{context}; merge --abort also failed: {abort_error}"
+        )),
+        None => error.context(context.to_string()),
+    }
 }
 
 pub fn merge_commit(session_worktree: &Path, commit: &str, message: &str) -> Result<()> {
@@ -484,23 +712,26 @@ pub fn merge_commit(session_worktree: &Path, commit: &str, message: &str) -> Res
         &["merge", "--no-ff", commit, "-m", message],
     ) {
         Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = run_git(session_worktree, &["merge", "--abort"]);
-            Err(error.context("integrating verified commit"))
-        }
+        Err(error) => Err(abort_merge_result(
+            session_worktree,
+            error,
+            "integrating verified commit",
+        )),
     }
 }
 
 pub fn merge_branch(session_worktree: &Path, branch: &str, message: &str) -> Result<()> {
+    validate_git_ref(branch)?;
     match run_git(
         session_worktree,
         &["merge", "--no-ff", branch, "-m", message],
     ) {
         Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = run_git(session_worktree, &["merge", "--abort"]);
-            Err(error.context("integrating task branch"))
-        }
+        Err(error) => Err(abort_merge_result(
+            session_worktree,
+            error,
+            "integrating task branch",
+        )),
     }
 }
 
@@ -519,13 +750,13 @@ pub fn merge_fork_branch(
     branch: &str,
     message: &str,
 ) -> Result<ForkMergeOutcome> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(session_worktree)
-        .args(["merge", "--no-ff", branch, "-m", message])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("merging fork branch")?;
+    validate_git_ref(branch)?;
+    let output = git_command(
+        session_worktree,
+        &["merge", "--no-ff", branch, "-m", message],
+    )
+    .output()
+    .context("merging fork branch")?;
     if output.status.success() {
         return Ok(ForkMergeOutcome {
             merged: true,
@@ -536,27 +767,21 @@ pub fn merge_fork_branch(
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
-    let conflicts = git_output(
-        session_worktree,
-        &["diff", "--name-only", "--diff-filter=U"],
-    )
-    .unwrap_or_default()
-    .lines()
-    .filter(|line| !line.trim().is_empty())
-    .map(str::to_string)
-    .collect::<Vec<_>>();
-    let _ = run_git(session_worktree, &["merge", "--abort"]);
-    if !conflicts.is_empty()
-        || detail.contains("CONFLICT")
-        || detail.contains("Automatic merge failed")
-    {
+    let conflicts = conflicted_paths(session_worktree).unwrap_or_default();
+    let abort_error = run_git(session_worktree, &["merge", "--abort"]).err();
+    if !conflicts.is_empty() {
         Ok(ForkMergeOutcome {
             merged: false,
             conflicts,
             detail,
         })
     } else {
-        Err(anyhow!("fork merge failed: {detail}"))
+        match abort_error {
+            Some(error) => Err(anyhow!(
+                "fork merge failed: {detail}; merge --abort also failed: {error}"
+            )),
+            None => Err(anyhow!("fork merge failed: {detail}")),
+        }
     }
 }
 
@@ -594,17 +819,24 @@ pub fn rehydrate(
 }
 
 pub fn rebase_onto(worktree: &Path, onto: &str) -> Result<()> {
+    validate_git_ref(onto)?;
     match run_git(worktree, &["rebase", onto]) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let _ = run_git(worktree, &["rebase", "--abort"]);
-            Err(error.context("rebasing task branch"))
+            let abort = abort_rebase(worktree);
+            match abort {
+                Ok(_) => Err(error.context("rebasing task branch")),
+                Err(abort_error) => Err(error.context(format!(
+                    "rebasing task branch; rebase --abort also failed: {abort_error}"
+                ))),
+            }
         }
     }
 }
 
 /// Start a rebase and leave conflicts in the worktree for an agent to resolve.
 pub fn rebase_onto_keep_conflicts(worktree: &Path, onto: &str) -> Result<()> {
+    validate_git_ref(onto)?;
     run_git(worktree, &["rebase", onto]).context("rebasing task branch")
 }
 
@@ -626,43 +858,107 @@ pub fn rebase_in_progress(worktree: &Path) -> bool {
 }
 
 pub fn conflicted_paths(worktree: &Path) -> Result<Vec<String>> {
-    let output = git_output(worktree, &["diff", "--name-only", "--diff-filter=U"])?;
-    Ok(output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
+    let output = git_output_raw(worktree, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+    let mut paths = parse_nul_paths(&output.stdout)?;
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
+/// Stage only tracked modifications/deletions. Conflict resolution uses
+/// [`stage_paths`] for the exact conflicted paths and must not sweep arbitrary
+/// untracked files into the rebased commit.
 pub fn stage_all(worktree: &Path) -> Result<()> {
-    run_git(worktree, &["add", "-A"])
+    run_git(worktree, &["add", "-u"])
+}
+
+/// Stage only the listed paths (used for the resolved conflict paths).
+pub fn stage_paths(worktree: &Path, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    run_git(worktree, &args)
+}
+
+/// Paths that differ from HEAD, including staged, unstaged, and untracked
+/// non-ignored files. Used to reject resolver edits outside conflicted paths.
+pub fn status_paths(worktree: &Path) -> Result<Vec<String>> {
+    let output = git_output_raw(worktree, &["status", "--porcelain", "-z", "-uall"])?;
+    let mut paths = Vec::new();
+    let mut fields = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|p| !p.is_empty());
+    while let Some(entry) = fields.next() {
+        if entry.len() < 3 {
+            continue;
+        }
+        let status = &entry[..2];
+        let path = std::str::from_utf8(&entry[3..])
+            .map_err(|_| anyhow!("git status returned a path that is not valid UTF-8"))?;
+        paths.push(path.to_string());
+        if (status.contains(&b'R') || status.contains(&b'C'))
+            && let Some(original) = fields.next()
+        {
+            let original = std::str::from_utf8(original)
+                .map_err(|_| anyhow!("git status returned a path that is not valid UTF-8"))?;
+            paths.push(original.to_string());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 /// Detect leftover conflict markers in files staged for the in-progress rebase.
+/// Scans every staged file streamingly (including large and non-UTF-8 files) so
+/// a large file cannot bypass marker detection.
 pub fn conflict_markers(worktree: &Path) -> Result<Vec<String>> {
-    let output = git_output(worktree, &["diff", "--cached", "--name-only"])?;
+    let output = git_output_raw(worktree, &["diff", "--cached", "--name-only", "-z"])?;
     let mut markers = Vec::new();
-    for path in output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let file = worktree.join(path);
-        let Ok(metadata) = std::fs::metadata(&file) else {
+    for path in parse_nul_paths(&output.stdout)? {
+        let file = worktree.join(&path);
+        let Ok(file_handle) = std::fs::File::open(&file) else {
             continue;
         };
-        if metadata.len() > 2 * 1024 * 1024 {
-            continue;
+        let mut has_start = false;
+        let mut has_sep = false;
+        let mut has_end = false;
+        let mut reader = BufReader::new(file_handle);
+        let mut line = Vec::new();
+        let mut oversized = false;
+        let mut bytes = 0usize;
+        loop {
+            line.clear();
+            let count = reader.read_until(b'\n', &mut line)?;
+            if count == 0 {
+                break;
+            }
+            bytes = bytes.saturating_add(count);
+            if bytes > 64 * 1024 * 1024 {
+                oversized = true;
+                break;
+            }
+            if line.starts_with(b"<<<<<<<") {
+                has_start = true;
+            } else if line.starts_with(b"=======") {
+                has_sep = true;
+            } else if line.starts_with(b">>>>>>>") {
+                has_end = true;
+            }
+            if has_start && has_sep && has_end {
+                break;
+            }
         }
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        let has_start = content.lines().any(|line| line.starts_with("<<<<<<<"));
-        let has_sep = content.lines().any(|line| line.starts_with("======="));
-        let has_end = content.lines().any(|line| line.starts_with(">>>>>>>"));
+        if oversized {
+            return Err(anyhow!(
+                "staged file {path} exceeds the 64 MiB conflict-marker scan bound"
+            ));
+        }
         if has_start && has_sep && has_end {
-            markers.push(path.to_string());
+            markers.push(path);
         }
     }
     Ok(markers)
@@ -676,8 +972,21 @@ pub fn continue_rebase(worktree: &Path) -> Result<()> {
     .context("continuing rebase")
 }
 
-pub fn abort_rebase(worktree: &Path) {
-    let _ = run_git(worktree, &["rebase", "--abort"]);
+/// Abort an in-progress rebase and verify the repository is no longer in a
+/// rebase state. Returns `Ok(false)` when no rebase was in progress.
+pub fn abort_rebase(worktree: &Path) -> Result<bool> {
+    if !rebase_in_progress(worktree) {
+        return Ok(false);
+    }
+    let output = git_output_raw(worktree, &["rebase", "--abort"])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("git rebase --abort failed: {stderr}");
+    }
+    if rebase_in_progress(worktree) {
+        bail!("git rebase --abort returned but a rebase is still in progress");
+    }
+    Ok(true)
 }
 
 pub fn head_commit(worktree: &Path) -> Result<String> {
@@ -688,12 +997,12 @@ pub fn head_commit(worktree: &Path) -> Result<String> {
 /// accept a worktree whose HEAD advanced only through commits layered on top of
 /// the recorded safe boundary. A missing object is an error, not a false.
 pub fn is_ancestor(worktree: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .status()
-        .context("checking git ancestry")?;
+    let status = git_command(
+        worktree,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .status()
+    .context("checking git ancestry")?;
     match status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -731,6 +1040,7 @@ pub fn remove_worktree(project_root: &Path, worktree: &Path) -> Result<()> {
 }
 
 pub fn delete_branch(project_root: &Path, branch: &str) -> Result<()> {
+    validate_git_ref(branch)?;
     let root = project_root
         .canonicalize()
         .with_context(|| format!("resolving project root {}", project_root.display()))?;
@@ -744,6 +1054,7 @@ pub fn has_uncommitted_changes(worktree: &Path) -> Result<bool> {
 }
 
 pub fn remove(project_root: &Path, worktree: &Path, branch: &str) {
+    let _ = validate_git_ref(branch);
     if let Ok(root) = project_root.canonicalize() {
         let _ = run_git(
             &root,
@@ -755,10 +1066,7 @@ pub fn remove(project_root: &Path, worktree: &Path, branch: &str) {
 
 pub fn branch_exists(root: &Path, branch: &str) -> Result<bool> {
     let reference = format!("refs/heads/{branch}");
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "--quiet", &reference])
+    let status = git_command(root, &["rev-parse", "--verify", "--quiet", &reference])
         .status()
         .context("checking for an existing branch")?;
     Ok(status.success())
@@ -786,15 +1094,18 @@ pub fn create_verification_checkout(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating verification directory {}", parent.display()))?;
     }
-    let output = Command::new("git")
-        .arg("clone")
-        .arg("--shared")
-        .arg("--no-checkout")
-        .arg(&root)
-        .arg(&path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("cloning verification checkout")?;
+    let output = git_command(
+        &root,
+        &[
+            "clone",
+            "--shared",
+            "--no-checkout",
+            &root.to_string_lossy(),
+            &path.to_string_lossy(),
+        ],
+    )
+    .output()
+    .context("cloning verification checkout")?;
     if !output.status.success() {
         let _ = std::fs::remove_dir_all(&path);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -808,13 +1119,20 @@ pub fn create_verification_checkout(
 }
 
 pub fn tracked_changes(root: &Path) -> Result<Vec<String>> {
-    let output = git_output(root, &["status", "--porcelain", "--untracked-files=no"])?;
-    Ok(output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
+    let output = git_output_raw(
+        root,
+        &["status", "--porcelain", "-z", "--untracked-files=no"],
+    )?;
+    let mut entries = Vec::new();
+    for field in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|p| !p.is_empty())
+    {
+        entries.push(String::from_utf8_lossy(field).to_string());
+    }
+    entries.sort();
+    Ok(entries)
 }
 
 /// Full worktree status including untracked paths. Used by read-only agents to
@@ -829,6 +1147,48 @@ pub(crate) fn status_snapshot(root: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Untracked non-ignored files in the worktree, NUL-delimited parsing.
+pub fn untracked_files(root: &Path) -> Result<HashSet<String>> {
+    let output = git_output_raw(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    Ok(parse_nul_paths(&output.stdout)?.into_iter().collect())
+}
+
+/// Remove untracked files created after `before` was snapshotted. Only paths
+/// under the worktree are touched; symlinks are removed as links, never
+/// followed. Bounded to 500 paths.
+pub fn remove_new_untracked_files(root: &Path, before: &HashSet<String>) -> Result<Vec<String>> {
+    let after = untracked_files(root)?;
+    let mut removed = Vec::new();
+    for path in after {
+        if before.contains(&path) {
+            continue;
+        }
+        if removed.len() >= 500 {
+            return Err(anyhow!("more than 500 new untracked files to clean"));
+        }
+        let candidate = root.join(&path);
+        if candidate
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            bail!("refusing to clean untracked path outside the worktree: {path}");
+        }
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.is_dir() => {
+                let _ = std::fs::remove_dir_all(&candidate);
+            }
+            Ok(_) => {
+                std::fs::remove_file(&candidate)
+                    .with_context(|| format!("removing untracked file {path}"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("inspecting {path}")),
+        }
+        removed.push(path);
+    }
+    Ok(removed)
+}
+
 /// Discard tracked modifications made by a Verifier. Untracked files are left
 /// alone because they may be legitimate test artifacts.
 pub fn reset_tracked_changes(root: &Path) -> Result<()> {
@@ -836,21 +1196,7 @@ pub fn reset_tracked_changes(root: &Path) -> Result<()> {
 }
 
 pub(crate) fn git_output(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .context("running git")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        bail!("git {} failed: {detail}", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    git_output_text(root, args)
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<()> {
@@ -993,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_python_caches_are_not_committed_or_scope_checked() {
+    fn generated_python_caches_are_excluded_from_auto_staging_but_not_enforcement_paths() {
         let data = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();
         init_repo(repo.path());
@@ -1014,8 +1360,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(task.path.join("app/__pycache__/calc.pyc"), b"generated").unwrap();
+        // Enforcement sees the full working-tree change set including cache
+        // artifacts; only automatic staging filters them.
         let paths = changed_paths(&task.path, &task.base_commit).unwrap();
-        assert_eq!(paths, vec!["app/calc.py"]);
+        assert!(paths.contains(&"app/calc.py".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&"app/__pycache__/calc.pyc".to_string()),
+            "{paths:?}"
+        );
         let commit = commit_all(&task.path, "task work").unwrap().unwrap();
         let tree = git_output(&task.path, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
         assert!(tree.contains("app/calc.py"));
@@ -1027,6 +1379,111 @@ mod tests {
         );
         assert!(task.path.join("app/__pycache__/calc.pyc").exists());
         assert_eq!(commit.len(), 40);
+        let committed = committed_diff_paths(&task.path, &task.base_commit, &commit).unwrap();
+        assert_eq!(committed, vec!["app/calc.py".to_string()]);
+    }
+
+    #[test]
+    fn repository_hooks_are_never_executed_by_commit_or_merge() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let sentinel = data.path().join("hook-fired");
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for hook in ["pre-commit", "commit-msg", "post-merge", "pre-rebase"] {
+            let path = hooks.join(hook);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho fired >> '{}'\n", sentinel.display()),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let session = create(repo.path(), data.path(), "project-1", "session-1").unwrap();
+        let task = create_task(
+            repo.path(),
+            data.path(),
+            "project-1",
+            "session-1",
+            "task-1",
+            &session.branch,
+        )
+        .unwrap();
+        std::fs::write(task.path.join("hook-check.txt"), "safe\n").unwrap();
+        let commit = commit_all(&task.path, "hook check").unwrap().unwrap();
+        assert_eq!(commit.len(), 40);
+        merge_branch(&session.path, &task.branch, "merge hook check").unwrap();
+        assert!(
+            !sentinel.exists(),
+            "repository hooks must never execute during daemon Git operations"
+        );
+    }
+
+    #[test]
+    fn write_scope_matching_is_case_insensitive_and_rejects_unsupported_globs() {
+        let scope = vec!["src/App.tsx".to_string()];
+        assert!(path_in_scope_normalized("src/app.tsx", &scope));
+        assert!(path_in_scope_normalized("SRC/APP.TSX", &scope));
+        assert!(!path_in_scope_normalized("src/app.tsx.bak", &scope));
+        assert!(validate_scope_entries(&["src/*".to_string()], false).is_err());
+        assert!(validate_scope_entries(&["src/**/*.rs".to_string()], false).is_err());
+        assert!(validate_scope_entries(&["*".to_string()], false).is_ok());
+        // Empty scope remains the documented legacy unrestricted form.
+        assert!(validate_scope_entries(&[], false).is_ok());
+    }
+
+    #[test]
+    fn symlink_and_gitlink_entries_in_a_commit_are_flagged_unsafe() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let session = create(repo.path(), data.path(), "project-1", "session-1").unwrap();
+        let task = create_task(
+            repo.path(),
+            data.path(),
+            "project-1",
+            "session-1",
+            "task-1",
+            &session.branch,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../outside-target", task.path.join("escape")).unwrap();
+        let commit = commit_all(&task.path, "symlink change").unwrap().unwrap();
+        let unsafe_paths = unsafe_commit_entries(&task.path, &task.base_commit, &commit).unwrap();
+        assert_eq!(unsafe_paths, vec!["escape".to_string()]);
+    }
+
+    #[test]
+    fn conflict_markers_are_detected_in_large_files() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let session = create(repo.path(), data.path(), "project-1", "session-1").unwrap();
+        let task = create_task(
+            repo.path(),
+            data.path(),
+            "project-1",
+            "session-1",
+            "task-1",
+            &session.branch,
+        )
+        .unwrap();
+        let mut content = String::new();
+        content.push_str("<<<<<<< HEAD\n");
+        content.push_str(&"a".repeat(2 * 1024 * 1024 + 128));
+        content.push_str("\n=======\ntheirs\n>>>>>>> task\n");
+        std::fs::write(task.path.join("large.txt"), content).unwrap();
+        stage_paths(&task.path, &["large.txt".to_string()]).unwrap();
+        assert_eq!(
+            conflict_markers(&task.path).unwrap(),
+            vec!["large.txt".to_string()]
+        );
     }
 
     #[test]

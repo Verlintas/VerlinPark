@@ -13,6 +13,7 @@ pub(in crate::agent) async fn warm_prompt_cache(
     config: &AgentConfig,
     session: &Session,
     spec: &AgentSpec,
+    control: &RunControl,
     budget: &SessionBudget,
     sections: &crate::prompt_cache::PromptSections,
     tools: &[ToolSchema],
@@ -85,69 +86,154 @@ pub(in crate::agent) async fn warm_prompt_cache(
         tools: tools.to_vec(),
     };
     let input_estimate = estimate_request_tokens(&request);
-    let reserve = !budget.is_unlimited() && budget.token_limit().is_some();
-    let reservation = if reserve {
-        budget.reserve_tokens(input_estimate.saturating_add(32))
+    let prices = role_prices(config, spec.role);
+    let reserve_tokens = !budget.is_unlimited() && budget.token_limit().is_some();
+    let token_reservation = if reserve_tokens {
+        match budget.reserve_tokens(input_estimate.saturating_add(32)) {
+            Some(reservation) => Some(reservation),
+            None => anyhow::bail!("session budget has no room for an explicit cache warm"),
+        }
     } else {
         None
     };
-    if reserve && reservation.is_none() {
-        anyhow::bail!("session budget has no room for an explicit cache warm");
+    let cost_reservation = match budget.reserve_cost(input_estimate, 32, prices) {
+        Ok(reservation) => reservation,
+        Err(()) => anyhow::bail!("session cost budget has no room for an explicit cache warm"),
+    };
+    let idle_timeout = Duration::from_secs(config.provider_idle_timeout_secs);
+    let preempt = control.preempt.clone();
+    preempt.set_phase(crate::preemption::Phase::Provider, None);
+    let mut cancel_rx = control.subscribe();
+    if *cancel_rx.borrow() || control.is_cancelled() {
+        anyhow::bail!("cache warm cancelled");
+    }
+    if preempt.is_preempted() {
+        anyhow::bail!("cache warm preempted");
     }
     let started = Instant::now();
-    let mut stream = timeout(
-        Duration::from_secs(config.provider_idle_timeout_secs),
-        config.provider.stream_chat(request.clone()),
-    )
-    .await
-    .map_err(|_| anyhow!("cache warm provider request timed out"))?
-    .context("starting cache warm provider stream")?;
+    let setup = tokio::select! {
+        _ = cancel_rx.changed() => anyhow::bail!("cache warm cancelled"),
+        _ = preempt.cancelled() => anyhow::bail!("cache warm preempted"),
+        result = timeout(
+            idle_timeout,
+            config.provider.stream_chat_preemptible(request.clone(), Some(preempt.clone())),
+        ) => result,
+    };
+    let mut stream = match setup {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            if error.is_preempted() {
+                anyhow::bail!("cache warm preempted");
+            }
+            return Err(anyhow!(error).context("starting cache warm provider stream"));
+        }
+        Err(_) => anyhow::bail!("cache warm provider request timed out"),
+    };
     let mut text = String::new();
     let mut usage = TokenUsage::default();
     let mut first_token_ms = 0u64;
+    let mut capped = false;
+    let mut cancelled = false;
+    let mut preempted = false;
+    let mut early_error: Option<anyhow::Error> = None;
+    const MAX_WARM_TEXT_BYTES: usize = 4_096;
+    let mut event_count = 0usize;
     loop {
-        let item = timeout(
-            Duration::from_secs(config.provider_idle_timeout_secs),
-            stream.next(),
-        )
-        .await
-        .map_err(|_| anyhow!("cache warm provider stream was idle"))?;
+        if *cancel_rx.borrow() || control.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        if preempt.is_preempted() {
+            preempted = true;
+            break;
+        }
+        if event_count >= 16_384 {
+            break;
+        }
+        event_count = event_count.saturating_add(1);
+        let item = tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() || control.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+            _ = preempt.cancelled() => {
+                preempted = true;
+                break;
+            }
+            item = timeout(idle_timeout, stream.next()) => match item {
+                Ok(item) => item,
+                Err(_) => {
+                    early_error = Some(anyhow!("cache warm provider stream was idle"));
+                    break;
+                }
+            },
+        };
         let Some(item) = item else {
             break;
         };
-        match item? {
-            StreamEvent::TextDelta(delta) => {
+        match item {
+            Ok(StreamEvent::TextDelta(delta)) => {
                 if first_token_ms == 0 && !delta.is_empty() {
                     first_token_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 }
-                text.push_str(&delta);
-                if text.len() >= 4_096 {
-                    break;
+                if !capped {
+                    let remaining = MAX_WARM_TEXT_BYTES.saturating_sub(text.len());
+                    if delta.len() <= remaining {
+                        text.push_str(&delta);
+                    } else {
+                        let mut end = remaining.min(delta.len());
+                        while end > 0 && !delta.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.push_str(&delta[..end]);
+                    }
+                    if text.len() >= MAX_WARM_TEXT_BYTES {
+                        capped = true;
+                    }
                 }
+                // Keep draining usage/Done after the text cap.
             }
-            StreamEvent::Usage {
+            Ok(StreamEvent::Usage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
-            } => usage.add(
+            }) => usage.add(
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
             ),
-            StreamEvent::ToolCall(_) | StreamEvent::Done => {}
+            Ok(StreamEvent::ToolCall(_)) | Ok(StreamEvent::Done) => {}
+            Err(error) => {
+                early_error = Some(anyhow!(error).context("cache warm provider stream failed"));
+                break;
+            }
         }
     }
     let has_output = !text.trim().is_empty();
-    if !has_output && usage.is_empty() {
+    let billable =
+        !usage.is_empty() || has_output || early_error.is_some() || cancelled || preempted;
+    if !billable {
+        if cancelled {
+            anyhow::bail!("cache warm cancelled");
+        }
+        if preempted {
+            anyhow::bail!("cache warm preempted");
+        }
+        if let Some(error) = early_error {
+            return Err(error);
+        }
         anyhow::bail!("cache warm provider returned no text or usage");
     }
     let estimated = usage.input == 0 || usage.output == 0;
     let input_tokens = if usage.input > 0 {
         usage.input
     } else {
-        estimate_request_tokens(&request)
+        input_estimate
     };
     let output_tokens = if usage.output > 0 {
         usage.output
@@ -156,7 +242,6 @@ pub(in crate::agent) async fn warm_prompt_cache(
     } else {
         0
     };
-    let prices = role_prices(config, spec.role);
     let cost = usage_cost(
         input_tokens,
         output_tokens,
@@ -182,10 +267,33 @@ pub(in crate::agent) async fn warm_prompt_cache(
             cost,
         )
         .await?;
-    if let Some(reservation) = reservation {
-        let _ = reservation.settle(input_tokens.saturating_add(output_tokens));
+    let mut budget_exceeded = false;
+    if let Some(reservation) = token_reservation
+        && reservation.settle(input_tokens.saturating_add(output_tokens))
+    {
+        budget_exceeded = true;
     }
-    budget.add_cost(cost);
+    let cost_exceeded = if let Some(reservation) = cost_reservation {
+        reservation.settle(cost)
+    } else {
+        budget.add_cost(cost)
+    };
+    budget_exceeded |= cost_exceeded;
+    if cancelled {
+        anyhow::bail!("cache warm cancelled");
+    }
+    if preempted {
+        anyhow::bail!("cache warm preempted");
+    }
+    if let Some(error) = early_error {
+        return Err(error);
+    }
+    if budget_exceeded {
+        anyhow::bail!("session budget was exceeded during cache warm");
+    }
+    if !has_output && usage.is_empty() {
+        anyhow::bail!("cache warm provider returned no text or usage");
+    }
     let savings = crate::prompt_cache::round_usd(crate::prompt_cache::estimated_cache_savings_usd(
         input_tokens,
         output_tokens,
@@ -251,11 +359,13 @@ pub(in crate::agent) async fn warm_prompt_cache(
         "cross_session_first_call": false,
         "cache_miss_tokens": crate::prompt_cache::cache_miss_tokens(input_tokens, usage.cache_read),
         "theoretical_max_hit_ratio": 0.0,
-        "message_prefix_hash": crate::prompt_cache::message_prefix_hash(&request.messages),
-        "previous_message_prefix_hash": serde_json::Value::Null,
+        "raw_message_prefix_hash": crate::prompt_cache::message_prefix_hash(&request.messages),
+        "raw_previous_message_prefix_hash": serde_json::Value::Null,
+        "raw_message_prefix_count": request.messages.len(),
+        "raw_previous_message_prefix_count": 0,
+        "raw_append_only": serde_json::Value::Null,
         "message_prefix_count": request.messages.len(),
         "previous_message_prefix_count": 0,
-        "append_only": serde_json::Value::Null,
         "previous_input_tokens": 0,
     });
     if let (Some(target), Some(fields)) = (warm_payload.as_object_mut(), warm_canonical.as_object())

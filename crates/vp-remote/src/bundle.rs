@@ -366,6 +366,11 @@ async fn stream_bundle(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
     git::git_environment(&mut command, root);
     let mut child = command.spawn().map_err(|error| {
         RemoteError::new(
@@ -373,6 +378,7 @@ async fn stream_bundle(
             format!("cannot run git bundle on the remote host: {error}"),
         )
     })?;
+    let pid = child.id().map(|pid| pid as i32);
     let mut stdout = child.stdout.take().ok_or_else(|| {
         RemoteError::new(
             RemoteErrorCode::Internal,
@@ -383,11 +389,24 @@ async fn stream_bundle(
     if let Some(mut stderr) = child.stderr.take() {
         let tail = stderr_tail.clone();
         tokio::spawn(async move {
-            let mut buffer = Vec::new();
-            let _ = stderr.read_to_end(&mut buffer).await;
+            // Bounded ring-style tail: keep at most MAX_STDERR_BYTES of the
+            // most recent stderr without buffering the whole stream (RM-4).
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8 * 1024];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        buffer.extend_from_slice(&chunk[..count]);
+                        if buffer.len() > MAX_STDERR_BYTES {
+                            let excess = buffer.len() - MAX_STDERR_BYTES;
+                            buffer.drain(..excess);
+                        }
+                    }
+                }
+            }
             if let Ok(mut tail) = tail.lock() {
-                let start = buffer.len().saturating_sub(MAX_STDERR_BYTES);
-                *tail = String::from_utf8_lossy(&buffer[start..]).to_string();
+                *tail = String::from_utf8_lossy(&buffer).to_string();
             }
         });
     }
@@ -408,6 +427,12 @@ async fn stream_bundle(
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
+    let kill_group = |child: &mut tokio::process::Child| {
+        if let Some(pid) = pid {
+            git::kill_process_group(pid);
+        }
+        let _ = child.start_kill();
+    };
     let outcome = tokio::time::timeout(BUNDLE_TIMEOUT, async {
         loop {
             let count = match stdout.read(&mut buffer).await {
@@ -422,7 +447,7 @@ async fn stream_bundle(
             };
             total = total.saturating_add(count as u64);
             if total > max_bytes {
-                let _ = child.start_kill();
+                kill_group(&mut child);
                 break Err(RemoteError::new(
                     RemoteErrorCode::FileTooLarge,
                     format!(
@@ -433,7 +458,7 @@ async fn stream_bundle(
             }
             hasher.update(&buffer[..count]);
             if let Err(error) = file.write_all(&buffer[..count]).await {
-                let _ = child.start_kill();
+                kill_group(&mut child);
                 break Err(RemoteError::new(
                     RemoteErrorCode::Internal,
                     format!("writing remote bundle failed: {error}"),
@@ -445,7 +470,7 @@ async fn stream_bundle(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
-            let _ = child.start_kill();
+            kill_group(&mut child);
             Err(RemoteError::new(
                 RemoteErrorCode::Timeout,
                 format!(

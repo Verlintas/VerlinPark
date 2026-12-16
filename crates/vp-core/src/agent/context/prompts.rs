@@ -581,6 +581,157 @@ pub(in crate::agent) struct PromptAssembly {
     pub(in crate::agent) dynamic_mcp: Vec<McpToolBinding>,
 }
 
+/// Resolve the prompt identity for one run. A bound `spec.identity_id` (from
+/// the workspace/child binding) wins over the deterministic role/title/
+/// department selection so two same-title identities cannot swap prompts,
+/// memory, or cache-epoch hashes. Missing/stale bindings fall back to the
+/// existing session-assignment rule.
+pub(in crate::agent) async fn resolve_prompt_identity_for_run(
+    engine: &Engine,
+    session: &Session,
+    spec: &AgentSpec,
+) -> Result<Option<vp_protocol::types::AgentIdentity>> {
+    let role = spec.role.as_str();
+    if !crate::identity_prompt::identity_role_applies(role) {
+        return Ok(None);
+    }
+    if let Some(identity_id) = spec.identity_id.as_deref() {
+        match engine.get_agent_identity(identity_id).await {
+            Ok(result) => {
+                let identity = result.identity;
+                let valid = identity.project_id == session.project_id
+                    && identity.role.eq_ignore_ascii_case(role)
+                    && identity.origin != "imported"
+                    && matches!(identity.status.as_str(), "active" | "idle");
+                if valid {
+                    let assignments = engine
+                        .session_assignments(vp_protocol::types::SessionAssignmentsParams {
+                            session_id: Some(session.id.clone()),
+                            identity_id: Some(identity.id.clone()),
+                            project_id: None,
+                            status: Some("active".to_string()),
+                            limit: Some(20),
+                        })
+                        .await?;
+                    if assignments.assignments.is_empty()
+                        || assignments
+                            .assignments
+                            .iter()
+                            .any(|assignment| assignment.lease_active)
+                    {
+                        return Ok(Some(identity));
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    identity_id,
+                    "bound prompt identity lookup failed; falling back to session assignment"
+                );
+            }
+        }
+    }
+    engine
+        .prompt_identity_for_run(
+            &session.id,
+            role,
+            spec.title.as_deref(),
+            spec.department.as_deref(),
+        )
+        .await
+}
+
+/// Non-mutating MCP discovery for preview/warm/checkpoint paths. It reads the
+/// project's existing pins without syncing/creating any pin rows, and treats a
+/// discovered tool with no pin exactly like the real first run's freshly synced
+/// `unverified` pin: it is excluded. This keeps cache-plan/warm bundle hashes
+/// identical to the first real run and never grants TOFU trust.
+pub(in crate::agent) async fn collect_preview_mcp_tools(
+    engine: &Engine,
+    role: AgentRole,
+    project_id: &str,
+) -> Vec<McpToolBinding> {
+    if !matches!(
+        role,
+        AgentRole::Leader | AgentRole::Worker | AgentRole::Labour
+    ) {
+        return Vec::new();
+    }
+    let servers = match engine.list_mcp_servers().await {
+        Ok(result) => result.servers,
+        Err(error) => {
+            tracing::warn!(%error, "MCP dynamic tool preview could not list servers");
+            return Vec::new();
+        }
+    };
+    let mut bindings = Vec::new();
+    let mut used = HashSet::new();
+    for server in servers.into_iter().filter(|server| server.enabled) {
+        let tools = match engine.mcp_tools(&server.id).await {
+            Ok(result) => result.tools,
+            Err(error) => {
+                tracing::warn!(%error, server = %server.name, "MCP dynamic tool preview failed");
+                continue;
+            }
+        };
+        let pins = engine
+            .project_mcp_pins(project_id, Some(&server.id))
+            .await
+            .map(|result| result.pins)
+            .unwrap_or_default();
+        let pin_by_tool = pins
+            .into_iter()
+            .map(|pin| (pin.tool_name.clone(), pin))
+            .collect::<HashMap<_, _>>();
+        for tool in tools {
+            let trust = match pin_by_tool.get(&tool.name) {
+                Some(pin) if crate::mcp_pins::pin_is_callable(pin) => {
+                    crate::contract::McpPinTrust::Trusted
+                }
+                Some(pin) => match pin.status.as_str() {
+                    "drift" => crate::contract::McpPinTrust::Drift,
+                    "removed" => crate::contract::McpPinTrust::Removed,
+                    _ => crate::contract::McpPinTrust::Unverified,
+                },
+                None => crate::contract::McpPinTrust::Unverified,
+            };
+            if trust != crate::contract::McpPinTrust::Trusted {
+                continue;
+            }
+            let exposed_name = dynamic_mcp_tool_name(&server.name, &tool.name);
+            if !used.insert(exposed_name.clone()) {
+                continue;
+            }
+            let mut parameters = if tool.input_schema.is_object() {
+                tool.input_schema.clone()
+            } else {
+                serde_json::json!({})
+            };
+            if parameters.get("type").is_none()
+                && let Some(object) = parameters.as_object_mut()
+            {
+                object.insert("type".to_string(), serde_json::json!("object"));
+            }
+            bindings.push(McpToolBinding {
+                exposed_name: exposed_name.clone(),
+                server_id: server.id.clone(),
+                tool_name: tool.name.clone(),
+                schema: ToolSchema {
+                    name: exposed_name,
+                    description: truncate_to(
+                        &format!("[MCP {}] {}", server.name, tool.description),
+                        400,
+                    ),
+                    parameters,
+                },
+                pin_trust: trust,
+            });
+        }
+    }
+    sort_and_cap_dynamic_mcp_tools(bindings)
+}
+
 /// Resolve the session surface once, freeze its exact tool bundle, and build the
 /// matching prompt sections.
 ///
@@ -602,8 +753,12 @@ pub(in crate::agent) async fn build_prompt_and_bundle(
     mcp_session_id: Option<&str>,
 ) -> Result<PromptAssembly> {
     let surface = resolve_tool_surface(engine, session, spec).await;
-    let dynamic_mcp =
-        collect_dynamic_mcp_tools(engine, spec.role, &project.id, mcp_session_id).await;
+    let dynamic_mcp = match mcp_session_id {
+        Some(session_id) => {
+            collect_dynamic_mcp_tools(engine, spec.role, &project.id, Some(session_id)).await
+        }
+        None => collect_preview_mcp_tools(engine, spec.role, &project.id).await,
+    };
     let frozen_bundle = frozen_tool_bundle_with_surface(config, spec, &dynamic_mcp, surface);
     let sections = build_prompt_sections_with_surface(
         engine,
@@ -694,7 +849,10 @@ pub(in crate::agent) async fn build_prompt_sections(
     memory_meta: Option<&mut Option<crate::identity_memory::IdentityMemoryBrief>>,
 ) -> Result<crate::prompt_cache::PromptSections> {
     let parts = role_prompt_parts(spec.role, project, session, spec, objective);
-    let source_brief = engine.source_brief(&project.id).await.unwrap_or_default();
+    let source_brief = engine
+        .source_brief(&project.id)
+        .await
+        .context("loading project source brief for the prompt")?;
     let skill_catalog = if spec.role == AgentRole::Scout {
         // Scout has no use_skill tool. Do not advertise skills it cannot
         // activate, and keep its project section small.
@@ -703,7 +861,7 @@ pub(in crate::agent) async fn build_prompt_sections(
         engine
             .skill_catalog(&project.id, spec.role.as_str(), spec.profile.as_str())
             .await
-            .unwrap_or_default()
+            .context("loading project skill catalog for the prompt")?
     };
     let memory_brief = if include_memory {
         project_memory_brief(
@@ -713,7 +871,7 @@ pub(in crate::agent) async fn build_prompt_sections(
             spec.department.as_deref(),
         )
         .await
-        .unwrap_or_default()
+        .context("loading project memory brief for the prompt")?
     } else {
         String::new()
     };
@@ -767,14 +925,7 @@ pub(in crate::agent) async fn build_prompt_sections(
     // S3: resolve the active project identity only for the v3 layout. A legacy
     // session with no assignment, and every Labour/Verifier/Scout run, gets no
     // identity section and therefore the pre-S3 prompt bytes.
-    let prompt_identity = engine
-        .prompt_identity_for_run(
-            &session.id,
-            spec.role.as_str(),
-            spec.title.as_deref(),
-            spec.department.as_deref(),
-        )
-        .await?;
+    let prompt_identity = resolve_prompt_identity_for_run(engine, session, spec).await?;
     let identity_section = match &prompt_identity {
         Some(identity) => Some(crate::identity_prompt::render_identity_section(identity)?),
         None => None,
@@ -784,7 +935,7 @@ pub(in crate::agent) async fn build_prompt_sections(
             Some(identity) => engine
                 .identity_memory_brief(&session.id, identity)
                 .await
-                .unwrap_or_default(),
+                .context("loading identity memory brief for the prompt")?,
             None => crate::identity_memory::IdentityMemoryBrief::default(),
         }
     } else {

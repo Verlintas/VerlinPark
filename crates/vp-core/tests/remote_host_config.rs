@@ -133,7 +133,7 @@ async fn remote_tool_risk_is_inspectable_through_the_public_api() {
         &serde_json::json!({"path": "a"}),
         worktree.path(),
     );
-    assert_eq!(write.risk, RiskLevel::External);
+    assert_eq!(write.risk, RiskLevel::HostState);
     let exec = assess_tool_call(
         "remote_exec",
         &serde_json::json!({"command": "make"}),

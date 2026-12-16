@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 
 /// Create one memory row and its `created` event atomically. This never calls a
 /// provider, starts a session, or touches the session `memories` table.
@@ -423,12 +424,111 @@ pub fn erase_agent_memory(
             event.created_at
         ],
     )?;
+    let erased_at = event.created_at.clone();
     tx.commit()?;
+    drop(conn);
+    // ST-2: persistence paths outside SQLite must not resurrect erased content.
+    // 1. Append a content-free tombstone to the erasure ledger (used by
+    //    db-rebuild to filter any stale manifest snapshot).
+    // 2. Rewrite the project manifest without preserving the previous file
+    //    (`projects.jsonl.prev`), so old content does not linger there either.
+    let ledger = store.data_dir.join(MEMORY_ERASURE_LEDGER_FILE);
+    if let Err(error) = append_memory_erasure_tombstone(
+        &ledger,
+        &existing.project_id,
+        &existing.id,
+        &existing.content_hash,
+        &erased_at,
+    ) {
+        return Err(error.context("recording memory erasure tombstone"));
+    }
+    store
+        .record_project_manifest_after_erasure()
+        .context("rewriting project manifest after memory erasure")?;
     Ok(AgentMemoryEraseResult {
         memory_id: existing.id,
         erased: true,
         events_removed,
     })
+}
+
+/// Content-free erasure ledger file. It is append-only and never contains the
+/// erased memory body; it lets `db-rebuild` reject or filter a stale project
+/// manifest snapshot that predates an erasure.
+pub const MEMORY_ERASURE_LEDGER_FILE: &str = "memory-erasures.jsonl";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MemoryErasureTombstone {
+    pub project_id: String,
+    pub memory_id: String,
+    pub content_hash: String,
+    pub erased_at: String,
+}
+
+fn append_memory_erasure_tombstone(
+    path: &std::path::Path,
+    project_id: &str,
+    memory_id: &str,
+    content_hash: &str,
+    erased_at: &str,
+) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        crate::paths::ensure_private_dir(parent)?;
+    }
+    let record = MemoryErasureTombstone {
+        project_id: project_id.to_string(),
+        memory_id: memory_id.to_string(),
+        content_hash: content_hash.to_string(),
+        erased_at: erased_at.to_string(),
+    };
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("opening memory erasure ledger {}", path.display()))?;
+    file.write_all(&line)?;
+    file.flush()?;
+    file.sync_all()?;
+    crate::paths::ensure_private_file(path)?;
+    Ok(())
+}
+
+pub fn load_memory_erasure_tombstones(
+    data_dir: &std::path::Path,
+) -> Result<Vec<MemoryErasureTombstone>> {
+    let path = data_dir.join(MEMORY_ERASURE_LEDGER_FILE);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading memory erasure ledger {}", path.display()));
+        }
+    };
+    let mut rows = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let record: MemoryErasureTombstone = serde_json::from_str(line).with_context(|| {
+            format!(
+                "parsing memory erasure ledger {} line {}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        rows.push(record);
+    }
+    Ok(rows)
 }
 
 /// Record explicit verification. Verification is evidence, not truth: it only

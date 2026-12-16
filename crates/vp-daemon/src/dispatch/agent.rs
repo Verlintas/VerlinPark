@@ -1,5 +1,21 @@
 use super::*;
 
+/// Switching the daemon-wide approval mode to Unattended must not bypass the
+/// CUSTOS Observer/Advanced admission gate for any project. The mode is global,
+/// so every project must allow unattended work before the switch is accepted.
+async fn ensure_unattended_mode_allowed(state: &AppState) -> anyhow::Result<()> {
+    let projects = state.engine.list_projects().await?;
+    for project in projects {
+        state.engine.custos_guard().ensure_project_allowed(
+            state.engine.store(),
+            &project.id,
+            vp_protocol::custos::CustosGateReason::Unattended,
+            0,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) async fn handle(
     state: &AppState,
     id: Option<serde_json::Value>,
@@ -587,30 +603,44 @@ pub(super) async fn handle(
         }
         "agent.approval_mode.set" | "agent.approval-mode.set" => {
             match parse_params::<SetApprovalModeParams>(request.params) {
-                Ok(params) => match state.agent.set_approval_mode(params.approval_mode) {
-                    Ok(info) => RpcResponse::success(id, info),
-                    Err(error) => RpcResponse::error(
-                        id,
-                        RpcError::new(codes::INVALID_PARAMS, error.to_string()),
-                    ),
-                },
+                Ok(params) => {
+                    if params.approval_mode == vp_protocol::types::ApprovalMode::Unattended
+                        && let Err(error) = ensure_unattended_mode_allowed(state).await
+                    {
+                        return custos_error(id, error);
+                    }
+                    match state.agent.set_approval_mode(params.approval_mode) {
+                        Ok(info) => RpcResponse::success(id, info),
+                        Err(error) => RpcResponse::error(
+                            id,
+                            RpcError::new(codes::INVALID_PARAMS, error.to_string()),
+                        ),
+                    }
+                }
                 Err(response) => response_with_id(id, response),
             }
         }
         "agent.runtime_config.set" | "agent.runtime-config.set" => {
             match parse_params::<SetRuntimeConfigParams>(request.params) {
-                Ok(params) => match state.agent.set_runtime_config(
-                    params.approval_mode,
-                    params.context_window,
-                    params.max_turns,
-                    params.max_tokens,
-                ) {
-                    Ok(info) => RpcResponse::success(id, info),
-                    Err(error) => RpcResponse::error(
-                        id,
-                        RpcError::new(codes::INVALID_PARAMS, error.to_string()),
-                    ),
-                },
+                Ok(params) => {
+                    if params.approval_mode == Some(vp_protocol::types::ApprovalMode::Unattended)
+                        && let Err(error) = ensure_unattended_mode_allowed(state).await
+                    {
+                        return custos_error(id, error);
+                    }
+                    match state.agent.set_runtime_config(
+                        params.approval_mode,
+                        params.context_window,
+                        params.max_turns,
+                        params.max_tokens,
+                    ) {
+                        Ok(info) => RpcResponse::success(id, info),
+                        Err(error) => RpcResponse::error(
+                            id,
+                            RpcError::new(codes::INVALID_PARAMS, error.to_string()),
+                        ),
+                    }
+                }
                 Err(response) => response_with_id(id, response),
             }
         }
@@ -634,5 +664,152 @@ pub(super) async fn handle(
             id,
             RpcError::new(codes::METHOD_NOT_FOUND, "method not found"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod unattended_mode_gate_tests {
+    use crate::AppState;
+    use crate::dispatch::dispatch;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tempfile::TempDir;
+    use vp_core::Engine;
+    use vp_core::agent::AgentService;
+    use vp_core::custos_guard::CustosGuard;
+    use vp_protocol::now_rfc3339;
+    use vp_protocol::rpc::codes;
+    use vp_store::Store;
+
+    async fn configure_smart(state: &AppState) {
+        let response = dispatch(
+            state,
+            vp_protocol::rpc::RpcRequest::new(
+                json!(1),
+                "agent.configure",
+                json!({
+                    "provider": "openai-compatible",
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "model": "test",
+                    "api_key": "test-key"
+                }),
+            ),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+    }
+
+    #[tokio::test]
+    async fn switching_to_unattended_requires_observer_ack_or_advanced() {
+        let data = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(data.path().to_str().unwrap(), Some("unattended mode gate"))
+            .unwrap();
+        drop(store);
+        let engine = Engine::new(Store::open(data.path()).unwrap()).with_custos_guard(
+            CustosGuard::at_unverified(data.path().join("advanced.json"), false),
+        );
+        let state = AppState {
+            agent: AgentService::from_env(engine.clone()),
+            engine,
+            token: Arc::new("test-token".to_string()),
+            data_dir: data.path().to_path_buf(),
+            started_at: now_rfc3339(),
+            started: Instant::now(),
+            pid: std::process::id(),
+        };
+        configure_smart(&state).await;
+
+        let denied = dispatch(
+            &state,
+            vp_protocol::rpc::RpcRequest::new(
+                json!(2),
+                "agent.approval_mode.set",
+                json!({"approval_mode": "unattended"}),
+            ),
+        )
+        .await;
+        let error = denied.error.expect("unattended switch must be gated");
+        assert_eq!(error.code, codes::CONFLICT);
+        assert_eq!(
+            error.data.expect("data")["code"],
+            "CUSTOS_OBSERVER_ACK_REQUIRED"
+        );
+        assert_eq!(
+            state.agent.info().approval_mode,
+            vp_protocol::types::ApprovalMode::Smart
+        );
+
+        state
+            .engine
+            .store()
+            .set_project_custos_policy(
+                &project.id,
+                &vp_protocol::custos::ProjectCustosPolicy {
+                    observer_unattended_ack: true,
+                    observer_ack_at: Some(now_rfc3339()),
+                    ..vp_protocol::custos::ProjectCustosPolicy::default()
+                },
+            )
+            .unwrap();
+        let allowed = dispatch(
+            &state,
+            vp_protocol::rpc::RpcRequest::new(
+                json!(3),
+                "agent.approval_mode.set",
+                json!({"approval_mode": "unattended"}),
+            ),
+        )
+        .await;
+        assert!(allowed.error.is_none(), "{:?}", allowed.error);
+        assert_eq!(
+            state.agent.info().approval_mode,
+            vp_protocol::types::ApprovalMode::Unattended
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_config_switch_to_unattended_is_gated_too() {
+        let data = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let _project = store
+            .add_project(data.path().to_str().unwrap(), Some("runtime gate"))
+            .unwrap();
+        drop(store);
+        let engine = Engine::new(Store::open(data.path()).unwrap()).with_custos_guard(
+            CustosGuard::at_unverified(data.path().join("advanced.json"), false),
+        );
+        let state = AppState {
+            agent: AgentService::from_env(engine.clone()),
+            engine,
+            token: Arc::new("test-token".to_string()),
+            data_dir: data.path().to_path_buf(),
+            started_at: now_rfc3339(),
+            started: Instant::now(),
+            pid: std::process::id(),
+        };
+        configure_smart(&state).await;
+        let denied = dispatch(
+            &state,
+            vp_protocol::rpc::RpcRequest::new(
+                json!(2),
+                "agent.runtime_config.set",
+                json!({"approval_mode": "unattended"}),
+            ),
+        )
+        .await;
+        let error = denied
+            .error
+            .expect("unattended runtime switch must be gated");
+        assert_eq!(
+            error.data.expect("data")["code"],
+            "CUSTOS_OBSERVER_ACK_REQUIRED"
+        );
+        assert_eq!(
+            state.agent.info().approval_mode,
+            vp_protocol::types::ApprovalMode::Smart
+        );
     }
 }

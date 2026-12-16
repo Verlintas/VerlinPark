@@ -921,10 +921,15 @@ final class AppModel {
     private let secretAccount: String
     private var eventTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var connectTask: Task<Void, Never>?
+    private var connectGeneration: UInt64 = 0
+    private var reconnectGeneration: UInt64 = 0
     private var resyncHeartbeatTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var started = false
     private var selectionGeneration = 0
+    private var terminalGeneration = 0
+    private var consoleGeneration = 0
     private var projectRunPolicyGeneration = 0
     private var claimLedgerGeneration = 0
     private var claimDetailGeneration = 0
@@ -1475,8 +1480,12 @@ final class AppModel {
     /// cancels a scheduled backoff so the operator does not wait for the next
     /// automatic attempt after fixing the daemon.
     func retryDaemonConnection() async {
+        reconnectGeneration &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
+        if let existing = connectTask {
+            await existing.value
+        }
         if connection != .connected {
             await connectIfNeeded()
         }
@@ -1485,15 +1494,50 @@ final class AppModel {
         }
     }
 
+    /// Single-flight connect. Concurrent callers (reconnect loop, manual Retry,
+    /// initial start) await the one in-flight attempt instead of racing two
+    /// `ensureRunning`/`core.connect` calls.
     private func connectIfNeeded() async {
+        guard started else { return }
+        if let existing = connectTask {
+            await existing.value
+            return
+        }
+        guard connection != .connected else { return }
+        connectGeneration &+= 1
+        let generation = connectGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await performConnect(generation: generation)
+        }
+        connectTask = task
+        await task.value
+        if connectGeneration == generation {
+            connectTask = nil
+        }
+    }
+
+    private func performConnect(generation: UInt64) async {
+        defer {
+            if connectGeneration == generation {
+                connectTask = nil
+            }
+        }
         guard started, connection != .connected else { return }
         connection = .connecting
+        lastError = nil
+        // Never act on a stale AgentInfo from a previous connection/daemon.
+        agentInfo = nil
         do {
             let discovery = try await daemon.ensureRunning()
-            try await core.connect(to: discovery)
+            try Task.checkCancellation()
+            // Install the disconnect handler before the receive loop can fail
+            // so an immediate post-auth drop is still observed by the model.
             await core.setDisconnectHandler { [weak self] error in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.connection == .connected || self.connection == .connecting else {
+                        return
+                    }
                     self.connection = .failed(error.localizedDescription)
                     self.lastError = error.localizedDescription
                     self.resetCustosReceiptsState()
@@ -1502,17 +1546,22 @@ final class AppModel {
                     self.scheduleReconnect()
                 }
             }
+            try await core.connect(to: discovery)
+            guard await core.connectionIsEstablished else {
+                throw CoreError.disconnected
+            }
             connection = .connected
             reconnectAttempt = 0
             // Install the consumer before provider configuration. The client
             // also buffers events that arrive between `event.subscribe` and
             // this call, so a slow provider configure cannot drop approvals.
             consumeEvents()
-            agentInfo = try? await core.agentInfo()
-            if let info = agentInfo {
-                roleModels = info.roleModels
-                adoptApprovalMode(from: info)
-            }
+            // An `agent.info` failure is a connection failure, not a silent
+            // skip of provider adoption/sync against stale state.
+            let info = try await core.agentInfo()
+            agentInfo = info
+            roleModels = info.roleModels
+            adoptApprovalMode(from: info)
             await clearDaemonProviderKeyIfPending()
             await configureStoredProvider()
             await refresh()
@@ -1523,10 +1572,33 @@ final class AppModel {
             // their projections.
             await resyncAfterReconnect()
             startResyncHeartbeat()
+            await flushPendingNotificationActions()
         } catch {
-            reconnectAttempt += 1
-            connection = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            if connectGeneration == generation {
+                reconnectAttempt += 1
+                connection = .failed(error.localizedDescription)
+                lastError = error.localizedDescription
+            }
+            await core.disconnect()
+            await core.setDisconnectHandler { _ in }
+        }
+    }
+
+    /// Replays notification actions that arrived before callbacks/connection
+    /// were ready (for example when a notification launched the app).
+    private func flushPendingNotificationActions() async {
+        for decision in SystemNotifier.takePendingDecisions() {
+            await resolveGlobalApproval(decision.approvalID, approved: decision.approved)
+        }
+        if let pendingSession = SystemNotifier.takePendingOpenSession() {
+            if let projectID = sessionDirectory[pendingSession]?.projectId {
+                await openSession(sessionID: pendingSession, projectID: projectID)
+            } else {
+                await refresh()
+                if let projectID = sessionDirectory[pendingSession]?.projectId {
+                    await openSession(sessionID: pendingSession, projectID: projectID)
+                }
+            }
         }
     }
 
@@ -1556,10 +1628,16 @@ final class AppModel {
 
     private func scheduleReconnect() {
         guard started, reconnectTask == nil, connection != .connected else { return }
+        reconnectGeneration &+= 1
+        let generation = reconnectGeneration
         reconnectTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.reconnectTask = nil
+                // A cancelled task superseded by `retryDaemonConnection` must
+                // not clear the newly scheduled reconnect handle.
+                if self.reconnectGeneration == generation {
+                    self.reconnectTask = nil
+                }
             }
             while started, connection != .connected, !Task.isCancelled {
                 let delays = [1, 2, 4, 8, 16, 30, 30, 30]
@@ -1880,10 +1958,12 @@ final class AppModel {
         mode = .project
         selectedSessionID = id
         resetCollabAgentInspectState()
-        Task {
-            await closeTerminal()
-            await closeConsole()
-        }
+        // The previous session's transcript must never render under the new
+        // session while its history loads (or if the load fails).
+        events = []
+        lastError = nil
+        detachTerminalForSelectionChange()
+        detachConsoleForSelectionChange()
         streamingText = ""
         contextStatus = nil
         compactNotice = nil
@@ -2135,9 +2215,10 @@ final class AppModel {
             allSessions = try await core.listSessions(projectID: nil)
             allSessionsComplete = true
             sessionDirectory = Dictionary(
-                uniqueKeysWithValues: allSessions.map {
+                allSessions.map {
                     ($0.id, SessionDirectoryEntry(projectId: $0.projectId, goal: $0.goal))
-                }
+                },
+                uniquingKeysWith: { first, _ in first }
             )
         } catch {
             allSessions = sessions
@@ -2149,9 +2230,10 @@ final class AppModel {
         guard connection == .connected,
               let allSessions = try? await core.listSessions(projectID: nil) else { return }
         sessionDirectory = Dictionary(
-            uniqueKeysWithValues: allSessions.map {
+            allSessions.map {
                 ($0.id, SessionDirectoryEntry(projectId: $0.projectId, goal: $0.goal))
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
         var patched = false
         for index in notices.indices where notices[index].projectId == nil {
@@ -2184,10 +2266,15 @@ final class AppModel {
         do {
             let project = try await core.addProject(root: url.path, name: nil)
             projects = try await core.listProjects()
-            selectedProjectID = project.id
-            selectedSessionID = nil
-            events = []
-            mode = .project
+            guard selectedProjectID != project.id else {
+                // Re-adding an already selected project still needs the regular
+                // selection refresh path.
+                await loadSessions()
+                return
+            }
+            // Reuse the full project-selection reset so no session/project
+            // scoped state from the previous project leaks into the new one.
+            selectProject(project.id)
             await loadSessions()
         } catch {
             handle(error)
@@ -2224,9 +2311,13 @@ final class AppModel {
             try await core.removeProject(projectID: id)
             projects = try await core.listProjects()
             if selectedProjectID == id {
-                selectedProjectID = nil
-                selectedSessionID = nil
+                // Full reset + generation bump so in-flight loads for the removed
+                // project cannot repopulate the UI.
+                selectProject(nil)
                 sessions = []
+                allSessions = []
+                allSessionsComplete = false
+                sessionDirectory = [:]
                 events = []
                 mode = .resident
             }
@@ -2313,15 +2404,39 @@ final class AppModel {
                 budgetMode: mode,
                 autoBudget: mode.isAuto ? autoBudget : nil
             )
-            let loaded = try await core.listSessions(projectID: projectID)
-            guard selectedProjectID == projectID else { return false }
-            sessions = loaded
-            selectSession(session.id)
-            showToast(
-                mode.isAuto ? "Auto-budget session created" : "Session created",
-                detail: session.goal,
-                kind: .success
-            )
+            // `session.create` success is authoritative. A follow-up list
+            // failure must not look like a failed create and invite a duplicate
+            // session/worktree; record the created row locally and warn instead.
+            var listWarning: String?
+            do {
+                let loaded = try await core.listSessions(projectID: projectID)
+                if selectedProjectID == projectID {
+                    sessions = loaded
+                }
+            } catch {
+                listWarning = error.localizedDescription
+            }
+            if selectedProjectID == projectID {
+                if !sessions.contains(where: { $0.id == session.id }) {
+                    sessions.insert(session, at: 0)
+                }
+                selectSession(session.id)
+                showToast(
+                    mode.isAuto ? "Auto-budget session created" : "Session created",
+                    detail: listWarning == nil
+                        ? session.goal
+                        : "\(session.goal) · session list refresh failed: \(listWarning ?? "")",
+                    kind: listWarning == nil ? .success : .warning,
+                    duration: listWarning == nil ? 3.4 : 6
+                )
+            } else {
+                showToast(
+                    "Session created in another project",
+                    detail: session.goal,
+                    kind: .warning,
+                    duration: 6
+                )
+            }
             return true
         } catch {
             // D10: the daemon may create the row/worktree and then fail to
@@ -2737,10 +2852,12 @@ final class AppModel {
             pendingApprovals = queue.approvals
             approvalSelection = approvalSelection.intersection(Set(queue.approvals.map(\.id)))
             approvalSessionGoals = Dictionary(
-                uniqueKeysWithValues: allSessions.map { ($0.id, $0.goal) }
+                allSessions.map { ($0.id, $0.goal) },
+                uniquingKeysWith: { first, _ in first }
             )
             approvalProjectIDs = Dictionary(
-                uniqueKeysWithValues: allSessions.map { ($0.id, $0.projectId) }
+                allSessions.map { ($0.id, $0.projectId) },
+                uniquingKeysWith: { first, _ in first }
             )
             approvalCenterStatus = pendingApprovals.isEmpty ? "No pending approvals." : nil
         } catch {
@@ -3982,20 +4099,71 @@ final class AppModel {
         await openWorkspaceFile(entry)
     }
 
+    private func detachTerminalForSelectionChange() {
+        terminalGeneration &+= 1
+        let oldID = terminalID
+        terminalID = nil
+        terminalWorktree = ""
+        terminalData = Data()
+        terminalSeq = 0
+        terminalStatus = "closed"
+        terminalExitCode = nil
+        terminalError = nil
+        terminalSessionID = nil
+        terminalBusy = false
+        guard let oldID else { return }
+        Task { [core] in
+            _ = try? await core.closeTerminal(terminalID: oldID)
+        }
+    }
+
+    private func detachConsoleForSelectionChange() {
+        consoleGeneration &+= 1
+        let oldID = consoleID
+        consoleID = nil
+        consoleWorktree = ""
+        consoleOutput = ""
+        consoleSeq = 0
+        consoleStatus = "closed"
+        consoleExitCode = nil
+        consoleInput = ""
+        consoleError = nil
+        consoleBusy = false
+        guard let oldID else { return }
+        Task { [core] in
+            _ = try? await core.closeConsole(consoleID: oldID)
+        }
+    }
+
     func openTerminal() async {
         guard let sessionID = selectedSessionID else {
             terminalError = "Select a session before opening a terminal."
             return
         }
         guard terminalID == nil else { return }
+        let generation = selectionGeneration
+        let terminalGen = terminalGeneration
         terminalBusy = true
-        defer { terminalBusy = false }
+        defer {
+            if generation == selectionGeneration, terminalGen == terminalGeneration {
+                terminalBusy = false
+            }
+        }
         do {
             let opened = try await core.openTerminal(
                 sessionID: sessionID,
                 cols: terminalCols,
                 rows: terminalRows
             )
+            guard isCurrent(sessionID: sessionID, generation: generation),
+                  terminalGen == terminalGeneration,
+                  terminalID == nil
+            else {
+                // The operator switched sessions while the PTY was opening.
+                // Close the orphaned daemon terminal and never attach it.
+                _ = try? await core.closeTerminal(terminalID: opened.terminalId)
+                return
+            }
             terminalID = opened.terminalId
             terminalWorktree = opened.worktree
             terminalData = Data()
@@ -4005,6 +4173,9 @@ final class AppModel {
             terminalError = nil
             terminalSessionID = sessionID
         } catch {
+            guard generation == selectionGeneration, terminalGen == terminalGeneration else {
+                return
+            }
             terminalError = error.localizedDescription
             handle(error)
         }
@@ -4012,27 +4183,42 @@ final class AppModel {
 
     func sendTerminalInput(_ data: Data) async {
         guard let terminalID else { return }
+        let generation = selectionGeneration
+        let terminalGen = terminalGeneration
         do {
             _ = try await core.writeTerminal(terminalID: terminalID, data: data)
         } catch {
+            guard generation == selectionGeneration, terminalGen == terminalGeneration else {
+                return
+            }
             terminalError = error.localizedDescription
         }
     }
 
     func pollTerminal() async {
-        guard let terminalID else { return }
+        guard let id = terminalID else { return }
+        let sessionID = selectedSessionID
+        let generation = selectionGeneration
+        let terminalGen = terminalGeneration
         do {
             let result = try await core.readTerminal(
-                terminalID: terminalID,
+                terminalID: id,
                 afterSeq: terminalSeq
             )
+            guard terminalID == id,
+                  terminalGen == terminalGeneration,
+                  generation == selectionGeneration,
+                  sessionID == selectedSessionID
+            else { return }
             for chunk in result.chunks {
                 if let data = Data(base64Encoded: chunk.data) {
                     terminalData.append(data)
                 }
             }
             if terminalData.count > 2_000_000 {
-                terminalData = terminalData.suffix(1_500_000)
+                // Rebase to a zero-based Data value so terminal feeding offsets
+                // never operate on a non-zero slice start index.
+                terminalData = Data(terminalData.suffix(1_500_000))
             }
             terminalSeq = result.nextSeq
             if result.status != terminalStatus {
@@ -4045,12 +4231,18 @@ final class AppModel {
                 terminalError = "terminal output buffer dropped \(result.dropped) chunks"
             }
         } catch {
+            guard terminalID == id,
+                  terminalGen == terminalGeneration,
+                  generation == selectionGeneration
+            else { return }
             terminalError = error.localizedDescription
         }
     }
 
     func resizeTerminal(cols: Int, rows: Int) async {
-        guard let terminalID else { return }
+        guard let id = terminalID else { return }
+        let generation = selectionGeneration
+        let terminalGen = terminalGeneration
         let cols = cols.clamped(to: 1 ... 500)
         let rows = rows.clamped(to: 1 ... 500)
         guard cols != terminalCols || rows != terminalRows else { return }
@@ -4058,28 +4250,52 @@ final class AppModel {
         terminalRows = rows
         do {
             _ = try await core.resizeTerminal(
-                terminalID: terminalID,
+                terminalID: id,
                 cols: cols,
                 rows: rows
             )
         } catch {
+            guard terminalID == id,
+                  terminalGen == terminalGeneration,
+                  generation == selectionGeneration
+            else { return }
             terminalError = error.localizedDescription
         }
     }
 
     func closeTerminal() async {
-        guard let terminalID else { return }
+        guard let id = terminalID else { return }
+        let generation = selectionGeneration
+        let terminalGen = terminalGeneration
         terminalBusy = true
-        defer { terminalBusy = false }
+        defer {
+            if terminalGen == terminalGeneration {
+                terminalBusy = false
+            }
+        }
         do {
-            let result = try await core.closeTerminal(terminalID: terminalID)
+            let result = try await core.closeTerminal(terminalID: id)
+            guard terminalID == id,
+                  terminalGen == terminalGeneration,
+                  generation == selectionGeneration
+            else { return }
             terminalExitCode = result.exitCode ?? terminalExitCode
-            self.terminalID = nil
+            terminalID = nil
             terminalWorktree = ""
             terminalStatus = "closed"
             terminalSessionID = nil
         } catch {
+            // A failed close must not leave a stale PTY attached to the
+            // session. Drop local state and surface the error.
+            guard terminalID == id,
+                  terminalGen == terminalGeneration,
+                  generation == selectionGeneration
+            else { return }
             terminalError = error.localizedDescription
+            terminalID = nil
+            terminalWorktree = ""
+            terminalStatus = "closed"
+            terminalSessionID = nil
         }
     }
 
@@ -4089,10 +4305,23 @@ final class AppModel {
             return
         }
         guard consoleID == nil else { return }
+        let generation = selectionGeneration
+        let consoleGen = consoleGeneration
         consoleBusy = true
-        defer { consoleBusy = false }
+        defer {
+            if generation == selectionGeneration, consoleGen == consoleGeneration {
+                consoleBusy = false
+            }
+        }
         do {
             let opened = try await core.openConsole(sessionID: sessionID)
+            guard isCurrent(sessionID: sessionID, generation: generation),
+                  consoleGen == consoleGeneration,
+                  consoleID == nil
+            else {
+                _ = try? await core.closeConsole(consoleID: opened.consoleId)
+                return
+            }
             consoleID = opened.consoleId
             consoleWorktree = opened.worktree
             consoleOutput = "Console ready in \(opened.worktree)\n"
@@ -4102,34 +4331,49 @@ final class AppModel {
             consoleInput = ""
             consoleError = nil
         } catch {
+            guard generation == selectionGeneration, consoleGen == consoleGeneration else {
+                return
+            }
             consoleError = error.localizedDescription
             handle(error)
         }
     }
 
     func sendConsole() async {
-        guard let consoleID else { return }
+        guard let id = consoleID else { return }
+        let generation = selectionGeneration
+        let consoleGen = consoleGeneration
         let command = consoleInput
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         consoleInput = ""
         consoleOutput += "$ \(command)\n"
         do {
             _ = try await core.writeConsole(
-                consoleID: consoleID,
+                consoleID: id,
                 data: command + "\n"
             )
         } catch {
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             consoleError = error.localizedDescription
         }
     }
 
     func pollConsole() async {
-        guard let consoleID else { return }
+        guard let id = consoleID else { return }
+        let generation = selectionGeneration
+        let consoleGen = consoleGeneration
         do {
             let result = try await core.readConsole(
-                consoleID: consoleID,
+                consoleID: id,
                 afterSeq: consoleSeq
             )
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             if !result.chunks.isEmpty {
                 consoleOutput += result.chunks.map(\.text).joined()
                 if consoleOutput.count > 400_000 {
@@ -4147,31 +4391,58 @@ final class AppModel {
                 consoleError = "console output buffer dropped \(result.dropped) chunks"
             }
         } catch {
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             consoleError = error.localizedDescription
         }
     }
 
     func interruptConsole() async {
-        guard let consoleID else { return }
+        guard let id = consoleID else { return }
+        let generation = selectionGeneration
+        let consoleGen = consoleGeneration
         do {
-            _ = try await core.signalConsole(consoleID: consoleID, signal: "int")
+            _ = try await core.signalConsole(consoleID: id, signal: "int")
         } catch {
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             consoleError = error.localizedDescription
         }
     }
 
     func closeConsole() async {
-        guard let consoleID else { return }
+        guard let id = consoleID else { return }
+        let generation = selectionGeneration
+        let consoleGen = consoleGeneration
         consoleBusy = true
-        defer { consoleBusy = false }
+        defer {
+            if consoleGen == consoleGeneration {
+                consoleBusy = false
+            }
+        }
         do {
-            let result = try await core.closeConsole(consoleID: consoleID)
+            let result = try await core.closeConsole(consoleID: id)
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             consoleExitCode = result.exitCode ?? consoleExitCode
             consoleStatus = "closed"
-            self.consoleID = nil
+            consoleID = nil
             consoleWorktree = ""
         } catch {
+            guard consoleID == id,
+                  consoleGen == consoleGeneration,
+                  generation == selectionGeneration
+            else { return }
             consoleError = error.localizedDescription
+            consoleID = nil
+            consoleWorktree = ""
+            consoleStatus = "closed"
         }
     }
 
@@ -7762,7 +8033,11 @@ final class AppModel {
             maxWorkers: caps.workers,
             maxLabour: caps.labour,
             autoExpandWorkers: autoExpandWorkers,
-            contextWindow: parsedContextWindow,
+            // Omit only when neither the UI nor the daemon has a value; preserve
+            // a daemon-set context window / opt-in max_turns across reconnect and
+            // settings saves instead of clearing them via replace semantics.
+            contextWindow: parsedContextWindow ?? agentInfo?.contextWindow,
+            maxTurns: agentInfo?.maxTurns,
             approvalMode: approvalMode.rawValue
         )
     }
@@ -12745,7 +13020,7 @@ final class AppModel {
             // Keep events that arrived while the history was loading; dedupe by
             // sequence and restore the canonical order.
             let live = events.filter { $0.sessionId == sessionID }
-            var merged = mergeEvents(loaded, live)
+            var merged = Self.mergeEvents(loaded, live, sessionID: sessionID)
             if merged.count > Self.eventRetentionLimit {
                 merged.removeFirst(merged.count - Self.eventRetentionLimit)
             }
@@ -12764,20 +13039,44 @@ final class AppModel {
         }
     }
 
-    private func mergeEvents(_ first: [Event], _ second: [Event]) -> [Event] {
-        var bySeq: [UInt64: Event] = [:]
-        for event in first {
-            bySeq[event.seq] = event
+    /// Dedupes by `(sessionId, seq)`, not `seq` alone, and restricts the result
+    /// to `sessionID` when provided. Per-session sequence numbers collide across
+    /// sessions, so a global seq key can drop the selected session's events.
+    static func mergeEvents(
+        _ first: [Event],
+        _ second: [Event],
+        sessionID: String? = nil
+    ) -> [Event] {
+        struct EventKey: Hashable {
+            let sessionID: String
+            let seq: UInt64
         }
-        for event in second {
-            bySeq[event.seq] = event
+        func matches(_ event: Event) -> Bool {
+            guard let sessionID else { return true }
+            return event.sessionId == sessionID
         }
-        return bySeq.values.sorted { $0.seq < $1.seq }
+        var byKey: [EventKey: Event] = [:]
+        for event in first where matches(event) {
+            byKey[EventKey(sessionID: event.sessionId, seq: event.seq)] = event
+        }
+        for event in second where matches(event) {
+            byKey[EventKey(sessionID: event.sessionId, seq: event.seq)] = event
+        }
+        return byKey.values.sorted {
+            if $0.sessionId != $1.sessionId {
+                return $0.sessionId < $1.sessionId
+            }
+            return $0.seq < $1.seq
+        }
     }
 
-    private func refreshPlanTaskStatuses() {
+    func refreshPlanTaskStatuses() {
         var statuses: [String: String] = [:]
+        let sessionID = selectedSessionID
         for event in events {
+            if let sessionID, event.sessionId != sessionID {
+                continue
+            }
             guard let taskID = event.payload.objectValue?["task_id"]?.stringValue,
                   let status = planTaskStatus(for: event)
             else {
@@ -12996,7 +13295,8 @@ final class AppModel {
                 )
             }
             guard !fetched.isEmpty else { return }
-            var merged = mergeEvents(events, fetched)
+            let current = events.filter { $0.sessionId == sessionID }
+            var merged = Self.mergeEvents(current, fetched, sessionID: sessionID)
             if merged.count > Self.eventRetentionLimit {
                 merged.removeFirst(merged.count - Self.eventRetentionLimit)
             }
@@ -13032,10 +13332,14 @@ final class AppModel {
     private func apply(_ event: Event) {
         trackEventSequence(event)
         let transientDelta = event.type == "agent.message_delta" || event.type == "agent.thought_delta"
-        if event.sessionId == selectedSessionID,
+        if let selectedSessionID,
+           event.sessionId == selectedSessionID,
            !transientDelta,
            !events.contains(where: { $0.id == event.id })
         {
+            if events.contains(where: { $0.sessionId != selectedSessionID }) {
+                events = events.filter { $0.sessionId == selectedSessionID }
+            }
             events.append(event)
             // Context diagnostics can add one event per provider call; use the
             // same bounded window as the history loader so a live event does
@@ -13511,31 +13815,52 @@ final class AppModel {
         }
     }
 
-    /// Bounded notification summary: risk plus the path/URL/command target.
-    /// Full tool input can contain credentials, so only the target-shaped
-    /// fields are copied and the result is capped.
+    /// Bounded notification summary: tool, agent, risk, and a redacted target.
+    /// Commands and query strings routinely embed credentials and full paths or
+    /// URLs can carry tokens, so they are never copied into persisted notices
+    /// or notification banners. Only a URL host or a path's final component is
+    /// included; the live request is available in the in-app Inbox.
     static func approvalNoticeDetail(
         tool: String,
         agent: String,
         risk: String?,
         input: JSONValue
     ) -> String {
-        let object = input.objectValue
-        let target = object?["command"]?.stringValue
-            ?? object?["path"]?.stringValue
-            ?? object?["url"]?.stringValue
-            ?? object?["query"]?.stringValue
         let riskLabel = NotificationApprovalPolicy.riskLabel(risk: risk)
         var parts = [tool, agent, riskLabel]
-        if let target, !target.isEmpty {
-            let singleLine = target
-                .split(whereSeparator: \.isNewline)
-                .first?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? target
-            parts.append(String(singleLine.prefix(160)))
+        if let target = approvalNoticeTarget(input: input), !target.isEmpty {
+            parts.append(target)
         }
         return parts.joined(separator: " · ")
     }
+
+    /// Redacted, bounded target summary for persistent notices. Never returns
+    /// raw commands, queries, full URLs, or full paths.
+    static func approvalNoticeTarget(input: JSONValue) -> String? {
+        let object = input.objectValue
+        if let rawPath = object?["path"]?.stringValue, !rawPath.isEmpty {
+            let name = (rawPath as NSString).lastPathComponent
+            let cleaned = name
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cleaned.isEmpty {
+                return String(cleaned.prefix(80))
+            }
+        }
+        if let rawURL = object?["url"]?.stringValue, !rawURL.isEmpty {
+            if let url = URL(string: rawURL), let host = url.host, !host.isEmpty {
+                return String(host.prefix(120))
+            }
+            return "remote URL"
+        }
+        // `command` and `query` are intentionally omitted.
+        return nil
+    }
+
+    static let redactedApprovalNoticeDetail =
+        "Approval details are available in the in-app approval inbox."
 
     private func addNotice(
         id: String,
@@ -13575,7 +13900,30 @@ final class AppModel {
         guard let data = UserDefaults.standard.data(forKey: noticesKey),
               let decoded = try? JSONDecoder().decode([AppNotice].self, from: data)
         else { return }
-        notices = Array(decoded.prefix(100))
+        var migrated = false
+        let sanitized = decoded.prefix(100).map { notice -> AppNotice in
+            guard notice.kind == "approval",
+                  notice.detail != Self.redactedApprovalNoticeDetail
+            else { return notice }
+            // Older builds persisted raw command/path/url/query text in
+            // UserDefaults. Scrub those historical approval details on load.
+            migrated = true
+            return AppNotice(
+                id: notice.id,
+                sessionId: notice.sessionId,
+                projectId: notice.projectId,
+                kind: notice.kind,
+                title: notice.title,
+                detail: Self.redactedApprovalNoticeDetail,
+                createdAt: notice.createdAt,
+                isRead: notice.isRead,
+                approvalRisk: notice.approvalRisk
+            )
+        }
+        notices = Array(sanitized)
+        if migrated {
+            saveNotices()
+        }
         updateDockBadge()
     }
 
@@ -13619,6 +13967,18 @@ final class AppModel {
         lastError = error.localizedDescription
         if case .connecting = connection {
             connection = .failed(error.localizedDescription)
+            return
+        }
+        if connection == .connected, let coreError = error as? CoreError {
+            switch coreError {
+            case .notConnected, .disconnected:
+                connection = .failed(error.localizedDescription)
+                resetClaimLedgerState()
+                resetSessionCachePlanState()
+                scheduleReconnect()
+            default:
+                break
+            }
         }
     }
 }

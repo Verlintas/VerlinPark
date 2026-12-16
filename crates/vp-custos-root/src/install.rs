@@ -919,6 +919,7 @@ impl Installer<'_> {
     }
 
     fn install_binaries(&mut self) -> Result<(), InstallError> {
+        let expected = verify_binary_manifest(&self.options.source_dir)?;
         for binary in [
             INSTALLER_BINARY,
             MONITOR_BINARY,
@@ -926,12 +927,33 @@ impl Installer<'_> {
             ROLE_BINARY,
         ] {
             let source = self.options.source_dir.join(binary);
-            let destination = self.options.layout.bin_dir().join(binary);
+            let metadata =
+                fs::symlink_metadata(&source).map_err(|source_error| InstallError::Io {
+                    context: "inspect source binary",
+                    path: source.clone(),
+                    source: source_error,
+                })?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(InstallError::Preflight(format!(
+                    "source binary must be a regular non-symlink file: {}",
+                    source.display()
+                )));
+            }
             let bytes = fs::read(&source).map_err(|source_error| InstallError::Io {
                 context: "read source binary",
                 path: source.clone(),
                 source: source_error,
             })?;
+            let digest = crate::canonical::sha256_hex(&bytes);
+            let expected_digest = expected.get(binary).ok_or_else(|| {
+                InstallError::Preflight(format!("binary checksum manifest does not list {binary}"))
+            })?;
+            if &digest != expected_digest {
+                return Err(InstallError::Preflight(format!(
+                    "source binary {binary} does not match the checksum manifest"
+                )));
+            }
+            let destination = self.options.layout.bin_dir().join(binary);
             self.write_file(&destination, &bytes, 0o755, 0, 0, "install helper binary")?;
         }
         Ok(())
@@ -1959,6 +1981,8 @@ pub fn rotate_role_key(
     } = crate::key_rotation_journal::recover_role_rotation(
         &options.layout,
         &record,
+        options.role,
+        options.role_uid_override,
         options.expected_uid,
         options.now_unix,
         ownership,
@@ -2010,6 +2034,27 @@ pub fn rotate_role_key(
             path: options.layout.install_record(),
             source,
         })?;
+    let marker_path = options.layout.advanced_marker();
+    let marker_existing = match fs::symlink_metadata(&marker_path) {
+        Ok(_) => {
+            let marker = crate::marker::read_signed_marker(&options.layout, options.expected_uid)?;
+            let bytes = fs::read(&marker_path).map_err(|source| InstallError::Io {
+                context: "read Advanced marker before role rotation",
+                path: marker_path.clone(),
+                source,
+            })?;
+            Some((marker, bytes))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(InstallError::Io {
+                context: "inspect Advanced marker before role rotation",
+                path: marker_path,
+                source,
+            });
+        }
+    };
+    let marker_before = marker_existing.as_ref().map(|(_, bytes)| bytes.as_slice());
     let old_key_id = crate::intent::key_id_for_public_key(&old_public);
     let new_seed = generate_seed().map_err(InstallError::Marker)?;
     let new_signer = Ed25519Signer::from_seed(options.role, new_seed)
@@ -2180,6 +2225,30 @@ pub fn rotate_role_key(
         let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
+    if let Some((mut marker, _)) = marker_existing.as_ref().cloned() {
+        let install_key = MarkerKey::from_seed(install_seed).map_err(InstallError::Marker)?;
+        marker.key_history_generation = rotated_history.generation;
+        install_key
+            .sign_marker(&mut marker)
+            .map_err(InstallError::Marker)?;
+        if let Err(error) =
+            crate::marker::write_marker(&options.layout, options.expected_uid, &marker)
+        {
+            restore_role_rotation_state(
+                options,
+                installed,
+                role_dir,
+                &old_seed,
+                role_uid,
+                &old_public,
+                history_before.as_deref(),
+                generation_before,
+                marker_before,
+                ownership,
+            );
+            return Err(error.into());
+        }
+    }
     let target_hash = crate::canonical::sha256_hex(
         format!(
             "KEY-ROTATE-01\0{}\0{}\0{}",
@@ -2204,31 +2273,18 @@ pub fn rotate_role_key(
             receipt_sha256: crate::canonical::sha256_hex(&new_public),
         },
     ) {
-        let _ = crate::key_history::restore(
-            &options.layout,
-            history_before.as_deref(),
-            options.expected_uid,
-            ownership,
-        );
-        let _ = crate::key_history::restore_generation(
-            &options.layout,
-            generation_before,
-            options.expected_uid,
-            ownership,
-        );
-        restore_role_keys(
+        restore_role_rotation_state(
             options,
-            &installed.private_key_path,
+            installed,
             role_dir,
             &old_seed,
             role_uid,
-            installed.gid,
-            &installed.public_key_path,
             &old_public,
+            history_before.as_deref(),
+            generation_before,
+            marker_before,
             ownership,
         );
-        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
         return Err(error.into());
     }
     crate::key_rotation_journal::clear_journal(&options.layout)?;
@@ -2278,6 +2334,65 @@ fn restore_role_keys(
         },
         ownership,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_role_rotation_state(
+    options: &RotateRoleOptions,
+    installed: &crate::installer::InstalledRole,
+    role_dir: &Path,
+    old_seed: &[u8; 32],
+    role_uid: u32,
+    old_public: &[u8; 32],
+    history_before: Option<&[u8]>,
+    generation_before: u64,
+    marker_before: Option<&[u8]>,
+    ownership: &dyn Ownership,
+) {
+    let _ = crate::key_history::restore(
+        &options.layout,
+        history_before,
+        options.expected_uid,
+        ownership,
+    );
+    let _ = crate::key_history::restore_generation(
+        &options.layout,
+        generation_before,
+        options.expected_uid,
+        ownership,
+    );
+    restore_role_keys(
+        options,
+        &installed.private_key_path,
+        role_dir,
+        old_seed,
+        role_uid,
+        installed.gid,
+        &installed.public_key_path,
+        old_public,
+        ownership,
+    );
+    match marker_before {
+        Some(bytes) => {
+            let _ = atomic_write_file(
+                &options.layout.advanced_marker(),
+                &options.layout.public_dir(),
+                bytes,
+                WriteSpec {
+                    mode: FILE_MARKER_MODE,
+                    uid: options.expected_uid,
+                    gid: 0,
+                    context: "restore Advanced marker after role rotation failure",
+                },
+                ownership,
+            );
+        }
+        None => {
+            let _ = fs::remove_file(options.layout.advanced_marker());
+        }
+    }
+    let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
+    let _ = crate::key_rotation_journal::clear_journal(&options.layout);
 }
 
 #[derive(Clone, Debug)]
@@ -2410,6 +2525,114 @@ pub fn restart_repaired_services(
         )?;
     }
     Ok(labels)
+}
+
+fn verify_binary_manifest(source_dir: &Path) -> Result<HashMap<String, String>, InstallError> {
+    let mut candidates = vec![
+        source_dir.join("SHA256SUMS"),
+        source_dir.join("checksums.json"),
+    ];
+    if let Ok(entries) = fs::read_dir(source_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".sha256") && !candidates.iter().any(|path| path.ends_with(&*name)) {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    let manifest = candidates
+        .into_iter()
+        .find(|path| fs::symlink_metadata(path).is_ok())
+        .ok_or_else(|| {
+            InstallError::Preflight(
+                "source binary checksum manifest is missing (expected SHA256SUMS or checksums.json)"
+                    .into(),
+            )
+        })?;
+    let metadata = fs::symlink_metadata(&manifest).map_err(|source| InstallError::Io {
+        context: "inspect binary checksum manifest",
+        path: manifest.clone(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_file()
+        || metadata.len() > 64 * 1024
+    {
+        return Err(InstallError::Preflight(format!(
+            "binary checksum manifest is not a bounded regular file: {}",
+            manifest.display()
+        )));
+    }
+    let bytes = fs::read(&manifest).map_err(|source| InstallError::Io {
+        context: "read binary checksum manifest",
+        path: manifest.clone(),
+        source,
+    })?;
+    let mut result = HashMap::new();
+    if manifest.extension().and_then(|ext| ext.to_str()) == Some("json") {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            InstallError::Preflight(format!("binary checksum manifest is invalid JSON: {error}"))
+        })?;
+        let files = value
+            .get("files")
+            .and_then(|files| files.as_object())
+            .ok_or_else(|| {
+                InstallError::Preflight("binary checksum manifest requires a files object".into())
+            })?;
+        for (name, digest) in files {
+            let digest = digest.as_str().ok_or_else(|| {
+                InstallError::Preflight("binary checksum manifest digest must be a string".into())
+            })?;
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(InstallError::Preflight(format!(
+                    "binary checksum for {name} is not lowercase SHA-256 hex"
+                )));
+            }
+            result.insert(name.clone(), digest.to_string());
+        }
+    } else {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| InstallError::Preflight("binary checksum manifest is not UTF-8".into()))?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let digest = parts.next().unwrap_or_default();
+            let name = parts.next().unwrap_or_default().trim_start_matches('*');
+            if parts.next().is_some()
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || name.is_empty()
+            {
+                return Err(InstallError::Preflight(format!(
+                    "invalid binary checksum manifest line: {line:?}"
+                )));
+            }
+            result.insert(name.to_string(), digest.to_string());
+        }
+    }
+    for binary in [
+        INSTALLER_BINARY,
+        MONITOR_BINARY,
+        EXECUTOR_BINARY,
+        ROLE_BINARY,
+    ] {
+        if !result.contains_key(binary) {
+            return Err(InstallError::Preflight(format!(
+                "binary checksum manifest does not list {binary}"
+            )));
+        }
+    }
+    Ok(result)
 }
 
 fn push_label(labels: &mut Vec<String>, label: &str) {

@@ -354,8 +354,13 @@ pub fn evaluate_approval_rules(
     }
 
     // 4. Template allow/escalate. Allow templates are hard-capped to low/medium
-    // risk and are never applied to remote tools. An exhausted or expired
-    // template is skipped; the next matching template may apply.
+    // risk and are never applied to remote tools. Escalate templates are
+    // operator-only and apply to every risk level (including HostState and
+    // Destructive) so an explicit operator escalation is never silently
+    // skipped. In Unattended mode an escalate template cannot block on a human,
+    // so it denies immediately; in Smart/Strict it asks the operator only.
+    // An exhausted or expired template is skipped; the next matching template
+    // may apply.
     let allow_candidates = matching_templates(templates, tool, input, risk, &paths, now, None);
     for template in allow_candidates {
         let Ok(action) = ApprovalTemplateAction::parse(&template.action) else {
@@ -364,7 +369,7 @@ pub fn evaluate_approval_rules(
         if action == ApprovalTemplateAction::Deny {
             continue;
         }
-        if !template_can_allow(template, tool, risk) {
+        if action == ApprovalTemplateAction::Allow && !template_can_allow(template, tool, risk) {
             continue;
         }
         if let Some(remaining) = consume(template) {
@@ -381,16 +386,28 @@ pub fn evaluate_approval_rules(
                     },
                     ApprovalDecisionSource::TemplateAllow,
                 ),
-                ApprovalTemplateAction::Escalate => (
-                    ApprovalDecision::Ask {
-                        risk,
-                        reason: format!(
-                            "approval template '{}' escalates {} to the operator",
-                            template.name, tool
-                        ),
-                    },
-                    ApprovalDecisionSource::TemplateEscalate,
-                ),
+                ApprovalTemplateAction::Escalate => {
+                    let reason = format!(
+                        "approval template '{}' escalates {} to the operator",
+                        template.name, tool
+                    );
+                    if mode == ApprovalMode::Unattended {
+                        (
+                            ApprovalDecision::Deny {
+                                risk,
+                                reason: format!(
+                                    "{reason}; operator escalation is unavailable in unattended mode"
+                                ),
+                            },
+                            ApprovalDecisionSource::TemplateEscalate,
+                        )
+                    } else {
+                        (
+                            ApprovalDecision::Ask { risk, reason },
+                            ApprovalDecisionSource::TemplateEscalate,
+                        )
+                    }
+                }
                 ApprovalTemplateAction::Deny => (
                     ApprovalDecision::Deny {
                         risk,

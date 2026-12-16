@@ -185,8 +185,118 @@ fn append_locked(
         })?;
     file.write_all(&line)
         .and_then(|()| file.sync_all())
-        .map_err(|source| AuditError::Io { path, source })?;
+        .map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    drop(file);
+    write_head_anchor(layout, expected_uid, record.entry.seq, &record.hash)?;
     Ok(record)
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditHeadAnchor {
+    schema: String,
+    entries: u64,
+    head_hash: String,
+}
+
+fn write_head_anchor(
+    layout: &RootLayout,
+    expected_uid: u32,
+    entries: u64,
+    head_hash: &str,
+) -> Result<(), AuditError> {
+    validate_existing_dir(
+        &layout.audit_dir(),
+        expected_uid,
+        crate::layout::DIR_PRIVATE_MODE,
+    )?;
+    let anchor = AuditHeadAnchor {
+        schema: "vp-custos-root-audit-head-v1".to_string(),
+        entries,
+        head_hash: head_hash.to_string(),
+    };
+    let bytes = serde_json::to_vec(&anchor).map_err(AuditError::Json)?;
+    let path = layout.audit_head();
+    let dir = layout.audit_dir();
+    let temp = dir.join(format!(
+        ".audit-head-tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_PRIVATE_MODE)
+        .open(&temp)
+        .map_err(|source| AuditError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+    let result = (|| -> Result<(), AuditError> {
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|source| AuditError::Io {
+                path: temp.clone(),
+                source,
+            })?;
+        file.set_permissions(fs::Permissions::from_mode(FILE_PRIVATE_MODE))
+            .map_err(|source| AuditError::Io {
+                path: temp.clone(),
+                source,
+            })?;
+        drop(file);
+        fs::rename(&temp, &path).map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if let Ok(dir_file) = File::open(&dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn read_head_anchor(
+    layout: &RootLayout,
+    expected_uid: u32,
+) -> Result<Option<AuditHeadAnchor>, AuditError> {
+    let path = layout.audit_head();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(AuditError::Io { path, source });
+        }
+    }
+    validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
+    let metadata = fs::symlink_metadata(&path).map_err(|source| AuditError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if metadata.len() > 4096 {
+        return Err(AuditError::InvalidHead("head anchor is too large".into()));
+    }
+    let bytes = fs::read(&path).map_err(|source| AuditError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let anchor: AuditHeadAnchor = serde_json::from_slice(&bytes).map_err(AuditError::Json)?;
+    if anchor.schema != "vp-custos-root-audit-head-v1" {
+        return Err(AuditError::InvalidHead(
+            "head anchor schema mismatch".into(),
+        ));
+    }
+    Ok(Some(anchor))
 }
 
 /// Verify the complete audit chain. A missing log is a valid empty chain.
@@ -312,8 +422,25 @@ fn scan_chain(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, Audi
         previous = record.hash;
         expected_seq += 1;
     }
+    let entries = expected_seq - 1;
+    match read_head_anchor(layout, expected_uid)? {
+        Some(anchor) => {
+            if anchor.entries != entries || anchor.head_hash != previous {
+                return Err(AuditError::InvalidHead(format!(
+                    "head anchor mismatch: anchored {} entries ending {}, log has {} entries ending {}",
+                    anchor.entries, anchor.head_hash, entries, previous
+                )));
+            }
+        }
+        None if entries > 0 => {
+            return Err(AuditError::InvalidHead(
+                "head anchor is missing for a non-empty audit log".into(),
+            ));
+        }
+        None => {}
+    }
     Ok(AuditChain {
-        entries: expected_seq - 1,
+        entries,
         head_hash: previous,
     })
 }
@@ -384,4 +511,6 @@ pub enum AuditError {
         stored: String,
         computed: String,
     },
+    #[error("audit head anchor invalid: {0}")]
+    InvalidHead(String),
 }

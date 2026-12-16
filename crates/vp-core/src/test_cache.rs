@@ -852,6 +852,23 @@ pub fn compute_input_fingerprint(
             break;
         }
     }
+    // Always include every tracked file, even inside directories commonly
+    // used for generated output (`vendor`, `build`, `dist`, `node_modules`,
+    // ...) and even when gitignored. Directory-name exclusion only applies to
+    // untracked generated trees; tracked sources under those names are real
+    // inputs and must change the fingerprint.
+    if let Ok(output) = crate::worktree::git_output_raw(root, &["ls-files", "-z"])
+        && output.status.success()
+    {
+        for part in output.stdout.split(|byte| *byte == 0) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(path) = std::str::from_utf8(part) {
+                paths.push(path.to_string());
+            }
+        }
+    }
     paths.sort();
     paths.dedup();
 
@@ -2904,5 +2921,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("project not found"), "{error}");
+    }
+
+    #[test]
+    fn fingerprint_includes_tracked_files_inside_generated_named_directories() {
+        let repo = TempDir::new().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@verlinpark.local"]);
+        run(&["config", "user.name", "VerlinPark Test"]);
+        std::fs::create_dir_all(repo.path().join("vendor")).unwrap();
+        std::fs::write(repo.path().join("vendor/x.js"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+        let first = compute_input_fingerprint(repo.path(), &[], &[]);
+        assert!(first.complete, "{:?}", first.notes);
+        std::fs::write(repo.path().join("vendor/x.js"), "two\n").unwrap();
+        let second = compute_input_fingerprint(repo.path(), &[], &[]);
+        assert!(second.complete, "{:?}", second.notes);
+        assert_ne!(
+            first.hash, second.hash,
+            "a tracked change under vendor/ must invalidate the input fingerprint"
+        );
     }
 }

@@ -166,24 +166,36 @@ impl AgentTool for ReadPdf {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let extraction_path = path.clone();
-        let extraction = tokio::task::spawn_blocking(move || {
-            let text = pdf_extract::extract_text(&extraction_path);
-            let metadata = pdf_metadata(&extraction_path);
-            (text, metadata)
-        })
+        // Bound the blocking parser wait instead of letting a crafted PDF pin a
+        // blocking worker indefinitely (RM-15). The blocking task is detached on
+        // timeout; the daemon returns promptly with a typed error.
+        let extraction = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                let text = pdf_extract::extract_text(&extraction_path);
+                let metadata = pdf_metadata(&extraction_path);
+                (text, metadata)
+            }),
+        )
         .await;
         let (text, pdf_metadata) = match extraction {
-            Ok((Ok(text), metadata)) => (text, metadata),
-            Ok((Err(error), _)) => {
+            Ok(Ok((Ok(text), metadata))) => (text, metadata),
+            Ok(Ok((Err(error), _))) => {
                 return Ok(ToolOutput::error_structured(
                     format!("PDF extraction failed: {error}"),
                     json!({"code": "PDF_EXTRACT_FAILED", "path": relative}),
                 ));
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 return Ok(ToolOutput::error_structured(
                     format!("PDF extraction task failed: {error}"),
                     json!({"code": "PDF_EXTRACT_FAILED", "path": relative}),
+                ));
+            }
+            Err(_) => {
+                return Ok(ToolOutput::error_structured(
+                    "PDF extraction exceeded the 30s bound",
+                    json!({"code": "TIMEOUT", "path": relative}),
                 ));
             }
         };
@@ -843,8 +855,18 @@ fn run_bounded(
         .stderr
         .take()
         .ok_or_else(|| MediaError::ProbeFailed("helper stderr pipe unavailable".to_string()))?;
-    let stdout_handle = std::thread::spawn(move || read_capped(stdout, stdout_cap));
-    let stderr_handle = std::thread::spawn(move || read_capped(stderr, stderr_cap));
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<(Vec<u8>, u64, bool)>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<(Vec<u8>, u64, bool)>();
+    let _stdout_handle = std::thread::spawn(move || {
+        let value = read_capped(stdout, stdout_cap);
+        let _ = stdout_tx.send(value);
+    });
+    let _stderr_handle = std::thread::spawn(move || {
+        let value = read_capped(stderr, stderr_cap);
+        let _ = stderr_tx.send(value);
+    });
+    #[cfg(unix)]
+    let child_pid = child.id();
 
     let deadline = started + timeout;
     let mut timed_out = false;
@@ -881,12 +903,26 @@ fn run_bounded(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = stdout_handle
-        .join()
-        .unwrap_or_else(|_| (Vec::new(), 0, false));
-    let stderr = stderr_handle
-        .join()
-        .unwrap_or_else(|_| (Vec::new(), 0, false));
+    // If the direct child exited but a descendant inherited the pipes, kill
+    // the remaining process group before joining readers, and bound the joins
+    // so cleanup cannot hang the daemon (RM-15).
+    #[cfg(unix)]
+    {
+        let pid = child_pid;
+        if pid > 1 {
+            // SAFETY: negative pid targets the process group created above.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| (Vec::new(), 0, true));
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| (Vec::new(), 0, true));
+
     Ok(CommandCapture {
         stdout: stdout.0,
         stdout_bytes: stdout.1,
@@ -1431,6 +1467,9 @@ pub fn transcode_media(
         "-1".to_string(),
     ];
     args.extend(plan.format.codec_args().into_iter().map(str::to_string));
+    // Cap the output file size while ffmpeg writes, not only after it exits.
+    args.push("-fs".to_string());
+    args.push(plan.max_bytes.to_string());
     args.push(output.to_string_lossy().to_string());
     let capture = run_bounded(
         ffmpeg,

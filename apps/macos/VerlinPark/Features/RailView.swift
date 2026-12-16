@@ -241,7 +241,7 @@ struct RailView: View {
 
     private var pinnedSessions: [Session] {
         let source = model.allSessions.isEmpty ? model.sessions : model.allSessions
-        let byID = Dictionary(uniqueKeysWithValues: source.map { ($0.id, $0) })
+        let byID = Dictionary(source.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return pinnedStore.sessionIDs.compactMap { byID[$0] }
     }
 

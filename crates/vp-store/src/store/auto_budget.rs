@@ -366,7 +366,18 @@ impl Store {
                 time_budget_secs = Some(value.min(cap));
             }
         }
+        if effective_mode == BudgetMode::Fixed {
+            // A Fixed hard cap is an independent ceiling over the effective
+            // allowance. A hard-cap-only fixed configuration derives its
+            // effective budget from the cap so SessionBudget always enforces it.
+            token_budget = token_budget.or(caps.token);
+            cost_budget_usd = cost_budget_usd.or(caps.cost_usd);
+            time_budget_secs = time_budget_secs.or(caps.wall_clock_secs);
+        }
         validate_effective_budgets(token_budget, cost_budget_usd, time_budget_secs, &current)?;
+        if effective_mode != BudgetMode::Unlimited {
+            validate_effective_within_caps(token_budget, cost_budget_usd, time_budget_secs, &caps)?;
+        }
 
         // Keep the policy copy internally consistent with explicit overrides.
         policy.hard_token_cap = caps.token;
@@ -1073,6 +1084,42 @@ fn validate_effective_budgets(
     Ok(())
 }
 
+fn validate_effective_within_caps(
+    token_budget: Option<u64>,
+    cost_budget_usd: Option<f64>,
+    time_budget_secs: Option<u64>,
+    caps: &AutoBudgetCaps,
+) -> Result<()> {
+    if let (Some(budget), Some(cap)) = (token_budget, caps.token)
+        && budget > cap
+    {
+        return Err(BudgetValidationError::new(
+            auto_budget_codes::INVALID_BUDGET,
+            format!("effective token budget {budget} exceeds hard token cap {cap}"),
+        )
+        .into());
+    }
+    if let (Some(budget), Some(cap)) = (cost_budget_usd, caps.cost_usd)
+        && budget > cap + 1e-9
+    {
+        return Err(BudgetValidationError::new(
+            auto_budget_codes::INVALID_BUDGET,
+            format!("effective cost budget {budget:.6} exceeds hard cost cap {cap:.6}"),
+        )
+        .into());
+    }
+    if let (Some(budget), Some(cap)) = (time_budget_secs, caps.wall_clock_secs)
+        && budget > cap
+    {
+        return Err(BudgetValidationError::new(
+            auto_budget_codes::INVALID_BUDGET,
+            format!("effective time budget {budget} exceeds hard wall-clock cap {cap}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn query_session_auto_budget(
     conn: &Connection,
     session_id: &str,
@@ -1733,6 +1780,44 @@ mod tests {
                 .filter(|event| event.kind == "session.budget.updated")
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn fixed_budget_rejects_effective_above_hard_cap_and_derives_hard_only_effective() {
+        let (_data, store, project) = fixture();
+        let session = store.create_session(&project.id, "fixed caps").unwrap();
+        let error = store
+            .set_session_budget_with_event(
+                &session.id,
+                &SessionBudgetUpdate {
+                    mode: Some(BudgetMode::Fixed),
+                    token_budget: Some(10_000),
+                    hard_token_cap: Some(1_000),
+                    ..SessionBudgetUpdate::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<BudgetValidationError>().unwrap().code,
+            "INVALID_BUDGET"
+        );
+        assert!(error.to_string().contains("exceeds hard token cap"));
+
+        let (updated, _record, _event) = store
+            .set_session_budget_with_event(
+                &session.id,
+                &SessionBudgetUpdate {
+                    mode: Some(BudgetMode::Fixed),
+                    hard_token_cap: Some(2_000),
+                    ..SessionBudgetUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            updated.token_budget,
+            Some(2_000),
+            "a hard-cap-only fixed session derives its effective allowance"
         );
     }
 }

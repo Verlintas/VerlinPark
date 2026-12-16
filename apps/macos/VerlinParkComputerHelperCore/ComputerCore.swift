@@ -1170,10 +1170,142 @@ public enum Modifier: String, CaseIterable {
     }
 }
 
+/// Explicit window/application target for input actions. Keyboard and scroll
+/// input must name a target (or use a window-scoped `ref`) so the helper can
+/// raise and verify that target before posting events, instead of delivering
+/// to whichever application happens to be focused.
+public struct InputTarget: Equatable, Sendable {
+    public let bundleID: String?
+    public let pid: Int32?
+    public let windowID: UInt32?
+    public let windowTitle: String?
+
+    public init(
+        bundleID: String? = nil,
+        pid: Int32? = nil,
+        windowID: UInt32? = nil,
+        windowTitle: String? = nil
+    ) {
+        self.bundleID = bundleID
+        self.pid = pid
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+    }
+
+    public static func parse(_ params: [String: Any]) throws -> InputTarget {
+        let bundleID = try ParamReader.optionalNonEmptyString(params, "bundle_id", max: 200)
+        let pid: Int32?
+        if let value = try ParamReader.optionalInt(params, "pid") {
+            guard value > 0, value <= Int(Int32.max) else {
+                throw ComputerFailure.invalid("pid is out of range")
+            }
+            pid = Int32(value)
+        } else {
+            pid = nil
+        }
+        let windowID: UInt32?
+        if let value = try ParamReader.optionalInt(params, "window_id") {
+            guard value > 0, value <= Int(UInt32.max) else {
+                throw ComputerFailure.invalid("window_id is out of range")
+            }
+            windowID = UInt32(value)
+        } else {
+            windowID = nil
+        }
+        let windowTitle = try ParamReader.optionalNonEmptyString(params, "window_title", max: 200)
+        return InputTarget(
+            bundleID: bundleID,
+            pid: pid,
+            windowID: windowID,
+            windowTitle: windowTitle
+        )
+    }
+
+    public var isSpecified: Bool {
+        bundleID != nil || pid != nil || windowID != nil || windowTitle != nil
+    }
+
+    public func requireBinding(ref: String?, action: String) throws {
+        if !isSpecified, ref == nil || ref?.isEmpty == true {
+            throw ComputerFailure.invalid(
+                "\(action) requires ref or an explicit window target (window_id, bundle_id, pid, window_title)"
+            )
+        }
+    }
+
+    /// Fails closed when the supplied target fields do not match the resolved
+    /// target or when the resolved application is not frontmost. Input must
+    /// never land in a different (possibly sensitive) application.
+    public func validateBound(
+        resolvedBundleID: String?,
+        resolvedPID: Int32?,
+        frontmostPID: Int32?,
+        frontmostBundleID: String?,
+        focusedWindowID: UInt32?,
+        resolvedWindowID: UInt32?
+    ) throws {
+        guard let resolvedPID, resolvedPID > 0 else {
+            throw ComputerFailure("TARGET_NOT_FOUND", "target window or application could not be resolved")
+        }
+        if let pid, pid != resolvedPID {
+            throw ComputerFailure(
+                "TARGET_MISMATCH",
+                "supplied pid \(pid) does not match the resolved target pid \(resolvedPID)"
+            )
+        }
+        if let bundleID, let resolvedBundleID, !resolvedBundleID.isEmpty,
+           bundleID != resolvedBundleID
+        {
+            throw ComputerFailure(
+                "TARGET_MISMATCH",
+                "supplied bundle_id \(bundleID) does not match the resolved target \(resolvedBundleID)"
+            )
+        }
+        if let windowID, let resolvedWindowID, windowID != resolvedWindowID {
+            throw ComputerFailure(
+                "TARGET_MISMATCH",
+                "supplied window_id \(windowID) does not match the resolved window \(resolvedWindowID)"
+            )
+        }
+        if let windowID, let focusedWindowID, windowID != focusedWindowID {
+            throw ComputerFailure(
+                "TARGET_NOT_FOCUSED",
+                "target window \(windowID) is not the focused window; input refused"
+            )
+        }
+        guard let frontmostPID, frontmostPID == resolvedPID else {
+            throw ComputerFailure(
+                "TARGET_NOT_FOCUSED",
+                "target application pid \(resolvedPID) is not frontmost; input refused"
+            )
+        }
+        if let bundleID, let frontmostBundleID, frontmostBundleID != bundleID {
+            throw ComputerFailure(
+                "TARGET_NOT_FOCUSED",
+                "frontmost application does not match target bundle_id \(bundleID); input refused"
+            )
+        }
+    }
+}
+
 public struct KeySpec {
     public let key: String
     public let keyCode: CGKeyCode
     public let modifiers: Set<Modifier>
+    public let target: InputTarget
+
+    public static func parse(_ params: [String: Any]) throws -> KeySpec {
+        let rawKey = try ParamReader.requiredString(params, "key", max: 32)
+        let modifiers = try (ParamReader.optionalStringArray(
+            params,
+            "modifiers",
+            maxItems: ComputerProtocol.maxModifiers,
+            maxItemBytes: 24
+        )) ?? []
+        let target = try InputTarget.parse(params)
+        try target.requireBinding(ref: nil, action: "key")
+        return try KeySpec(key: rawKey, modifiers: modifiers, target: target)
+    }
 
     public static let keyCodes: [String: CGKeyCode] = [
         "return": 36, "enter": 36, "tab": 48, "space": 49,
@@ -1191,7 +1323,11 @@ public struct KeySpec {
         "n": 45, "m": 46, ".": 47, "`": 50,
     ]
 
-    public init(key rawKey: String, modifiers rawModifiers: [String] = []) throws {
+    public init(
+        key rawKey: String,
+        modifiers rawModifiers: [String] = [],
+        target: InputTarget = InputTarget()
+    ) throws {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty, key.utf8.count <= 32 else {
             throw ComputerFailure.invalid("key is empty or too long")
@@ -1209,6 +1345,7 @@ public struct KeySpec {
         self.key = key
         self.keyCode = keyCode
         self.modifiers = modifiers
+        self.target = target
     }
 
     public var eventFlags: CGEventFlags {
@@ -1300,6 +1437,7 @@ public struct ClickSpec {
 public struct TypeSpec {
     public let text: String
     public let ref: String?
+    public let target: InputTarget
 
     public static func parse(_ params: [String: Any]) throws -> TypeSpec {
         let text = try ParamReader.requiredString(
@@ -1314,7 +1452,9 @@ public struct TypeSpec {
         if let ref, !ElementRef.isValid(ref) {
             throw ComputerFailure.invalid("ref is not a valid element reference")
         }
-        return TypeSpec(text: text, ref: ref)
+        let target = try InputTarget.parse(params)
+        try target.requireBinding(ref: ref, action: "type")
+        return TypeSpec(text: text, ref: ref, target: target)
     }
 }
 
@@ -1323,6 +1463,7 @@ public struct ScrollSpec {
     public let dy: Int
     public let unit: String
     public let ref: String?
+    public let target: InputTarget
 
     public static func parse(_ params: [String: Any]) throws -> ScrollSpec {
         let dx = try (ParamReader.optionalInt(params, "dx")) ?? 0
@@ -1343,7 +1484,9 @@ public struct ScrollSpec {
         if let ref, !ElementRef.isValid(ref) {
             throw ComputerFailure.invalid("ref is not a valid element reference")
         }
-        return ScrollSpec(dx: dx, dy: dy, unit: unit, ref: ref)
+        let target = try InputTarget.parse(params)
+        try target.requireBinding(ref: ref, action: "scroll")
+        return ScrollSpec(dx: dx, dy: dy, unit: unit, ref: ref, target: target)
     }
 }
 

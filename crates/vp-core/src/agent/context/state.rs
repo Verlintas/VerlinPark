@@ -347,6 +347,98 @@ fn normalize_tool_history(
     (normalized, normalized_ids)
 }
 
+/// Whether a compaction summary must be rendered into the active conversation
+/// after reload. A model summary is injected for `summary` mode; a trim-mode
+/// event carries only the authoritative structured-state block (never an
+/// unverified model summary), which is still injected so acceptance/write
+/// scope survive resume and checkpoint restore.
+pub(in crate::agent) fn compaction_summary_to_inject<'a>(
+    mode: &str,
+    text: Option<&'a str>,
+) -> Option<&'a str> {
+    let text = text?;
+    match mode {
+        "summary" => Some(text),
+        "trim" | "manual" => (text.starts_with(STRUCTURED_STATE_START)
+            || text.contains(STRUCTURED_STATE_START))
+        .then_some(text),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedCompactionBoundary {
+    start: usize,
+    summary: Option<String>,
+}
+
+/// Resolve the newest session-scoped compaction boundary from events ordered
+/// newest-first. Legacy non-Leader events without an explicit scope and with
+/// no through boundary are ignored instead of shadowing the Leader's prior
+/// compaction. A non-empty through id that no longer exists fails closed so a
+/// corrupt/deleted boundary cannot silently reload full pre-compaction history.
+fn resolve_compaction_boundary<'a, I>(
+    events: I,
+    messages: &[StoredMessage],
+) -> Result<Option<ResolvedCompactionBoundary>>
+where
+    I: IntoIterator<Item = &'a vp_protocol::types::Event>,
+{
+    for event in events {
+        let payload = &event.payload;
+        let scope = payload.get("scope").and_then(serde_json::Value::as_str);
+        let persistent = payload
+            .get("persistent")
+            .and_then(serde_json::Value::as_bool);
+        let legacy_agent_role = payload
+            .get("agent_role")
+            .and_then(serde_json::Value::as_str);
+        let agent_only = scope == Some("agent")
+            || persistent == Some(false)
+            || (scope.is_none()
+                && legacy_agent_role.is_some_and(|role| !role.eq_ignore_ascii_case("leader")));
+        if agent_only {
+            continue;
+        }
+        let through = payload
+            .get("through_message_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
+        let Some(through) = through else {
+            if scope == Some("session") || persistent == Some(true) {
+                // Explicit full-history boundary (for example restoring a
+                // pre-compaction checkpoint): active history starts at zero.
+                return Ok(Some(ResolvedCompactionBoundary {
+                    start: 0,
+                    summary: None,
+                }));
+            }
+            // Legacy event without a boundary: do not let it hide an earlier
+            // valid session compaction.
+            continue;
+        };
+        let Some(index) = messages.iter().position(|message| message.id == through) else {
+            anyhow::bail!(
+                "context.compacted boundary through_message_id '{through}' was not found in stored messages; refusing to reload pre-compaction history"
+            );
+        };
+        let mode = payload
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("summary");
+        let text = payload
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        let summary = compaction_summary_to_inject(mode, text).map(str::to_string);
+        return Ok(Some(ResolvedCompactionBoundary {
+            start: index.saturating_add(1),
+            summary,
+        }));
+    }
+    Ok(None)
+}
+
 /// Build the active conversation from `message.created` events. This is the
 /// resume path: it deliberately does not trust a live in-memory vector or an
 /// imported archive's convenience projection.
@@ -355,7 +447,7 @@ pub(crate) fn conversation_from_events(
     session_id: &str,
 ) -> Result<(Vec<ChatMessage>, Vec<Option<String>>)> {
     let mut stored = Vec::new();
-    let mut compaction: Option<&vp_protocol::types::Event> = None;
+    let mut compactions = Vec::new();
     for event in events {
         if event.session_id != session_id {
             anyhow::bail!("event stream contains an event for another session");
@@ -367,37 +459,14 @@ pub(crate) fn conversation_from_events(
                 stored.push(message);
             }
             "context.compacted" => {
-                compaction = Some(event);
+                compactions.push(event);
             }
             _ => {}
         }
     }
-    let mut start = 0usize;
-    let mut summary = None;
-    if let Some(event) = compaction {
-        let mode = event
-            .payload
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("summary");
-        let through = event
-            .payload
-            .get("through_message_id")
-            .and_then(serde_json::Value::as_str);
-        let text = event
-            .payload
-            .get("summary")
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.trim().is_empty());
-        if let Some(through) = through
-            && let Some(index) = stored.iter().position(|message| message.id == through)
-        {
-            start = index.saturating_add(1);
-            if mode == "summary" {
-                summary = text.map(str::to_string);
-            }
-        }
-    }
+    let boundary = resolve_compaction_boundary(compactions.iter().rev().copied(), &stored)?;
+    let start = boundary.as_ref().map_or(0, |boundary| boundary.start);
+    let summary = boundary.and_then(|boundary| boundary.summary);
     let mut ids = stored
         .iter()
         .skip(start)
@@ -473,10 +542,10 @@ pub(in crate::agent) fn restored_active_messages(
             }
         })
         .collect::<Vec<_>>();
-    if crate::context::context_checkpoint_restore_mode(checkpoint) == "summary"
-        && let Some(summary) = &checkpoint.summary
+    let restore_mode = crate::context::context_checkpoint_restore_mode(checkpoint);
+    if let Some(summary) = compaction_summary_to_inject(restore_mode, checkpoint.summary.as_deref())
     {
-        restored.insert(0, ChatMessage::user(summary.clone()));
+        restored.insert(0, ChatMessage::user(summary.to_string()));
     }
     let ids = vec![None; restored.len()];
     let (restored, _) = normalize_tool_history(restored, ids);
@@ -488,39 +557,18 @@ pub(in crate::agent) async fn load_conversation(
     session_id: &str,
 ) -> Result<LoadedConversation> {
     let messages: Vec<StoredMessage> = engine.list_messages(session_id).await?;
-    let mut start = 0usize;
-    let mut summary = None;
     // A context.compacted event points at the last summarized message. The
     // summary text lives in the event; the active conversation becomes
     // [summary] + messages after that point. Older messages stay in the
-    // database for search, replay, and transcript.
-    if let Some(event) = engine
-        .latest_event_of_kind(session_id, "context.compacted")
-        .await?
-    {
-        let mode = event
-            .payload
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("summary");
-        let through = event
-            .payload
-            .get("through_message_id")
-            .and_then(serde_json::Value::as_str);
-        let text = event
-            .payload
-            .get("summary")
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.trim().is_empty());
-        if let Some(through) = through
-            && let Some(index) = messages.iter().position(|message| message.id == through)
-        {
-            start = index.saturating_add(1);
-            if mode == "summary" {
-                summary = text.map(str::to_string);
-            }
-        }
-    }
+    // database for search, replay, and transcript. Only session-scoped
+    // boundaries (Leader/top-level compactions or explicit restores) apply;
+    // legacy agent-only trim events cannot shadow the Leader boundary.
+    let compaction_events = engine
+        .recent_events_of_kind(session_id, "context.compacted", 1_000)
+        .await?;
+    let boundary = resolve_compaction_boundary(compaction_events.iter().rev(), &messages)?;
+    let start = boundary.as_ref().map_or(0, |boundary| boundary.start);
+    let summary = boundary.and_then(|boundary| boundary.summary);
     let mut ids = messages
         .iter()
         .skip(start)
@@ -633,5 +681,164 @@ mod tool_history_tests {
         assert_eq!(normalized.len(), 3);
         assert_eq!(normalized[2].content, "ok");
         assert_eq!(normalized_ids[2].as_deref(), Some("m3"));
+    }
+}
+
+#[cfg(test)]
+mod compaction_boundary_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stored(id: &str, content: &str) -> StoredMessage {
+        StoredMessage {
+            id: id.to_string(),
+            session_id: "s".to_string(),
+            role: "user".to_string(),
+            content: content.to_string(),
+            tool_calls: json!([]),
+            tool_call_id: None,
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+        }
+    }
+
+    fn compaction(seq: u64, payload: Value) -> vp_protocol::types::Event {
+        vp_protocol::types::Event {
+            session_id: "s".to_string(),
+            seq,
+            kind: "context.compacted".to_string(),
+            payload,
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn legacy_agent_null_trim_does_not_hide_the_leader_summary_boundary() {
+        let messages = vec![
+            stored("m1", "goal"),
+            stored("m2", "answer"),
+            stored("m3", "tail"),
+        ];
+        let leader = compaction(
+            1,
+            json!({
+                "mode": "summary",
+                "through_message_id": "m1",
+                "summary": "Earlier conversation summary (auto-compacted from 1 messages):\\nsummary",
+                "agent_role": "leader",
+            }),
+        );
+        let worker = compaction(
+            2,
+            json!({
+                "mode": "trim",
+                "through_message_id": null,
+                "agent_role": "worker",
+            }),
+        );
+        let resolved = resolve_compaction_boundary([&worker, &leader], &messages)
+            .unwrap()
+            .expect("leader boundary");
+        assert_eq!(resolved.start, 1);
+        assert!(
+            resolved
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("summary"))
+        );
+
+        // Explicit agent-scoped events are ignored even when they carry a
+        // through id.
+        let scoped_agent = compaction(
+            3,
+            json!({
+                "scope": "agent",
+                "mode": "trim",
+                "through_message_id": "m2",
+            }),
+        );
+        let resolved = resolve_compaction_boundary([&scoped_agent, &worker, &leader], &messages)
+            .unwrap()
+            .expect("leader boundary still active");
+        assert_eq!(resolved.start, 1);
+    }
+
+    #[test]
+    fn missing_through_message_fails_closed_instead_of_reloading_full_history() {
+        let messages = vec![stored("m1", "goal"), stored("m2", "tail")];
+        let corrupt = compaction(
+            1,
+            json!({
+                "scope": "session",
+                "mode": "summary",
+                "through_message_id": "deleted-message",
+                "summary": "summary text",
+            }),
+        );
+        let error = resolve_compaction_boundary([&corrupt], &messages)
+            .expect_err("missing boundary must fail closed");
+        assert!(
+            format!("{error:#}").contains("deleted-message"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn trim_structured_state_is_injected_but_plain_trim_summary_is_not() {
+        let messages = vec![stored("m1", "goal"), stored("m2", "tail")];
+        let state = format!("{STRUCTURED_STATE_START}\nGoal: g\n{STRUCTURED_STATE_END}");
+        let trim = compaction(
+            1,
+            json!({
+                "scope": "session",
+                "mode": "trim",
+                "through_message_id": "m1",
+                "summary": state,
+            }),
+        );
+        let resolved = resolve_compaction_boundary([&trim], &messages)
+            .unwrap()
+            .expect("trim boundary");
+        assert_eq!(resolved.start, 1);
+        assert!(
+            resolved
+                .summary
+                .as_deref()
+                .is_some_and(|text| text.contains("Goal: g"))
+        );
+
+        let plain = compaction(
+            2,
+            json!({
+                "scope": "session",
+                "mode": "trim",
+                "through_message_id": "m1",
+                "summary": "unverified model prose",
+            }),
+        );
+        let resolved = resolve_compaction_boundary([&plain], &messages)
+            .unwrap()
+            .expect("trim boundary");
+        assert!(resolved.summary.is_none());
+    }
+
+    #[test]
+    fn explicit_session_full_history_boundary_resets_to_zero() {
+        let messages = vec![stored("m1", "goal"), stored("m2", "tail")];
+        let restore = compaction(
+            2,
+            json!({
+                "scope": "session",
+                "persistent": true,
+                "mode": "trim",
+                "through_message_id": null,
+                "summary": null,
+                "restored": true,
+            }),
+        );
+        let resolved = resolve_compaction_boundary([&restore], &messages)
+            .unwrap()
+            .expect("full history boundary");
+        assert_eq!(resolved.start, 0);
+        assert!(resolved.summary.is_none());
     }
 }

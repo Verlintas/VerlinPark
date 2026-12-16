@@ -54,42 +54,7 @@ pub(in crate::agent) async fn run_agent(
     };
     let budget_status = engine.session_budget(&session.id).await?;
     let auto_active = budget_status.mode == BudgetMode::Auto && !budget_status.unlimited;
-    let mut budget = SessionBudget::new(
-        session.token_budget,
-        session.tokens_in + session.tokens_out,
-        AgentCaps {
-            managers: config.max_managers,
-            workers: config.max_workers,
-            labour: config.max_labour,
-        },
-    )
-    .with_cost(session.cost_budget_usd, session.cost_spent_usd)
-    .with_time(session.time_budget_secs)
-    .with_unlimited_flag(engine.unlimited_flag(&session.id, session.unlimited))
-    .with_scaling_slots(engine.scaling_slots(
-        &session.id,
-        &session.project_id,
-        config.max_workers,
-        config.max_labour,
-    ));
-    // Apply the persisted effective limits to every role, not only Auto. A
-    // Worker/Labour run may start from an older session snapshot and must see
-    // an operator top-up or unlimited switch that landed before its first
-    // provider call.
-    budget.apply_status(&budget_status);
-    if auto_active {
-        // Auto wall-clock is cumulative across runs. Seed the existing spend
-        // and apply the persisted effective budgets; the loop re-reads them at
-        // every turn boundary so a top-up lands without a restart.
-        let elapsed_secs = budget_status
-            .state
-            .as_ref()
-            .map(|state| state.elapsed_secs)
-            .unwrap_or(0);
-        budget = budget.with_cumulative_elapsed(elapsed_secs);
-        budget.apply_status(&budget_status);
-        budget.set_remaining_time(budget_status.remaining_secs);
-    }
+    let budget = load_session_budget(&engine, &session, Some(&config)).await?;
     control.arm_preemption_deadline(
         budget.wall_clock_deadline(),
         engine.get_preemption_policy(&session.project_id).await?,
@@ -146,7 +111,13 @@ pub(in crate::agent) async fn run_agent(
             }),
         )
         .await?;
-        engine.update_session_status(session_id, "failed").await?;
+        if let Err(error) = control
+            .finalize_session(&engine, session_id, "failed")
+            .await
+        {
+            tracing::warn!(%error, session_id, "failed to finalize a budget-exhausted session");
+            return Err(error);
+        }
         return Ok(());
     }
     if !load_from_events
@@ -292,8 +263,9 @@ pub(in crate::agent) async fn run_agent(
     .await;
     if result.is_err()
         && let Some(agent_id) = &leader_id
+        && let Err(error) = engine.update_agent_status(agent_id, "failed").await
     {
-        let _ = engine.update_agent_status(agent_id, "failed").await;
+        tracing::warn!(%error, agent_id, "failed to mark the leader failed after a run error");
     }
     match result? {
         LoopOutcome::Final(_) => {

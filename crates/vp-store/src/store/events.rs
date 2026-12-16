@@ -9,13 +9,22 @@ impl Store {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<Event> {
-        if self.get_session(session_id)?.is_none() {
-            return Err(anyhow!("session not found: {session_id}"));
-        }
-
         let event = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
+            // Check existence inside the insert transaction (ST-23) so a
+            // concurrent removal cannot race the foreign key.
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(anyhow!("session not found: {session_id}"));
+            }
             let event = insert_event_tx(&tx, session_id, kind, payload)?;
             tx.commit()?;
             event
@@ -32,16 +41,74 @@ impl Store {
         let dir = self.data_dir.join("sessions").join(&event.session_id);
         paths::ensure_private_dir(&dir)?;
         let path = dir.join("events.jsonl");
-        let mut line = serde_json::to_vec(event)?;
-        line.push(b'\n');
-        let _guard = self
-            .mirror_lock
-            .lock()
-            .map_err(|_| anyhow!("event mirror mutex poisoned"))?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(&line)?;
-        file.flush()?;
-        Ok(())
+        let marker = dir.join("events.jsonl.error");
+        let result = (|| -> Result<()> {
+            let mut line = serde_json::to_vec(event)?;
+            line.push(b'\n');
+            let _guard = self
+                .mirror_lock
+                .lock()
+                .map_err(|_| anyhow!("event mirror mutex poisoned"))?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&path)?;
+            file.write_all(&line)?;
+            file.flush()?;
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => {
+                if let Err(error) = std::fs::remove_file(&marker)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error, path = %marker.display(), "failed to clear event mirror error marker");
+                }
+            }
+            Err(error) => {
+                self.record_event_mirror_failure(&dir, &marker, event, error);
+            }
+        }
+        result
+    }
+
+    /// Persist a bounded marker file next to the mirror when a mirror append
+    /// fails after the SQLite commit (ST-13). `server.doctor` surfaces it so
+    /// recovery does not silently depend on an incomplete mirror.
+    fn record_event_mirror_failure(
+        &self,
+        dir: &Path,
+        marker: &Path,
+        event: &Event,
+        error: &anyhow::Error,
+    ) {
+        let payload = serde_json::json!({
+            "session_id": event.session_id,
+            "seq": event.seq,
+            "kind": event.kind,
+            "error": format!("{error:#}"),
+            "recorded_at": now_rfc3339(),
+        });
+        let write = serde_json::to_vec(&payload)
+            .map_err(anyhow::Error::from)
+            .and_then(|encoded| {
+                paths::ensure_private_dir(dir)?;
+                std::fs::write(marker, encoded)?;
+                paths::ensure_private_file(marker)?;
+                Ok(())
+            });
+        if let Err(marker_error) = write {
+            tracing::error!(
+                %marker_error,
+                session_id = %event.session_id,
+                seq = event.seq,
+                "failed to record event mirror error marker"
+            );
+        }
     }
 
     pub fn read_event_mirror(&self, session_id: &str) -> Result<Option<Vec<Event>>> {
@@ -79,6 +146,19 @@ impl Store {
             return Err(anyhow!(
                 "event mirror contains an event for a different session"
             ));
+        }
+        // Validate strictly increasing unique non-zero sequences before any
+        // delete (ST-20). Retention pruning may leave sequence gaps, so gaps are
+        // allowed, but duplicates/out-of-order rows are corrupt input.
+        let mut previous_seq = 0u64;
+        for event in events {
+            if event.seq == 0 || event.seq <= previous_seq {
+                return Err(anyhow!(
+                    "events for session {session_id} must have strictly increasing non-zero seq values (found {} after {previous_seq})",
+                    event.seq
+                ));
+            }
+            previous_seq = event.seq;
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -135,14 +215,7 @@ impl Store {
              ORDER BY seq DESC LIMIT ?2",
         )?;
         let rows = statement.query_map(params![session_id, limit.clamp(1, 2_000)], |row| {
-            let payload: String = row.get(3)?;
-            Ok(Event {
-                session_id: row.get(0)?,
-                seq: row.get::<_, i64>(1)? as u64,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                created_at: row.get(4)?,
-            })
+            event_from_columns(row)
         })?;
         let mut events = rows.collect::<Result<Vec<_>, _>>()?;
         events.reverse();
@@ -181,14 +254,19 @@ impl Store {
         };
         let mut events = rows
             .into_iter()
-            .map(|(session_id, seq, kind, payload, created_at)| Event {
-                session_id,
-                seq: seq.max(0) as u64,
-                kind,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                created_at,
-            })
-            .collect::<Vec<_>>();
+            .map(
+                |(session_id, seq, kind, payload, created_at)| -> Result<Event> {
+                    let seq = seq.max(0) as u64;
+                    Ok(Event {
+                        payload: parse_event_payload(&session_id, seq, &payload)?,
+                        session_id,
+                        seq,
+                        kind,
+                        created_at,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         events.reverse();
         Ok(events)
     }
@@ -317,10 +395,11 @@ impl Store {
         let mut entries = Vec::new();
         for row in rows {
             let (session_id, seq, payload, created_at) = row?;
-            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+            let seq = seq.max(0) as u64;
+            let payload = parse_event_payload(&session_id, seq, &payload)?;
             entries.push(vp_protocol::types::GuiTimelinePrunedInfo {
                 session_id,
-                seq: seq.max(0) as u64,
+                seq,
                 retention_days: payload
                     .get("retention_days")
                     .and_then(serde_json::Value::as_u64)
@@ -495,7 +574,22 @@ impl Store {
             .mirror_lock
             .lock()
             .map_err(|_| anyhow!("event mirror mutex poisoned"))?;
-        let mirror_text = std::fs::read_to_string(&mirror_path).ok();
+        // A missing mirror is a legacy/imported session (allowed). Any other
+        // read error (permissions, invalid UTF-8, directory, I/O) must fail
+        // closed BEFORE deleting any DB row (ST-3); otherwise the stale mirror
+        // would silently disagree with and later resurrect "pruned" events.
+        let mirror_text = match std::fs::read_to_string(&mirror_path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "reading event mirror {} before pruning",
+                        mirror_path.display()
+                    )
+                });
+            }
+        };
         let mirror_present = mirror_text.is_some();
         let mut mirror_events = match &mirror_text {
             Some(text) => {
@@ -575,23 +669,7 @@ impl Store {
                 // partial mirror that would look complete.
                 return Ok(());
             }
-            let dir = mirror_path
-                .parent()
-                .ok_or_else(|| anyhow!("event mirror path has no parent"))?;
-            paths::ensure_private_dir(dir)?;
-            let temp = dir.join(format!(".events.jsonl.prune-{}", Uuid::now_v7().simple()));
-            {
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&temp)
-                    .context("creating pruned event mirror")?;
-                file.write_all(new_mirror.as_bytes())?;
-                file.flush()?;
-            }
-            paths::ensure_private_file(&temp)?;
-            std::fs::rename(&temp, &mirror_path)
-                .with_context(|| format!("replacing event mirror {}", mirror_path.display()))?;
+            write_atomic_private_file(&mirror_path, new_mirror.as_bytes(), "prune")?;
             Ok(())
         })();
         if let Err(error) = rewrite {
@@ -601,11 +679,22 @@ impl Store {
         match tx.commit() {
             Ok(()) => Ok(removed_rows.len() as u64),
             Err(error) => {
-                // Best-effort restore: the mirror rename happened first, so a
-                // failed commit must not leave a mirror that is missing rows
-                // the database still retains.
-                if let Some(previous) = previous_mirror {
-                    let _ = std::fs::write(&mirror_path, previous);
+                // The mirror rename happened first, so a failed commit must not
+                // leave a mirror that is missing rows the database still
+                // retains. Restore atomically (ST-24); surface both errors if
+                // rollback of the mirror itself fails.
+                if let Some(previous) = previous_mirror
+                    && let Err(restore_error) =
+                        write_atomic_private_file(&mirror_path, previous.as_bytes(), "rollback")
+                {
+                    tracing::error!(
+                        %restore_error,
+                        path = %mirror_path.display(),
+                        "failed to restore event mirror after prune commit failure"
+                    );
+                    return Err(error).context(format!(
+                        "committing prune failed and restoring the event mirror also failed: {restore_error:#}"
+                    ));
                 }
                 Err(error.into())
             }
@@ -626,16 +715,9 @@ impl Store {
              FROM events WHERE session_id = ?1 AND type = ?2
              ORDER BY seq DESC LIMIT ?3",
         )?;
-        let rows =
-            statement.query_map(params![session_id, kind, limit.clamp(1, 10_000)], |row| {
-                let payload: String = row.get(3)?;
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    kind: row.get(2)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                    created_at: row.get(4)?,
-                })
+        let rows = statement
+            .query_map(params![session_id, kind, limit.clamp(1, 10_000)], |row| {
+                event_from_columns(row)
             })?;
         let mut events = rows.collect::<Result<Vec<_>, _>>()?;
         events.reverse();
@@ -692,16 +774,7 @@ impl Store {
                AND json_extract(payload, '$.task_id') = ?2
              ORDER BY seq DESC LIMIT 1",
         )?;
-        let mut rows = statement.query_map(params![session_id, task_id], |row| {
-            let payload: String = row.get(3)?;
-            Ok(Event {
-                session_id: row.get(0)?,
-                seq: row.get::<_, i64>(1)? as u64,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                created_at: row.get(4)?,
-            })
-        })?;
+        let mut rows = statement.query_map(params![session_id, task_id], event_from_columns)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -717,16 +790,9 @@ impl Store {
              FROM events WHERE session_id = ?1 AND type = ?2
              ORDER BY seq ASC LIMIT ?3",
         )?;
-        let rows =
-            statement.query_map(params![session_id, kind, limit.clamp(1, 10_000)], |row| {
-                let payload: String = row.get(3)?;
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    kind: row.get(2)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                    created_at: row.get(4)?,
-                })
+        let rows = statement
+            .query_map(params![session_id, kind, limit.clamp(1, 10_000)], |row| {
+                event_from_columns(row)
             })?;
         let mut events = Vec::new();
         for event in rows {
@@ -761,11 +827,9 @@ impl Store {
         let rows =
             statement.query_map(params![exclude_session, limit.clamp(1, 10_000)], |row| {
                 let payload: String = row.get(1)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    serde_json::from_str::<serde_json::Value>(&payload)
-                        .unwrap_or(serde_json::Value::Null),
-                ))
+                let session_id: String = row.get(0)?;
+                let payload = decode_cross_session_payload(&session_id, &payload)?;
+                Ok((session_id, payload))
             })?;
         let mut sessions = std::collections::BTreeSet::new();
         let mut hit_tokens = 0u64;
@@ -815,14 +879,7 @@ impl Store {
              LIMIT ?2",
         )?;
         let rows = statement.query_map(params![project_id, limit + 1], |row| {
-            let payload: String = row.get(3)?;
-            Ok(Event {
-                session_id: row.get(0)?,
-                seq: row.get::<_, i64>(1)? as u64,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                created_at: row.get(4)?,
-            })
+            event_from_columns(row)
         })?;
         let mut events = rows.collect::<Result<Vec<_>, _>>()?;
         let truncated = events.len() > limit as usize;
@@ -845,16 +902,9 @@ impl Store {
              FROM events WHERE session_id = ?1 AND type = ?2
              ORDER BY seq DESC LIMIT ?3",
         )?;
-        let rows =
-            statement.query_map(params![session_id, kind, limit.clamp(1, 1_000)], |row| {
-                let payload: String = row.get(3)?;
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    kind: row.get(2)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                    created_at: row.get(4)?,
-                })
+        let rows = statement
+            .query_map(params![session_id, kind, limit.clamp(1, 1_000)], |row| {
+                event_from_columns(row)
             })?;
         let mut events = rows.collect::<Result<Vec<_>, _>>()?;
         events.sort_by_key(|event| std::cmp::Reverse(event.seq));
@@ -878,16 +928,7 @@ impl Store {
              FROM events WHERE session_id = ?1 AND type = ?2
              ORDER BY seq DESC LIMIT 1",
             params![session_id, kind],
-            |row| {
-                let payload: String = row.get(3)?;
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    kind: row.get(2)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                    created_at: row.get(4)?,
-                })
-            },
+            event_from_columns,
         )
         .optional()
         .map_err(Into::into)
@@ -899,16 +940,7 @@ impl Store {
             "SELECT session_id, seq, type, payload, created_at
              FROM events WHERE session_id = ?1 ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            let payload: String = row.get(3)?;
-            Ok(Event {
-                session_id: row.get(0)?,
-                seq: row.get::<_, i64>(1)? as u64,
-                kind: row.get(2)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                created_at: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![session_id], event_from_columns)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -922,16 +954,7 @@ impl Store {
         )?;
         let rows = stmt.query_map(
             params![session_id, since_seq as i64, limit.clamp(1, 1000) as i64],
-            |row| {
-                let payload: String = row.get(3)?;
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    kind: row.get(2)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-                    created_at: row.get(4)?,
-                })
-            },
+            event_from_columns,
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -1217,4 +1240,93 @@ impl Store {
         )?;
         Ok(count > 0)
     }
+}
+
+/// Write a mirror replacement through a private temp file + atomic rename.
+fn write_atomic_private_file(path: &Path, contents: &[u8], label: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("event mirror path has no parent"))?;
+    paths::ensure_private_dir(dir)?;
+    let temp = dir.join(format!(".events.jsonl.{label}-{}", Uuid::now_v7().simple()));
+    let write = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("creating event mirror temp file {}", temp.display()))?;
+        file.write_all(contents)?;
+        file.flush()?;
+        file.sync_all()?;
+        paths::ensure_private_file(&temp)?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("replacing event mirror {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = &write
+        && let Err(cleanup) = std::fs::remove_file(&temp)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%cleanup, %error, temp = %temp.display(), "failed to clean up event mirror temp file");
+    }
+    write
+}
+
+fn event_from_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    let session_id: String = row.get(0)?;
+    let seq = row.get::<_, i64>(1)?.max(0) as u64;
+    let kind: String = row.get(2)?;
+    let payload: String = row.get(3)?;
+    let created_at: String = row.get(4)?;
+    Ok(Event {
+        payload: decode_event_payload(&session_id, seq, &payload)?,
+        session_id,
+        seq,
+        kind,
+        created_at,
+    })
+}
+
+fn decode_event_payload(
+    session_id: &str,
+    seq: u64,
+    payload: &str,
+) -> rusqlite::Result<serde_json::Value> {
+    serde_json::from_str(payload).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed event payload JSON for session {session_id} seq {seq}: {error}"),
+            )),
+        )
+    })
+}
+
+fn decode_cross_session_payload(
+    session_id: &str,
+    payload: &str,
+) -> rusqlite::Result<serde_json::Value> {
+    serde_json::from_str(payload).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed context.cache payload JSON for session {session_id}: {error}"),
+            )),
+        )
+    })
+}
+
+fn parse_event_payload(session_id: &str, seq: u64, payload: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(payload)
+        .with_context(|| format!("malformed event payload JSON for session {session_id} seq {seq}"))
 }

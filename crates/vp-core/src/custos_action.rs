@@ -669,7 +669,16 @@ fn role_public_key(
 ) -> Result<[u8; 32], CustosActionError> {
     let history_path = guard.public_keys_dir().join(KEY_HISTORY_RELATIVE);
     let install_key = read_install_public_key(guard)?;
-    if fs::symlink_metadata(&history_path).is_ok() {
+    let history_present = match fs::symlink_metadata(&history_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "CUSTOS key history metadata is unreadable: {error}"
+            )));
+        }
+    };
+    if history_present {
         let history =
             read_verified_key_history(&history_path, guard.require_root_owner(), &install_key)
                 .ok_or_else(|| invalid("CUSTOS key history is missing or invalid"))?;
@@ -823,13 +832,33 @@ fn verify_history_generation(
     guard: &CustosGuard,
     marker: &vp_protocol::custos::CustosAdvancedMarker,
 ) -> Result<(), CustosActionError> {
-    if marker.key_history_generation == 0 {
-        return Ok(());
-    }
     let history_path = guard.public_keys_dir().join(KEY_HISTORY_RELATIVE);
+    let history_present = match fs::symlink_metadata(&history_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "CUSTOS key history metadata is unreadable: {error}"
+            )));
+        }
+    };
+    if !history_present {
+        // Legacy installs with no published history keep the per-role key path.
+        // A marker that claims a non-zero history generation without a history
+        // file is tampered or rolled back and fails closed.
+        if marker.key_history_generation == 0 {
+            return Ok(());
+        }
+        return Err(invalid("CUSTOS key history is missing"));
+    }
     let install = read_install_public_key(guard)?;
     let history = read_verified_key_history(&history_path, guard.require_root_owner(), &install)
         .ok_or_else(|| invalid("CUSTOS key history is missing or invalid"))?;
+    if marker.key_history_generation == 0 {
+        return Err(invalid(
+            "signed marker has no key history generation after history initialization",
+        ));
+    }
     if history.generation < marker.key_history_generation {
         return Err(invalid(
             "CUSTOS key history generation is older than the signed marker",
@@ -2841,6 +2870,65 @@ async fn apply_daemon_stop_sessions(
     Ok(receipt)
 }
 
+async fn reserve_daemon_action(
+    engine: &Engine,
+    params: &CustosActionApplyParams,
+    now_unix: i64,
+) -> Result<Option<CustosActionReceipt>, CustosActionError> {
+    let guard = engine.custos_guard().clone();
+    verify_request(&guard, params, now_unix)?;
+    let store = engine.store().clone();
+    let intent_id = params.attestation.intent_id.clone();
+    let action_id = params.attestation.action_id.clone();
+    let target_hash = params.attestation.target_hash.clone();
+    let intent_hash = params.attestation.intent_hash.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        store.reserve_custos_action_intent(
+            &intent_id,
+            &action_id,
+            &target_hash,
+            &intent_hash,
+            now_unix,
+        )
+    })
+    .await
+    .map_err(|error| {
+        CustosActionError::new(
+            CUSTOS_ACTION_UNAVAILABLE,
+            format!("action reservation task failed: {error}"),
+            false,
+            "inspect the daemon log and retry after the task runtime is healthy",
+        )
+    })?;
+    match outcome {
+        Ok(None) => Ok(None),
+        Ok(Some(receipt)) => {
+            if receipt.status == ACTION_STATUS_POSTCONDITION_FAILED {
+                return Err(CustosActionError::new(
+                    CUSTOS_ACTION_REPLAYED,
+                    "the recorded action failed its postcondition; a failed receipt is not replayed as success",
+                    false,
+                    "inspect root audit evidence and the target; request a fresh intent only after review",
+                ));
+            }
+            let mut receipt = receipt;
+            receipt.replayed = true;
+            Ok(Some(receipt))
+        }
+        Err(CustosActionStoreError::Internal(error))
+            if error.to_string().contains("already in progress") =>
+        {
+            Err(CustosActionError::new(
+                "CUSTOS_ACTION_IN_PROGRESS",
+                "an identical CUSTOS action intent is already executing",
+                true,
+                "wait for the in-progress action to finish; do not resend it concurrently",
+            ))
+        }
+        Err(error) => Err(map_store_error(error)),
+    }
+}
+
 impl Engine {
     /// Daemon-side `custos.action.apply` for the L2a lease action. Run on a
     /// blocking worker because the SQLite transaction and file reads are
@@ -2849,9 +2937,13 @@ impl Engine {
         &self,
         params: CustosActionApplyParams,
     ) -> anyhow::Result<CustosActionReceipt> {
+        let now = unix_now();
+        if let Some(receipt) = reserve_daemon_action(self, &params, now).await? {
+            return Ok(receipt);
+        }
         let store = self.store.clone();
         let guard = (*self.custos_guard).clone();
-        tokio::task::spawn_blocking(move || apply(&store, &guard, params, unix_now()))
+        tokio::task::spawn_blocking(move || apply(&store, &guard, params, now))
             .await
             .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
             .map_err(anyhow::Error::from)
@@ -2865,59 +2957,68 @@ impl Engine {
         agent: &AgentService,
         params: CustosActionApplyParams,
     ) -> anyhow::Result<CustosActionReceipt> {
+        let now = unix_now();
+        if let Some(receipt) = reserve_daemon_action(self, &params, now).await? {
+            return Ok(receipt);
+        }
         match params.attestation.action_id.as_str() {
-            CUSTOS_ACTION_RPR_01 => self.custos_action_apply(params).await,
+            CUSTOS_ACTION_RPR_01 => {
+                let store = self.store.clone();
+                let guard = (*self.custos_guard).clone();
+                tokio::task::spawn_blocking(move || apply(&store, &guard, params, now))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
+                    .map_err(anyhow::Error::from)
+            }
             CUSTOS_ACTION_RPR_02 => {
                 let store = self.store.clone();
                 let guard = (*self.custos_guard).clone();
-                tokio::task::spawn_blocking(move || {
-                    apply_task_claim(&store, &guard, params, unix_now())
-                })
-                .await
-                .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
-                .map_err(anyhow::Error::from)
+                tokio::task::spawn_blocking(move || apply_task_claim(&store, &guard, params, now))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("CUSTOS action task failed: {error}"))?
+                    .map_err(anyhow::Error::from)
             }
-            CUSTOS_ACTION_RPR_03 => apply_run_reattach(self, agent, params, unix_now())
+            CUSTOS_ACTION_RPR_03 => apply_run_reattach(self, agent, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_RPR_05 => apply_task_retry(self, params, unix_now())
+            CUSTOS_ACTION_RPR_05 => apply_task_retry(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_RPR_04 => apply_projection_repair(self, params, unix_now())
+            CUSTOS_ACTION_RPR_04 => apply_projection_repair(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_RPR_06 => apply_scratch_cleanup(self, params, unix_now())
+            CUSTOS_ACTION_RPR_06 => apply_scratch_cleanup(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_RPR_07 => apply_process_restart(self, params, unix_now())
+            CUSTOS_ACTION_RPR_07 => apply_process_restart(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
             CUSTOS_ACTION_CTN_01 | CUSTOS_ACTION_CTN_02 => {
-                apply_session_action(self, agent, params, unix_now())
+                apply_session_action(self, agent, params, now)
                     .await
                     .map_err(anyhow::Error::from)
             }
-            CUSTOS_ACTION_CTN_03 => apply_process_stop(self, params, unix_now())
+            CUSTOS_ACTION_CTN_03 => apply_process_stop(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_CTN_04 => apply_worktree_quarantine(self, params, unix_now())
+            CUSTOS_ACTION_CTN_04 => apply_worktree_quarantine(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_CTN_05 => apply_merge_entry_quarantine(self, params, unix_now())
+            CUSTOS_ACTION_CTN_05 => apply_merge_entry_quarantine(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_CTN_06 => apply_project_dispatch_freeze(self, params, unix_now())
+            CUSTOS_ACTION_CTN_06 => apply_project_dispatch_freeze(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
-            CUSTOS_ACTION_REC_04 => apply_daemon_stop_sessions(self, agent, params, unix_now())
+            CUSTOS_ACTION_REC_04 => apply_daemon_stop_sessions(self, agent, params, now)
                 .await
                 .map_err(anyhow::Error::from),
             CUSTOS_ACTION_REC_03 => match &params.target {
-                CustosActionTarget::Daemon(_) => apply_daemon_safe_mode(self, params, unix_now())
+                CustosActionTarget::Daemon(_) => apply_daemon_safe_mode(self, params, now)
                     .await
                     .map_err(anyhow::Error::from),
                 CustosActionTarget::ProjectDispatch(_) => {
-                    apply_project_safe_mode(self, params, unix_now())
+                    apply_project_safe_mode(self, params, now)
                         .await
                         .map_err(anyhow::Error::from)
                 }
@@ -2925,7 +3026,7 @@ impl Engine {
                     target_mismatch("REC-03 requires a project_dispatch or daemon target").into(),
                 ),
             },
-            CUSTOS_ACTION_CTN_07 => apply_gui_lease_release(self, params, unix_now())
+            CUSTOS_ACTION_CTN_07 => apply_gui_lease_release(self, params, now)
                 .await
                 .map_err(anyhow::Error::from),
             other => Err(CustosActionError::new(
@@ -3173,7 +3274,10 @@ mod tests {
         current.key_history_generation = 1;
         assert!(verify_history_generation(&guard, &current).is_ok());
         current.key_history_generation = 0;
-        assert!(verify_history_generation(&guard, &current).is_ok());
+        assert!(
+            verify_history_generation(&guard, &current).is_err(),
+            "history initialized means a zero marker generation is a rollback/tamper"
+        );
 
         history.signature = Some(BASE64.encode([0u8; 64]));
         fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();

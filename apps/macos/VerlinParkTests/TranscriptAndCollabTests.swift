@@ -968,6 +968,42 @@ final class TranscriptAndCollabTests: XCTestCase {
             costBudgetUsd: nil
         )
     }
+
+    func testCollabGraphDeduplicatesDuplicateTaskAndAgentRowsInsteadOfTrapping() {
+        let duplicatePlan = TeamPlan(
+            goal: "dupes",
+            departments: [
+                PlanDepartment(
+                    name: "Platform",
+                    managerTitle: "Platform",
+                    profile: "coding",
+                    objective: "build",
+                    tokenBudget: nil,
+                    costBudgetUsd: nil
+                ),
+            ],
+            tasks: [task("a"), task("a")]
+        )
+        let duplicateAgents = [
+            agent(id: "leader", role: "leader", name: "Leader", status: "running"),
+            agent(id: "leader", role: "leader", name: "Leader copy", status: "running"),
+            agent(id: "worker", role: "worker", name: "Worker", parent: "leader", status: "running"),
+            agent(id: "worker", role: "worker", name: "Worker copy", parent: "leader", status: "running"),
+        ]
+        let layout = CollabGraphBuilder.build(
+            agents: duplicateAgents,
+            plan: duplicatePlan,
+            statuses: [:],
+            scheduled: [],
+            events: [],
+            sessionStatus: "running",
+            goal: "dupes",
+            mergeQueue: []
+        )
+        XCTAssertEqual(layout.nodes.filter { $0.id == "leader" }.count, 1)
+        XCTAssertEqual(layout.nodes.filter { $0.id == "worker" }.count, 1)
+        XCTAssertEqual(layout.nodes.filter { $0.taskID == "a" }.count, 1)
+    }
 }
 
 final class OrchestrationSurfaceTests: XCTestCase {

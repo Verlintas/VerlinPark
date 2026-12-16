@@ -48,6 +48,80 @@ pub struct CustosDaemonActionRequest {
 }
 
 impl Store {
+    /// Atomically reserve one CUSTOS action intent before any side effect.
+    ///
+    /// Returns `Ok(Some(receipt))` when the intent already completed with the
+    /// same action and target hash (safe replay), `Ok(None)` when this caller
+    /// owns the new reservation, and a typed error for a conflicting target or
+    /// a concurrent in-progress call. Duplicate concurrent callers never both
+    /// proceed to side effects.
+    pub fn reserve_custos_action_intent(
+        &self,
+        intent_id: &str,
+        action_id: &str,
+        target_hash: &str,
+        intent_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<CustosActionReceipt>, CustosActionStoreError> {
+        if target_hash.len() != 64
+            || !target_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CustosActionStoreError::TargetMismatch {
+                reason: "target hash is not lowercase SHA-256 hex".into(),
+            });
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(stored) = load_custos_receipt_tx(&tx, intent_id)? {
+            let same =
+                stored.receipt.action_id == action_id && stored.receipt.target_hash == target_hash;
+            if !same {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            tx.commit()?;
+            return Ok(Some(stored.receipt));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT action_id FROM custos_action_reservations WHERE intent_id = ?1",
+                params![intent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(reserved_action) = existing {
+            if reserved_action != action_id {
+                return Err(CustosActionStoreError::Replayed);
+            }
+            return Err(CustosActionStoreError::Internal(anyhow!(
+                "CUSTOS action intent is already in progress"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO custos_action_reservations
+             (intent_id, action_id, target_hash, intent_hash, created_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![intent_id, action_id, target_hash, intent_hash, now_unix],
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Release an in-progress reservation only when the action failed before
+    /// recording any terminal receipt or side effect.
+    pub fn release_custos_action_reservation(
+        &self,
+        intent_id: &str,
+    ) -> Result<(), CustosActionStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM custos_action_reservations WHERE intent_id = ?1",
+            params![intent_id],
+        )?;
+        Ok(())
+    }
+
     /// Record one project-scoped dispatch-freeze action (`CTN-06`). The
     /// containment row is written separately; this method is the idempotency
     /// receipt only.
@@ -409,5 +483,93 @@ mod receipt_tests {
         let remaining = store.list_custos_action_receipts(10, None).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].intent_id, "intent-3");
+    }
+
+    #[test]
+    fn concurrent_reservations_allow_exactly_one_owner() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.reserve_custos_action_intent(
+                    "intent-concurrent",
+                    "RPR-02",
+                    &"11".repeat(32),
+                    &"22".repeat(32),
+                    1_800_000_000,
+                )
+            }));
+        }
+        let mut reserved = 0;
+        let mut in_progress = 0;
+        let mut other = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(None) => reserved += 1,
+                Err(CustosActionStoreError::Internal(error))
+                    if error.to_string().contains("already in progress") =>
+                {
+                    in_progress += 1;
+                }
+                Ok(Some(_)) => other += 1,
+                Err(_) => other += 1,
+            }
+        }
+        assert_eq!(reserved, 1, "exactly one caller may reserve the intent");
+        assert_eq!(in_progress, 7);
+        assert_eq!(other, 0);
+        // A conflicting action for the same intent id still fails closed.
+        assert!(matches!(
+            store.reserve_custos_action_intent(
+                "intent-concurrent",
+                "RPR-03",
+                &"11".repeat(32),
+                &"22".repeat(32),
+                1_800_000_001,
+            ),
+            Err(CustosActionStoreError::Replayed)
+        ));
+        // Cleanly exercise replay using an allowed daemon action.
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        assert!(
+            store
+                .reserve_custos_action_intent(
+                    "intent-replay",
+                    "REC-03",
+                    &"33".repeat(32),
+                    &"44".repeat(32),
+                    1_800_000_000,
+                )
+                .unwrap()
+                .is_none()
+        );
+        store
+            .record_custos_daemon_action(&CustosDaemonActionRequest {
+                action_id: "REC-03".into(),
+                intent_id: "intent-replay".into(),
+                intent_hash: "44".repeat(32),
+                target_hash: "33".repeat(32),
+                status: "applied".into(),
+                postcondition: vp_protocol::custos::DAEMON_POSTCONDITION_SAFE_MODE.into(),
+                now_unix: 1_800_000_002,
+            })
+            .unwrap();
+        let replay = store
+            .reserve_custos_action_intent(
+                "intent-replay",
+                "REC-03",
+                &"33".repeat(32),
+                &"44".repeat(32),
+                1_800_000_003,
+            )
+            .unwrap()
+            .expect("terminal receipt replays");
+        assert_eq!(replay.intent_id, "intent-replay");
     }
 }

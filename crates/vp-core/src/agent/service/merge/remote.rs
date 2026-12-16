@@ -1,5 +1,22 @@
 use super::*;
 
+/// Removes a downloaded temporary bundle on every return path. Caller-provided
+/// bundle files are never guarded and are never deleted.
+struct TempBundleGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempBundleGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to remove temporary remote bundle");
+        }
+    }
+}
+
 impl AgentService {
     /// Import one remote branch through a bounded Git bundle, verify the
     /// imported commit locally, and enqueue it through the existing
@@ -16,7 +33,18 @@ impl AgentService {
     ) -> Result<RemoteIntegrationResult> {
         let session_id = params.session_id.clone();
         self.begin_operation(&session_id)?;
+        let previous = match self
+            .begin_persisted_operation_status(&session_id, "integrate a remote branch")
+            .await
+        {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.end_operation(&session_id);
+                return Err(error);
+            }
+        };
         let result = self.integrate_remote_inner(params, None).await;
+        self.restore_operation_status(&session_id, &previous).await;
         self.end_operation(&session_id);
         result
     }
@@ -25,7 +53,8 @@ impl AgentService {
     /// still checked against `bundle.sha256`, the bundle is still verified, and
     /// the imported head must still match `bundle.head`. This exists for
     /// offline/operator workflows and deterministic contract tests; the daemon
-    /// RPC always downloads through the helper first.
+    /// RPC always downloads through the helper first. A caller-provided bundle
+    /// is never deleted.
     pub async fn integrate_remote_bundle_file(
         &self,
         params: RemoteIntegrationParams,
@@ -34,9 +63,20 @@ impl AgentService {
     ) -> Result<RemoteIntegrationResult> {
         let session_id = params.session_id.clone();
         self.begin_operation(&session_id)?;
+        let previous = match self
+            .begin_persisted_operation_status(&session_id, "integrate a remote branch")
+            .await
+        {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.end_operation(&session_id);
+                return Err(error);
+            }
+        };
         let result = self
             .integrate_remote_inner(params, Some((bundle_path, bundle)))
             .await;
+        self.restore_operation_status(&session_id, &previous).await;
         self.end_operation(&session_id);
         result
     }
@@ -65,10 +105,27 @@ impl AgentService {
                 params.project_id
             );
         }
+        if session.status == "imported" {
+            anyhow::bail!("imported sessions are read-only archives");
+        }
         if session.status == "landed" {
             anyhow::bail!("session is already landed");
         }
-        crate::ensure_session_quiescent(&session, "integrate a remote branch")?;
+        // The outer entry point transitions the session to `running` for the
+        // full operation; accept that owned state while still rejecting any
+        // other active status.
+        if session.status != "running" {
+            crate::ensure_session_quiescent(&session, "integrate a remote branch")?;
+        }
+        // Fail closed on project/daemon merge containment before any remote
+        // helper call, download, event, or branch mutation.
+        self.engine
+            .ensure_custos_merge_allowed(
+                &session.id,
+                session.branch.as_deref().unwrap_or_default(),
+                None,
+            )
+            .await?;
         let host_config = self.engine.get_execution_host(&params.project_id).await?;
         let policy = self
             .engine
@@ -152,6 +209,7 @@ impl AgentService {
         .await?;
 
         let keep_import_refs = params.keep_import_refs.unwrap_or(policy.keep_import_refs);
+        let mut downloaded_guard = TempBundleGuard { path: None };
         let (bundle_path, mut bundle) = if let Some(downloaded) = downloaded {
             downloaded
         } else {
@@ -180,7 +238,10 @@ impl AgentService {
             )
             .await;
             match download {
-                Ok(download) => download,
+                Ok(download) => {
+                    downloaded_guard.path = Some(download.0.clone());
+                    download
+                }
                 Err(error) => {
                     let detail = truncate(&error.to_string());
                     emit(
@@ -269,7 +330,13 @@ impl AgentService {
             )
         })
         .await?;
-        let _ = tokio::fs::remove_file(&bundle_path).await;
+        // Only a temp file downloaded by this call is removed; caller-provided
+        // bundles are read-only inputs. Dropping the guard also cleans up
+        // every earlier error return above.
+        drop(std::mem::replace(
+            &mut downloaded_guard,
+            TempBundleGuard { path: None },
+        ));
         let imported = match imported {
             Ok(imported) => imported,
             Err(error) => {
@@ -330,24 +397,39 @@ impl AgentService {
             Ok(worktree) => worktree,
             Err(error) => {
                 if !keep_import_refs {
-                    let _ = tokio::task::spawn_blocking({
-                        let project_root = project_root.clone();
-                        let imported_ref = imported.imported_ref.clone();
-                        move || {
-                            remote_integration::prune_import_refs(
-                                &project_root,
-                                &[imported_ref],
-                                false,
-                            )
-                        }
+                    let root = project_root.clone();
+                    let reference = imported.imported_ref.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        remote_integration::prune_import_refs(&root, &[reference], false)
                     })
-                    .await?;
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(cleanup_error)) => {
+                            self.emit_cleanup_failure(
+                                &session.id,
+                                &event_spec,
+                                None,
+                                format!("ref prune failed: {cleanup_error}"),
+                            )
+                            .await;
+                        }
+                        Err(cleanup_error) => {
+                            self.emit_cleanup_failure(
+                                &session.id,
+                                &event_spec,
+                                None,
+                                format!("ref cleanup task failed: {cleanup_error}"),
+                            )
+                            .await;
+                        }
+                    }
                 }
                 return Err(error.into());
             }
         };
         let agent_name = truncate_to(&format!("Remote {}", bundle.branch), 60);
-        let agent = self
+        let agent = match self
             .engine
             .create_agent(
                 &session.id,
@@ -360,20 +442,60 @@ impl AgentService {
                     .map(|config| model_for(config, AgentRole::Worker))
                     .unwrap_or_else(|| "remote".to_string()),
             )
-            .await?;
-        self.engine
-            .set_agent_worktree(
-                &agent.id,
-                &remote_worktree.path.to_string_lossy(),
-                &remote_worktree.branch,
-            )
-            .await?;
-        self.engine
-            .set_agent_profile(&agent.id, AgentProfile::Coding.as_str())
-            .await?;
-        self.engine
-            .set_agent_task(&agent.id, params.task_id.clone(), None)
-            .await?;
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                if let Some(warning) = self
+                    .cleanup_remote_import(
+                        &project_root,
+                        &remote_worktree.path,
+                        &remote_worktree.branch,
+                        std::slice::from_ref(&imported.imported_ref),
+                        keep_import_refs,
+                    )
+                    .await
+                {
+                    self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let setup_result: Result<()> = async {
+            self.engine
+                .set_agent_worktree(
+                    &agent.id,
+                    &remote_worktree.path.to_string_lossy(),
+                    &remote_worktree.branch,
+                )
+                .await?;
+            self.engine
+                .set_agent_profile(&agent.id, AgentProfile::Coding.as_str())
+                .await?;
+            self.engine
+                .set_agent_task(&agent.id, params.task_id.clone(), None)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = setup_result {
+            let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+            if let Some(warning) = self
+                .cleanup_remote_import(
+                    &project_root,
+                    &remote_worktree.path,
+                    &remote_worktree.branch,
+                    std::slice::from_ref(&imported.imported_ref),
+                    keep_import_refs,
+                )
+                .await
+            {
+                self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                    .await;
+            }
+            return Err(error);
+        }
 
         let profile = AgentProfile::Coding;
         let manager_spec = AgentSpec {
@@ -459,9 +581,23 @@ impl AgentService {
             environment_caveat: remote_integration::environment_caveat().to_string(),
         };
         if policy.require_verifier {
-            let config = config
-                .as_ref()
-                .ok_or_else(|| anyhow!("agent provider is not configured"))?;
+            let Some(config) = config.as_ref() else {
+                let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+                if let Some(warning) = self
+                    .cleanup_remote_import(
+                        &project_root,
+                        &remote_worktree.path,
+                        &remote_worktree.branch,
+                        std::slice::from_ref(&imported.imported_ref),
+                        keep_import_refs,
+                    )
+                    .await
+                {
+                    self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                        .await;
+                }
+                return Err(anyhow!("agent provider is not configured"));
+            };
             let control = Arc::new(RunControl::new_operation());
             let budget = SessionBudget::new(
                 session.token_budget,
@@ -475,7 +611,7 @@ impl AgentService {
             .with_cost(session.cost_budget_usd, session.cost_spent_usd)
             .with_time(session.time_budget_secs)
             .with_unlimited_flag(self.engine.unlimited_flag(&session.id, session.unlimited));
-            let outcome = verify_worker(
+            let outcome = match verify_worker(
                 &self.engine,
                 config,
                 &session,
@@ -494,7 +630,27 @@ impl AgentService {
                 true,
                 &provenance,
             )
-            .await?;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+                    if let Some(warning) = self
+                        .cleanup_remote_import(
+                            &project_root,
+                            &remote_worktree.path,
+                            &remote_worktree.branch,
+                            std::slice::from_ref(&imported.imported_ref),
+                            keep_import_refs,
+                        )
+                        .await
+                    {
+                        self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                            .await;
+                    }
+                    return Err(error);
+                }
+            };
             verification.performed = true;
             match outcome {
                 VerificationOutcome::Approved(verdict) => {
@@ -506,14 +662,19 @@ impl AgentService {
                     verification.approved = Some(false);
                     verification.summary = Some(verdict.summary.clone());
                     self.engine.update_agent_status(&agent.id, "failed").await?;
-                    self.cleanup_remote_import(
-                        &project_root,
-                        &remote_worktree.path,
-                        &remote_worktree.branch,
-                        std::slice::from_ref(&imported.imported_ref),
-                        keep_import_refs,
-                    )
-                    .await;
+                    if let Some(warning) = self
+                        .cleanup_remote_import(
+                            &project_root,
+                            &remote_worktree.path,
+                            &remote_worktree.branch,
+                            std::slice::from_ref(&imported.imported_ref),
+                            keep_import_refs,
+                        )
+                        .await
+                    {
+                        self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                            .await;
+                    }
                     emit(
                         &self.engine,
                         &session.id,
@@ -538,14 +699,22 @@ impl AgentService {
                     .into());
                 }
                 VerificationOutcome::Cancelled => {
-                    self.cleanup_remote_import(
-                        &project_root,
-                        &remote_worktree.path,
-                        &remote_worktree.branch,
-                        std::slice::from_ref(&imported.imported_ref),
-                        keep_import_refs,
-                    )
-                    .await;
+                    self.engine
+                        .update_agent_status(&agent.id, "cancelled")
+                        .await?;
+                    if let Some(warning) = self
+                        .cleanup_remote_import(
+                            &project_root,
+                            &remote_worktree.path,
+                            &remote_worktree.branch,
+                            std::slice::from_ref(&imported.imported_ref),
+                            keep_import_refs,
+                        )
+                        .await
+                    {
+                        self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                            .await;
+                    }
                     return Err(RemoteIntegrationFailure::new(
                         ToolErrorCode::REMOTE_INTEGRATION_FAILED,
                         "remote verification was cancelled before enqueueing",
@@ -553,14 +722,20 @@ impl AgentService {
                     .into());
                 }
                 VerificationOutcome::BudgetExceeded(stop) => {
-                    self.cleanup_remote_import(
-                        &project_root,
-                        &remote_worktree.path,
-                        &remote_worktree.branch,
-                        std::slice::from_ref(&imported.imported_ref),
-                        keep_import_refs,
-                    )
-                    .await;
+                    self.engine.update_agent_status(&agent.id, "failed").await?;
+                    if let Some(warning) = self
+                        .cleanup_remote_import(
+                            &project_root,
+                            &remote_worktree.path,
+                            &remote_worktree.branch,
+                            std::slice::from_ref(&imported.imported_ref),
+                            keep_import_refs,
+                        )
+                        .await
+                    {
+                        self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                            .await;
+                    }
                     return Err(RemoteIntegrationFailure::new(
                         ToolErrorCode::REMOTE_INTEGRATION_FAILED,
                         format!("remote verification stopped: {}", stop.summary()),
@@ -568,14 +743,20 @@ impl AgentService {
                     .into());
                 }
                 VerificationOutcome::Error(error) => {
-                    self.cleanup_remote_import(
-                        &project_root,
-                        &remote_worktree.path,
-                        &remote_worktree.branch,
-                        std::slice::from_ref(&imported.imported_ref),
-                        keep_import_refs,
-                    )
-                    .await;
+                    self.engine.update_agent_status(&agent.id, "failed").await?;
+                    if let Some(warning) = self
+                        .cleanup_remote_import(
+                            &project_root,
+                            &remote_worktree.path,
+                            &remote_worktree.branch,
+                            std::slice::from_ref(&imported.imported_ref),
+                            keep_import_refs,
+                        )
+                        .await
+                    {
+                        self.emit_cleanup_failure(&session.id, &event_spec, None, warning)
+                            .await;
+                    }
                     return Err(RemoteIntegrationFailure::new(
                         ToolErrorCode::REMOTE_INTEGRATION_FAILED,
                         format!("remote verification failed: {error}"),
@@ -674,7 +855,7 @@ impl AgentService {
                 EffectState::Failed => {}
             }
         }
-        let entry = self
+        let entry = match self
             .engine
             .enqueue_merge_with_source(
                 &session.id,
@@ -687,8 +868,28 @@ impl AgentService {
                 Some(detail),
                 source,
             )
-            .await?;
-        let entry = self
+            .await
+        {
+            Ok(entry) => entry,
+            Err(error) => {
+                let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+                if let Some(warning) = self
+                    .cleanup_remote_import(
+                        &project_root,
+                        &remote_worktree.path,
+                        &remote_worktree.branch,
+                        std::slice::from_ref(&imported.imported_ref),
+                        keep_import_refs,
+                    )
+                    .await
+                {
+                    self.emit_cleanup_failure(&session.id, &worker_spec, None, warning)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let entry = match self
             .engine
             .set_merge_queue_verification(
                 &entry.id,
@@ -696,9 +897,30 @@ impl AgentService {
                 verification.summary.clone(),
                 Some(verification.environment_caveat.clone()),
             )
-            .await?
-            .unwrap_or(entry);
-        emit(
+            .await
+        {
+            Ok(Some(updated)) => updated,
+            Ok(None) => {
+                let detail = format!(
+                    "merge queue entry {} disappeared while recording verification",
+                    entry.id
+                );
+                self.settle_remote_entry_failed(&session.id, &worker_spec, &entry.id, &detail)
+                    .await;
+                return Err(anyhow!(detail));
+            }
+            Err(error) => {
+                let detail = truncate(&format!(
+                    "could not record remote verification on entry {}: {error:#}",
+                    entry.id
+                ));
+                self.settle_remote_entry_failed(&session.id, &worker_spec, &entry.id, &detail)
+                    .await;
+                let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = emit(
             &self.engine,
             &session.id,
             &worker_spec,
@@ -713,7 +935,17 @@ impl AgentService {
                 "attempt": entry.attempt,
             }),
         )
-        .await?;
+        .await
+        {
+            let detail = truncate(&format!(
+                "could not emit remote.integration.enqueued for entry {}: {error:#}",
+                entry.id
+            ));
+            self.settle_remote_entry_failed(&session.id, &worker_spec, &entry.id, &detail)
+                .await;
+            let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+            return Err(error);
+        }
         // The remote effect is the verified bundle import/enqueue: the remote
         // commit is now a durable queue identity. The local deterministic
         // merge is tracked by the merge queue and the `git_merge` receipt, so
@@ -743,7 +975,16 @@ impl AgentService {
             caveat: Some(remote_integration::environment_caveat().to_string()),
             ..Default::default()
         };
-        self.engine.record_settled_effect(accepted).await?;
+        if let Err(error) = self.engine.record_settled_effect(accepted).await {
+            let detail = truncate(&format!(
+                "could not record remote integration effect receipt for entry {}: {error:#}",
+                entry.id
+            ));
+            self.settle_remote_entry_failed(&session.id, &worker_spec, &entry.id, &detail)
+                .await;
+            let _ = self.engine.update_agent_status(&agent.id, "failed").await;
+            return Err(error);
+        }
         let integration_spec = AgentSpec {
             auto_approve: false,
             ..worker_spec
@@ -904,15 +1145,101 @@ impl AgentService {
         branch: &str,
         references: &[String],
         keep: bool,
-    ) {
+    ) -> Option<String> {
         let root = project_root.to_path_buf();
         let worktree_path = worktree_path.to_path_buf();
         let branch = branch.to_string();
         let references = references.to_vec();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = remote_integration::remove_remote_worktree(&root, &worktree_path, &branch);
-            let _ = remote_integration::prune_import_refs(&root, &references, keep);
+        match tokio::task::spawn_blocking(move || -> Option<String> {
+            let mut problems = Vec::new();
+            if !branch.is_empty()
+                && let Err(error) =
+                    remote_integration::remove_remote_worktree(&root, &worktree_path, &branch)
+            {
+                problems.push(format!("worktree cleanup failed: {error}"));
+            }
+            if let Err(error) = remote_integration::prune_import_refs(&root, &references, keep) {
+                problems.push(format!("ref prune failed: {error}"));
+            }
+            if problems.is_empty() {
+                None
+            } else {
+                Some(truncate(&problems.join("; ")))
+            }
         })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Some(format!("cleanup task failed: {error}")),
+        }
+    }
+
+    /// Record bounded cleanup-failure evidence instead of swallowing removal or
+    /// ref-prune errors.
+    pub(in crate::agent) async fn emit_cleanup_failure(
+        &self,
+        session_id: &str,
+        spec: &AgentSpec,
+        entry_id: Option<&str>,
+        warning: String,
+    ) {
+        if let Err(error) = emit(
+            &self.engine,
+            session_id,
+            spec,
+            "remote.integration.cleanup_failed",
+            json!({"entry_id": entry_id, "detail": truncate(&warning)}),
+        )
+        .await
+        {
+            tracing::warn!(%error, "failed to emit remote.integration.cleanup_failed");
+        }
+    }
+
+    /// Settle a remote queue row as failed after a post-enqueue failure and
+    /// emit bounded evidence. The imported worktree/ref are retained for an
+    /// explicit retry; the row is never left `queued`.
+    async fn settle_remote_entry_failed(
+        &self,
+        session_id: &str,
+        spec: &AgentSpec,
+        entry_id: &str,
+        detail: &str,
+    ) {
+        match self
+            .engine
+            .update_merge_queue_entry(entry_id, "failed", Some(truncate(detail)))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, entry_id, "failed to settle remote merge entry as failed");
+                let _ = self
+                    .engine
+                    .append_event(
+                        session_id,
+                        "merge_queue.status_write_failed",
+                        json!({
+                            "entry_id": entry_id,
+                            "intended_status": "failed",
+                            "detail": truncate(&format!("{error:#}")),
+                        }),
+                    )
+                    .await;
+            }
+        }
+        let _ = emit(
+            &self.engine,
+            session_id,
+            spec,
+            "integrator.finished",
+            json!({
+                "entry_id": entry_id,
+                "status": "failed",
+                "detail": truncate(detail),
+                "reason": "remote_post_enqueue_failure",
+            }),
+        )
         .await;
     }
 }

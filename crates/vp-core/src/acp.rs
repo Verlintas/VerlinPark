@@ -34,7 +34,7 @@ use vp_protocol::types::{
     AcpProbeCapabilities, AcpTransport, McpServer as ManagedMcpServer, McpTransport,
 };
 
-mod config;
+pub(crate) mod config;
 mod transport;
 
 pub use config::validate_agent_config;
@@ -571,7 +571,13 @@ async fn build_command(launch: &AcpLaunch) -> Result<tokio::process::Command> {
     // applied before the fixed scratch paths so an env entry cannot redirect
     // HOME/caches back into the real user state.
     for (key, value) in &launch.env {
-        command.env(key, value);
+        // RM-5: credential-like values are stored as `${ENV_VAR}` references
+        // and expanded only here, at spawn time, from the daemon environment.
+        let expanded = crate::acp::config::expand_env_references(value, |variable| {
+            std::env::var(variable).ok()
+        })
+        .with_context(|| format!("expanding ACP environment variable {key}"))?;
+        command.env(key, &expanded);
     }
     command
         .env("HOME", &home)

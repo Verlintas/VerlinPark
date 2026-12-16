@@ -90,11 +90,15 @@ impl Engine {
         let agents = {
             let mut event_agents = HashMap::new();
             let mut valid = true;
-            for event in data
-                .events
-                .iter()
-                .filter(|event| event.kind == "agent.snapshot" || event.kind == "agent.updated")
-            {
+            for event in data.events.iter().filter(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "agent.snapshot"
+                        | "agent.updated"
+                        | "agent.identity_binding"
+                        | "agent.workspace_binding"
+                )
+            }) {
                 let agent = if event.kind == "agent.snapshot" {
                     serde_json::from_value::<AgentRecord>(event.payload.clone())
                 } else {
@@ -419,10 +423,13 @@ impl Engine {
             return Ok(report);
         }
         let repair = Self::build_session_repair(&data)?;
+        let expected_seq = data.events.last().map(|event| event.seq).unwrap_or(0);
         let store = self.store.clone();
         let id = session_id.to_string();
-        tokio::task::spawn_blocking(move || store.repair_session_projections(&id, &repair))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            store.repair_session_projections_checked(&id, &repair, expected_seq)
+        })
+        .await??;
         let expected_usage = Self::expected_usage_entries(&data);
         let usage_store = self.store.clone();
         let usage_id = session_id.to_string();
