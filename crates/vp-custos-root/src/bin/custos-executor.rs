@@ -198,6 +198,14 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         return Err("--timeout-secs must be between 1 and 60".to_string());
     }
     let yes = take_switch(&mut args, "--yes");
+    let daemon_uid = take_optional(&mut args, "--daemon-uid")
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .map_err(|_| "--daemon-uid must be u32".to_string())
+        })
+        .transpose()?
+        .unwrap_or(0);
     let layout = parse_root(&mut args)?;
     reject_leftovers(&args)?;
     if !yes {
@@ -247,6 +255,7 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         let outcome = apply_local_daemon_restart(
             &layout,
             0,
+            daemon_uid,
             &record,
             &signed,
             &target,

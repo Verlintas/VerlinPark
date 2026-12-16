@@ -9,6 +9,12 @@
 - `REC-02` verified restore remains unimplemented and VM-gated; it is a
   destructive data-directory swap and is not claimed.
 - Rust workspace: 5,213 passed / 0 failed / 6 ignored.
+- VM drill (2026-12-16): disposable tart macOS Sequoia VM, ring installed via
+  SELFTEST-01 (82 checks), user LaunchAgent `com.verlinpark.daemon` for uid 501,
+  2-of-3 REC-01 applied as root: `daemon_restart_requested` receipt + audit,
+  daemon pid 1746 -> 1797, `state = running`. The drill fixed four bugs the
+  fake-runner test missed (owner uid, `--daemon-uid` parsing, launchctl form,
+  duplicate parse). REC-02 remains open/VM-gated.
 
 
 ## 2026-12-16 Release preflight (full) passed

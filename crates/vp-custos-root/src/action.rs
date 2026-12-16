@@ -393,9 +393,11 @@ pub fn apply_local_service_restart(
 /// it asks launchd for a fresh process (`kickstart -k`) rather than signaling a
 /// pid. The postcondition is `daemon_restart_requested`; health/new-pid checking
 /// remains an operator/VM postcondition, matching SELF-04.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_local_daemon_restart(
     layout: &RootLayout,
     expected_uid: u32,
+    owner_uid: u32,
     record: &InstallRecord,
     signed: &SignedIntent,
     target: &CustosActionTarget,
@@ -410,28 +412,17 @@ pub fn apply_local_daemon_restart(
         ));
     };
     const LABEL: &str = "com.verlinpark.daemon";
-    let domain = format!("gui/{expected_uid}/{LABEL}");
+    let domain = format!("gui/{owner_uid}/{LABEL}");
     runner
         .run(&CommandRequest::new(
             "/bin/launchctl",
-            vec![
-                "asuser".to_string(),
-                expected_uid.to_string(),
-                "kickstart".to_string(),
-                "-k".to_string(),
-                domain.clone(),
-            ],
+            vec!["kickstart".to_string(), "-k".to_string(), domain.clone()],
         ))
         .map_err(|error| ActionError::Runner(error.to_string()))?;
     runner
         .run(&CommandRequest::new(
             "/bin/launchctl",
-            vec![
-                "asuser".to_string(),
-                expected_uid.to_string(),
-                "print".to_string(),
-                domain.clone(),
-            ],
+            vec!["print".to_string(), domain.clone()],
         ))
         .map_err(|error| ActionError::Runner(error.to_string()))?;
     let receipt = CustosActionReceipt::new_scoped(

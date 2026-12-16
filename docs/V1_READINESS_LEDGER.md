@@ -1,5 +1,20 @@
 # VerlinPark V1 readiness ledger
 
+## CUSTOS REC-01 VM drill (2026-12-16)
+
+- Disposable `tart` macOS Sequoia VM; ring installed via
+  `scripts/custos-advanced-selftest.sh --skip-build --keep-installed` (82 checks).
+- User LaunchAgent `com.verlinpark.daemon` installed for uid 501; a 2-of-3
+  (core+warden) REC-01 intent applied as root reported
+  `daemon_restart_requested`, receipt + audit seq 3, and the daemon pid changed
+  1746 -> 1797 with `state = running`.
+- The drill found and fixed four defects the fake-runner test missed: root install
+  uid vs daemon owner uid, `--daemon-uid` parsed after leftover rejection,
+  `launchctl asuser ... kickstart` treating `kickstart` as an executable, and a
+  redundant `--daemon-uid` parse consuming the flag to 0.
+- REC-02 verified restore remains unimplemented and VM-gated.
+
+
 ## Release preflight (full) — 2026-12-16
 
 `scripts/release-preflight.sh full` passed on a clean tree (development version

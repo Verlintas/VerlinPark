@@ -1477,9 +1477,11 @@ fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
     let target = fixture.daemon_safe_mode();
     let signed = fixture.signed_intent_with(&target, REC_01, NOW - 10, NOW + 60);
     let runner = FakeRunner::new();
+    let owner_uid: u32 = 501;
     let outcome = apply_local_daemon_restart(
         &fixture.layout,
         fixture.uid,
+        owner_uid,
         &fixture.record,
         &signed,
         &target,
@@ -1494,28 +1496,14 @@ fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
         outcome.receipt.postcondition.as_deref(),
         Some(DAEMON_POSTCONDITION_RESTART_REQUESTED)
     );
-    let domain = format!("gui/{}/com.verlinpark.daemon", fixture.uid);
+    let domain = format!("gui/{owner_uid}/com.verlinpark.daemon");
     let calls = runner.calls();
     assert!(calls.iter().any(|call| {
         call.program == "/bin/launchctl"
-            && call.args
-                == vec![
-                    "asuser".to_string(),
-                    fixture.uid.to_string(),
-                    "kickstart".to_string(),
-                    "-k".to_string(),
-                    domain.clone(),
-                ]
+            && call.args == vec!["kickstart".to_string(), "-k".to_string(), domain.clone()]
     }));
     assert!(calls.iter().any(|call| {
-        call.program == "/bin/launchctl"
-            && call.args
-                == vec![
-                    "asuser".to_string(),
-                    fixture.uid.to_string(),
-                    "print".to_string(),
-                    domain.clone(),
-                ]
+        call.program == "/bin/launchctl" && call.args == vec!["print".to_string(), domain.clone()]
     }));
     let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
     assert_eq!(chain.entries, 1);

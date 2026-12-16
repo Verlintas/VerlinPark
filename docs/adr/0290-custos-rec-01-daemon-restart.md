@@ -17,10 +17,11 @@ Implement `REC-01` as a closed root-local action, mirroring `SELF-04`:
 - Add `CUSTOS_ACTION_REC_01 = "REC-01"`; the `Daemon` target accepts it and
   `RootAction::Rec01` is a local action (no daemon RPC).
 - `apply_local_daemon_restart` verifies the 2-of-3 intent, requires a `Daemon`
-  target, and runs
-  `launchctl asuser <uid> kickstart -k gui/<uid>/com.verlinpark.daemon`, then
-  `launchctl asuser <uid> print gui/<uid>/com.verlinpark.daemon`. It records a
-  `daemon_restart_requested` receipt and a hash-chained audit entry.
+  target, and runs `launchctl kickstart -k gui/<owner_uid>/com.verlinpark.daemon`
+  then `launchctl print ...` as root (root may target the GUI domain directly).
+  The daemon owner uid is a separate `--daemon-uid` input, not the root install
+  uid. It records a `daemon_restart_requested` receipt and a hash-chained audit
+  entry.
 - `custos-executor apply --action REC-01 --daemon ... --target ... --yes` and
   `custos-role sign --action REC-01` accept it. Arbitrary launchd labels are not
   targetable; the label is the fixed `com.verlinpark.daemon`.
@@ -38,3 +39,21 @@ data-destructive path.
   fake runner but not host-validated.
 - `REC-02` still requires the disposable-VM decision; V1 does not claim L4 is
   complete.
+
+## VM drill (2026-12-16)
+
+A disposable `tart` macOS Sequoia VM was cloned from
+`ghcr.io/cirruslabs/macos-sequoia-base` and the ring installed via
+`scripts/custos-advanced-selftest.sh --skip-build --keep-installed` (82 checks).
+The user LaunchAgent `com.verlinpark.daemon` was installed for uid 501, then a
+2-of-3 (core+warden) REC-01 intent was signed, combined, and applied:
+
+- receipt `status: requested`, `target_kind: daemon`,
+  `postcondition: daemon_restart_requested`, receipt + audit seq 3.
+- daemon pid changed 1746 -> 1797 and reported `state = running`.
+
+The drill found four defects that the fake-runner unit test did not: REC-01 used
+the root install uid instead of the daemon owner uid; `--daemon-uid` was parsed
+after leftover rejection; `launchctl asuser <uid> kickstart` treated `kickstart`
+as an executable; and a redundant `--daemon-uid` parse consumed the flag to 0.
+All four are fixed and the drill now passes. REC-02 remains open and VM-gated.
