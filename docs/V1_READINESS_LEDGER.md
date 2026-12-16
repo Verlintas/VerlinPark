@@ -1,5 +1,22 @@
 # VerlinPark V1 readiness ledger
 
+## Release preflight (full) — 2026-12-16
+
+`scripts/release-preflight.sh full` passed on a clean tree (development version
+0.1.0-dev, marketing 0.1.0; explicitly not a signed/notarized release):
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- Rust workspace: 5,212 passed / 0 failed / 6 ignored.
+- `swiftformat --lint` and `xcodebuild test` (805 passed).
+- Backup/restore drill: v1 ZIP + signed encrypted repository (no live provider).
+- `vp bench scale` PASS (100 tasks / 10-worker cap, 17/17 checks), `vp bench fault`
+  PASS (5/5 cases, 27/27 checks), `vp bench prompt-audit` PASS.
+- Release binaries built: verlinpadd, vp, custosd, custos, vp-remote-agent.
+
+This does not claim Developer ID signing/notarization, a DMG, a V1 tag, the 72h
+soak, or the live GUI acceptance.
+
+
 ## CUSTOS Presence real face embedding (2026-12-16)
 
 - Replaced the generic image descriptor with a real local ArcFace-R100 CoreML

@@ -1,5 +1,13 @@
 # VerlinPark 进度
 
+## 2026-12-16 Release preflight (full) passed
+
+- `scripts/release-preflight.sh full` on a clean tree: fmt/clippy clean, Rust
+  5,212 passed / 0 failed / 6 ignored, Swift 805 passed, backup/restore drill
+  (v1 ZIP + signed encrypted repository), bench scale/fault/prompt-audit PASS,
+  release binaries built. Explicitly not a signed/notarized release.
+
+
 ## 2026-12-16 CUSTOS Presence multi-face + V1-D05 recovery pause
 
 - Multi-person authorized faces: Keychain `authorized-faces-v1` stores JSON

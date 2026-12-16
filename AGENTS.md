@@ -444,6 +444,13 @@ per-face auto-contrast. Multiple authorized faces (up to 10) are stored in the
 an effect-blocked session under budget pressure (`recovery_blocked_effect_unknown`,
 ADR-0289). Tests: Swift 805; Rust 5,212.
 
+**Release preflight (2026-12-16).** `scripts/release-preflight.sh full` passed
+on a clean tree: fmt/clippy clean, Rust 5,212 passed / 0 failed / 6 ignored,
+Swift 805 passed, backup/restore drill (v1 ZIP + signed encrypted repository),
+`vp bench scale`/`fault`/`prompt-audit` PASS, and release binaries built. It is
+explicitly not a signed/notarized release; no DMG, V1 tag, 72h soak, or live GUI
+acceptance is claimed.
+
 ## Commands
 
 ```bash
