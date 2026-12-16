@@ -1,5 +1,18 @@
 # VerlinPark 进度
 
+## 2026-12-16 CUSTOS REC-02 v2 repository + anchor
+
+- REC-02 now supports a v2 encrypted repository restore (`--repository`,
+  `--snapshot`, `--passphrase-file`, optional `--keyring-dir`) in addition to a
+  v1 ZIP. The wrapper copies `backup-anchor.json` into the fresh directory before
+  restoring and never passes `--allow-rollback`.
+- VM drill: v2 gen-1 restore applied/restore_swapped (daemon 1103->1288, demo
+  restored); gen-2 backup; restoring older seq 1 was rejected
+  (`BACKUP_ROLLBACK_DETECTED`) and REC-02 failed closed with the original
+  restored; restoring seq 2 then succeeded (daemon -> 1544).
+- Rust workspace: 5,215 passed / 0 failed / 6 ignored.
+
+
 ## 2026-12-16 CUSTOS L4 REC-02 verified restore
 
 - Implemented `REC-02` as a root-local 2-of-3 action over `vp restore`: bootout,

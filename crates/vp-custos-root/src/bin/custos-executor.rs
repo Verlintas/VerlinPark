@@ -200,6 +200,10 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
     }
     let yes = take_switch(&mut args, "--yes");
     let backup_zip = take_optional(&mut args, "--backup-zip").map(PathBuf::from);
+    let repository = take_optional(&mut args, "--repository").map(PathBuf::from);
+    let snapshot = take_optional(&mut args, "--snapshot");
+    let passphrase_file = take_optional(&mut args, "--passphrase-file").map(PathBuf::from);
+    let keyring_dir = take_optional(&mut args, "--keyring-dir").map(PathBuf::from);
     let vp_binary = take_optional(&mut args, "--vp-binary").map(PathBuf::from);
     let plist = take_optional(&mut args, "--plist").map(PathBuf::from);
     let confirm_restore = take_switch(&mut args, "--confirm-restore");
@@ -257,18 +261,24 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if signed.payload.action_id == vp_protocol::custos::CUSTOS_ACTION_REC_02 {
-        let (Some(backup_zip), Some(vp_binary), Some(plist)) = (backup_zip, vp_binary, plist)
-        else {
-            return Err("REC-02 requires --backup-zip, --vp-binary, and --plist".to_string());
+        let (Some(vp_binary), Some(plist)) = (vp_binary, plist) else {
+            return Err("REC-02 requires --vp-binary and --plist".to_string());
         };
+        if backup_zip.is_some() == repository.is_some() {
+            return Err("REC-02 requires exactly one of --backup-zip or --repository".to_string());
+        }
         if !confirm_restore {
             return Err("REC-02 requires --confirm-restore".to_string());
         }
         let request = vp_custos_root::action::RestoreRequest {
             data_dir,
-            backup_zip,
             vp_binary,
             plist,
+            backup_zip,
+            repository,
+            snapshot,
+            passphrase_file,
+            keyring_dir,
         };
         let outcome = apply_local_verified_restore(
             &layout,

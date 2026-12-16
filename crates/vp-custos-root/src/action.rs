@@ -469,9 +469,14 @@ pub fn apply_local_daemon_restart(
 #[derive(Clone, Debug)]
 pub struct RestoreRequest {
     pub data_dir: std::path::PathBuf,
-    pub backup_zip: std::path::PathBuf,
     pub vp_binary: std::path::PathBuf,
     pub plist: std::path::PathBuf,
+    /// Exactly one of `backup_zip` or `repository` must be set.
+    pub backup_zip: Option<std::path::PathBuf>,
+    pub repository: Option<std::path::PathBuf>,
+    pub snapshot: Option<String>,
+    pub passphrase_file: Option<std::path::PathBuf>,
+    pub keyring_dir: Option<std::path::PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -496,8 +501,40 @@ pub fn apply_local_verified_restore(
     if !request.data_dir.is_dir() {
         return Err(ActionError::Target("REC-02 data dir is missing".into()));
     }
-    if !request.backup_zip.is_file() {
+    if request.backup_zip.is_some() == request.repository.is_some() {
+        return Err(ActionError::Target(
+            "REC-02 requires exactly one of backup zip or repository".into(),
+        ));
+    }
+    if let Some(zip) = &request.backup_zip
+        && !zip.is_file()
+    {
         return Err(ActionError::Target("REC-02 backup zip is missing".into()));
+    }
+    if let Some(repository) = &request.repository {
+        if !repository.is_dir() {
+            return Err(ActionError::Target(
+                "REC-02 backup repository is missing".into(),
+            ));
+        }
+        if request
+            .passphrase_file
+            .as_ref()
+            .is_none_or(|path| !path.is_file())
+        {
+            return Err(ActionError::Target(
+                "REC-02 repository restore requires a passphrase file".into(),
+            ));
+        }
+        if request
+            .snapshot
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(ActionError::Target(
+                "REC-02 repository restore requires a snapshot id".into(),
+            ));
+        }
     }
     if !request.vp_binary.is_file() {
         return Err(ActionError::Target("REC-02 vp binary is missing".into()));
@@ -542,16 +579,53 @@ pub fn apply_local_verified_restore(
         restart(runner);
         ActionError::Runner(format!("preserve corrupt data dir failed: {error}"))
     })?;
+    // Carry the current anti-rollback anchor into the fresh directory so
+    // `vp restore` still rejects an older repository generation. Without this
+    // the renamed-away data dir would hide the anchor and silently allow a
+    // rollback.
+    let anchor_source = original.join("backup-anchor.json");
+    if anchor_source.is_file() {
+        std::fs::create_dir_all(&fresh).map_err(|error| {
+            let _ = std::fs::rename(&original, &request.data_dir);
+            restart(runner);
+            ActionError::Runner(format!("prepare restore anchor failed: {error}"))
+        })?;
+        std::fs::copy(&anchor_source, fresh.join("backup-anchor.json")).map_err(|error| {
+            let _ = std::fs::rename(&original, &request.data_dir);
+            restart(runner);
+            ActionError::Runner(format!("copy restore anchor failed: {error}"))
+        })?;
+    }
+    let mut restore_args = vec![
+        "restore".to_string(),
+        "--data-dir".to_string(),
+        fresh.display().to_string(),
+        "--force".to_string(),
+    ];
+    if let Some(zip) = &request.backup_zip {
+        restore_args.push("--input".to_string());
+        restore_args.push(zip.display().to_string());
+    } else if let Some(repository) = &request.repository {
+        restore_args.push("--repository".to_string());
+        restore_args.push(repository.display().to_string());
+        if let Some(snapshot) = &request.snapshot {
+            restore_args.push("--snapshot".to_string());
+            restore_args.push(snapshot.clone());
+        }
+        if let Some(passphrase) = &request.passphrase_file {
+            restore_args.push("--passphrase-file".to_string());
+            restore_args.push(passphrase.display().to_string());
+        }
+        if let Some(keyring) = &request.keyring_dir {
+            restore_args.push("--keyring-dir".to_string());
+            restore_args.push(keyring.display().to_string());
+        }
+        // Deliberately no --allow-rollback: the local anchor must reject an
+        // older generation.
+    }
     let restore = runner.run(&CommandRequest::new(
         request.vp_binary.display().to_string(),
-        vec![
-            "restore".to_string(),
-            "--input".to_string(),
-            request.backup_zip.display().to_string(),
-            "--data-dir".to_string(),
-            fresh.display().to_string(),
-            "--force".to_string(),
-        ],
+        restore_args,
     ));
     if let Err(error) = restore {
         let _ = std::fs::rename(&original, &request.data_dir);

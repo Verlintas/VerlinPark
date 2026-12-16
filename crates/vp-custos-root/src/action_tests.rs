@@ -1473,6 +1473,70 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
 }
 
 #[test]
+fn rec_02_repository_restore_uses_passphrase_and_omits_rollback() {
+    let fixture = Fixture::new();
+    let target = fixture.daemon_safe_mode();
+    let signed = fixture.signed_intent_with(&target, REC_02, NOW - 10, NOW + 60);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).expect("data");
+    fs::write(data.join("verlinpark.db"), "corrupt").expect("corrupt db");
+    let fresh = temp.path().join(format!("data.restore-{NOW}"));
+    let fresh_for_handler = fresh.clone();
+    let runner = FakeRunner::with_handler(move |request| {
+        if request.args.iter().any(|arg| arg == "restore") {
+            let _ = fs::create_dir_all(&fresh_for_handler);
+            let _ = fs::write(fresh_for_handler.join("verlinpark.db"), "restored");
+        }
+        FakeResponse::ok(Vec::new())
+    });
+    fs::write(data.join("backup-anchor.json"), "anchor").expect("anchor");
+    let repository = temp.path().join("repo");
+    fs::create_dir_all(&repository).expect("repo");
+    let passphrase = temp.path().join("pass");
+    fs::write(&passphrase, "secret").expect("pass");
+    let vp = temp.path().join("vp");
+    fs::write(&vp, "#!/bin/sh\n").expect("vp");
+    let plist = temp.path().join("daemon.plist");
+    fs::write(&plist, "<plist/>").expect("plist");
+    let request = RestoreRequest {
+        data_dir: data.clone(),
+        vp_binary: vp,
+        plist,
+        backup_zip: None,
+        repository: Some(repository),
+        snapshot: Some("snap".to_string()),
+        passphrase_file: Some(passphrase),
+        keyring_dir: None,
+    };
+    apply_local_verified_restore(
+        &fixture.layout,
+        fixture.uid,
+        501,
+        &fixture.record,
+        &signed,
+        &target,
+        &request,
+        NOW,
+        &runner,
+    )
+    .expect("repository restore");
+    assert_eq!(
+        fs::read_to_string(data.join("backup-anchor.json")).expect("anchor"),
+        "anchor"
+    );
+    let calls = runner.calls();
+    let restore = calls
+        .iter()
+        .find(|call| call.args.iter().any(|arg| arg == "restore"))
+        .expect("restore call");
+    assert!(restore.args.contains(&"--repository".to_string()));
+    assert!(restore.args.contains(&"--passphrase-file".to_string()));
+    assert!(restore.args.contains(&"--snapshot".to_string()));
+    assert!(!restore.args.contains(&"--allow-rollback".to_string()));
+}
+
+#[test]
 fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
     let fixture = Fixture::new();
     let target = fixture.daemon_safe_mode();
@@ -1498,9 +1562,13 @@ fn rec_02_restores_into_a_fresh_dir_and_swaps_atomically() {
     fs::write(&plist, "<plist/>").expect("plist");
     let request = RestoreRequest {
         data_dir: data.clone(),
-        backup_zip: backup,
         vp_binary: vp,
         plist,
+        backup_zip: Some(backup),
+        repository: None,
+        snapshot: None,
+        passphrase_file: None,
+        keyring_dir: None,
     };
     let owner_uid: u32 = 501;
     let outcome = apply_local_verified_restore(

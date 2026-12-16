@@ -30,9 +30,12 @@ Implement `REC-02` as a root-local action over the existing `vp restore`:
 
 ## Limits
 
-- This slice restores a **v1 ZIP**. Wire-level support for a v2 signed/encrypted
-  repository (passphrase file, keyring, anchor/generation check) through the L4
-  wrapper is not yet added; `vp restore` itself supports it.
+- Restores a **v1 ZIP** or a **v2 encrypted repository** (`--repository`,
+  `--snapshot`, `--passphrase-file`, optional `--keyring-dir`). The wrapper
+  carries the data dir's `backup-anchor.json` into the fresh directory before
+  restoring, so `vp restore` still rejects an older generation; it never passes
+  `--allow-rollback`. A v3 signed repository works through the same `vp restore`
+  flags plus `--keyring-dir`, but was not separately drilled.
 - The restore runs as root before `chown`; `launchctl asuser` does not change the
   uid, which is why ownership is corrected explicitly.
 - Postcondition is `restore_swapped`; it does not prove application-level data
@@ -48,3 +51,25 @@ reported `applied` / `restore_swapped` (audit seq 4), preserved
 drill found two defects the unit test missed: a root-owned restored tree (`asuser`
 does not switch uid) and a missing `logs/` directory that made launchd exit 78
 `EX_CONFIG`; both are fixed.
+
+## v2 repository and anchor drill (2026-12-16)
+
+The same disposable VM was used to validate the v2 encrypted-repository path:
+
+- A v2 encrypted repository was created with a 0600 passphrase file (anchor
+  generation 1). A REC-02 repository restore of snapshot seq 1 was applied as
+  root (`applied` / `restore_swapped`, audit seq 3); the daemon restarted
+  (pid 1103 -> 1288) and `vp ping` / `vp projects` showed the restored `demo`.
+- A second backup produced generation 2. A REC-02 restore of the older seq 1
+  snapshot was then **rejected** by the anchor:
+  `backup rollback rejected: ... generation 1 is older than the local anchor
+  generation 2 [BACKUP_ROLLBACK_DETECTED]`. The action failed closed, restored
+  the corrupt original, restarted the daemon, and `vp ping` / `vp projects` still
+  showed `demo`.
+- Restoring the current seq 2 snapshot then succeeded again
+  (`applied` / `restore_swapped`, pid -> 1544), with the corrupt originals
+  preserved.
+
+The anchor is `backup-anchor.json` in the data directory; the wrapper copies it
+into the fresh directory before restoring so the renamed-away data dir cannot
+hide it. It remains local state, not remote attestation.
