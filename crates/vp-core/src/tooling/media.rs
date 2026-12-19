@@ -380,6 +380,17 @@ mod tests {
         assert_eq!(selected, vec!["two", "three"]);
         assert_eq!(select_pages(&pages, None).len(), 3);
     }
+
+    #[test]
+    fn helper_discovery_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("helper");
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!trusted_helper_path(&link));
+        assert!(trusted_helper_path(&target));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -638,11 +649,17 @@ fn which(program: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(program);
-        if candidate.is_file() {
+        if trusted_helper_path(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn trusted_helper_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
 }
 
 fn shell_quote(value: &str) -> String {
@@ -672,13 +689,13 @@ impl MediaTools {
     pub fn discover() -> Self {
         let ffprobe = std::env::var_os("VERLINPARK_FFPROBE")
             .map(PathBuf::from)
-            .filter(|path| path.is_file())
+            .filter(|path| trusted_helper_path(path))
             .or_else(|| which("ffprobe"));
         let ffmpeg = std::env::var_os("VERLINPARK_FFMPEG")
             .map(PathBuf::from)
-            .filter(|path| path.is_file())
+            .filter(|path| trusted_helper_path(path))
             .or_else(|| which("ffmpeg"));
-        let sips = if Path::new("/usr/bin/sips").is_file() {
+        let sips = if trusted_helper_path(Path::new("/usr/bin/sips")) {
             Some(PathBuf::from("/usr/bin/sips"))
         } else {
             which("sips")

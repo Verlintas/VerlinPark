@@ -2440,6 +2440,25 @@ pub(in crate::agent) async fn run_loop_body(
                             candidate.name
                         ));
                     }
+                    if let crate::permissions::ApprovalDecision::Allow { risk, reason } =
+                        &evaluation.decision
+                        && *risk >= RiskLevel::External
+                    {
+                        emit(
+                            engine,
+                            &session.id,
+                            spec,
+                            "permission.allowed",
+                            serde_json::json!({
+                                "tool": candidate.name,
+                                "tool_call_id": candidate.call_id,
+                                "risk": risk.as_str(),
+                                "reason": reason,
+                                "parallel": true,
+                            }),
+                        )
+                        .await?;
+                    }
                     if let Some(contract) = &run_contract {
                         let contract_spec = crate::contract::ContractCallSpec {
                             tool: &candidate.name,

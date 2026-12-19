@@ -156,6 +156,15 @@ final class CustosPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testModelUnavailableIsNotReportedAsActiveProtection() {
+        let model = CustosPresenceModel(faceStore: FakePresenceFaceStore())
+        model.testingActivate(enrollment: [[1, 0]])
+        model.testingSetState(.unavailable, failClosed: true)
+        XCTAssertEqual(model.stateWord, "UNAVAILABLE")
+        XCTAssertTrue(CustosPresenceModel.publishedLocked(state: .unavailable, failClosedActive: true))
+    }
+
+    @MainActor
     func testStateWriteFailureIsSurfacedNotSwallowed() throws {
         let previous = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"]
         let tempFile = FileManager.default.temporaryDirectory

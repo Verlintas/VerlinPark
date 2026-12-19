@@ -421,7 +421,9 @@ fn status_with_uid(
     uid: u32,
 ) -> Result<RoleAgentStatus> {
     let plist_path = paths.plist_path(role);
-    let installed = plist_path.is_file();
+    let installed = fs::symlink_metadata(&plist_path)
+        .map(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false);
     let target = service_target(uid, role);
     let domain = gui_domain(uid);
 

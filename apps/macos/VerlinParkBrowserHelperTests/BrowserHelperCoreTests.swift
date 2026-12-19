@@ -215,4 +215,34 @@ final class BrowserHelperCoreTests: XCTestCase {
         XCTAssertEqual(HelperError.denied("x").code, "URL_DENIED")
         XCTAssertEqual(HelperError.timeout("x").code, "TIMEOUT")
     }
+
+    func testRefActionRejectsMissingAndStaleSnapshotGeneration() {
+        XCTAssertThrowsError(
+            try validateSnapshotGeneration(action: "click", params: [:], currentGeneration: 3)
+        ) { error in
+            XCTAssertEqual((error as? HelperError)?.code, "INVALID_ARGUMENT")
+        }
+        XCTAssertThrowsError(
+            try validateSnapshotGeneration(
+                action: "click",
+                params: ["snapshot_generation": 2],
+                currentGeneration: 3
+            )
+        ) { error in
+            XCTAssertEqual((error as? HelperError)?.code, "STALE_REF")
+        }
+    }
+
+    func testRefActionAcceptsMatchingSnapshotGeneration() throws {
+        XCTAssertNoThrow(
+            try validateSnapshotGeneration(
+                action: "type",
+                params: ["snapshot_generation": 4],
+                currentGeneration: 4
+            )
+        )
+        XCTAssertNoThrow(
+            try validateSnapshotGeneration(action: "snapshot", params: [:], currentGeneration: 4)
+        )
+    }
 }

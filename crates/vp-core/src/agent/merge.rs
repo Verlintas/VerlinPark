@@ -476,6 +476,19 @@ pub(super) async fn run_integration_command(
     worktree: PathBuf,
     command: String,
 ) -> Result<String> {
+    run_integration_command_with_context(engine, project, session, worktree, command, None, None)
+        .await
+}
+
+async fn run_integration_command_with_context(
+    engine: &Engine,
+    project: &Project,
+    session: &Session,
+    worktree: PathBuf,
+    command: String,
+    agent_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<String> {
     let policy = engine.get_shell_policy(&project.id).await?;
     let cache_policy = engine.get_test_cache_policy(&project.id).await?;
     let mut cache_key = None;
@@ -591,15 +604,26 @@ pub(super) async fn run_integration_command(
         read_jail: policy.read_jail,
         git_branch: session.branch.clone(),
         remote: None,
-        session_id: None,
-        agent_id: None,
-        task_id: None,
-        process_supervisor: None,
+        session_id: Some(session.id.clone()),
+        agent_id: agent_id.map(str::to_string),
+        task_id: task_id.map(str::to_string),
+        process_supervisor: Some(Arc::clone(engine.process_supervisor())),
         test_cache: None,
     };
-    let (exit, text) =
-        crate::tools::run_sandboxed_login_shell(&context, &command, Duration::from_secs(300))
-            .await?;
+    const HARD_TIMEOUT: Duration = Duration::from_secs(900);
+    let token = crate::preemption::current_token();
+    let timeout = token
+        .as_ref()
+        .and_then(|token| token.deadline())
+        .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        .map(|remaining| remaining.min(HARD_TIMEOUT))
+        .unwrap_or(HARD_TIMEOUT);
+    let (exit, text) = if let Some(token) = token {
+        let run = crate::tools::run_sandboxed_login_shell(&context, &command, timeout);
+        token.scoped(run).await?
+    } else {
+        crate::tools::run_sandboxed_login_shell(&context, &command, timeout).await?
+    };
     let text = truncate(&text);
     if let (Some(access), Some(key), Some(hash), Some(generation)) =
         (cache_access, cache_key, inputs_hash, impact_generation)
@@ -1698,12 +1722,14 @@ pub(super) async fn process_merge_entry_fenced(
     let check_result = match check_result {
         Ok(()) => {
             if let Some(command) = integration_command {
-                let command_result = run_integration_command(
+                let command_result = run_integration_command_with_context(
                     engine,
                     &project,
                     session,
                     spec.session_worktree.clone(),
                     command.to_string(),
+                    Some(&spec.id),
+                    entry.task_id.as_deref(),
                 )
                 .await;
                 let post_state = verify_integration_command_post_state(
@@ -2034,10 +2060,11 @@ impl Drop for VerificationCheckout {
 /// Verifier isolation model (MG-11): the Verifier runs in a disposable
 /// detached clone of the exact commit. Tool-layer authorization already
 /// restricts `process` to inspection actions and `local_http` to GET/HEAD and
-/// denies `remote_exec`; `shell` and `run_project_task` intentionally remain
-/// because verification must be able to run checks. After the run, the guard
-/// below rejects any HEAD move, tracked edit, or untracked file, and the clone
-/// is discarded (with the verify-checkout sweeper as cleanup fallback).
+/// denies `remote_exec`; `shell` and `run_project_task` remain available for
+/// checks and currently use the normal project shell policy. They can therefore
+/// read with daemon-user authority and use project-permitted network. After the
+/// run, the guard below rejects any HEAD move, tracked edit, or untracked file,
+/// and the clone is discarded (with the verify-checkout sweeper as fallback).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_worker(
     engine: &Engine,

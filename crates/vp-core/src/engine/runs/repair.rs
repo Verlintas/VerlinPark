@@ -153,33 +153,42 @@ impl Engine {
         };
 
         let questions = {
-            let mut latest = HashMap::new();
-            let mut valid = true;
-            for event in data.events.iter().filter(|event| {
-                matches!(
-                    event.kind.as_str(),
-                    "question.requested"
-                        | "question.answered"
-                        | "question.cancelled"
-                        | "question.expired"
-                )
-            }) {
-                match serde_json::from_value::<Question>(event.payload.clone()) {
-                    Ok(question) => {
-                        latest.insert(question.id.clone(), question);
-                    }
-                    Err(_) => {
-                        valid = false;
-                        break;
+            if !data.questions.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("question."))
+            {
+                None
+            } else {
+                let mut latest = HashMap::new();
+                let mut valid = true;
+                for event in data.events.iter().filter(|event| {
+                    matches!(
+                        event.kind.as_str(),
+                        "question.requested"
+                            | "question.answered"
+                            | "question.cancelled"
+                            | "question.expired"
+                    )
+                }) {
+                    match serde_json::from_value::<Question>(event.payload.clone()) {
+                        Ok(question) => {
+                            latest.insert(question.id.clone(), question);
+                        }
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if valid {
-                let mut items = latest.into_values().collect::<Vec<_>>();
-                items.sort_by(|left, right| left.created_at.cmp(&right.created_at));
-                Some(items)
-            } else {
-                None
+                if valid {
+                    let mut items = latest.into_values().collect::<Vec<_>>();
+                    items.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+                    Some(items)
+                } else {
+                    None
+                }
             }
         };
 
@@ -224,7 +233,17 @@ impl Engine {
         let expected_artifacts = Self::expected_artifacts(data);
         let all_full = expected_artifacts.iter().all(|expected| expected.full);
         let mut artifact_warnings = Vec::new();
-        let artifacts = if all_full {
+        let artifacts = if !data.artifacts.is_empty()
+            && !data.events.iter().any(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "artifact.published"
+                        | "artifact.version_published"
+                        | "artifact.version_restored"
+                )
+            }) {
+            None
+        } else if all_full {
             Some(
                 expected_artifacts
                     .iter()
@@ -329,10 +348,48 @@ impl Engine {
             },
             memory_conflicts: Some(replay_memory_conflicts(&data.events)),
             questions,
-            progress: Self::expected_progress(data),
-            tasks: Self::expected_tasks(data),
-            steering: Some(replay_steering(&data.events)),
-            continuations: Some(replay_continuations(&data.events)),
+            progress: if !data.progress.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind == "progress.round")
+            {
+                None
+            } else {
+                Self::expected_progress(data)
+            },
+            tasks: if !data.tasks.is_empty()
+                && !data.events.iter().any(|event| {
+                    event.kind.starts_with("plan_task.")
+                        || matches!(
+                            event.kind.as_str(),
+                            "team_plan.submitted" | "team_plan.revised"
+                        )
+                }) {
+                None
+            } else {
+                Self::expected_tasks(data)
+            },
+            steering: if !data.steering.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("steering."))
+            {
+                None
+            } else {
+                Some(replay_steering(&data.events))
+            },
+            continuations: if !data.continuations.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("session.continuation."))
+            {
+                None
+            } else {
+                Some(replay_continuations(&data.events))
+            },
             gates: if !data.events.iter().any(|event| {
                 matches!(
                     event.kind.as_str(),
@@ -357,13 +414,31 @@ impl Engine {
                     None => None,
                 }
             },
-            recoveries: Some(crate::orchestration::recoveries_from_events(&data.events)),
+            recoveries: if !data.recoveries.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("orchestration.recovery_"))
+            {
+                None
+            } else {
+                Some(crate::orchestration::recoveries_from_events(&data.events))
+            },
             runs: journal.as_ref().map(|value| value.0.clone()),
             run_steps: journal.as_ref().map(|value| value.1.clone()),
             run_checkpoints: journal.as_ref().map(|value| value.2.clone()),
             context_checkpoints,
             supervised_processes: processes,
-            test_results: Some(crate::test_cache::results_from_events(&data.events)),
+            test_results: if !data.test_results.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("test_cache."))
+            {
+                None
+            } else {
+                Some(crate::test_cache::results_from_events(&data.events))
+            },
             remote_test_evidence: {
                 let expected = Self::expected_remote_test_evidence(data);
                 expected.filter(|rows| !rows.is_empty() || data.remote_test_evidence.is_empty())
@@ -475,31 +550,54 @@ impl Engine {
             usage_store.replace_usage_ledger(&usage_id, &expected_usage)
         })
         .await??;
-        let expected_notes = crate::orchestration::coordination_notes(&data.events);
-        let expected_decisions = crate::orchestration::decisions_from_events(&data.events);
-        let expected_scaling = crate::scaling::decisions_from_events(&data.events);
-        let expected_recoveries = crate::orchestration::recoveries_from_events(&data.events);
+        let expected_notes = data
+            .events
+            .iter()
+            .any(|event| event.kind.starts_with("coordination."))
+            .then(|| crate::orchestration::coordination_notes(&data.events));
+        let expected_decisions = data
+            .events
+            .iter()
+            .any(|event| event.kind == "orchestration.decision")
+            .then(|| crate::orchestration::decisions_from_events(&data.events));
+        let expected_scaling = data
+            .events
+            .iter()
+            .any(|event| event.kind.starts_with("scaling."))
+            .then(|| crate::scaling::decisions_from_events(&data.events));
+        let expected_recoveries = data
+            .events
+            .iter()
+            .any(|event| event.kind.starts_with("orchestration.recovery_"))
+            .then(|| crate::orchestration::recoveries_from_events(&data.events));
         let projection_store = self.store.clone();
         let projection_id = session_id.to_string();
         let projection_events = data.events.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            projection_store.replace_coordination_notes(
-                &projection_id,
-                &expected_notes,
-                &projection_events,
-            )?;
-            projection_store.replace_orchestration_decisions(
-                &projection_id,
-                &expected_decisions,
-                &projection_events,
-            )?;
-            projection_store.replace_scaling_decisions(
-                &projection_id,
-                &expected_scaling,
-                &projection_events,
-            )?;
-            projection_store
-                .replace_orchestration_recoveries(&projection_id, &expected_recoveries)?;
+            if let Some(expected) = expected_notes {
+                projection_store.replace_coordination_notes(
+                    &projection_id,
+                    &expected,
+                    &projection_events,
+                )?;
+            }
+            if let Some(expected) = expected_decisions {
+                projection_store.replace_orchestration_decisions(
+                    &projection_id,
+                    &expected,
+                    &projection_events,
+                )?;
+            }
+            if let Some(expected) = expected_scaling {
+                projection_store.replace_scaling_decisions(
+                    &projection_id,
+                    &expected,
+                    &projection_events,
+                )?;
+            }
+            if let Some(expected) = expected_recoveries {
+                projection_store.replace_orchestration_recoveries(&projection_id, &expected)?;
+            }
             Ok(())
         })
         .await??;

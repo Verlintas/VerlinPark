@@ -1120,19 +1120,23 @@ final class CustosPresenceModel {
             return
         }
         refreshCameraAuthorization()
+        CustosFaceEmbedder.shared.reloadModel()
+        if !camera.modelAvailable {
+            camera.stop()
+            state = .unavailable
+            failClosedActive = true
+            lastError = "Face-embedding model not installed. Presence remains unavailable until FaceEmbedding.mlmodelc is installed under Application Support/VerlinPark/models."
+            statusLine = "Unavailable: the face model is missing, so Presence cannot claim active protection."
+            publishState()
+            return
+        }
         state = .active
         failClosedActive = false
         unknownSince = nil
         enabledAt = Date()
-        CustosFaceEmbedder.shared.reloadModel()
-        if !camera.modelAvailable {
-            lastError = "Face-embedding model not installed. Presence cannot recognize faces; put FaceEmbedding.mlmodelc under Application Support/VerlinPark/models."
-            statusLine = "Active, but the face-embedding model is missing. Face locking is unavailable."
-        } else {
-            statusLine = hasEnrollment
-                ? "Active. Watching for unauthorized faces."
-                : "Active, but no authorized face is enrolled. Enroll to enable locking."
-        }
+        statusLine = hasEnrollment
+            ? "Active. Watching for unauthorized faces."
+            : "Active, but no authorized face is enrolled. Enroll to enable locking."
         publishState()
         startHeartbeat()
         startCameraWatchdog()

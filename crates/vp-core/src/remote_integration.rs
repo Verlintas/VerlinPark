@@ -583,6 +583,18 @@ pub fn parse_bundle_heads(output: &str) -> Vec<BundleHead> {
         .collect()
 }
 
+fn unique_head_for_commit<'a>(heads: &'a [BundleHead], commit: &str) -> Option<&'a BundleHead> {
+    let mut matches = heads
+        .iter()
+        .filter(|head| head.commit.eq_ignore_ascii_case(commit));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
 /// Verify the bundle, match its advertised head, and fetch exactly that commit
 /// into a private ref. The session branch is never referenced.
 #[derive(Debug, Clone)]
@@ -673,10 +685,7 @@ pub fn import_bundle(
         )
     })?;
     let heads = parse_bundle_heads(&heads_output);
-    let Some(head) = heads
-        .iter()
-        .find(|head| head.commit.eq_ignore_ascii_case(&expected_head))
-    else {
+    let Some(head) = unique_head_for_commit(&heads, &expected_head) else {
         let advertised = heads
             .iter()
             .map(|head| head.commit.as_str())
@@ -1666,6 +1675,14 @@ mod tests {
         assert_eq!(pruned, 0);
         assert!(import_ref_exists(project.path(), &imported.imported_ref));
         let _ = dir;
+    }
+
+    #[test]
+    fn duplicate_bundle_heads_for_expected_commit_fail_closed() {
+        let heads = parse_bundle_heads(
+            "0123456789abcdef0123456789abcdef01234567 refs/heads/main\n0123456789abcdef0123456789abcdef01234567 refs/heads/alias\n",
+        );
+        assert!(unique_head_for_commit(&heads, &heads[0].commit).is_none());
     }
 
     #[test]

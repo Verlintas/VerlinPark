@@ -182,6 +182,13 @@ pub fn call_apply(
     {
         return Err(ActionClientError::InvalidReceipt);
     }
+    if receipt.action_id != params.attestation.action_id
+        || receipt.intent_id != params.attestation.intent_id
+        || receipt.target_hash != params.attestation.target_hash
+        || receipt.session_id != params.target.session_id()
+    {
+        return Err(ActionClientError::InvalidReceipt);
+    }
     Ok(receipt)
 }
 
@@ -547,6 +554,37 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("CUSTOS_TARGET_LIVE") || text.contains("denied"));
         assert!(!text.contains("secret-token"));
+    }
+
+    #[test]
+    fn call_apply_rejects_receipts_for_another_request() {
+        for field in ["action_id", "intent_id", "target_hash", "session_id"] {
+            let mut value = receipt_json();
+            value[field] = Value::String("another-request".into());
+            let body = serde_json::to_vec(&RpcResponse::success(
+                Some(Value::String("custos-action".into())),
+                value,
+            ))
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            let mut response = response;
+            response.extend_from_slice(&body);
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let port = spawn_server(response, captured);
+            assert!(matches!(
+                call_apply(
+                    &TcpDaemonTransport,
+                    &discovery(port, "secret-token"),
+                    &params(),
+                    Duration::from_secs(2)
+                ),
+                Err(ActionClientError::InvalidReceipt)
+            ));
+        }
     }
 
     #[test]

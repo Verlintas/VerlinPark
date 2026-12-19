@@ -627,6 +627,7 @@ pub fn read_discovery_for_owner(
     data_dir: &Path,
     expected_uid: u32,
 ) -> Result<Discovery, ActionError> {
+    crate::layout::validate_parent_components(data_dir)?;
     let dir_meta = fs::symlink_metadata(data_dir).map_err(|source| ActionError::Io {
         path: data_dir.to_path_buf(),
         source,
@@ -1202,9 +1203,9 @@ fn verify_launchctl_print_running_for(
     previous_pid: Option<u32>,
 ) -> Result<(), ActionError> {
     if output.stdout.is_empty() {
-        // Test/fake runners commonly return empty stdout; a non-empty print
-        // result must show the expected service identity and a live process.
-        return Ok(());
+        return Err(ActionError::Runner(
+            "launchctl print postcondition returned empty stdout".into(),
+        ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     if !text.contains(expected_identity) {

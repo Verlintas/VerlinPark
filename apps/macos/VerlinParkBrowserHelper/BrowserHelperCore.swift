@@ -37,6 +37,40 @@ extension HelperError {
     static func timeout(_ message: String) -> HelperError {
         HelperError(code: "TIMEOUT", message: message)
     }
+
+    static func staleReference(expected: UInt64, current: UInt64) -> HelperError {
+        HelperError(
+            code: "STALE_REF",
+            message: "snapshot generation \(expected) is stale; current generation is \(current)"
+        )
+    }
+}
+
+/// Ref-bearing browser actions must be checked in the helper as well as in the
+/// daemon. This keeps a queued or independently-issued helper request from
+/// acting on refs from an older DOM snapshot.
+func validateSnapshotGeneration(
+    action: String,
+    params: [String: Any],
+    currentGeneration: UInt64
+) throws {
+    guard ["click", "type", "press", "select"].contains(action) else { return }
+    guard let raw = params["snapshot_generation"] else {
+        throw HelperError.invalid("snapshot_generation is required for browser \(action)")
+    }
+    let expected: UInt64? = if let value = raw as? UInt64 {
+        value
+    } else if let value = raw as? NSNumber, value.int64Value >= 0 {
+        UInt64(value.int64Value)
+    } else {
+        nil
+    }
+    guard let expected else {
+        throw HelperError.invalid("snapshot_generation must be a non-negative integer")
+    }
+    guard expected == currentGeneration else {
+        throw HelperError.staleReference(expected: expected, current: currentGeneration)
+    }
 }
 
 final class ConsoleRing {

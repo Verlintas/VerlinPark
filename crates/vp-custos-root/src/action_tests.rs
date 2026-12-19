@@ -1451,7 +1451,7 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
     let fixture = Fixture::new();
     let target = fixture.service();
     let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
-    let runner = FakeRunner::new();
+    let runner = fake_restart_runner();
     let outcome = apply_local_service_restart(
         &fixture.layout,
         fixture.uid,
@@ -1494,6 +1494,23 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
         parse_target_json(&serde_json::to_string(&target).unwrap()).unwrap(),
         target
     );
+}
+
+fn fake_restart_runner() -> FakeRunner {
+    let prints = std::sync::atomic::AtomicUsize::new(0);
+    FakeRunner::with_handler(move |request| {
+        if request.args.first().map(String::as_str) == Some("print") {
+            let pid = 100 + prints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return FakeResponse::ok(
+                format!(
+                    "{} = {{\n state = running\n pid = {pid}\n}}\n",
+                    request.args[1]
+                )
+                .into_bytes(),
+            );
+        }
+        FakeResponse::ok(Vec::new())
+    })
 }
 
 fn fake_restore_runner() -> FakeRunner {
@@ -1647,7 +1664,7 @@ fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
     let hash =
         crate::action::daemon_restart_target_hash(&target, owner_uid).expect("REC-01 binding");
     let signed = fixture.signed_intent_with_hash(REC_01, &hash, NOW - 10, NOW + 60);
-    let runner = FakeRunner::new();
+    let runner = fake_restart_runner();
     let outcome = apply_local_daemon_restart(
         &fixture.layout,
         fixture.uid,
@@ -1905,7 +1922,7 @@ fn local_actions_reject_replayed_intent_without_second_side_effect() {
     let fixture = Fixture::new();
     let target = fixture.service();
     let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
-    let runner = FakeRunner::new();
+    let runner = fake_restart_runner();
     apply_local_service_restart(
         &fixture.layout,
         fixture.uid,
@@ -2172,6 +2189,25 @@ fn self_04_rejects_wrong_service_identity_or_stopped_state() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn self_04_rejects_empty_launchctl_print_output() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let runner = FakeRunner::with_handler(|_| FakeResponse::ok(Vec::new()));
+    let error = apply_local_service_restart(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect_err("empty launchctl output must fail closed");
+    assert!(error.to_string().contains("empty stdout"), "{error}");
 }
 
 #[test]

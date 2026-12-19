@@ -515,7 +515,7 @@ impl BrowserManager {
             });
         }
 
-        let params = match self.params_for(&action, target, &input) {
+        let mut params = match self.params_for(&action, target, &input) {
             Ok(params) => params,
             Err(error) => {
                 return Ok(ToolOutput::error_structured(
@@ -528,6 +528,18 @@ impl BrowserManager {
                 ));
             }
         };
+        if action == "snapshot" {
+            // The helper owns a second, authoritative generation counter. The
+            // daemon's next generation must be sent on every snapshot so the
+            // two counters cannot silently diverge.
+            params["snapshot_generation"] = json!(self.snapshot_generation(&key).saturating_add(1));
+        } else if matches!(action.as_str(), "click" | "type" | "press" | "select") {
+            let expected = input
+                .get("snapshot_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| self.snapshot_generation(&key));
+            params["snapshot_generation"] = json!(expected);
+        }
         if matches!(action.as_str(), "click" | "type" | "press" | "select")
             && let Some(requested) = input.get("snapshot_generation").and_then(Value::as_u64)
         {

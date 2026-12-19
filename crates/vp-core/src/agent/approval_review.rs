@@ -1170,6 +1170,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_literal_leader_is_a_root_only_with_unambiguous_same_session_lineage() {
+        let mut agents = vec![
+            agent("manager", "manager", Some("leader")),
+            agent("worker", "worker", Some("manager")),
+        ];
+        assert_eq!(
+            select_supervisor(&agents, "worker").unwrap().agent_id,
+            "manager"
+        );
+        agents.push(agent("other-leader", "leader", None));
+        agents.push(agent("third-leader", "leader", None));
+        assert!(select_supervisor(&agents, "worker").is_none());
+        agents.pop();
+        agents.pop();
+        agents[0].session_id = "other-session".into();
+        assert!(select_supervisor(&agents, "worker").is_none());
+    }
+
+    #[test]
     fn supervisor_resolution_reason_is_bounded_and_redacted() {
         let reason = sanitize_review_reason(&format!(
             "token=sk_live_abcdefgh1234 {}",
@@ -1209,6 +1228,8 @@ mod tests {
             r#"{"decision":"approve","reason":" "}"#,
             r#"prose {"decision":"approve","reason":"ok"}"#,
             r#"{"decision":"approve","decision":"deny","reason":"ok"}"#,
+            r#"{"decision":"approve","reason":"ok","extra":true}"#,
+            r#"{"decision":"approve","reason":""}"#,
         ] {
             assert!(parse_review_reply(invalid).is_none(), "{invalid}");
         }

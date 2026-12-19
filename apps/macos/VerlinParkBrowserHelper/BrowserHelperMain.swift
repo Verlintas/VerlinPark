@@ -55,6 +55,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     private var pendingOpenWorkItem: DispatchWorkItem?
     private var pendingOpenSequence = 0
     private var lastNavigationError: String?
+    private var snapshotGeneration: UInt64 = 0
 
     override init() {
         let arguments = CommandLine.arguments
@@ -155,6 +156,13 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             }
             try open(id: id, raw: raw)
         case "snapshot":
+            guard let requested = params["snapshot_generation"] as? NSNumber,
+                  requested.int64Value >= 0,
+                  UInt64(requested.int64Value) > snapshotGeneration
+            else {
+                throw HelperError.invalid("snapshot_generation must advance the current generation")
+            }
+            snapshotGeneration = UInt64(requested.int64Value)
             let script = "return window.__vpSnapshot(params);"
             let arguments: [String: Any] = [
                 "params": [
@@ -166,6 +174,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                         max(params["max_text_chars"] as? Int ?? 12000, 200),
                         maxSnapshotTextChars
                     ),
+                    "snapshot_generation": snapshotGeneration,
                 ],
             ]
             evaluateAsync(id: id, script: script, arguments: arguments) { [weak self] result in
@@ -183,6 +192,11 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 }
             }
         case "click", "type", "press", "select":
+            try validateSnapshotGeneration(
+                action: action,
+                params: params,
+                currentGeneration: snapshotGeneration
+            )
             let script = "return window.__vpAction(params);"
             let arguments: [String: Any] = [
                 "params": [
@@ -720,6 +734,10 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
       const clean = text => (text || '').replace(/\s+/g, ' ').trim();
 
       window.__vpSnapshot = function (params) {
+        // Refs are valid only for the snapshot generation that created them.
+        // Keep the sequence monotonic, but discard all prior mappings before
+        // assigning refs in this tree.
+        window.__vpRefs = new WeakMap();
         const maxNodes = params.max_nodes || 800;
         const maxTextChars = params.max_text_chars || 12000;
         let count = 0;

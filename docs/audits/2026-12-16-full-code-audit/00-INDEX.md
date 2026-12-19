@@ -340,3 +340,20 @@
 **验证：** Rust **5,448 passed / 0 failed / 6 ignored**；Swift **839 passed**（693 app + 8 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
 
 **仍开放：** 审计报告的剩余 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root-action 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 拆分、localization/accessibility、UI 自动化。
+
+
+---
+
+## 十、第四轮修复进展（2026-12-20）
+
+**已修复（ADR 0313–0318，新增回归测试）：**
+- **Store（ADR-0313）**：repair 在对应事件族缺失时保留 legacy projection-only questions/progress/plan tasks/steering/continuations/recoveries/artifacts/test cache/coordination/orchestration/scaling 投影；修正 orchestration decision/recovery 事件 kind 判断，事件驱动投影仍正常重建。
+- **审批/并行审计（ADR-0314）**：并行只读快路径对 External+ 发出与串行一致的 `permission.allowed` 审计（带 `parallel: true`），保持 preview→real 策略变化 fail-closed；补充 supervisor lineage 与严格 parser 测试。
+- **Merge/Verifier（ADR-0315）**：integration command 带 session/agent/task 归属与 process supervisor，900s 有界超时并按 preemption deadline 缩短；remote bundle 多 head 歧义 fail-closed；Verifier 隔离限制如实记录。
+- **Providers/tooling（ADR-0316）**：media helper 发现拒绝 symlink；Office 提取 30s 超时；remote ledger 重复完成 fail-closed。
+- **CUSTOS（ADR-0317）**：launchctl 空输出 fail-closed + PID/identity 校验；root daemon receipt 绑定 action/intent/target/session；discovery parent symlink 与 LaunchAgent plist 校验；Presence 附加健康字段 fail-closed；daemon-signed challenge-response 仍未实现并明确记录。
+- **Swift/browser（ADR-0318）**：browser helper 权威校验 `snapshot_generation`（Rust 接线 + helper 测试）；`AppModel.swift` 拆出 CUSTOS policy/receipt extensions；Presence 缺模型进入 `UNAVAILABLE`/fail-closed 并补 accessibility labels。
+
+**验证：** Rust **5,455 passed / 0 failed / 6 ignored**；Swift **840 passed**（694 app + 8 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
+
+**仍开放：** 审计报告剩余 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root-action 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 进一步拆分/localization/accessibility/UI 自动化；Verifier 专用只读 Seatbelt；daemon-signed CUSTOS challenge-response。

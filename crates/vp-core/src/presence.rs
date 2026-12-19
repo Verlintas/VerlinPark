@@ -34,6 +34,21 @@ pub struct PresenceState {
     pub updated_at: String,
     #[serde(default)]
     pub generation: u64,
+    /// Additive app health signal. Older publishers may omit it.
+    #[serde(default)]
+    pub camera_ok: Option<bool>,
+    /// Additive app safety signal. When true, the app has entered its own
+    /// fail-closed posture and GUI access must remain denied.
+    #[serde(default)]
+    pub fail_closed: Option<bool>,
+    /// Optional additive capability signals published by newer Presence
+    /// clients. Missing fields remain compatible with older clients.
+    #[serde(default)]
+    pub model_available: Option<bool>,
+    #[serde(default)]
+    pub enrolled: Option<bool>,
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +185,18 @@ fn read_checked(data_dir: &Path) -> PresenceRead {
         update_memory(data_dir, None, false, true);
         return PresenceRead::FailClosed("presence state schema is not supported".into());
     }
+    let explicitly_inactive = matches!(state.state.as_deref(), Some("off" | "paused"));
+    if state.fail_closed == Some(true)
+        || (!explicitly_inactive
+            && (state.camera_ok == Some(false)
+                || state.model_available == Some(false)
+                || state.enrolled == Some(false)))
+    {
+        update_memory(data_dir, Some(state.generation), true, false);
+        return PresenceRead::FailClosed(
+            "presence publisher reports an unavailable camera or fail-closed posture".into(),
+        );
+    }
     let updated = match OffsetDateTime::parse(
         state.updated_at.trim(),
         &time::format_description::well_known::Rfc3339,
@@ -267,6 +294,8 @@ pub fn locked_action_error(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     use super::*;
@@ -281,6 +310,10 @@ mod tests {
                 "locked": locked,
                 "updated_at": updated_at,
                 "generation": generation,
+                "camera_ok": true,
+                "fail_closed": false,
+                "model_available": true,
+                "enrolled": true,
             }))
             .unwrap(),
         )
@@ -429,5 +462,29 @@ mod tests {
         std::fs::write(&target, b"{}").unwrap();
         std::os::unix::fs::symlink(&target, state_path(dir2.path())).unwrap();
         assert!(locked_action_error(dir2.path(), "focus", &json!({})).is_some());
+    }
+
+    #[test]
+    fn additive_publisher_health_fields_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        write_state(dir.path(), false, &vp_protocol::now_rfc3339());
+        for field in ["camera_ok", "fail_closed", "model_available", "enrolled"] {
+            write_state(dir.path(), false, &vp_protocol::now_rfc3339());
+            let path = state_path(dir.path());
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            value[field] = if field == "fail_closed" {
+                serde_json::json!(true)
+            } else {
+                serde_json::json!(false)
+            };
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                locked_action_error(dir.path(), "focus", &json!({})).is_some(),
+                "{field}"
+            );
+        }
     }
 }

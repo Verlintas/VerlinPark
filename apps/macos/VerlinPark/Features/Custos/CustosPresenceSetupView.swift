@@ -46,6 +46,7 @@ struct CustosPresenceSetupView: View {
                 .font(CustosTheme.mono(10, weight: .bold))
                 .tracking(1.2)
                 .foregroundStyle(CustosTheme.presenceColor(presence.state))
+                .accessibilityLabel("Presence state: \(presence.stateWord)")
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
@@ -96,11 +97,13 @@ struct CustosPresenceSetupView: View {
                 .font(CustosTheme.mono(8))
                 .foregroundStyle(CustosTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Presence status: \(presence.statusLine)")
             if let error = presence.lastError {
                 Text(error)
                     .font(CustosTheme.mono(8))
                     .foregroundStyle(CustosTheme.hazard)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Presence error: \(error)")
             }
         }
         .padding(16)
@@ -165,6 +168,12 @@ struct CustosPresenceSetupView: View {
             boundary("No face unlock. Touch ID/password unlock only.")
             boundary(
                 "Up to 10 enrolled faces are recognized. Any face matching none of them locks the screen; an enrolled face never covers for an unknown face."
+            )
+            boundary(
+                "Matching uses a 0.38 cosine threshold against the best enrolled face. It is a starting value, not a calibrated accuracy guarantee."
+            )
+            boundary(
+                "An unknown face must remain present for about one second; camera startup allows eight seconds, and a three-second frame gap degrades protection and publishes a locked state."
             )
             boundary(
                 "While locked, app-switch/Mission Control hotkeys and horizontal swipes are swallowed (needs Accessibility)."
@@ -237,5 +246,6 @@ struct CustosPresenceSetupView: View {
                 .overlay(Rectangle().strokeBorder(tint.opacity(0.55), lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title.replacingOccurrences(of: "  ", with: " "))
     }
 }

@@ -213,6 +213,20 @@ impl OperationLedger {
 
     pub fn complete(&mut self, mut entry: LedgerEntry) -> Result<(), RemoteError> {
         validate_operation_id(&entry.operation_id)?;
+        if !self.inflight.contains(&entry.operation_id)
+            && self.entries.contains_key(&entry.operation_id)
+        {
+            return Err(RemoteError::new(
+                RemoteErrorCode::LedgerError,
+                "cannot complete an operation that is not in flight",
+            ));
+        }
+        if entry.method.trim().is_empty() || entry.request_hash.trim().is_empty() {
+            return Err(RemoteError::new(
+                RemoteErrorCode::LedgerError,
+                "ledger entry requires method and request hash",
+            ));
+        }
         self.inflight.remove(&entry.operation_id);
         if entry.success && entry.error.is_some() {
             return Err(RemoteError::new(
@@ -511,6 +525,24 @@ mod tests {
             ledger.begin("op", "exec", &hash).unwrap(),
             LedgerBegin::Replay(LedgerReplay::Error(_))
         ));
+    }
+
+    #[test]
+    fn duplicate_completion_is_rejected_without_overwriting_evidence() {
+        let mut ledger = OperationLedger::in_memory(8);
+        let hash = OperationLedger::request_hash("exec", &serde_json::json!({}));
+        ledger.begin("op", "exec", &hash).unwrap();
+        ledger
+            .complete(entry("op", "exec", &hash, serde_json::json!(1)))
+            .unwrap();
+        let error = ledger
+            .complete(entry("op", "exec", &hash, serde_json::json!(2)))
+            .unwrap_err();
+        assert_eq!(error.code, RemoteErrorCode::LedgerError);
+        assert_eq!(
+            ledger.get("op").and_then(|entry| entry.result.clone()),
+            Some(serde_json::json!(1))
+        );
     }
 }
 

@@ -12,10 +12,10 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 | 项 | 当前值 |
 |---|---:|
 | Rust crates | 12（含 `vp-custos`、`vp-custos-root`） |
-| ADR | 0312 |
-| 最近全量 Rust 测试 | 5,448 passed / 0 failed / 6 ignored（2026-12-20，全量 workspace） |
+| ADR | 0318 |
+| 最近全量 Rust 测试 | 5,455 passed / 0 failed / 6 ignored（2026-12-20，全量 workspace） |
 | 最近 release preflight | full passed（2026-12-13，3ae82cca；审计修复后仅复跑 fmt/clippy/全量测试，未复跑完整 preflight） |
-| Swift | 839 passed（693 app + 8 browser helper + 138 computer helper），`xcodebuild test` 通过，SWIFT_STRICT_CONCURRENCY=targeted，ENABLE_HARDENED_RUNTIME=YES，SwiftFormat lint 通过 |
+| Swift | 840 passed（694 app + 8 browser helper + 138 computer helper），`xcodebuild test` 通过，SWIFT_STRICT_CONCURRENCY=targeted，ENABLE_HARDENED_RUNTIME=YES，SwiftFormat lint 通过 |
 | Live provider | DeepSeek `deepseek-flash` 流式/provider-test/完整 Leader 写文件通过；小前缀 cache 97.1–97.4% |
 | 当前分支 | `main`（含 2026-12-20 第三轮审计修复） |
 
@@ -37,6 +37,16 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 - CUSTOS：Observer 与部分 CUSTOS Advanced（含 ADR-0288 Presence MVP：摄像头人脸在场锁定、无本人脸解锁、内存低分辨率取证图、Custos 菜单暂停/录入 + 独立 CUSTOS Presence 设置窗口 + AppKit 硬核锁屏 + CGEventTap 逃逸拦截 + 嵌入式 LAAuthenticationView 指纹解锁 + ArcFace CoreML 512 维真 embedding + 多脸并列取证；主机 TCC/真实人脸/多屏/解锁 smoke 待做）。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、完整 L2（`RPR-01`–`RPR-07`）、完整 L3（`CTN-01` pause、`CTN-02` preempt、`CTN-03` verified process-group stop、`CTN-04` worktree/branch quarantine、`CTN-05` merge-entry quarantine、`CTN-06` project dispatch freeze、`CTN-07` expired GUI-lease release）、project/daemon `REC-03` safe mode、`REC-04` cooperative stop-all-sessions、daemon 侧 Advanced marker 签名验证与独立 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + `custos-install vault-repair --yes` 显式恢复（可选 `--restart-services`）+ `vault-auto-repair --enable` opt-in monitor 自动修复 + `custos-install rotate-role --yes` role key rotation 与 `custos-install rotate-install-key --yes` install-key rotation（支持 bounded `--grace-secs`，并写入 signed `public/keys/key-history.json`；`key-history`/`revoke-role-key`/`revoke-install-key` 提供 inspection 与 explicit local revocation；rotation 前写入 signed root-only pending-rotation journal，下一次 `rotate-*` 自动完成/丢弃中断轮换；最新 history generation 写入 root-only `state/key-history.generation` 并签入 Advanced marker，status/daemon 拒绝旧 generation，ADR-0268），`custos.receipts.list/prune` / `vp custos-receipts*` receipt inspection/retention（ADR-0269：hash-chained `custos/receipts/` evidence mirror、retention tombstone、startup reconcile、`db-rebuild` replay、v1/v2/v3 backup inclusion、hash-verified bundle export/import、imported bundle list/prune retention、erase/compact、`custos.receipts.status/verify/reconcile/export/import/imported.list/imported.prune/erase/compact`；Manage Dash → Diagnostics 有只读 receipt card，支持 status filter、20/50/100/200 行窗口、metadata-only detail sheet 和 imported evidence bundle 列表，不提供 prune/repair 操作），manual `SELF-04` peer-service restart，以及 opt-in automatic peer-role restart；`REC-03`/`REC-04` 使用 daemon target 与 install-key attestation，daemon 同时验证 root-signed intent 的 voting-role 签名。L4 REC-01/REC-02 已实现并在 disposable VM drill（ADR-0290/0291）；其余 L2b–L3d/REC-03/REC-04/marker/quorum/vault-repair/auto-repair/key-rotation/receipts/SELF-04/peer-auto-restart 主要为测试覆盖。剩余 non-baseline automatic repair、signed/anchored receipt evidence 与 true cryptographic erasure、remote revocation/transparency、running-image/start-time-confirmed peer recovery 仍未实现；Observer 尚未在主机安装验收。
 
 ## 4. 本轮新增
+
+### Full audit remediation round 4 (2026-12-20)
+
+- Store: repair preserves legacy projection-only questions, progress, plan tasks, steering, continuations, recoveries, artifacts, test cache, coordination/orchestration/scaling projections when event families are absent; corrected orchestration decision/recovery event-kind checks so event-backed rows still rebuild.
+- Approvals: parallel authoritative evaluation emits `permission.allowed` for External+ with `parallel: true`; expanded supervisor lineage and strict parser tests.
+- Merge/Verifier: integration commands carry session/agent/task attribution + process supervisor with bounded 900s timeout/preemption shortening; ambiguous remote bundle heads fail closed; Verifier isolation limits documented.
+- Providers/tooling: media helper discovery rejects symlinks; Office extraction has a 30s timeout; remote ledger duplicate completion fails closed.
+- CUSTOS: launchctl empty-output fail-closed and PID/identity checks; root daemon receipt binding; discovery/plist symlink checks; Presence additive health fields fail closed; signed challenge-response remains documented as open.
+- Swift/browser: helper validates `snapshot_generation` authoritatively; AppModel extracted CUSTOS policy/receipt extensions; Presence missing model enters UNAVAILABLE/fail-closed with accessibility labels.
+- Verification: 5,455 Rust passed / 0 failed / 6 ignored; 840 Swift passed (694 app + 8 browser + 138 computer helper); fmt/clippy/SwiftFormat clean.
 
 ### Full audit remediation round 3 (2026-12-20)
 
