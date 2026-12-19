@@ -67,13 +67,14 @@ struct RootView: View {
                 // wizard even on failure so it can display connection state and
                 // an explicit Retry action instead of a silent stalled setup.
                 for _ in 0 ..< 20 {
+                    guard !Task.isCancelled else { return }
                     if model.connection == .connected {
                         break
                     }
-                    try? await Task.sleep(for: .milliseconds(500))
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                 }
-                try? await Task.sleep(for: .milliseconds(300))
-                if !onboardingCompleted {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                if !Task.isCancelled, !onboardingCompleted {
                     showSetupWizard = true
                 }
             }

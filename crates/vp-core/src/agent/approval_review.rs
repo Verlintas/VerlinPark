@@ -16,11 +16,12 @@ use vp_protocol::types::{AgentRecord, Approval};
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20);
 const REVIEW_MAX_TOKENS: u32 = 768;
 const REVIEW_INPUT_PREVIEW_CHARS: usize = 1_600;
-const REVIEW_REASON_CHARS: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
+const REVIEW_REASON_CHARS: usize = 4_000;
 const REVIEW_REASON_PERSIST_CHARS: usize = 4_000;
 const REVIEW_CONTRACT_TEXT_CHARS: usize = 2_000;
 const REVIEW_CONTRACT_PATHS: usize = 40;
 const SUPERVISOR_MAX_DEPTH: usize = 4;
+const REVIEW_REPLY_BYTES: usize = 16 * 1024;
 
 pub(in crate::agent) const APPROVAL_REVIEW_STARTED_EVENT: &str = "approval.review.started";
 pub(in crate::agent) const APPROVAL_REVIEW_DECIDED_EVENT: &str = "approval.review.decided";
@@ -234,27 +235,84 @@ pub(in crate::agent) fn select_supervisor(
         .iter()
         .map(|agent| (agent.id.as_str(), agent))
         .collect::<HashMap<_, _>>();
-    let mut current = *by_id.get(requester_id)?;
-    for _ in 0..SUPERVISOR_MAX_DEPTH {
-        let parent = current
-            .parent_id
-            .as_deref()
-            .and_then(|parent_id| by_id.get(parent_id).copied())?;
-        if parent.id == requester_id {
+    let requester = *by_id.get(requester_id)?;
+    // Legacy Leader specs use the literal id "leader" as their parent link,
+    // while the agents row has a generated UUID. Resolve that id only when a
+    // single Leader exists in the same session.
+    let lookup = |id: &str| -> Option<&AgentRecord> {
+        if let Some(agent) = by_id.get(id) {
+            return Some(*agent);
+        }
+        if id != "leader" {
             return None;
         }
-        if matches!(parent.role.as_str(), "worker" | "manager" | "leader") {
-            return Some(Supervisor {
-                agent_id: parent.id.clone(),
-                name: parent.name.clone(),
-                role: parent.role.clone(),
-                title: parent.title.clone(),
-                department: parent.department.clone(),
-            });
-        }
-        current = parent;
+        let mut leaders = agents
+            .iter()
+            .filter(|agent| agent.role == "leader" && agent.session_id == requester.session_id);
+        let first = leaders.next()?;
+        leaders.next().is_none().then_some(first)
+    };
+    let parent = lookup(requester.parent_id.as_deref()?)?;
+    let role_ok = matches!(
+        (requester.role.as_str(), parent.role.as_str()),
+        ("labour", "worker")
+            | ("worker", "manager")
+            | ("manager", "leader")
+            | ("verifier" | "scout", "worker" | "manager" | "leader")
+    );
+    if !role_ok
+        || !matches!(parent.status.as_str(), "running" | "idle")
+        || parent.session_id != requester.session_id
+        || parent.id == requester.id
+        || (parent.identity_id.is_some() && parent.identity_id == requester.identity_id)
+        || (parent.task_id.is_some() && parent.task_id != requester.task_id)
+        || (parent.department.is_some()
+            && requester.department.is_some()
+            && parent.department != requester.department)
+    {
+        return None;
     }
-    None
+    // Validate the whole bounded lineage before accepting even the immediate
+    // parent: malformed cycles and duplicate identities must not self-review.
+    let mut current = requester;
+    let mut seen = HashSet::new();
+    let mut identities = HashSet::new();
+    let mut rooted = false;
+    for _ in 0..=SUPERVISOR_MAX_DEPTH {
+        if current.session_id != requester.session_id
+            || !seen.insert(current.id.as_str())
+            || current
+                .identity_id
+                .as_deref()
+                .is_some_and(|id| !identities.insert(id))
+        {
+            return None;
+        }
+        let Some(id) = current.parent_id.as_deref() else {
+            rooted = true;
+            break;
+        };
+        if let Some(next) = lookup(id) {
+            current = next;
+        } else if id == "leader" && !agents.iter().any(|agent| agent.role == "leader") {
+            // Some test/legacy sessions have no persisted Leader agent row;
+            // the literal "leader" parent link is still the hierarchy root.
+            rooted = true;
+            break;
+        } else {
+            return None;
+        }
+    }
+    if !rooted {
+        return None;
+    }
+    Some(Supervisor {
+        agent_id: parent.id.clone(),
+        name: parent.name.clone(),
+        role: parent.role.clone(),
+        title: parent.title.clone(),
+        department: parent.department.clone(),
+    })
 }
 
 fn delegation_allowed(asset_risk: Option<&AssetRisk>, enabled: bool) -> bool {
@@ -272,9 +330,12 @@ pub(in crate::agent) async fn route_approval(
         return ApprovalRoute::User;
     }
     match engine.list_agents(session_id).await {
-        Ok(agents) => select_supervisor(&agents, requester_id)
-            .map(ApprovalRoute::Supervisor)
-            .unwrap_or(ApprovalRoute::User),
+        Ok(agents) => {
+            let selected = select_supervisor(&agents, requester_id);
+            selected
+                .map(ApprovalRoute::Supervisor)
+                .unwrap_or(ApprovalRoute::User)
+        }
         Err(error) => {
             tracing::warn!(%error, session_id, "supervisor lookup failed; asking the operator");
             ApprovalRoute::User
@@ -308,7 +369,7 @@ fn review_tool_schema() -> ToolSchema {
             "type": "object",
             "properties": {
                 "decision": {"type": "string", "enum": ["approve", "deny"]},
-                "reason": {"type": "string", "maxLength": 1000000}
+                "reason": {"type": "string", "minLength": 1, "maxLength": REVIEW_REASON_CHARS}
             },
             "required": ["decision", "reason"],
             "additionalProperties": false
@@ -441,17 +502,14 @@ fn sanitize_review_reason(reason: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn record_review_usage(
     engine: &Engine,
-    config: &AgentConfig,
     session: &Session,
     reviewer: &Supervisor,
     model: &str,
-    budget: &SessionBudget,
+    cost: f64,
     usage: (u64, u64, u64, u64),
     estimated: bool,
-) {
-    let prices = role_prices(config, AgentRole::Manager);
-    let cost = usage_cost(usage.0, usage.1, usage.2, usage.3, prices);
-    if let Err(error) = engine
+) -> Result<()> {
+    engine
         .record_agent_usage_with_cache(
             &session.id,
             &reviewer.agent_id,
@@ -467,41 +525,43 @@ async fn record_review_usage(
             estimated,
             cost,
         )
-        .await
-    {
-        tracing::warn!(%error, session_id = %session.id, "failed to record supervisor review usage");
-    }
-    if budget.add_cost(cost) {
-        tracing::debug!(session_id = %session.id, "supervisor review reached the session cost limit");
-    }
+        .await?;
+    Ok(())
 }
 
 pub(in crate::agent) fn parse_review_reply(text: &str) -> Option<(bool, String)> {
-    let trimmed = text.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
+    if text.len() > REVIEW_REPLY_BYTES {
         return None;
     }
-    let value: Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
-    let decision = value
-        .get("decision")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_ascii_lowercase();
-    let approved = match decision.as_str() {
-        "approve" | "approved" | "allow" | "allowed" => true,
-        "deny" | "denied" | "reject" | "rejected" => false,
+    let trimmed = text.trim();
+    let json = trimmed
+        .strip_prefix("```json\n")
+        .and_then(|s| s.strip_suffix("\n```"))
+        .unwrap_or(trimmed);
+    parse_review_object(json)
+}
+
+fn parse_review_object(json: &str) -> Option<(bool, String)> {
+    if json.len() > REVIEW_REPLY_BYTES {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        decision: String,
+        reason: String,
+    }
+    let reply: Reply = serde_json::from_str(json).ok()?;
+    let approved = match reply.decision.as_str() {
+        "approve" => true,
+        "deny" => false,
         _ => return None,
     };
-    let reason = value
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(REVIEW_REASON_CHARS)
-        .collect::<String>();
+    let reason = reply.reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let reason = reason.chars().take(REVIEW_REASON_CHARS).collect::<String>();
     Some((approved, reason))
 }
 
@@ -523,12 +583,52 @@ pub(in crate::agent) async fn review_approval(
     reason: &str,
     contract: Option<&TaskContract>,
 ) -> ReviewOutcome {
+    review_approval_with_timeout(
+        engine,
+        config,
+        session,
+        budget,
+        reviewer,
+        approval,
+        requester,
+        tool,
+        input,
+        risk,
+        reason,
+        contract,
+        REVIEW_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn review_approval_with_timeout(
+    engine: &Engine,
+    config: &AgentConfig,
+    session: &Session,
+    budget: &SessionBudget,
+    reviewer: &Supervisor,
+    approval: &Approval,
+    requester: &AgentSpec,
+    tool: &str,
+    input: &Value,
+    risk: RiskLevel,
+    reason: &str,
+    contract: Option<&TaskContract>,
+    review_timeout: Duration,
+) -> ReviewOutcome {
     let started = Instant::now();
     let system = review_system_prompt();
     let user = review_user_prompt(
         session, requester, reviewer, tool, input, risk, reason, contract,
     );
-    let model = model_for(config, AgentRole::Manager);
+    let reviewer_role = match reviewer.role.as_str() {
+        "worker" => AgentRole::Worker,
+        "leader" => AgentRole::Leader,
+        _ => AgentRole::Manager,
+    };
+    let model = model_for(config, reviewer_role);
+    let prices = role_prices(config, reviewer_role);
     if let Err(error) = engine
         .append_event(
             &session.id,
@@ -560,11 +660,18 @@ pub(in crate::agent) async fn review_approval(
         tracing::warn!(%error, session_id = %session.id, approval_id = %approval.id, "failed to persist approval review start audit");
         return ReviewOutcome::Failed("audit");
     }
-    let estimate = estimate_context_tokens(&system)
+    let schema = review_tool_schema();
+    let input_estimate = estimate_context_tokens(&system)
         .saturating_add(estimate_context_tokens(&user))
-        .saturating_add(u64::from(REVIEW_MAX_TOKENS));
+        .saturating_add(estimate_context_tokens(&schema.parameters.to_string()))
+        .saturating_add(128);
+    let estimate = input_estimate.saturating_add(u64::from(REVIEW_MAX_TOKENS));
     let mut reservation = budget.reserve_tokens(estimate);
-    if reservation.is_none() && !budget.is_unlimited() && budget.token_limit().is_some() {
+    let cost_reservation =
+        budget.reserve_cost(input_estimate, u64::from(REVIEW_MAX_TOKENS), prices);
+    if cost_reservation.is_err()
+        || (reservation.is_none() && !budget.is_unlimited() && budget.token_limit().is_some())
+    {
         if let Err(error) = engine
             .append_event(
                 &session.id,
@@ -579,9 +686,11 @@ pub(in crate::agent) async fn review_approval(
             .await
         {
             tracing::warn!(%error, session_id = %session.id, approval_id = %approval.id, "failed to persist approval review failure audit");
+            return ReviewOutcome::Failed("audit");
         }
         return ReviewOutcome::Failed("budget");
     }
+    let mut cost_reservation = cost_reservation.ok().flatten();
     let request = ChatRequest {
         model: model.clone(),
         messages: vec![ChatMessage::user(user.clone())],
@@ -592,7 +701,7 @@ pub(in crate::agent) async fn review_approval(
         cache: None,
         max_tokens: Some(REVIEW_MAX_TOKENS),
         temperature: Some(0.0),
-        tools: vec![review_tool_schema()],
+        tools: vec![schema],
     };
     let mut text = String::new();
     let mut tool_call: Option<(String, String)> = None;
@@ -606,11 +715,17 @@ pub(in crate::agent) async fn review_approval(
                 .map_err(|error| ("provider", error.to_string()))?;
             while let Some(item) = stream.next().await {
                 match item {
-                    Ok(StreamEvent::TextDelta(delta)) => text.push_str(&delta),
-                    Ok(StreamEvent::ToolCall(call)) => {
-                        if tool_call.is_none() {
-                            tool_call = Some((call.name, call.arguments));
+                    Ok(StreamEvent::TextDelta(delta)) => {
+                        if text.len().saturating_add(delta.len()) > REVIEW_REPLY_BYTES {
+                            return Err(("invalid_reply", "oversized review text".into()));
                         }
+                        text.push_str(&delta);
+                    }
+                    Ok(StreamEvent::ToolCall(call)) => {
+                        if tool_call.is_some() || call.arguments.len() > REVIEW_REPLY_BYTES {
+                            return Err(("invalid_reply", "invalid review envelope".into()));
+                        }
+                        tool_call = Some((call.name, call.arguments));
                     }
                     Ok(StreamEvent::Usage {
                         input_tokens,
@@ -629,7 +744,7 @@ pub(in crate::agent) async fn review_approval(
             }
             Ok::<(), (&'static str, String)>(())
         };
-        timeout(REVIEW_TIMEOUT, call).await
+        timeout(review_timeout, call).await
     };
     let failure = match result {
         Ok(Ok(())) => None,
@@ -639,21 +754,40 @@ pub(in crate::agent) async fn review_approval(
         }
         Err(_) => Some("timeout"),
     };
+    let estimated = usage.0 == 0 && usage.1 == 0;
+    if estimated {
+        usage.0 = input_estimate;
+        usage.1 = estimate_context_tokens(&text).saturating_add(
+            tool_call
+                .as_ref()
+                .map_or(0, |(_, args)| estimate_context_tokens(args)),
+        );
+    }
+    let actual_cost = usage_cost(usage.0, usage.1, usage.2, usage.3, prices);
+    let token_overrun = reservation
+        .take()
+        .is_some_and(|r| r.settle(usage.0.saturating_add(usage.1)));
+    let cost_overrun = match cost_reservation.take() {
+        Some(r) => r.settle(actual_cost),
+        None => budget.add_cost(actual_cost),
+    };
+    let mut failure = failure.or((token_overrun || cost_overrun).then_some("budget"));
+    if (!estimated || usage.0 > 0 || usage.1 > 0)
+        && let Err(error) = record_review_usage(
+            engine,
+            session,
+            reviewer,
+            &model,
+            actual_cost,
+            usage,
+            estimated,
+        )
+        .await
+    {
+        tracing::warn!(%error, session_id = %session.id, "failed to record supervisor review usage");
+        failure = Some("audit");
+    }
     if let Some(kind) = failure {
-        let has_usage = usage.0 > 0 || usage.1 > 0;
-        if let Some(reservation) = reservation.take() {
-            reservation.settle(if has_usage {
-                usage.0.saturating_add(usage.1)
-            } else {
-                0
-            });
-        }
-        if has_usage {
-            record_review_usage(
-                engine, config, session, reviewer, &model, budget, usage, false,
-            )
-            .await;
-        }
         if let Err(error) = engine
             .append_event(
                 &session.id,
@@ -669,28 +803,16 @@ pub(in crate::agent) async fn review_approval(
             .await
         {
             tracing::warn!(%error, session_id = %session.id, approval_id = %approval.id, "failed to persist approval review failure audit");
+            return ReviewOutcome::Failed("audit");
         }
         return ReviewOutcome::Failed(kind);
     }
-    let estimated = usage.0 == 0 && usage.1 == 0;
-    if estimated {
-        usage.0 = estimate_context_tokens(&system)
-            .saturating_add(estimate_context_tokens(&user))
-            .saturating_add(estimate_context_tokens(&text));
-        usage.1 = estimate_context_tokens(&text);
-    }
-    if let Some(reservation) = reservation.take() {
-        reservation.settle(usage.0.saturating_add(usage.1));
-    }
-    record_review_usage(
-        engine, config, session, reviewer, &model, budget, usage, estimated,
-    )
-    .await;
     let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let reply = tool_call
-        .and_then(|(name, arguments)| (name == "review_approval").then_some(arguments))
-        .and_then(|arguments| parse_review_reply(&arguments))
-        .or_else(|| parse_review_reply(&text));
+    let reply = match tool_call {
+        Some((name, arguments)) if name == "review_approval" => parse_review_object(&arguments),
+        Some(_) => None,
+        None => parse_review_reply(&text),
+    };
     let Some((approved, reply_reason)) = reply else {
         if let Err(error) = engine
             .append_event(
@@ -707,6 +829,7 @@ pub(in crate::agent) async fn review_approval(
             .await
         {
             tracing::warn!(%error, session_id = %session.id, approval_id = %approval.id, "failed to persist approval review invalid-reply audit");
+            return ReviewOutcome::Failed("audit");
         }
         return ReviewOutcome::Failed("invalid_reply");
     };
@@ -1028,6 +1151,35 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_requires_live_parent_and_acyclic_same_task_lineage() {
+        let mut agents = vec![
+            agent("leader", "leader", None),
+            agent("manager", "manager", Some("leader")),
+            agent("worker", "worker", Some("manager")),
+            agent("labour", "labour", Some("worker")),
+        ];
+        assert_eq!(
+            select_supervisor(&agents, "labour").unwrap().agent_id,
+            "worker"
+        );
+        agents[2].status = "cancelled".into();
+        assert!(select_supervisor(&agents, "labour").is_none());
+        agents[2].status = "running".into();
+        agents[1].parent_id = Some("worker".into());
+        assert!(select_supervisor(&agents, "labour").is_none());
+    }
+
+    #[test]
+    fn supervisor_resolution_reason_is_bounded_and_redacted() {
+        let reason = sanitize_review_reason(&format!(
+            "token=sk_live_abcdefgh1234 {}",
+            "x".repeat(20_000)
+        ));
+        assert!(!reason.contains("sk_live_abcdefgh1234"));
+        assert!(reason.chars().count() <= REVIEW_REASON_PERSIST_CHARS);
+    }
+
+    #[test]
     fn asset_risk_or_disabled_delegation_stays_with_the_operator() {
         assert!(!delegation_allowed(None, false));
         assert!(!delegation_allowed(Some(&AssetRisk::Hardware), true));
@@ -1038,9 +1190,9 @@ mod tests {
     #[test]
     fn parses_a_bounded_review_reply() {
         let long = "r".repeat(50_000);
-        let parsed =
-            parse_review_reply(&format!(r#"{{"decision":"approve","reason":"{long}"}}"#)).unwrap();
-        assert_eq!(parsed.1.chars().count(), 50_000);
+        assert!(
+            parse_review_reply(&format!(r#"{{"decision":"approve","reason":"{long}"}}"#)).is_none()
+        );
         assert_eq!(
             parse_review_reply(r#"{"decision":"approve","reason":"within scope"}"#),
             Some((true, "within scope".into()))
@@ -1051,6 +1203,15 @@ mod tests {
         );
         assert!(parse_review_reply("yes").is_none());
         assert!(parse_review_reply(r#"{"decision":"maybe"}"#).is_none());
+        for invalid in [
+            r#"{"decision":"approve"}"#,
+            r#"{"decision":"approve","reason":42}"#,
+            r#"{"decision":"approve","reason":" "}"#,
+            r#"prose {"decision":"approve","reason":"ok"}"#,
+            r#"{"decision":"approve","decision":"deny","reason":"ok"}"#,
+        ] {
+            assert!(parse_review_reply(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

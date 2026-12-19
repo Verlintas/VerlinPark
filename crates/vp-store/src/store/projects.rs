@@ -469,7 +469,14 @@ impl Store {
                 restrict_home,
                 read_jail,
             }),
-            None => Ok(ShellPolicy::default()),
+            // Legacy projects have no row. Keep them on the hardened baseline
+            // instead of silently restoring the permissive protocol default.
+            None => Ok(ShellPolicy {
+                network: "deny".to_string(),
+                read_deny: Vec::new(),
+                restrict_home: true,
+                read_jail: true,
+            }),
         }
     }
 

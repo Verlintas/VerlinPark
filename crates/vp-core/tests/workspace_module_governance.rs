@@ -32,7 +32,6 @@ const GRANDFATHERED: &[(&str, usize)] = &[
     ("crates/vp-core/src/tooling/lsp.rs", 5205),
     ("crates/vp-core/src/tooling/office.rs", 3906),
     ("crates/vp-core/src/tooling/project.rs", 3333),
-    ("crates/vp-core/src/tools.rs", 4159),
     ("crates/vp-protocol/src/custos.rs", 3798),
     ("crates/vp-protocol/src/types.rs", 28822),
     ("crates/vp-store/src/store.rs", 7500),

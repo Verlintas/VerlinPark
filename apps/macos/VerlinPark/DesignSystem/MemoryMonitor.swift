@@ -9,6 +9,8 @@ final class MemoryMonitor {
     var daemonBytes: UInt64 = 0
 
     private var task: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var refreshInFlight = false
 
     var totalBytes: UInt64 {
         appBytes + daemonBytes
@@ -34,14 +36,27 @@ final class MemoryMonitor {
     }
 
     func refresh() {
-        Task.detached(priority: .utility) { [weak self] in
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
+        refreshTask?.cancel()
+        refreshTask = Task.detached(priority: .utility) { [weak self] in
             let app = Self.residentBytes(pid: getpid())
             let daemon = Self.readDiscovery().map { Self.residentBytes(pid: Int32($0.pid)) } ?? 0
             await MainActor.run {
-                self?.appBytes = app
-                self?.daemonBytes = daemon
+                guard let self else { return }
+                self.refreshInFlight = false
+                self.appBytes = app
+                self.daemonBytes = daemon
             }
         }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshInFlight = false
     }
 
     private nonisolated static func readDiscovery() -> Discovery? {

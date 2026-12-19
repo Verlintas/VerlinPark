@@ -129,15 +129,32 @@ final class DaemonController {
             fileManager.createFile(atPath: logURL.path, contents: nil)
         }
         let handle = try FileHandle(forWritingTo: logURL)
+        defer { try? handle.close() }
         _ = try handle.seekToEnd()
 
         let process = Process()
         process.executableURL = binary
         process.standardOutput = handle
         process.standardError = handle
-        process.environment = ProcessInfo.processInfo.environment
+        process.environment = Self.daemonEnvironment(from: ProcessInfo.processInfo.environment)
         try process.run()
         self.process = process
+    }
+
+    static func daemonEnvironment(from source: [String: String]) -> [String: String] {
+        let exactKeys = [
+            "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+            "VERLINPARK_DATA_DIR", "VERLINPARK_DAEMON", "VERLINPARK_APPROVAL_MODE",
+            "VERLINPARK_MAX_TURNS", "VERLINPARK_CONTEXT_WINDOW", "VERLINPARK_SHELL_TRUST",
+            "VERLINPARK_TASK_SCHEDULER", "VERLINPARK_GLOBAL_SESSION_CAP",
+            "VERLINPARK_GLOBAL_WORKERS", "VERLINPARK_GLOBAL_LABOUR",
+            "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+        ]
+        return exactKeys.reduce(into: [String: String]()) { result, key in
+            if let value = source[key] {
+                result[key] = value
+            }
+        }
     }
 
     private func locateDaemon() -> URL? {

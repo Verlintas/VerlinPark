@@ -13971,7 +13971,7 @@ final class AppModel {
         }
         if connection == .connected, let coreError = error as? CoreError {
             switch coreError {
-            case .notConnected, .disconnected:
+            case .notConnected, .disconnected, .timeout:
                 connection = .failed(error.localizedDescription)
                 resetClaimLedgerState()
                 resetSessionCachePlanState()

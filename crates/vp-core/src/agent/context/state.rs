@@ -347,6 +347,41 @@ fn normalize_tool_history(
     (normalized, normalized_ids)
 }
 
+/// Older message events may contain provider tool calls/results with an empty
+/// id. Give those pairs the same deterministic id before the normalizer tries
+/// to match them. This is deliberately shared by both event reconstruction and
+/// the live-store loader so a reload cannot produce a different tool history.
+fn normalize_empty_tool_call_ids(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    for index in 0..messages.len() {
+        if messages[index].role != "assistant" {
+            continue;
+        }
+        let Some(calls) = messages[index].tool_calls.as_mut() else {
+            continue;
+        };
+        for (call_index, call) in calls.iter_mut().enumerate() {
+            if call.id.is_empty() {
+                call.id = format!("call_recovered_{index}_{call_index}");
+            }
+        }
+        let call_ids = calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>();
+        let _ = calls;
+        for (result_index, message) in messages
+            .iter_mut()
+            .skip(index + 1)
+            .take_while(|message| message.role == "tool")
+            .enumerate()
+        {
+            if message.tool_call_id.as_deref().is_none_or(str::is_empty)
+                && let Some(call_id) = call_ids.get(result_index)
+            {
+                message.tool_call_id = Some(call_id.clone());
+            }
+        }
+    }
+    messages
+}
+
 /// Whether a compaction summary must be rendered into the active conversation
 /// after reload. A model summary is injected for `summary` mode; a trim-mode
 /// event carries only the authoritative structured-state block (never an
@@ -467,12 +502,12 @@ pub(crate) fn conversation_from_events(
     let boundary = resolve_compaction_boundary(compactions.iter().rev().copied(), &stored)?;
     let start = boundary.as_ref().map_or(0, |boundary| boundary.start);
     let summary = boundary.and_then(|boundary| boundary.summary);
-    let mut ids = stored
+    let ids = stored
         .iter()
         .skip(start)
         .map(|message| Some(message.id.clone()))
         .collect::<Vec<_>>();
-    let mut messages = stored
+    let messages = stored
         .into_iter()
         .skip(start)
         .map(|message| {
@@ -491,9 +526,14 @@ pub(crate) fn conversation_from_events(
         })
         .collect::<Vec<_>>();
     if let Some(summary) = summary {
+        let mut messages = messages;
+        let mut ids = ids;
         messages.insert(0, ChatMessage::user(summary));
         ids.insert(0, None);
+        let messages = normalize_empty_tool_call_ids(messages);
+        return Ok((messages, ids));
     }
+    let messages = normalize_empty_tool_call_ids(messages);
     Ok((messages, ids))
 }
 
@@ -548,6 +588,7 @@ pub(in crate::agent) fn restored_active_messages(
         restored.insert(0, ChatMessage::user(summary.to_string()));
     }
     let ids = vec![None; restored.len()];
+    let restored = normalize_empty_tool_call_ids(restored);
     let (restored, _) = normalize_tool_history(restored, ids);
     (restored, true)
 }
@@ -597,6 +638,7 @@ pub(in crate::agent) async fn load_conversation(
         messages.insert(0, ChatMessage::user(summary));
         ids.insert(0, None);
     }
+    let messages = normalize_empty_tool_call_ids(messages);
     let (messages, ids) = normalize_tool_history(messages, ids);
     Ok(LoadedConversation { messages, ids })
 }
@@ -681,6 +723,20 @@ mod tool_history_tests {
         assert_eq!(normalized.len(), 3);
         assert_eq!(normalized[2].content, "ok");
         assert_eq!(normalized_ids[2].as_deref(), Some("m3"));
+    }
+
+    #[test]
+    fn repairs_empty_call_and_result_ids_before_history_normalization() {
+        let mut assistant = ChatMessage::assistant_tool_calls("", vec![call("", "read_file")]);
+        let mut result = ChatMessage::tool("", "file contents");
+        let messages = normalize_empty_tool_call_ids(vec![assistant.clone(), result.clone()]);
+        assistant.tool_calls.as_mut().unwrap()[0].id = "call_recovered_0_0".into();
+        result.tool_call_id = Some("call_recovered_0_0".into());
+        assert_eq!(messages[0].tool_calls, assistant.tool_calls);
+        assert_eq!(messages[1].tool_call_id, result.tool_call_id);
+        let (normalized, _) = normalize_tool_history(messages, vec![None, None]);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[1].content, "file contents");
     }
 }
 

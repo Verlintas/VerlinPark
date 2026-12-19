@@ -535,7 +535,14 @@ pub(super) async fn execute_tool_calls(
         tool_token.set_phase(crate::preemption::Phase::Tool, Some(&call.name));
         let tool_started = Instant::now();
         let mut tool_cancelled = false;
-        let output = if let Some(mut output) = effect_override {
+        let output = if let Some(reason) = denied_reason {
+            ToolOutput::error_coded(
+                call.name.as_str(),
+                crate::tooling::errors::ToolErrorCode::PERMISSION_DENIED,
+                reason,
+            )
+            .with_failure_evidence(format!("tool={}", call.name))
+        } else if let Some(mut output) = effect_override {
             if let Some(receipt) = &effect_begin {
                 annotate_effect_output(&mut output, receipt);
             }
@@ -557,13 +564,6 @@ pub(super) async fn execute_tool_calls(
             } else {
                 output
             }
-        } else if let Some(reason) = denied_reason {
-            ToolOutput::error_coded(
-                call.name.as_str(),
-                crate::tooling::errors::ToolErrorCode::PERMISSION_DENIED,
-                reason,
-            )
-            .with_failure_evidence(format!("tool={}", call.name))
         } else if let Some(skill) = skill_denied {
             ToolOutput::error_coded(
                 call.name.as_str(),

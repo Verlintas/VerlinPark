@@ -385,7 +385,7 @@ where
     F: FnOnce(
             ConnectionTo<Agent>,
             Arc<dyn AcpHost>,
-            mpsc::UnboundedReceiver<SessionNotification>,
+            mpsc::Receiver<SessionNotification>,
         ) -> BoxMain<T>
         + Send
         + 'static,
@@ -410,19 +410,21 @@ where
     F: FnOnce(
             ConnectionTo<Agent>,
             Arc<dyn AcpHost>,
-            mpsc::UnboundedReceiver<SessionNotification>,
+            mpsc::Receiver<SessionNotification>,
         ) -> BoxMain<T>
         + Send
         + 'static,
     Tr: agent_client_protocol::ConnectTo<Client> + 'static,
 {
-    let (update_tx, update_rx) = mpsc::unbounded_channel::<SessionNotification>();
+    // A remote agent can flood notifications; keep this queue bounded and
+    // prefer dropping chatty updates over growing daemon memory without bound.
+    let (update_tx, update_rx) = mpsc::channel::<SessionNotification>(256);
     let permission_host = host.clone();
     let connected = Client
         .builder()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
-                let _ = update_tx.send(notification);
+                let _ = update_tx.try_send(notification);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -460,7 +462,7 @@ where
     F: FnOnce(
             ConnectionTo<Agent>,
             Arc<dyn AcpHost>,
-            mpsc::UnboundedReceiver<SessionNotification>,
+            mpsc::Receiver<SessionNotification>,
         ) -> BoxMain<T>
         + Send
         + 'static,
@@ -513,7 +515,7 @@ where
     F: FnOnce(
             ConnectionTo<Agent>,
             Arc<dyn AcpHost>,
-            mpsc::UnboundedReceiver<SessionNotification>,
+            mpsc::Receiver<SessionNotification>,
         ) -> BoxMain<T>
         + Send
         + 'static,

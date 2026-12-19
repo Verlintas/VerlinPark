@@ -48,12 +48,15 @@ pub fn prepare_connection(conn: &Connection, db_path: &std::path::Path) -> Resul
     let schema_version = check_downgrade(conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    // Durability tradeoff (ST-13): WAL + NORMAL keeps SQLite corruption-free
-    // across process crashes; a power loss may drop the newest commits.
-    // Per-event mirror sync_data is intentionally not enabled (it would fsync
-    // on every event); mirror append failures persist an error marker next to
-    // the session mirror and surface via doctor.
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // NORMAL is the throughput default. Power-loss-sensitive deployments can
+    // opt into FULL; unsupported values fail closed rather than being ignored.
+    let synchronous = std::env::var("VERLINPARK_SQLITE_SYNCHRONOUS")
+        .unwrap_or_else(|_| "NORMAL".to_string())
+        .to_ascii_uppercase();
+    if !matches!(synchronous.as_str(), "NORMAL" | "FULL") {
+        anyhow::bail!("VERLINPARK_SQLITE_SYNCHRONOUS must be NORMAL or FULL");
+    }
+    conn.pragma_update(None, "synchronous", synchronous.as_str())?;
     crate::paths::ensure_private_file(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     Ok(schema_version)

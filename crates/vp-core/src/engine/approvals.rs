@@ -129,9 +129,7 @@ impl Engine {
                 }),
                 created_at: now_rfc3339(),
             };
-            if let Err(error) = self.store.insert_approval_audit(&event) {
-                tracing::warn!(%error, "failed to record approval template match audit");
-            }
+            self.store.insert_approval_audit(&event)?;
         }
         Ok(evaluation)
     }
@@ -294,11 +292,25 @@ impl Engine {
     }
 
     pub async fn resolve_approval(&self, approval_id: &str, approved: bool) -> Result<bool> {
+        self.resolve_approval_as(approval_id, approved, "operator", None)
+            .await
+    }
+
+    pub(crate) async fn resolve_approval_as(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        actor: &str,
+        reviewer_id: Option<&str>,
+    ) -> Result<bool> {
         let store = self.store.clone();
         let id = approval_id.to_string();
-        let resolved =
-            tokio::task::spawn_blocking(move || store.resolve_approval_with_events(&id, approved))
-                .await??;
+        let actor = actor.to_string();
+        let reviewer_id = reviewer_id.map(str::to_string);
+        let resolved = tokio::task::spawn_blocking(move || {
+            store.resolve_approval_with_actor(&id, approved, &actor, reviewer_id.as_deref())
+        })
+        .await??;
         if let Some((approval, events)) = resolved {
             self.release_approval_waiters(&approval.id, approved);
             for event in events {
@@ -308,6 +320,15 @@ impl Engine {
         } else {
             Ok(false)
         }
+    }
+
+    pub(crate) async fn timeout_approval(&self, approval_id: &str) -> Result<bool> {
+        self.resolve_approval_as(approval_id, false, "timeout", None)
+            .await?;
+        Ok(self
+            .store
+            .get_approval(approval_id)?
+            .is_some_and(|row| row.status == "approved"))
     }
 
     fn release_approval_waiters(&self, approval_id: &str, approved: bool) {

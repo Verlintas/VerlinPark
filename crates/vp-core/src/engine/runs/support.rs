@@ -287,8 +287,8 @@ impl Engine {
 
     /// Compare the durable merge-queue fields that determine what the
     /// Integrator merges and whether verification was recorded.
-    /// `pre_merge_commit` is an operational rollback target and is deliberately
-    /// not reconstructed by repair, so it is excluded.
+    /// Legacy merge events lack the rollback target; preserve and ignore it
+    /// when the replay source has no value, while checking it when present.
     pub(super) fn same_merge_queue_entry(left: &MergeQueueEntry, right: &MergeQueueEntry) -> bool {
         left.id == right.id
             && left.session_id == right.session_id
@@ -298,6 +298,7 @@ impl Engine {
             && left.branch == right.branch
             && left.commit == right.commit
             && left.base_commit == right.base_commit
+            && (left.pre_merge_commit.is_none() || left.pre_merge_commit == right.pre_merge_commit)
             && left.status == right.status
             && left.attempt == right.attempt
             && left.detail == right.detail

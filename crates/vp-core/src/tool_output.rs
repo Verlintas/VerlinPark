@@ -544,7 +544,11 @@ pub fn shape_tool_outputs(
         return Ok(ShapeReport::default());
     }
     if !policy.enabled {
-        return Ok(shape_legacy(pending, prior_turn_bytes));
+        return Ok(shape_legacy(
+            pending,
+            prior_turn_bytes,
+            policy.max_total_bytes_per_turn,
+        ));
     }
 
     let mut full_texts = pending
@@ -757,7 +761,11 @@ pub fn shape_tool_outputs(
     Ok(report)
 }
 
-fn shape_legacy(pending: &mut [PendingToolOutput], prior_turn_bytes: u64) -> ShapeReport {
+fn shape_legacy(
+    pending: &mut [PendingToolOutput],
+    prior_turn_bytes: u64,
+    turn_cap: u64,
+) -> ShapeReport {
     let mut report = ShapeReport::default();
     let mut used = prior_turn_bytes;
     for item in pending {
@@ -773,13 +781,17 @@ fn shape_legacy(pending: &mut [PendingToolOutput], prior_turn_bytes: u64) -> Sha
             .unwrap_or_else(|| item.output.content.clone());
         let total_bytes = full.len() as u64;
         let total_lines = line_count(&full);
-        if full.len() > MAX_PROVIDER_TOOL_OUTPUT_BYTES {
-            let body = preview_body(&full, MAX_PROVIDER_TOOL_OUTPUT_BYTES as u64, false);
+        let cap = turn_cap
+            .saturating_sub(used)
+            .min(MAX_PROVIDER_TOOL_OUTPUT_BYTES as u64);
+        if full.len() as u64 > cap {
+            let body = preview_body(&full, cap.saturating_sub(100), false);
             let content = format!(
                 "{body}\n\n{}",
                 legacy_marker(body.len() as u64, total_bytes)
             );
-            item.output.content = content;
+            item.output.content =
+                content[..floor_char_boundary(&content, cap as usize)].to_string();
             item.output.truncated = true;
             item.output.total_bytes = total_bytes;
             item.output.preview_bytes = body.len() as u64;
@@ -798,6 +810,8 @@ fn shape_legacy(pending: &mut [PendingToolOutput], prior_turn_bytes: u64) -> Sha
                 reason: "policy_disabled".to_string(),
                 error: None,
             });
+        } else {
+            item.output.content = full;
         }
         used = used.saturating_add(item.output.content.len() as u64);
         report.provider_bytes = used.saturating_sub(prior_turn_bytes);
@@ -902,29 +916,29 @@ pub fn page_tool_output(
         .clamp(1, MAX_READ_TOOL_OUTPUT_LINES);
     let offset = params.offset.unwrap_or(0);
     let pattern = params.pattern.as_deref();
-    let lines = if text.is_empty() {
-        Vec::new()
+    let matching_lines = text
+        .lines()
+        .filter(|line| pattern.is_none_or(|needle| line.contains(needle)))
+        .count();
+    let skipped = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(matching_lines);
+    let (start, count) = if params.from_end {
+        let end = matching_lines.saturating_sub(skipped);
+        (
+            end.saturating_sub(limit as usize),
+            end.saturating_sub(end.saturating_sub(limit as usize)),
+        )
     } else {
-        text.lines().collect::<Vec<_>>()
+        (skipped, limit as usize)
     };
-    let matches = lines
-        .iter()
+    let selected: Vec<(usize, &str)> = text
+        .lines()
         .enumerate()
         .filter(|(_, line)| pattern.is_none_or(|needle| line.contains(needle)))
-        .map(|(index, line)| (index, *line))
-        .collect::<Vec<_>>();
-    let selected: Vec<(usize, &str)> = if params.from_end {
-        let end = matches.len().saturating_sub(offset as usize);
-        let start = end.saturating_sub(limit as usize);
-        matches.get(start..end).unwrap_or(&[]).to_vec()
-    } else {
-        matches
-            .iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .copied()
-            .collect()
-    };
+        .skip(start)
+        .take(count)
+        .collect();
     let header = format!(
         "tool output {} · {} · {} bytes / {} lines{}\n",
         record.entry.id,
@@ -932,7 +946,7 @@ pub fn page_tool_output(
         total_bytes,
         total_lines,
         pattern
-            .map(|pattern| format!(" · pattern {pattern:?} · {} matching lines", matches.len()))
+            .map(|pattern| format!(" · pattern {pattern:?} · {matching_lines} matching lines"))
             .unwrap_or_default()
     );
     let mut content = header;
@@ -957,7 +971,7 @@ pub fn page_tool_output(
         emitted += 1;
     }
     if selected.is_empty() {
-        if matches.is_empty() && pattern.is_some() {
+        if matching_lines == 0 && pattern.is_some() {
             content.push_str("No lines matched the literal pattern.\n");
         } else if text.is_empty() {
             content.push_str("The stored tool output is empty (0 bytes).\n");
@@ -965,14 +979,14 @@ pub fn page_tool_output(
             content.push_str("No lines selected at this offset.\n");
         }
     }
-    let consumed = offset as usize + emitted;
-    let more_after = consumed < matches.len();
+    let consumed = skipped.saturating_add(emitted);
+    let more_after = consumed < matching_lines;
     let next_offset = offset + emitted as u64;
     if more_after {
         if params.from_end {
             content.push_str(&format!(
                 "\n[more: {} earlier matching line(s) remain; continue with read_tool_output handle={} from_end=true offset={} limit={}]\n",
-                matches.len().saturating_sub(offset as usize + emitted),
+                matching_lines.saturating_sub(consumed),
                 record.entry.id,
                 next_offset,
                 limit
@@ -980,7 +994,7 @@ pub fn page_tool_output(
         } else {
             content.push_str(&format!(
                 "\n[more: {} matching line(s) remain; continue with read_tool_output handle={} offset={} limit={}]\n",
-                matches.len().saturating_sub(offset as usize + emitted),
+                matching_lines.saturating_sub(consumed),
                 record.entry.id,
                 next_offset,
                 limit
@@ -994,7 +1008,7 @@ pub fn page_tool_output(
         "tool_name": record.entry.tool_name,
         "total_bytes": total_bytes,
         "total_lines": total_lines,
-        "matching_lines": matches.len(),
+        "matching_lines": matching_lines,
         "offset": offset,
         "from_end": params.from_end,
         "pattern": pattern,
@@ -1139,6 +1153,17 @@ mod tests {
         assert_eq!(line_count("one\ntwo"), 2);
         assert_eq!(line_count("one\ntwo\n"), 2);
         assert_eq!(line_count("\n"), 1);
+    }
+
+    #[test]
+    fn legacy_shaping_honors_turn_cap() {
+        let mut items = vec![
+            pending("shell", &"x".repeat(100)),
+            pending("shell", &"y".repeat(100)),
+        ];
+        let report = shape_legacy(&mut items, 0, 128);
+        assert!(report.provider_bytes <= 128);
+        assert!(items[1].output.content.len() < 100);
     }
 
     #[test]

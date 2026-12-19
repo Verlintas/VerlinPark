@@ -17,6 +17,28 @@ use crate::tools::{AgentTool, ToolContext, ToolOutput};
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_RESULTS: usize = 20;
+const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_search_json(mut response: reqwest::Response) -> Result<Value> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_SEARCH_RESPONSE_BYTES as u64)
+    {
+        bail!("search response exceeds byte limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| anyhow!("reading search response: {error}"))?
+    {
+        if chunk.len() > MAX_SEARCH_RESPONSE_BYTES.saturating_sub(body.len()) {
+            bail!("search response exceeds byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
 
 pub struct WebSearch;
 
@@ -91,18 +113,26 @@ static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, CachedSearch>>> = OnceLock::
 
 fn cache_key(
     config: &SearchConfig,
+    project: &std::path::Path,
     query: &str,
     site: Option<&str>,
     recency: &str,
     limit: usize,
 ) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        config.provider,
-        query,
-        site.unwrap_or_default(),
-        recency,
-        limit
+    crate::sha256_hex(
+        &serde_json::to_vec(&(
+            project.as_os_str().to_string_lossy(),
+            &config.provider,
+            &config.endpoint,
+            &config.api_key,
+            &config.language,
+            config.safe,
+            query,
+            site,
+            recency,
+            limit,
+        ))
+        .expect("search cache key is serializable"),
     )
 }
 
@@ -182,7 +212,14 @@ impl AgentTool for WebSearch {
         } else {
             query.to_string()
         };
-        let key = cache_key(&config, &full_query, site, recency, limit);
+        let key = cache_key(
+            &config,
+            &context.project_root,
+            &full_query,
+            site,
+            recency,
+            limit,
+        );
         if let Some(cached) = SEARCH_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -203,6 +240,7 @@ impl AgentTool for WebSearch {
         }
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("VerlinPark/0.1 web search")
             .build()
             .map_err(|error| anyhow!("building search client: {error}"))?;
@@ -309,8 +347,7 @@ async fn search_searxng(
     if !status.is_success() {
         bail!("SearXNG returned HTTP {}", status.as_u16());
     }
-    let value: Value = response
-        .json()
+    let value = read_search_json(response)
         .await
         .context("SearXNG returned invalid JSON")?;
     let results = value
@@ -373,8 +410,7 @@ async fn search_brave(
     if !status.is_success() {
         bail!("Brave returned HTTP {}", status.as_u16());
     }
-    let value: Value = response
-        .json()
+    let value = read_search_json(response)
         .await
         .context("Brave returned invalid JSON")?;
     let results = value
@@ -434,8 +470,7 @@ async fn search_tavily(
     if !status.is_success() {
         bail!("Tavily returned HTTP {}", status.as_u16());
     }
-    let value: Value = response
-        .json()
+    let value = read_search_json(response)
         .await
         .context("Tavily returned invalid JSON")?;
     let results = value
@@ -595,6 +630,32 @@ mod tests {
         assert_eq!(result["rank"], 1);
         assert_eq!(result["url"], "https://example.com/a");
         assert!(normalize_result(0, None, Some("file:///etc/passwd"), None, None, None).is_none());
+    }
+
+    #[test]
+    fn cache_key_includes_project_and_provider_configuration() {
+        let config = SearchConfig {
+            provider: "searxng".into(),
+            endpoint: Some("http://localhost:1".into()),
+            api_key: None,
+            language: "en".into(),
+            safe: true,
+            timeout: Duration::from_secs(1),
+        };
+        let a = cache_key(&config, std::path::Path::new("/a"), "query", None, "any", 5);
+        let b = cache_key(&config, std::path::Path::new("/b"), "query", None, "any", 5);
+        let mut changed = config.clone();
+        changed.language = "fr".into();
+        let c = cache_key(
+            &changed,
+            std::path::Path::new("/a"),
+            "query",
+            None,
+            "any",
+            5,
+        );
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 
     #[tokio::test]

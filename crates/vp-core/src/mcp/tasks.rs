@@ -78,12 +78,8 @@ pub fn parse_task_handle(result: &Value) -> Option<TaskHandle> {
         .filter(|value| value.is_object())
         .unwrap_or(result);
     let explicit = result.get("task").is_some()
-        || object.get("taskId").is_some()
-        || object.get("task_id").is_some()
-        || object.get("ttl").is_some()
-        || object.get("ttlSecs").is_some()
-        || object.get("pollInterval").is_some()
-        || object.get("pollIntervalMs").is_some();
+        || ((object.get("taskId").is_some() || object.get("task_id").is_some())
+            && (object.get("status").is_some() || object.get("state").is_some()));
     if !explicit {
         return None;
     }
@@ -246,8 +242,13 @@ fn apply_remote_object(task: &mut McpTask, value: &Value) {
         .or_else(|| object.get("expires_at"))
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
+        && let Ok(parsed) = OffsetDateTime::parse(expires, &Rfc3339)
     {
-        task.expires_at = Some(expires.to_string());
+        let now = now();
+        let local_deadline = now + time::Duration::seconds(task.ttl_secs as i64);
+        if parsed >= now && parsed <= local_deadline {
+            task.expires_at = Some(format_time(parsed));
+        }
     }
     task.last_error = object
         .get("error")
@@ -832,6 +833,17 @@ mod tests {
         assert_eq!(top.remote_task_id, "remote-2");
         assert_eq!(top.status, "completed");
         assert!(parse_task_handle(&json!({"content": []})).is_none());
+    }
+
+    #[test]
+    fn ordinary_payload_and_untrusted_expiry_do_not_create_unbounded_tasks() {
+        assert!(parse_task_handle(&json!({"id":"ordinary","ttl":10,"status":"ok"})).is_none());
+        let mut task = task_fixture("p", "s");
+        let before = task.expires_at.clone();
+        apply_remote_object(&mut task, &json!({"expiresAt":"not-a-date"}));
+        assert_eq!(task.expires_at, before);
+        apply_remote_object(&mut task, &json!({"expiresAt":"9999-01-01T00:00:00Z"}));
+        assert_eq!(task.expires_at, before);
     }
 
     #[test]

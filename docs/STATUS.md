@@ -1,6 +1,6 @@
 # VerlinPark Status
 
-> 最后更新：2026-12-19（状态摘要；V1 距离复审见 [V1_DISTANCE_ASSESSMENT_2026-12-10.md](V1_DISTANCE_ASSESSMENT_2026-12-10.md)；全量代码审计及修复见 [2026-12-16 审计](audits/2026-12-16-full-code-audit/00-INDEX.md)）
+> 最后更新：2026-12-20（状态摘要；V1 距离复审见 [V1_DISTANCE_ASSESSMENT_2026-12-10.md](V1_DISTANCE_ASSESSMENT_2026-12-10.md)；全量代码审计及修复见 [2026-12-16 审计](audits/2026-12-16-full-code-audit/00-INDEX.md)）
 > 当前主线：C1–C12 代码落地（C11 为 loopback + card-only，尚无 inbound 执行桥）；M3.1–M3.6 结构治理完成；CUSTOS Observer 与部分 CUSTOS Advanced 已实现（ADR-0235/0247–0269：SELFTEST-01、完整 L2 RPR-01–RPR-07、完整 L3、project/daemon REC-03 safe mode、REC-04 stop-all-sessions、daemon 侧 marker 签名与 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + explicit/opt-in automatic vault repair + role/install-key rotation + signed key history/bounded grace/local revocation + signed key-rotation journal/recovery + history-generation anti-rollback + receipt inspection/retention + hash-chained receipt evidence mirror/`db-rebuild` replay/backup inclusion/bundle export-import/imported-bundle retention/erase-compact + read-only Manage Dash receipt card with filter/window/detail + SELF-04/opt-in automatic peer restart）；L4 REC-01/REC-02 已实现并在 disposable VM drill（ADR-0290/0291）；剩余 non-baseline automatic repair、signed/anchored receipt evidence + true cryptographic erasure、remote revocation/transparency、running-image/start-time-confirmed peer recovery 与主机验收。
 
 ## 1. 一句话
@@ -12,12 +12,12 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 | 项 | 当前值 |
 |---|---:|
 | Rust crates | 12（含 `vp-custos`、`vp-custos-root`） |
-| ADR | 0306 |
-| 最近全量 Rust 测试 | 5,435 passed / 0 failed / 6 ignored（2026-12-19，全量 workspace） |
+| ADR | 0312 |
+| 最近全量 Rust 测试 | 5,448 passed / 0 failed / 6 ignored（2026-12-20，全量 workspace） |
 | 最近 release preflight | full passed（2026-12-13，3ae82cca；审计修复后仅复跑 fmt/clippy/全量测试，未复跑完整 preflight） |
-| Swift | 838 passed（692 app + 8 browser helper + 138 computer helper），`xcodebuild test` 通过，ENABLE_HARDENED_RUNTIME=YES，SwiftFormat lint 通过 |
+| Swift | 839 passed（693 app + 8 browser helper + 138 computer helper），`xcodebuild test` 通过，SWIFT_STRICT_CONCURRENCY=targeted，ENABLE_HARDENED_RUNTIME=YES，SwiftFormat lint 通过 |
 | Live provider | DeepSeek `deepseek-flash` 流式/provider-test/完整 Leader 写文件通过；小前缀 cache 97.1–97.4% |
-| 当前分支 | `main`（`1066214c` 后含 2026-12-19 第二轮审计修复） |
+| 当前分支 | `main`（含 2026-12-20 第三轮审计修复） |
 
 ## 3. 已完成路线
 
@@ -37,6 +37,14 @@ VerlinPark 已经是一个可运行的 macOS 原生多 Agent 开发区：Rust da
 - CUSTOS：Observer 与部分 CUSTOS Advanced（含 ADR-0288 Presence MVP：摄像头人脸在场锁定、无本人脸解锁、内存低分辨率取证图、Custos 菜单暂停/录入 + 独立 CUSTOS Presence 设置窗口 + AppKit 硬核锁屏 + CGEventTap 逃逸拦截 + 嵌入式 LAAuthenticationView 指纹解锁 + ArcFace CoreML 512 维真 embedding + 多脸并列取证；主机 TCC/真实人脸/多屏/解锁 smoke 待做）。`vp-custos` crate 提供 `custosd`/`custos`、0600 Unix socket、只读 SQLite probe、四进程 heartbeat/launchd 安装器、只读进程 shadow 采样、本地 standard/forensic 诊断包、hash vault（显式 init/verify/repair，可选 local Ed25519 + pinned-key verification，opt-in plist/binary auto-repair）+ hash-chained audit + 单向 shadow notice、普通 SwiftUI 只读窗口（仅 wordmark 为字符艺术）。`vp-custos-root` 提供 SELFTEST-01、完整 L2（`RPR-01`–`RPR-07`）、完整 L3（`CTN-01` pause、`CTN-02` preempt、`CTN-03` verified process-group stop、`CTN-04` worktree/branch quarantine、`CTN-05` merge-entry quarantine、`CTN-06` project dispatch freeze、`CTN-07` expired GUI-lease release）、project/daemon `REC-03` safe mode、`REC-04` cooperative stop-all-sessions、daemon 侧 Advanced marker 签名验证与独立 2-of-3 quorum 验证、root-owned baseline vault + 本地 generation anchor + `custos-install vault-repair --yes` 显式恢复（可选 `--restart-services`）+ `vault-auto-repair --enable` opt-in monitor 自动修复 + `custos-install rotate-role --yes` role key rotation 与 `custos-install rotate-install-key --yes` install-key rotation（支持 bounded `--grace-secs`，并写入 signed `public/keys/key-history.json`；`key-history`/`revoke-role-key`/`revoke-install-key` 提供 inspection 与 explicit local revocation；rotation 前写入 signed root-only pending-rotation journal，下一次 `rotate-*` 自动完成/丢弃中断轮换；最新 history generation 写入 root-only `state/key-history.generation` 并签入 Advanced marker，status/daemon 拒绝旧 generation，ADR-0268），`custos.receipts.list/prune` / `vp custos-receipts*` receipt inspection/retention（ADR-0269：hash-chained `custos/receipts/` evidence mirror、retention tombstone、startup reconcile、`db-rebuild` replay、v1/v2/v3 backup inclusion、hash-verified bundle export/import、imported bundle list/prune retention、erase/compact、`custos.receipts.status/verify/reconcile/export/import/imported.list/imported.prune/erase/compact`；Manage Dash → Diagnostics 有只读 receipt card，支持 status filter、20/50/100/200 行窗口、metadata-only detail sheet 和 imported evidence bundle 列表，不提供 prune/repair 操作），manual `SELF-04` peer-service restart，以及 opt-in automatic peer-role restart；`REC-03`/`REC-04` 使用 daemon target 与 install-key attestation，daemon 同时验证 root-signed intent 的 voting-role 签名。L4 REC-01/REC-02 已实现并在 disposable VM drill（ADR-0290/0291）；其余 L2b–L3d/REC-03/REC-04/marker/quorum/vault-repair/auto-repair/key-rotation/receipts/SELF-04/peer-auto-restart 主要为测试覆盖。剩余 non-baseline automatic repair、signed/anchored receipt evidence 与 true cryptographic erasure、remote revocation/transparency、running-image/start-time-confirmed peer recovery 仍未实现；Observer 尚未在主机安装验收。
 
 ## 4. 本轮新增
+
+### Full audit remediation round 3 (2026-12-20)
+
+- Approvals: supervisor review reserves/settles USD and records partial usage; strict JSON reply parser; live/acyclic lineage validation (legacy literal `leader` root tolerated when no Leader row exists); actor-attributed resolution; imported approvals read-only; timeout race winner; manifest rebuild validates grants/templates/audits; duplicate replay no longer masks current denial.
+- Store/runtime: merge-start writes a transactional `merge_queue.updated` event; repair preserves legacy projection-only rows; `VERLINPARK_SQLITE_SYNCHRONOUS=NORMAL|FULL`; 4,096 output cap is consistent; empty tool-call IDs normalize before journal repair; process output has a kernel size bound and persisted nonce-fenced stop intent.
+- Providers/CUSTOS/tools: ACP queues bounded; ambiguous provider retries default off; MCP task metadata/expiry tightened; tool-output paging/turn shaping bounded; web_search cache key/response bounded; legacy projects default hardened shell policy; read-jail/toolchain paths tightened; `fetch_url` strips query/fragment; replayed CUSTOS receipts require applied status + postcondition.
+- Swift: targeted strict concurrency; daemon env allowlist/log handle cleanup; polling/overlap/input-shield/dashboard/onboarding/Presence-off/connection-timeout fixes; new regression test.
+- Verification: 5,448 Rust passed / 0 failed / 6 ignored; 839 Swift passed (693 app + 8 browser + 138 computer helper); fmt/clippy/SwiftFormat clean. Still open: remaining MEDIUM/LOW audit items, live-provider/72h soak/GUI acceptance, CUSTOS root-action VM drill for new signature/receipt changes, full release preflight/DMG/signing, AppModel split/localization/accessibility.
 
 ### Full audit remediation round 2 (2026-12-19)
 

@@ -367,7 +367,7 @@ async fn run_http(config: RemoteTransportConfig, channel: Channel) -> Result<()>
         }
     };
     let state = Arc::new(HttpState::new());
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<InboundEvent>();
+    let (event_tx, mut event_rx) = mpsc::channel::<InboundEvent>(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     // A guard is used instead of relying on the driver running to
@@ -456,7 +456,7 @@ async fn handle_http_outgoing(
     initialized: &mut bool,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     shutdown: &watch::Receiver<bool>,
-    event_tx: &mpsc::UnboundedSender<InboundEvent>,
+    event_tx: &mpsc::Sender<InboundEvent>,
     incoming_tx: &futures_mpsc::UnboundedSender<
         std::result::Result<RpcMessage, agent_client_protocol::Error>,
     >,
@@ -561,7 +561,7 @@ async fn handle_inbound_http_message(
     message: RpcMessage,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     shutdown: &watch::Receiver<bool>,
-    event_tx: &mpsc::UnboundedSender<InboundEvent>,
+    event_tx: &mpsc::Sender<InboundEvent>,
     incoming_tx: &futures_mpsc::UnboundedSender<
         std::result::Result<RpcMessage, agent_client_protocol::Error>,
     >,
@@ -849,7 +849,7 @@ async fn open_stream(
     state: &Arc<HttpState>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     shutdown: &watch::Receiver<bool>,
-    event_tx: &mpsc::UnboundedSender<InboundEvent>,
+    event_tx: &mpsc::Sender<InboundEvent>,
     kind: StreamKind,
 ) -> Result<()> {
     let connection_id = state
@@ -920,7 +920,7 @@ async fn open_stream(
                 match tokio::time::timeout(idle, stream.next()).await {
                     Ok(next) => next,
                     Err(_) => {
-                        let _ = event_tx.send(InboundEvent::Failure(format!(
+                        let _ = event_tx.try_send(InboundEvent::Failure(format!(
                             "ACP {label} stream was idle for {idle:?}"
                         )));
                         break;
@@ -937,14 +937,14 @@ async fn open_stream(
                         }
                     }
                     Err(error) => {
-                        let _ = event_tx.send(InboundEvent::Failure(format!(
+                        let _ = event_tx.try_send(InboundEvent::Failure(format!(
                             "malformed ACP {label} SSE stream: {error}"
                         )));
                         break;
                     }
                 },
                 Some(Err(error)) => {
-                    let _ = event_tx.send(InboundEvent::Failure(format!(
+                    let _ = event_tx.try_send(InboundEvent::Failure(format!(
                         "ACP {label} stream read failed: {error}"
                     )));
                     break;
@@ -956,13 +956,13 @@ async fn open_stream(
                                 let _ = forward_sse_events(events, &event_tx, &label, max_message);
                             }
                             Err(error) => {
-                                let _ = event_tx.send(InboundEvent::Failure(format!(
+                                let _ = event_tx.try_send(InboundEvent::Failure(format!(
                                     "malformed ACP {label} SSE stream: {error}"
                                 )));
                                 break;
                             }
                         }
-                        let _ = event_tx.send(InboundEvent::Failure(format!(
+                        let _ = event_tx.try_send(InboundEvent::Failure(format!(
                             "ACP {label} stream closed unexpectedly"
                         )));
                     }
@@ -986,17 +986,19 @@ async fn open_stream(
 
 fn forward_sse_events(
     events: Vec<String>,
-    event_tx: &mpsc::UnboundedSender<InboundEvent>,
+    event_tx: &mpsc::Sender<InboundEvent>,
     label: &str,
     max_message: usize,
 ) -> bool {
     for event in events {
         match parse_message_text(&event, max_message) {
             Ok(message) => {
-                let _ = event_tx.send(InboundEvent::Message(message));
+                if event_tx.try_send(InboundEvent::Message(message)).is_err() {
+                    return false;
+                }
             }
             Err(error) => {
-                let _ = event_tx.send(InboundEvent::Failure(format!(
+                let _ = event_tx.try_send(InboundEvent::Failure(format!(
                     "malformed ACP {label} event: {error}"
                 )));
                 return false;

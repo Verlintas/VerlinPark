@@ -323,3 +323,20 @@
 **验证：** Rust **5,435 passed / 0 failed / 6 ignored**；Swift **838 passed**（692 app + 8 browser helper + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
 
 **仍开放：** 审计报告的多数 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG/Developer ID；CUSTOS 新的 root 参数签名/receipt/rotation 改动尚未重新做 disposable VM drill；Presence 真机多屏/摄像头占用 smoke 仍待做。
+
+
+---
+
+## 九、第三轮修复进展（2026-12-20）
+
+**已修复（ADR 0307–0312，新增回归测试）：**
+- **审批（ADR-0307）**：supervisor review 增加 USD 预扣/结算与失败/超时部分用量；严格 JSON 解析；活体/同 session/任务相关/无环 supervisor lineage 校验（兼容无 Leader row 的 legacy literal `leader` 根）；actor 归属与 timeout race winner；imported approvals 只读；manifest rebuild 校验 grants/templates/audit；duplicate journal replay 不再掩盖当前 permission denial。
+- **Store（ADR-0308）**：`begin_merge_queue_entry` 同事务写 `merge_queue.updated`；replay 保留 legacy rollback target；repair 保留 legacy projection-only messages/mailbox/approvals/memories；新增 `VERLINPARK_SQLITE_SYNCHRONOUS=NORMAL|FULL`。
+- **Providers/remote/context（ADR-0309）**：ACP 通知/传输队列有界；ambiguous connect/timeout provider 重试默认关闭（opt-in env）；MCP task metadata/expiresAt 校验；tool-output 分页与 legacy per-turn cap 有界；web_search 缓存键与 4 MiB 响应上限。
+- **Runtime/process（ADR-0310）**：4,096 output cap 在 request/context/reservation 一致；空 tool-call IDs 在 journal repair 前统一规范化；process output 加 kernel file-size 上限；stop intent 持久化 + nonce/command-hash fencing + 仅在观察到终止时报告 stopped。
+- **CUSTOS/tools（ADR-0311）**：legacy 项目默认 hardened shell policy；read-jail/toolchain allowlist 收紧；`fetch_url` 输出去掉 query/fragment；replayed CUSTOS receipts 要求 applied + 成功 postcondition。
+- **Swift（ADR-0312）**：`SWIFT_STRICT_CONCURRENCY=targeted`；daemon env allowlist + 日志句柄关闭；polling/overlap/input-shield/dashboard/onboarding/Presence-off/timeout 修复 + 回归测试。
+
+**验证：** Rust **5,448 passed / 0 failed / 6 ignored**；Swift **839 passed**（693 app + 8 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
+
+**仍开放：** 审计报告的剩余 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root-action 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 拆分、localization/accessibility、UI 自动化。

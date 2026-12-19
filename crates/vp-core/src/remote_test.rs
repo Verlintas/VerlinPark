@@ -1057,6 +1057,18 @@ mod tests {
             }),
         );
         let engine = Engine::with_remote_manager(store, manager);
+        // Remote tests intentionally exercise the remote helper, so the test
+        // fixture opts into standard network access explicitly.
+        engine
+            .set_shell_policy(
+                &project.id,
+                vp_protocol::types::ShellPolicy {
+                    network: "allow".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         engine
             .set_execution_host(
                 &project.id,

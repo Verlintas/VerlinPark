@@ -62,8 +62,15 @@ impl TokenUsage {
 pub(super) fn stream_error_retryable(error: &ProviderError) -> bool {
     match error {
         ProviderError::Http(error) => {
-            error.is_timeout()
-                || error.is_connect()
+            ((error.is_timeout() || error.is_connect())
+                && std::env::var("VERLINPARK_RETRY_AMBIGUOUS_PROVIDER_REQUESTS")
+                    .ok()
+                    .is_some_and(|value| {
+                        matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes"
+                        )
+                    }))
                 || error.is_request()
                 || error.is_body()
                 || error.is_decode()

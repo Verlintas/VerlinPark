@@ -293,6 +293,17 @@ fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
+fn retry_ambiguous_transport_enabled() -> bool {
+    std::env::var("VERLINPARK_RETRY_AMBIGUOUS_PROVIDER_REQUESTS")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
 /// Parse `Retry-After` as delta-seconds or an HTTP-date (IMF-fixdate / RFC 850
 /// / asctime), clamped to `RETRY_AFTER_MAX_DELAY`. A past date yields zero.
 fn retry_after(response: &reqwest::Response) -> Option<std::time::Duration> {
@@ -441,7 +452,10 @@ where
                 }
             }
             Err(error) => {
-                if attempt >= PROVIDER_ATTEMPTS || !(error.is_timeout() || error.is_connect()) {
+                if attempt >= PROVIDER_ATTEMPTS
+                    || !(error.is_timeout() || error.is_connect())
+                    || !retry_ambiguous_transport_enabled()
+                {
                     return Err(ProviderError::Http(error));
                 }
                 if !sleep_preemptible(backoff(attempt), preempt).await {

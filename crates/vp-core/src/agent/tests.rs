@@ -23541,6 +23541,16 @@ async fn tool_deadline_stops_only_the_tool_and_the_run_continues() {
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
     engine
+        .set_shell_policy(
+            &project.id,
+            vp_protocol::types::ShellPolicy {
+                network: "allow".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
         .set_preemption_policy(
             &project.id,
             vp_protocol::types::PreemptionPolicy {
@@ -24141,6 +24151,16 @@ async fn a_tool_deadline_aborts_a_hanging_local_http_request_and_continues() {
         ])),
     });
     let (engine, service, project) = test_service_with_provider(&dir, provider);
+    engine
+        .set_shell_policy(
+            &project.id,
+            vp_protocol::types::ShellPolicy {
+                network: "allow".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     engine
         .set_preemption_policy(
             &project.id,

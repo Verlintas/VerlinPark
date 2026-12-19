@@ -31,6 +31,10 @@ struct VerlinParkApp: App {
                     presence.start()
                     await model.start()
                 }
+                .onDisappear {
+                    memory.stop()
+                    custosModel.stop()
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1320, height: 860)

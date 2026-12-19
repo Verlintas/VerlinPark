@@ -101,18 +101,18 @@ final class CustosModel {
     func start() {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
-            guard let self else { return }
-            await refreshOnce()
+            await self?.refreshOnce()
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: pollInterval)
+                    guard let interval = await self?.pollInterval else { return }
+                    try await Task.sleep(for: interval)
                 } catch {
                     break
                 }
                 if Task.isCancelled {
                     break
                 }
-                await refreshOnce()
+                await self?.refreshOnce()
             }
         }
     }
@@ -121,6 +121,8 @@ final class CustosModel {
         pollTask?.cancel()
         pollTask = nil
     }
+
+    deinit { pollTask?.cancel() }
 
     /// Explicit user-consented diagnostic export. This writes local files only;
     /// there is no upload, network call, or caller-supplied path.

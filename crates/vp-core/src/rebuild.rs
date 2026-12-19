@@ -581,6 +581,23 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
             store.set_source_retrieval_policy(&snapshot.project.id, &source_retrieval_policy)?;
             store.set_orchestration_policy(&snapshot.project.id, &snapshot.orchestration_policy)?;
             store.set_critical_path_policy(&snapshot.project.id, &snapshot.critical_path_policy)?;
+            if snapshot.approval_grants.iter().any(|grant| {
+                grant.project_id != snapshot.project.id || grant.tool.trim().is_empty()
+                    || grant.tool.len() > 120 || grant.path_prefix.trim().is_empty()
+                    || grant.path_prefix.len() > 1_000 || grant.path_prefix.starts_with('/')
+                    || grant.path_prefix.contains("..") || grant.path_prefix.contains(['$', '~', ':'])
+            }) { anyhow::bail!("invalid approval grant in project manifest"); }
+            if snapshot.approval_templates.len() > crate::approvals::MAX_APPROVAL_TEMPLATES { anyhow::bail!("approval template count exceeds rebuild limit"); }
+            let mut names = HashSet::new();
+            for template in &snapshot.approval_templates {
+                let action = crate::approvals::ApprovalTemplateAction::parse(&template.action)?;
+                crate::approvals::validate_tool_pattern(&template.tool_pattern)?;
+                crate::approvals::validate_risk_levels(&template.risk_levels, action)?;
+                crate::approvals::validate_path_globs(&template.path_globs)?;
+                crate::approvals::validate_template_expiry(template.expires_at.as_deref(), time::OffsetDateTime::now_utc())?;
+                crate::approvals::validate_max_uses(template.max_uses)?;
+                if template.project_id != snapshot.project.id || !names.insert(template.name.to_ascii_lowercase()) || template.used_count > template.max_uses.unwrap_or(u32::MAX) { anyhow::bail!("invalid approval template in project manifest"); }
+            }
             store.restore_approval_grants(&snapshot.project.id, &snapshot.approval_grants)?;
             store.restore_approval_templates(&snapshot.project.id, &snapshot.approval_templates)?;
             store.set_attention_policy(&snapshot.project.id, &snapshot.attention_policy)?;

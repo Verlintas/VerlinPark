@@ -1850,6 +1850,40 @@ fn persists_and_updates_merge_queue_entries() {
 }
 
 #[test]
+fn begin_merge_queue_entry_is_event_backed_with_rollback_target() {
+    let (_data, store, repo) = test_store();
+    let project = store
+        .add_project(repo.path().to_str().unwrap(), Some("merge event"))
+        .unwrap();
+    let session = store.create_session(&project.id, "merge").unwrap();
+    let entry = store
+        .enqueue_merge(
+            &session.id,
+            "agent_1",
+            "Worker",
+            None,
+            "verlinpark/task",
+            "abc123",
+            "def456",
+            None,
+        )
+        .unwrap();
+    let started = store
+        .begin_merge_queue_entry(&entry.id, "deadbeef")
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.status, "merging");
+    let events = store.list_all_events(&session.id).unwrap();
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| event.payload["reason"] == "merge_started")
+        .unwrap();
+    assert_eq!(event.payload["reason"], "merge_started");
+    assert_eq!(event.payload["entry"]["pre_merge_commit"], "deadbeef");
+}
+
+#[test]
 fn interrupts_in_flight_merge_queue_entries() {
     let (_data, store, repo) = test_store();
     let project = store

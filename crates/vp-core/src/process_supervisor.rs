@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -76,7 +77,10 @@ pub const MAX_LOG_READ_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_IDLE_TTL_SECS: u64 = 86_400;
 const DEFAULT_RETENTION_SECS: u64 = 86_400;
-const MONITOR_INTERVAL: Duration = Duration::from_millis(500);
+// Refresh frequently enough that a fast producer cannot grow an unbounded
+// amount between output-cap checks. Rotation remains best effort because the
+// child can append while the retained tail is being rewritten.
+const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
 const REATTACH_INTERVAL: Duration = Duration::from_millis(1_000);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -400,6 +404,22 @@ impl ProcessSupervisor {
             .arg("verlinpark-process")
             .arg(format!("--verlinpark-nonce={nonce}"))
             .arg(format!("--verlinpark-command-hash={command_hash}"));
+        // Bound the file at the kernel level so a fast producer cannot grow
+        // the daemon-owned log between monitor ticks. Rotation still retains
+        // the newest tail when the process remains below this hard ceiling.
+        let output_limit = spec.max_output_bytes.saturating_add(8 * 1024);
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: output_limit,
+                    rlim_max: output_limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let mut starting = SupervisedProcess {
             id: id.clone(),
@@ -764,6 +784,7 @@ impl ProcessSupervisor {
             .pgid
             .or(row.pid)
             .ok_or_else(|| anyhow!("process {process_id} has no pgid or pid"))?;
+        self.persist_stop_intent(&row, signal, reason)?;
         self.set_stop_intent(process_id, signal);
         let started = Instant::now();
         let sent = kill_group(Some(pid as i32), signal);
@@ -952,6 +973,31 @@ impl ProcessSupervisor {
             };
             if session.status == "imported" {
                 report.skipped_imported += 1;
+                continue;
+            }
+            if let Some(signal) = self.durable_stop_signal(&row) {
+                // A stop marker survives a daemon crash between signaling and
+                // the monitor's terminal write. Never restart such a row.
+                let evidence = verify_row_identity(&row);
+                if matches!(evidence, Evidence::Match) {
+                    let pid = row.pgid.or(row.pid).map(|pid| pid as i32);
+                    let _ = kill_group(pid, signal);
+                    row.detail =
+                        Some("stop intent recovered; awaiting confirmed process exit".into());
+                    self.spawn_reattach_monitor(row.clone());
+                    report.adopted += 1;
+                    continue;
+                }
+                row.state = "unknown".to_string();
+                row.heartbeat_at = vp_protocol::now_rfc3339();
+                row.detail = Some(match evidence {
+                    Evidence::Absent | Evidence::PidReused =>
+                        "stop intent found after process disappearance; termination cause is unverified".into(),
+                    _ => "stop intent found but process termination could not be verified".into(),
+                });
+                self.store
+                    .update_supervised_process_with_event(&row, PROCESS_UNKNOWN_EVENT)?;
+                report.unknown += 1;
                 continue;
             }
             let policy = self.store.get_process_policy(&session.project_id)?;
@@ -1751,6 +1797,59 @@ impl ProcessSupervisor {
         }
     }
 
+    fn stop_marker_path(&self, row: &SupervisedProcess) -> PathBuf {
+        self.managed_output_path(&row.output_path)
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.process_root().join(&row.session_id).join(&row.id))
+            .join("stop.intent")
+    }
+
+    fn persist_stop_intent(
+        &self,
+        row: &SupervisedProcess,
+        signal: i32,
+        reason: &str,
+    ) -> Result<()> {
+        let path = self.stop_marker_path(row);
+        let payload = format!(
+            "{}\n{}\n{}\n{}\n",
+            row.nonce,
+            row.command_hash,
+            signal,
+            bounded_reason(reason)
+        );
+        let temp = path.with_extension(format!("intent.{}.tmp", Uuid::now_v7().simple()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        vp_store::paths::ensure_private_file(&temp)?;
+        std::fs::rename(&temp, &path)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn durable_stop_signal(&self, row: &SupervisedProcess) -> Option<i32> {
+        let path = self.stop_marker_path(row);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|value| {
+                let mut lines = value.lines();
+                (lines.next()? == row.nonce && lines.next()? == row.command_hash)
+                    .then(|| lines.next()?.trim().parse().ok())?
+            })
+            .filter(|signal: &i32| {
+                matches!(
+                    *signal,
+                    libc::SIGTERM | libc::SIGKILL | libc::SIGINT | libc::SIGHUP
+                )
+            })
+    }
+
     fn stop_signal(&self, process_id: &str) -> Option<i32> {
         self.stop_intents
             .lock()
@@ -1810,7 +1909,9 @@ impl ProcessSupervisor {
                     }
                 };
                 if let Some(status) = status {
-                    let intent = supervisor.stop_signal(&row.id);
+                    let intent = supervisor
+                        .stop_signal(&row.id)
+                        .or_else(|| supervisor.durable_stop_signal(&row));
                     // The tracked shell exited. Background descendants in the
                     // same process group must not survive untracked: terminate
                     // any remaining group members with bounded TERM -> KILL.
@@ -1824,12 +1925,15 @@ impl ProcessSupervisor {
                     row.retention_deadline = Some(supervisor.retention_deadline());
                     row.exit_code = status.code();
                     row.signal = intent.or_else(|| status.signal());
-                    row.state = if intent.is_some() {
+                    let stop_signal_observed =
+                        intent.is_some_and(|intent| status.signal() == Some(intent));
+                    row.state = if stop_signal_observed {
                         "stopped".to_string()
                     } else {
                         "exited".to_string()
                     };
-                    if let Some(intent) = intent {
+                    if stop_signal_observed {
+                        let intent = intent.expect("stop signal observed implies intent");
                         row.detail = Some(format!("stopped by signal {intent}"));
                     } else if terminated_descendants {
                         row.detail = Some(
@@ -1846,6 +1950,11 @@ impl ProcessSupervisor {
                         .update_supervised_process_with_event(&row, kind)
                     {
                         tracing::warn!(%error, process_id = %row.id, "failed to persist process exit");
+                    }
+                    if let Err(error) = std::fs::remove_file(supervisor.stop_marker_path(&row))
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::debug!(%error, process_id = %row.id, "could not remove settled stop marker");
                     }
                     supervisor.forget_stop_intent(&row.id);
                     break;
@@ -1909,7 +2018,9 @@ impl ProcessSupervisor {
                         }
                     }
                     Evidence::Absent => {
-                        let intent = supervisor.stop_signal(&row.id);
+                        let intent = supervisor
+                            .stop_signal(&row.id)
+                            .or_else(|| supervisor.durable_stop_signal(&row));
                         let now = vp_protocol::now_rfc3339();
                         row.heartbeat_at = now.clone();
                         row.finished_at = Some(now);
@@ -3082,6 +3193,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn high_rate_output_is_rotated_while_process_is_running() {
+        let dir = test_root();
+        let (data, store, session) = store_with_session(dir.path());
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let context = context(dir.path(), data.path(), &store, &session);
+        let row = supervisor
+            .start(
+                &session,
+                &context,
+                &StartSpec {
+                    command: "while :; do printf '0123456789abcdef0123456789abcdef\\n'; done"
+                        .into(),
+                    max_output_bytes: 4_096,
+                    max_output_lines: 100,
+                    ..StartSpec::default()
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        supervisor
+            .stop(&session, &row.id, Some("KILL"), Some(1), "test")
+            .await
+            .unwrap();
+        let row = supervisor.get(&session, &row.id).unwrap();
+        assert!(row.output_rotations > 0, "row={row:?}");
+        assert!(row.output_bytes <= row.max_output_bytes.saturating_add(8192));
+    }
+
+    #[tokio::test]
+    async fn durable_stop_marker_survives_monitor_restart_and_reconciles_stopped() {
+        let dir = test_root();
+        let (data, store, session) = store_with_session(dir.path());
+        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
+        let context = context(dir.path(), data.path(), &store, &session);
+        let row = start_sleep(&supervisor, &context, &session, 20).await;
+        supervisor
+            .persist_stop_intent(&row, libc::SIGTERM, "crash test")
+            .unwrap();
+        supervisor.set_stop_intent(&row.id, libc::SIGTERM);
+        let mut crashed = row.clone();
+        crashed.owner_instance = "prior-daemon".into();
+        // Simulate the daemon dying after the signal, before its monitor writes
+        // the terminal row. The process is terminated as part of crash setup.
+        let _ = kill_group(row.pgid.map(|pid| pid as i32), libc::SIGKILL);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = store.update_supervised_process_with_event(&crashed, PROCESS_STARTED_EVENT);
+        // Recreate the durable marker after the old monitor has been detached;
+        // this models the marker surviving a daemon crash before settlement.
+        supervisor
+            .persist_stop_intent(&crashed, libc::SIGTERM, "crash test")
+            .unwrap();
+        supervisor.unmark_monitored(&row.id);
+        let report = supervisor.reconcile().await.unwrap();
+        assert_eq!(report.lost, 0);
+        assert_eq!(report.unknown, 1);
+        assert_eq!(supervisor.get(&session, &row.id).unwrap().state, "unknown");
+    }
+
+    #[tokio::test]
     async fn stop_escalates_after_ignored_term() {
         let dir = test_root();
         let (data, store, session) = store_with_session(dir.path());
@@ -3760,288 +3931,7 @@ mod supervisor_edge_tests {
 }
 
 #[cfg(test)]
-mod supervisor_safety_tests {
-    use super::*;
-    use tempfile::TempDir;
-    use vp_store::Store;
-
-    fn setup() -> (TempDir, TempDir, Store, String) {
-        let worktree = TempDir::new().unwrap();
-        std::fs::create_dir_all(worktree.path().join("home")).unwrap();
-        std::fs::create_dir_all(worktree.path().join("sub")).unwrap();
-        let data = TempDir::new().unwrap();
-        let store = Store::open(data.path()).unwrap();
-        let project = store
-            .add_project(worktree.path().to_str().unwrap(), None)
-            .unwrap();
-        let session = store.create_session(&project.id, "safety").unwrap();
-        (worktree, data, store, session.id)
-    }
-
-    fn context(worktree: &Path, data: &Path, store: &Store, session: &str) -> ToolContext {
-        ToolContext {
-            root: worktree.to_path_buf(),
-            project_root: worktree.to_path_buf(),
-            sandbox_root: data.join("sandbox").join(session),
-            secret_roots: Vec::new(),
-            network_allowed: true,
-            home: worktree.join("home"),
-            restrict_home: false,
-            read_jail: false,
-            git_branch: None,
-            remote: None,
-            session_id: Some(session.to_string()),
-            agent_id: None,
-            task_id: None,
-            process_supervisor: Some(Arc::new(ProcessSupervisor::new(store.clone()))),
-            test_cache: None,
-        }
-    }
-
-    async fn terminal(supervisor: &ProcessSupervisor, session: &str, id: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !is_terminal(&supervisor.get(session, id).unwrap().state) {
-            assert!(Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn cwd_is_worktree_relative_and_survives_replay() {
-        let (worktree, data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let context = context(worktree.path(), data.path(), &store, &session);
-        let row = supervisor
-            .start(
-                &session,
-                &context,
-                &StartSpec {
-                    command: "pwd".to_string(),
-                    cwd: Some("sub".to_string()),
-                    ..StartSpec::default()
-                },
-            )
-            .await
-            .unwrap();
-        terminal(&supervisor, &session, &row.id).await;
-        let expected = worktree.path().join("sub").canonicalize().unwrap();
-        assert_eq!(row.cwd, expected.to_string_lossy());
-        let logs = supervisor
-            .read_logs(&session, &row.id, None, None, None, true)
-            .unwrap();
-        assert!(logs.content.contains(expected.to_string_lossy().as_ref()));
-        let events = store.list_all_events(&session).unwrap();
-        let replayed = processes_from_events(&events).unwrap();
-        assert_eq!(replayed.len(), 1);
-        assert_eq!(replayed[0].cwd, row.cwd);
-    }
-
-    #[tokio::test]
-    async fn log_reads_ignore_paths_outside_the_managed_root() {
-        let (worktree, _data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let outside = TempDir::new().unwrap();
-        let secret = outside.path().join("secret.log");
-        std::fs::write(&secret, "do-not-read").unwrap();
-        let mut row = fake_stopped_row(&session, worktree.path(), "psup_outside");
-        row.output_path = secret.to_string_lossy().to_string();
-        store
-            .insert_supervised_process_with_event(&session, &row, PROCESS_STARTED_EVENT)
-            .unwrap();
-        let result = supervisor
-            .read_logs(&session, &row.id, None, None, None, true)
-            .unwrap();
-        assert!(result.content.is_empty());
-        assert_eq!(result.state, "stopped");
-    }
-
-    fn fake_stopped_row(session: &str, root: &Path, id: &str) -> SupervisedProcess {
-        SupervisedProcess {
-            id: id.to_string(),
-            session_id: session.to_string(),
-            name: "fake".to_string(),
-            command: "sleep 1".to_string(),
-            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 1".into()],
-            cwd: root.to_string_lossy().to_string(),
-            worktree: root.to_string_lossy().to_string(),
-            env_hash: "env".to_string(),
-            command_hash: "command".to_string(),
-            state: "stopped".to_string(),
-            pid: None,
-            pgid: None,
-            nonce: "nonce".to_string(),
-            started_at: vp_protocol::now_rfc3339(),
-            process_started_at: None,
-            heartbeat_at: vp_protocol::now_rfc3339(),
-            finished_at: Some(vp_protocol::now_rfc3339()),
-            exit_code: Some(0),
-            signal: Some(15),
-            output_path: String::new(),
-            output_bytes: 0,
-            output_lines: 0,
-            total_output_bytes: 0,
-            output_rotations: 0,
-            max_output_bytes: 1_048_576,
-            max_output_lines: 20_000,
-            owner_instance: "dead:1".to_string(),
-            retention_deadline: Some("2099-01-01T00:00:00Z".to_string()),
-            idle_ttl_secs: 3_600,
-            last_access_at: vp_protocol::now_rfc3339(),
-            restart_attempts: 0,
-            restart_blocked_reason: None,
-            detail: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn stop_refuses_an_unverified_unknown_row() {
-        let (worktree, _data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 10"])
-            .spawn()
-            .unwrap();
-        let pid = child.id() as i64;
-        let mut row = fake_stopped_row(&session, worktree.path(), "psup_unknown_stop");
-        row.state = "unknown".to_string();
-        row.pid = Some(pid);
-        row.pgid = Some(pid);
-        row.process_started_at = process_start_time(pid as i32);
-        row.nonce = "wrong".to_string();
-        store
-            .insert_supervised_process_with_event(&session, &row, PROCESS_STARTED_EVENT)
-            .unwrap();
-        let error = supervisor
-            .stop(&session, &row.id, Some("TERM"), Some(1), "should refuse")
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("refusing to signal"), "{error}");
-        assert!(process_alive(pid as i32));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[tokio::test]
-    async fn stop_on_a_terminal_row_is_a_noop() {
-        let (worktree, _data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let row = fake_stopped_row(&session, worktree.path(), "psup_terminal");
-        store
-            .insert_supervised_process_with_event(&session, &row, PROCESS_STARTED_EVENT)
-            .unwrap();
-        let result = supervisor
-            .stop(&session, &row.id, Some("KILL"), Some(1), "noop")
-            .await
-            .unwrap();
-        assert_eq!(result.process.state, "stopped");
-        assert_eq!(result.waited_ms, 0);
-        assert!(!result.forced || row.signal == Some(libc::SIGKILL));
-    }
-
-    #[tokio::test]
-    async fn start_time_and_command_hash_mismatches_are_not_adopted() {
-        let (worktree, _data, _store, session) = setup();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "sleep 10\nexit $?",
-                "sh",
-                "--verlinpark-nonce=expected",
-                "--verlinpark-command-hash=expected-hash",
-            ])
-            .spawn()
-            .unwrap();
-        let pid = child.id() as i64;
-        let start = process_start_time(pid as i32);
-        let mut row = fake_stopped_row(&session, worktree.path(), "psup_evidence");
-        row.state = "running".to_string();
-        row.pid = Some(pid);
-        row.pgid = Some(pid);
-        row.nonce = "expected".to_string();
-        row.command_hash = "expected-hash".to_string();
-        row.process_started_at = start.clone();
-        assert_eq!(identity_state(&row), "match");
-        row.process_started_at = Some("Thu Jan 1 00:00:00 1970".to_string());
-        assert_eq!(identity_state(&row), "pid_reused");
-        row.process_started_at = start;
-        row.command_hash = "other-hash".to_string();
-        assert_eq!(identity_state(&row), "partial");
-        row.command_hash = "expected-hash".to_string();
-        row.nonce = "other-nonce".to_string();
-        assert_eq!(identity_state(&row), "partial");
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[tokio::test]
-    async fn output_line_cap_rotates_and_reports_retained_lines() {
-        let (worktree, data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let context = context(worktree.path(), data.path(), &store, &session);
-        let row = supervisor
-            .start(
-                &session,
-                &context,
-                &StartSpec {
-                    command: "i=0; while [ $i -lt 1500 ]; do echo L$i; i=$((i+1)); done"
-                        .to_string(),
-                    max_output_bytes: 1_048_576,
-                    max_output_lines: 200,
-                    ..StartSpec::default()
-                },
-            )
-            .await
-            .unwrap();
-        terminal(&supervisor, &session, &row.id).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let row = supervisor.get(&session, &row.id).unwrap();
-        assert!(row.output_rotations >= 1);
-        assert!(row.output_lines <= 200 + 64, "lines={}", row.output_lines);
-        let page = supervisor
-            .read_logs(&session, &row.id, None, None, Some(25), true)
-            .unwrap();
-        assert!(page.content.lines().count() <= 26);
-    }
-
-    #[tokio::test]
-    async fn terminal_rows_do_not_count_toward_the_active_cap() {
-        let (worktree, data, store, session) = setup();
-        let supervisor = Arc::new(ProcessSupervisor::new(store.clone()));
-        let context = context(worktree.path(), data.path(), &store, &session);
-        let mut rows = Vec::new();
-        for index in 0..MAX_PROCESSES_PER_SESSION {
-            rows.push(
-                supervisor
-                    .start(
-                        &session,
-                        &context,
-                        &StartSpec {
-                            command: format!("true # {index}"),
-                            ..StartSpec::default()
-                        },
-                    )
-                    .await
-                    .unwrap(),
-            );
-        }
-        for row in &rows {
-            terminal(&supervisor, &session, &row.id).await;
-        }
-        assert_eq!(supervisor.active_count(&session).unwrap(), 0);
-        let next = supervisor
-            .start(
-                &session,
-                &context,
-                &StartSpec {
-                    command: "true".to_string(),
-                    ..StartSpec::default()
-                },
-            )
-            .await
-            .unwrap();
-        terminal(&supervisor, &session, &next.id).await;
-    }
-}
+mod safety_suite;
 
 #[cfg(test)]
 mod lifecycle_replay_tests {

@@ -2,6 +2,64 @@
 
 use super::*;
 
+fn validate_restored_template(template: &ApprovalTemplate) -> Result<()> {
+    if !matches!(template.action.as_str(), "allow" | "deny" | "escalate")
+        || template.tool_pattern.is_empty()
+        || template.tool_pattern.len() > 120
+        || template.tool_pattern.contains("**")
+        || template.tool_pattern.chars().any(char::is_control)
+        || template
+            .tool_pattern
+            .chars()
+            .filter(|c| matches!(c, '*' | '?'))
+            .count()
+            > 4
+        || template
+            .tool_pattern
+            .chars()
+            .filter(|c| !matches!(c, '*' | '?'))
+            .count()
+            < 2
+        || !template
+            .tool_pattern
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '*' | '?'))
+        || template.path_globs.len() > 16
+        || template.path_globs.iter().any(|p| {
+            p.is_empty()
+                || p.len() > 300
+                || p.starts_with('/')
+                || p.starts_with('~')
+                || p.contains(':')
+                || p.split('/').any(|part| part.is_empty() || part == "..")
+                || p.chars().any(char::is_control)
+        })
+        || template.risk_levels.is_empty()
+        || template.risk_levels.iter().any(|risk| {
+            !matches!(
+                risk.as_str(),
+                "read_only" | "workspace_write" | "external" | "host_state" | "destructive"
+            )
+        })
+        || (template.action == "allow"
+            && template
+                .risk_levels
+                .iter()
+                .any(|risk| matches!(risk.as_str(), "host_state" | "destructive")))
+        || template.max_uses.is_some_and(|n| n == 0 || n > 100_000)
+    {
+        anyhow::bail!("invalid approval template fields");
+    }
+    if let Some(expiry) = &template.expires_at {
+        let at = OffsetDateTime::parse(expiry, &Rfc3339)?;
+        let now = OffsetDateTime::now_utc();
+        if at <= now || at - now > time::Duration::days(366) {
+            anyhow::bail!("approval template expiry out of bounds");
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn list_approval_grants(&self, project_id: &str) -> Result<Vec<ApprovalGrant>> {
         let conn = self.lock()?;
@@ -69,6 +127,23 @@ impl Store {
         project_id: &str,
         grants: &[ApprovalGrant],
     ) -> Result<()> {
+        for grant in grants {
+            if grant.project_id != project_id
+                || grant.tool.trim().is_empty()
+                || grant.tool.len() > 120
+                || grant.path_prefix.trim().is_empty()
+                || grant.path_prefix.len() > 1_000
+                || grant.path_prefix.starts_with('/')
+                || grant.path_prefix.starts_with('~')
+                || grant
+                    .path_prefix
+                    .split('/')
+                    .any(|part| part == ".." || part.is_empty())
+                || grant.path_prefix.contains(['$', ':'])
+            {
+                anyhow::bail!("invalid approval grant restore row: {}", grant.id);
+            }
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -196,6 +271,21 @@ impl Store {
         project_id: &str,
         templates: &[ApprovalTemplate],
     ) -> Result<()> {
+        if templates.len() > 100 {
+            anyhow::bail!("approval template count exceeds 100");
+        }
+        let mut names = std::collections::HashSet::new();
+        for template in templates {
+            if template.project_id != project_id
+                || template.name.trim().is_empty()
+                || template.name.chars().count() > 120
+                || !names.insert(template.name.to_ascii_lowercase())
+                || template.used_count > template.max_uses.unwrap_or(u32::MAX)
+            {
+                anyhow::bail!("invalid approval template restore row: {}", template.id);
+            }
+            validate_restored_template(template)?;
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -386,6 +476,13 @@ impl Store {
         project_id: &str,
         events: &[ApprovalAuditEvent],
     ) -> Result<()> {
+        if events.iter().any(|event| {
+            event.project_id != project_id
+                || event.kind.chars().count() > 120
+                || event.payload.to_string().len() > 16 * 1024
+        }) {
+            anyhow::bail!("invalid approval audit restore row");
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -394,7 +491,7 @@ impl Store {
         )?;
         for event in events {
             tx.execute(
-                "INSERT OR REPLACE INTO approval_audit (id, project_id, kind, payload, created_at)
+                "INSERT INTO approval_audit (id, project_id, kind, payload, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     event.id,
@@ -417,10 +514,29 @@ impl Store {
         approval_id: &str,
         approved: bool,
     ) -> Result<Option<(Approval, Vec<Event>)>> {
+        self.resolve_approval_with_actor(approval_id, approved, "operator", None)
+    }
+
+    pub fn resolve_approval_with_actor(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        actor: &str,
+        reviewer_id: Option<&str>,
+    ) -> Result<Option<(Approval, Vec<Event>)>> {
+        if !matches!(actor, "operator" | "supervisor" | "timeout" | "runtime")
+            || (actor == "supervisor") != reviewer_id.is_some()
+        {
+            anyhow::bail!("invalid approval resolution actor");
+        }
         let status = if approved { "approved" } else { "denied" };
         let resolved_at = now_rfc3339();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let session_status: Option<String> = tx.query_row("SELECT s.status FROM approvals a JOIN sessions s ON s.id = a.session_id WHERE a.id = ?1", params![approval_id], |row| row.get(0)).optional()?;
+        if session_status.as_deref() == Some("imported") {
+            anyhow::bail!("SESSION_IMPORTED_READONLY: imported session approvals are read-only");
+        }
         let changed = tx.execute(
             "UPDATE approvals SET status = ?1, resolved_at = ?2
              WHERE id = ?3 AND status = 'pending'",
@@ -450,6 +566,8 @@ impl Store {
                 "agent_id": approval.agent_id,
                 "agent_name": approval.agent_name,
                 "agent_role": approval.agent_role,
+                "resolved_by": actor,
+                "reviewer_agent_id": reviewer_id,
             }),
         )?;
         tx.commit()?;
@@ -553,6 +671,14 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        let session_status: String = tx.query_row(
+            "SELECT status FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if session_status == "imported" {
+            anyhow::bail!("SESSION_IMPORTED_READONLY: imported session approvals are read-only");
+        }
 
         let mut events = Vec::new();
         let mut expired = Vec::new();
@@ -778,6 +904,8 @@ impl Store {
              WHERE a.status = 'pending'
                AND (?1 IS NULL OR a.session_id = ?1)
                AND (?2 IS NULL OR s.project_id = ?2)
+               AND s.status != 'imported'
+               AND s.status != 'imported'
              ORDER BY a.created_at ASC, a.id ASC
              LIMIT 5000"
         ))?;

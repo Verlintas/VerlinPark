@@ -21,6 +21,7 @@ final class PresenceInputShield {
     private var runLoopSource: CFRunLoopSource?
     private var watchdog: Timer?
     private(set) var active = false
+    private(set) var degraded = false
 
     private static let eventGesture: CGEventMask = .init(1) << 29
     private static let eventDockControl: CGEventMask = .init(1) << 30
@@ -40,7 +41,11 @@ final class PresenceInputShield {
     }
 
     func start() {
-        guard !active, Self.hasAccessibility else { return }
+        guard !active else { return }
+        guard Self.hasAccessibility else {
+            degraded = true
+            return
+        }
         let mask =
             Self.eventGesture
                 | Self.eventDockControl
@@ -63,6 +68,7 @@ final class PresenceInputShield {
             callback: callback,
             userInfo: nil
         ) else {
+            degraded = true
             return
         }
         self.tap = tap
@@ -71,10 +77,19 @@ final class PresenceInputShield {
         CGEvent.tapEnable(tap: tap, enable: true)
         runLoopSource = source
         active = true
+        degraded = false
         watchdog = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 if let tap = self?.tap {
-                    CGEvent.tapEnable(tap: tap, enable: true)
+                    guard Self.hasAccessibility else {
+                        self?.degraded = true
+                        self?.stop()
+                        return
+                    }
+                    if !CGEvent.tapIsEnabled(tap: tap) {
+                        self?.degraded = true
+                        self?.stop()
+                    }
                 }
             }
         }
@@ -92,6 +107,9 @@ final class PresenceInputShield {
         tap = nil
         runLoopSource = nil
         active = false
+        if !Self.hasAccessibility {
+            degraded = true
+        }
     }
 
     /// Virtual key codes we treat as "leave this app / this space".

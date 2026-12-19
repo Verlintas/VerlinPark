@@ -2,6 +2,22 @@
 import XCTest
 
 final class SwiftClientHardeningTests: XCTestCase {
+    @MainActor
+    func testDaemonEnvironmentKeepsOnlyExplicitRuntimeAndProviderSettings() {
+        let filtered = DaemonController.daemonEnvironment(from: [
+            "HOME": "/Users/test", "PATH": "/usr/bin",
+            "VERLINPARK_DATA_DIR": "~/data", "VERLINPARK_MAX_TURNS": "25",
+            "DEEPSEEK_API_KEY": "configured-provider-key",
+            "UNRELATED_SECRET": "must-not-be-inherited",
+            "AWS_SECRET_ACCESS_KEY": "also-excluded",
+        ])
+        XCTAssertEqual(filtered["HOME"], "/Users/test")
+        XCTAssertEqual(filtered["VERLINPARK_MAX_TURNS"], "25")
+        XCTAssertEqual(filtered["DEEPSEEK_API_KEY"], "configured-provider-key")
+        XCTAssertNil(filtered["UNRELATED_SECRET"])
+        XCTAssertNil(filtered["AWS_SECRET_ACCESS_KEY"])
+    }
+
     private func event(
         session: String,
         seq: UInt64,

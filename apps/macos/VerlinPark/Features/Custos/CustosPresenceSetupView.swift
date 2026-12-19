@@ -69,9 +69,13 @@ struct CustosPresenceSetupView: View {
             row(
                 "INPUT SHIELD",
                 presence.accessibilityTrusted
-                    ? (presence.inputShieldActive ? "ACTIVE" : "READY")
+                    ? (presence.inputShieldActive
+                        ? "ACTIVE"
+                        : (presence.inputShieldDegraded ? "DEGRADED" : "READY"))
                     : "ACCESSIBILITY REQUIRED",
-                tint: presence.accessibilityTrusted ? CustosTheme.phosphor : CustosTheme.hazard
+                tint: presence.accessibilityTrusted && !presence.inputShieldDegraded
+                    ? CustosTheme.phosphor
+                    : CustosTheme.hazard
             )
             row(
                 "FACES",

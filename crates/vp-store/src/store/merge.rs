@@ -217,8 +217,9 @@ impl Store {
         id: &str,
         pre_merge_commit: &str,
     ) -> Result<Option<MergeQueueEntry>> {
-        let conn = self.lock()?;
-        let changed = conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE merge_queue
              SET status = 'merging', pre_merge_commit = ?1, updated_at = ?2
              WHERE id = ?3 AND status <> 'merged'",
@@ -227,14 +228,23 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        conn.query_row(
+        let entry = tx.query_row(
             "SELECT id, session_id, agent_id, agent_name, task_id, branch, commit_hash, base_commit, pre_merge_commit, status, attempt, detail, source, remote_host, remote_branch, bundle_sha256, imported_ref, verifier_approved, verifier_summary, environment_caveat, remote_test_evidence_id, remote_test_digest, remote_test_status, created_at, updated_at
              FROM merge_queue WHERE id = ?1",
             params![id],
             map_merge_queue_entry,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        let event = insert_event_tx(
+            &tx,
+            &entry.session_id,
+            "merge_queue.updated",
+            serde_json::json!({"entry": entry, "reason": "merge_started"}),
+        )?;
+        tx.commit()?;
+        if let Err(error) = self.append_event_mirror(&event) {
+            tracing::warn!(%error, "failed to append event mirror");
+        }
+        Ok(Some(entry))
     }
 
     #[allow(clippy::too_many_arguments)]

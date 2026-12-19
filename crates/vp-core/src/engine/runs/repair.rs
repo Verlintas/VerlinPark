@@ -60,31 +60,42 @@ impl Engine {
             .or_else(|| data.todos.is_empty().then(Vec::new));
 
         let messages = {
-            let mut event_messages = Vec::new();
-            let mut valid = true;
-            for event in data
-                .events
-                .iter()
-                .filter(|event| event.kind == "message.created")
+            // Legacy/imported archives may have projection rows without a
+            // corresponding message event stream. Preserve those rows.
+            if !data.messages.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind == "message.created")
             {
-                match serde_json::from_value::<StoredMessage>(event.payload.clone()) {
-                    Ok(message) => event_messages.push(message),
-                    Err(_) => {
-                        valid = false;
-                        break;
+                None
+            } else {
+                let mut event_messages = Vec::new();
+                let mut valid = true;
+                for event in data
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == "message.created")
+                {
+                    match serde_json::from_value::<StoredMessage>(event.payload.clone()) {
+                        Ok(message) => event_messages.push(message),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
                     }
                 }
+                let projected_ids = data
+                    .messages
+                    .iter()
+                    .map(|message| message.id.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                let event_ids = event_messages
+                    .iter()
+                    .map(|message| message.id.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                (valid && projected_ids.is_subset(&event_ids)).then_some(event_messages)
             }
-            let projected_ids = data
-                .messages
-                .iter()
-                .map(|message| message.id.as_str())
-                .collect::<std::collections::HashSet<_>>();
-            let event_ids = event_messages
-                .iter()
-                .map(|message| message.id.as_str())
-                .collect::<std::collections::HashSet<_>>();
-            (valid && projected_ids.is_subset(&event_ids)).then_some(event_messages)
         };
 
         let agents = {
@@ -283,12 +294,39 @@ impl Engine {
             plan,
             todos,
             messages,
-            agent_messages: Some(Self::expected_agent_messages(data)),
+            agent_messages: if !data.agent_messages.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("mailbox."))
+            {
+                None
+            } else {
+                Some(Self::expected_agent_messages(data))
+            },
             agents,
             queue,
             artifacts,
-            approvals: Some(Self::expected_approvals(data)),
-            memories,
+            approvals: if !data.approvals.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("approval."))
+            {
+                None
+            } else {
+                Some(Self::expected_approvals(data))
+            },
+            memories: if !data.memories.is_empty()
+                && !data
+                    .events
+                    .iter()
+                    .any(|event| event.kind.starts_with("memory."))
+            {
+                None
+            } else {
+                memories
+            },
             memory_conflicts: Some(replay_memory_conflicts(&data.events)),
             questions,
             progress: Self::expected_progress(data),

@@ -69,7 +69,10 @@ async fn resolve_approval_logged(
     approved: bool,
     context: &str,
 ) -> bool {
-    match engine.resolve_approval(approval_id, approved).await {
+    match engine
+        .resolve_approval_as(approval_id, approved, "runtime", None)
+        .await
+    {
         Ok(true) => true,
         Ok(false) => {
             tracing::warn!(
@@ -542,9 +545,9 @@ pub(super) async fn authorize_tool_call(
         )
     } else if scout_blocked {
         (
-            crate::permissions::ApprovalDecision::Allow {
-                risk: RiskLevel::ReadOnly,
-                reason: "tool is outside the Scout read-only policy".to_string(),
+            crate::permissions::ApprovalDecision::Deny {
+                risk: assessment.risk,
+                reason: format!("tool '{tool_name}' is not available to Scout"),
             },
             crate::approvals::ApprovalDecisionSource::RiskPolicy,
         )
@@ -764,13 +767,14 @@ pub(super) async fn authorize_tool_call(
                         .await;
                         match &review {
                             super::approval_review::ReviewOutcome::Approved => {
-                                if resolve_approval_logged(
-                                    engine,
-                                    &approval.id,
-                                    true,
-                                    "supervisor approval",
-                                )
-                                .await
+                                if engine
+                                    .resolve_approval_as(
+                                        &approval.id,
+                                        true,
+                                        "supervisor",
+                                        Some(&reviewer.agent_id),
+                                    )
+                                    .await?
                                 {
                                     supervisor_resolved = true;
                                 } else {
@@ -789,13 +793,14 @@ pub(super) async fn authorize_tool_call(
                                     reviewer.name, reviewer.role
                                 ));
                                 supervisor_resolved = true;
-                                resolve_approval_logged(
-                                    engine,
-                                    &approval.id,
-                                    false,
-                                    "supervisor denial",
-                                )
-                                .await;
+                                engine
+                                    .resolve_approval_as(
+                                        &approval.id,
+                                        false,
+                                        "supervisor",
+                                        Some(&reviewer.agent_id),
+                                    )
+                                    .await?;
                             }
                             super::approval_review::ReviewOutcome::Failed(kind) => {
                                 if unattended {
@@ -886,15 +891,14 @@ pub(super) async fn authorize_tool_call(
                                 "denied"
                             }
                             ApprovalOutcome::TimedOut => {
-                                denied_reason = Some("The approval request timed out.".to_string());
-                                resolve_approval_logged(
-                                    engine,
-                                    &approval.id,
-                                    false,
-                                    "approval timed out",
-                                )
-                                .await;
-                                "timed_out"
+                                let approved = engine.timeout_approval(&approval.id).await?;
+                                if !approved {
+                                    denied_reason =
+                                        Some("The approval request timed out.".to_string());
+                                    "timed_out"
+                                } else {
+                                    "approved"
+                                }
                             }
                             ApprovalOutcome::Cancelled => {
                                 resolve_approval_logged(
@@ -1560,7 +1564,9 @@ pub(super) async fn shape_tool_output_batch(
 
 /// Registry tools that only read repository/workspace/network/document state
 /// and can safely run in a bounded parallel batch. GUI, process, write,
-/// delegation, and mutating tools are deliberately excluded; `shell` is
+/// delegation, and mutating tools are deliberately excluded. Bounded remote
+/// read/list/git-read calls are eligible and retain their normal policy checks;
+/// `shell` is
 /// handled separately because the run loop requires every shell sibling to
 /// opt in with `parallel: true` plus workspace-write risk and an Allow preview.
 pub(super) fn is_parallel_safe_tool(name: &str) -> bool {

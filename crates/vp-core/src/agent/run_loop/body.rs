@@ -41,6 +41,10 @@ type ParallelPending = (
     Option<Arc<dyn crate::tools::AgentTool>>,
 );
 
+fn effective_output_cap(configured: Option<u32>) -> u64 {
+    u64::from(configured.unwrap_or(4096).max(1))
+}
+
 #[derive(Clone)]
 struct ParallelCandidate {
     index: usize,
@@ -1112,7 +1116,7 @@ pub(in crate::agent) async fn run_loop_body(
                 system_sections: sections.provider_sections(),
                 tail_sections: sections.tail_sections(),
                 cache: Some(cache_config),
-                max_tokens: config.max_tokens,
+                max_tokens: Some(effective_output_cap(config.max_tokens) as u32),
                 temperature: Some(0.2),
                 tools: tools.clone(),
             };
@@ -1363,6 +1367,7 @@ pub(in crate::agent) async fn run_loop_body(
             )
             .await?;
         }
+        let configured_output = effective_output_cap(config.max_tokens);
         let mut request = ChatRequest {
             model: model_name.clone(),
             messages: conversation.clone(),
@@ -1371,7 +1376,10 @@ pub(in crate::agent) async fn run_loop_body(
             system_sections: sections.provider_sections(),
             tail_sections: sections.tail_sections(),
             cache: Some(cache_config),
-            max_tokens: config.max_tokens,
+            // Keep the provider request, context reserve, and budget
+            // reservation on the same effective default. Providers otherwise
+            // apply their own uncapped default when this is None.
+            max_tokens: Some(configured_output.min(u32::MAX as u64) as u32),
             temperature: Some(0.2),
             // Keep the full role bundle stable across the run. `active_skill`
             // is enforced when a tool is dispatched, not by changing schemas.
@@ -1382,7 +1390,6 @@ pub(in crate::agent) async fn run_loop_body(
         journal
             .checkpoint(engine, turn + 1, budget.run_snapshot())
             .await?;
-        let configured_output = config.max_tokens.unwrap_or(4096).max(1) as u64;
         let input_estimate = estimate_request_tokens(&request);
         // The first request of an Auto session may be larger than its initial
         // budget even when the forecast has no samples yet. Extend/pause before
@@ -2925,4 +2932,16 @@ pub(in crate::agent) async fn run_loop_body(
     }
 
     Err(anyhow!("maximum turns reached"))
+}
+
+#[cfg(test)]
+mod output_cap_tests {
+    use super::effective_output_cap;
+
+    #[test]
+    fn missing_output_cap_uses_the_same_deterministic_default() {
+        assert_eq!(effective_output_cap(None), 4096);
+        assert_eq!(effective_output_cap(Some(0)), 1);
+        assert_eq!(effective_output_cap(Some(8192)), 8192);
+    }
 }

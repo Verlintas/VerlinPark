@@ -115,7 +115,7 @@ struct DashboardView: View {
                 section = requested
                 model.requestedDashboardSection = nil
             } else if let saved = DashboardSection(rawValue: storedSection) {
-                section = saved
+                section = saved.isEssential || showAdvanced ? saved : .overview
             }
             if section != .overview, section != .team {
                 Task { await model.loadDashboardSnapshot() }

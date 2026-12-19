@@ -709,7 +709,7 @@ private final class PresenceLockOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        onUnlock()
+        // An arbitrary click must not start an authentication request.
         super.mouseDown(with: event)
     }
 
@@ -960,6 +960,7 @@ final class CustosPresenceModel {
     private(set) var failClosedActive = false
     /// Mirrors `PresenceInputShield.active` so SwiftUI observes changes.
     private(set) var inputShieldActive = false
+    private(set) var inputShieldDegraded = false
     private(set) var cameraAuthorizationStatus: AVAuthorizationStatus = PresenceCamera.authorizationStatus
     private(set) var accessibilityPermissionGranted = PresenceInputShield.hasAccessibility
 
@@ -1084,6 +1085,7 @@ final class CustosPresenceModel {
         if inputShieldActive {
             inputShieldActive = inputShield.active
         }
+        inputShieldDegraded = inputShield.degraded
     }
 
     func openCameraSettings() {
@@ -1096,7 +1098,9 @@ final class CustosPresenceModel {
     func start() {
         refreshCameraAuthorization()
         if hasEnrollment {
-            statusLine = "Enrolled. Enable Presence from the Custos menu."
+            statusLine = "Presence was off at launch. Enable it from the Custos menu."
+        } else {
+            statusLine = "Presence was off at launch. Enroll a face, then enable protection."
         }
         publishState()
     }
