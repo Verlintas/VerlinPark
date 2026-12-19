@@ -1,9 +1,104 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-/// On-disk schema generation. Bump only with an additive migration; refusal to
+/// On-disk schema generation.
+///
+/// Version history:
+/// - v1: the original monolithic additive schema (all tables/columns created by
+///   `CREATE TABLE IF NOT EXISTS` plus per-open `ensure_column` calls). Databases
+///   created before the 2026-12 storage hardening report `user_version = 1`.
+/// - v2: the transactional migration ledger (`schema_migrations`) and the
+///   hardened open path (busy timeout before PRAGMAs, DDL/migrations inside one
+///   `BEGIN IMMEDIATE` transaction, explicit 0600 database/mirror permissions).
+///   Every additive migration is idempotent and is applied inside the
+///   transaction on open, so an old v0/v1 database upgrades in place without
+///   dropping data.
+///
+/// Future non-additive schema changes bump this constant, append an entry to
+/// [`SCHEMA_MIGRATIONS`], and gate their DDL on the recorded version. Refusal to
 /// open a newer version is the downgrade guard.
-pub const STORE_SCHEMA_VERSION: i64 = 1;
+pub const STORE_SCHEMA_VERSION: i64 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaMigration {
+    pub version: i64,
+    pub name: &'static str,
+}
+
+/// Ordered migration history. Version 2 is the first version that records its
+/// own application in `schema_migrations`; opening an older database records
+/// both v1 (implicit baseline) and v2 once the transactional convergence step
+/// commits.
+pub const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 1,
+        name: "baseline_schema",
+    },
+    SchemaMigration {
+        version: 2,
+        name: "transactional_schema_migrations",
+    },
+];
+
+/// Configure a freshly opened database connection and start the schema
+/// transaction. ST-12: `busy_timeout` is installed before any PRAGMA that can
+/// take a database lock; the downgrade guard runs before WAL/file changes.
+pub fn prepare_connection(conn: &Connection, db_path: &std::path::Path) -> Result<i64> {
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let schema_version = check_downgrade(conn)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // Durability tradeoff (ST-13): WAL + NORMAL keeps SQLite corruption-free
+    // across process crashes; a power loss may drop the newest commits.
+    // Per-event mirror sync_data is intentionally not enabled (it would fsync
+    // on every event); mirror append failures persist an error marker next to
+    // the session mirror and surface via doctor.
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    crate::paths::ensure_private_file(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    Ok(schema_version)
+}
+
+/// Commit or roll back the schema migration transaction and enforce private
+/// permissions on the database and its WAL/SHM sidecars.
+pub fn complete_connection(
+    conn: &Connection,
+    db_path: &std::path::Path,
+    result: Result<crate::store::lease::DaemonIdentity>,
+) -> Result<crate::store::lease::DaemonIdentity> {
+    let daemon_identity = match result {
+        Ok(identity) => {
+            conn.execute_batch("COMMIT")?;
+            identity
+        }
+        Err(error) => {
+            if let Err(rollback_error) = conn.execute_batch("ROLLBACK") {
+                tracing::warn!(%rollback_error, "failed to roll back schema migration transaction");
+            }
+            return Err(error);
+        }
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let path = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if path.exists()
+            && let Err(error) = crate::paths::ensure_private_file(&path)
+        {
+            tracing::warn!(%error, path = %path.display(), "could not enforce private database permissions");
+        }
+    }
+    Ok(daemon_identity)
+}
+
+pub fn ensure_migration_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
 
 pub fn check_downgrade(conn: &Connection) -> Result<i64> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -13,10 +108,53 @@ pub fn check_downgrade(conn: &Connection) -> Result<i64> {
              ({STORE_SCHEMA_VERSION}); downgrade refused"
         );
     }
+    let ledger_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |_| Ok(true),
+        )
+        .ok()
+        .unwrap_or(false);
+    if ledger_exists {
+        let recorded: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        if let Some(recorded) = recorded
+            && recorded > STORE_SCHEMA_VERSION
+        {
+            anyhow::bail!(
+                "database schema migration ledger version {recorded} is newer than this build \
+                 supports ({STORE_SCHEMA_VERSION}); downgrade refused"
+            );
+        }
+    }
     Ok(version)
 }
 
 pub fn mark_current(conn: &Connection, current: i64) -> Result<()> {
+    ensure_migration_table(conn)?;
+    let applied_at = vp_protocol::now_rfc3339();
+    for migration in SCHEMA_MIGRATIONS {
+        if migration.version <= STORE_SCHEMA_VERSION {
+            let already: bool = conn
+                .query_row(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                    [migration.version],
+                    |_| Ok(true),
+                )
+                .ok()
+                .unwrap_or(false);
+            if !already {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![migration.version, migration.name, applied_at],
+                )?;
+            }
+        }
+    }
     if current < STORE_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", STORE_SCHEMA_VERSION)?;
     }
@@ -34,5 +172,32 @@ mod tests {
             .unwrap();
         let error = check_downgrade(&conn).unwrap_err();
         assert!(error.to_string().contains("downgrade refused"), "{error}");
+    }
+
+    #[test]
+    fn newer_migration_ledger_fails_closed() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_migration_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at)
+             VALUES (?1, 'future', '2026-01-01T00:00:00Z')",
+            [STORE_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        let error = check_downgrade(&conn).unwrap_err();
+        assert!(error.to_string().contains("downgrade refused"), "{error}");
+    }
+
+    #[test]
+    fn migration_history_is_ordered_and_reaches_current() {
+        assert!(
+            SCHEMA_MIGRATIONS
+                .windows(2)
+                .all(|pair| pair[0].version < pair[1].version)
+        );
+        assert_eq!(
+            SCHEMA_MIGRATIONS.last().map(|migration| migration.version),
+            Some(STORE_SCHEMA_VERSION)
+        );
     }
 }

@@ -307,3 +307,19 @@
 - Swift 未提升 `SWIFT_STRICT_CONCURRENCY`/hardened runtime；UI 自动化仍缺；部分低优先级 UI/localization 未改。
 - CUSTOS 新的参数绑定/一次性 receipt/restore 回滚/轮换恢复改动**尚未在 disposable VM 中重新 drill**（只有 Rust 单元测试；之前的 VM drill 对应旧实现），也尚未在主机安装验收；Presence 真机多屏/摄像头占用 smoke 仍待做。
 - live provider DeepSeek/Anthropic 真实验证未在本轮重跑；72h soak、Scenario 8 live GUI pass、release preflight full（含 backup drill/bench/DMG）未在本轮重跑；Developer ID 签名/公证仍缺失。
+
+
+---
+
+## 八、第二轮修复进展（2026-12-19）
+
+**已修复（ADR 0301–0306，新增回归测试）：**
+- **Store/backup/search（ADR-0301）**：schema v2 + `schema_migrations` 台账、`BEGIN IMMEDIATE` 事务收敛、DB/WAL/SHM/mirror 0600；verify 区分 `integrity_valid`/`authentic`，unsigned v2 不再 `valid`；v1 ZIP restore 保留 anchor 并预先强制条目/单条/总解压上限；import 失败补偿；manifest 用只读 WAL 快照；Unicode snippet + FTS+LIKE 合并。
+- **Merge/ops（ADR-0302）**：daemon 周期 sweep stale merge-queue rows / verification checkouts / remote integration orphans；单 `delegate` workspace 锁覆盖 finish；coding task 必须有显式 write scope；remote local-Git timeout/process-group/output 有界。
+- **Budget/runtime（ADR-0303/0304）**：fixed run-clock 时间进入 governor/allocation/trade-off；rescue 拒绝 fixed looping 并在锁内重校验；effects pressure 先于 readiness；decision dedup 加锁；GUI helper 等待可抢占；browser generation 在锁内复检；`run_script` pause/cancel 完整记账；instruction core 内容版本化；checkpoint ownership/bounds/order 校验。
+- **CUSTOS（ADR-0305）**：diagnostics 限流；root discovery/data owner 校验；rotation 回滚保留 journal；`Engine::add_project` 记录 hardened shell policy；mirror 失败 surface；audit no-follow/inode；test-only guard override 限制。
+- **Release/quality（ADR-0306）**：release tag 必须跑 full preflight + verify-dmg；CI 覆盖 helper SwiftFormat、backup drill、harness、`Package.resolved`；Browser helper 8 个测试；`ENABLE_HARDENED_RUNTIME=YES`；workspace-wide module governance（普通 Rust 文件 ≤3,000 行 + burn-down allowlist）。
+
+**验证：** Rust **5,435 passed / 0 failed / 6 ignored**；Swift **838 passed**（692 app + 8 browser helper + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
+
+**仍开放：** 审计报告的多数 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG/Developer ID；CUSTOS 新的 root 参数签名/receipt/rotation 改动尚未重新做 disposable VM drill；Presence 真机多屏/摄像头占用 smoke 仍待做。

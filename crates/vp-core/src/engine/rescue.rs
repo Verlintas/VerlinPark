@@ -150,20 +150,62 @@ impl Engine {
         Ok(true)
     }
 
-    /// Bounded read-only rescue/allocation preview. It performs no mutation and
-    /// appends no event; only [`Engine::grant_rescue`] writes the grant.
-    pub async fn rescue_status(&self, session_id: &str) -> Result<RescueStatus> {
-        let session = self.rescue_session(session_id).await?;
-        let budget = self.session_budget(session_id).await?;
-        let readiness = self.session_readiness(session_id).await?;
-        let contract = self.run_contract_view(session_id).await?;
-        let active = self.active_rescue_grant(session_id).await?;
-        let used = self.latest_rescue_use(session_id).await?;
-        let no_progress_turns = budget
+    /// Bounded no-progress evidence for rescue eligibility. Auto sessions
+    /// persist `turns_without_progress`; fixed sessions derive the same signal
+    /// from completed `agent.turn_finished` turns and the durable progress
+    /// classifier, plus task-stall observations. A configured stall or a
+    /// missing-progress turn window is enough to reject rescue as looping.
+    async fn rescue_no_progress_turns(
+        &self,
+        session_id: &str,
+        budget: &SessionBudgetStatus,
+    ) -> Result<u32> {
+        let mut turns = budget
             .state
             .as_ref()
             .map(|state| state.turns_without_progress)
             .unwrap_or(0);
+        match self.session_stalls(session_id).await {
+            Ok(stalls) => {
+                let stalled_observations = stalls.stalls.len().min(u32::MAX as usize) as u32;
+                let stalled_tasks = stalls
+                    .progress
+                    .iter()
+                    .filter(|progress| progress.stall_count > 0)
+                    .count()
+                    .min(u32::MAX as usize) as u32;
+                let observed = stalled_observations.max(stalled_tasks);
+                if observed > 0 {
+                    turns = turns.max(observed);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, session_id, "rescue stall probe failed; using event progress");
+            }
+        }
+        if turns == 0 {
+            match self.recent_events(session_id, 5_000).await {
+                Ok(events) => {
+                    turns = no_progress_turns_from_events(session_id, &events);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, session_id, "rescue progress probe failed");
+                }
+            }
+        }
+        Ok(turns)
+    }
+
+    /// Bounded read-only rescue/allocation preview. It performs no mutation and
+    /// appends no event; only [`Engine::grant_rescue`] writes the grant.
+    pub async fn rescue_status(&self, session_id: &str) -> Result<RescueStatus> {
+        let session = self.rescue_session(session_id).await?;
+        let budget = self.session_budget_with_run_clock(session_id).await?;
+        let readiness = self.session_readiness(session_id).await?;
+        let contract = self.run_contract_view(session_id).await?;
+        let active = self.active_rescue_grant(session_id).await?;
+        let used = self.latest_rescue_use(session_id).await?;
+        let no_progress_turns = self.rescue_no_progress_turns(session_id, &budget).await?;
 
         let (base_eligible, base_reason) =
             rescue_eligibility(&session, &budget, &readiness, no_progress_turns);
@@ -241,20 +283,30 @@ impl Engine {
 
         // Serialize manual grants with the automatic path and with each other.
         // A concurrent manual grant must not create a second active grant or
-        // race the automatic one-shot count.
+        // race the automatic one-shot count. Eligibility and metadata are read
+        // fresh under this lock immediately before the append.
         let _rescue_guard = self.rescue_lock.lock().await;
-        let status = self.rescue_status(&params.session_id).await?;
-        if status.active {
+        if self
+            .active_rescue_grant(&params.session_id)
+            .await?
+            .is_some()
+        {
             return Err(rescue_error(
                 rescue_codes::RESCUE_ACTIVE,
                 format!(
                     "session {} already has an active rescue grant",
-                    status.session_id
+                    params.session_id
                 ),
             ));
         }
-        if !status.eligible {
-            let code = match status.reason.as_str() {
+        let session = self.rescue_session(&params.session_id).await?;
+        let budget = self.session_budget_with_run_clock(&session.id).await?;
+        let readiness = self.session_readiness(&session.id).await?;
+        let no_progress_turns = self.rescue_no_progress_turns(&session.id, &budget).await?;
+        let (eligible, reason) =
+            rescue_eligibility(&session, &budget, &readiness, no_progress_turns);
+        if !eligible {
+            let code = match reason.as_str() {
                 "imported" => rescue_codes::RESCUE_IMPORTED,
                 "session_active" => rescue_codes::RESCUE_SESSION_ACTIVE,
                 _ => rescue_codes::RESCUE_NOT_ELIGIBLE,
@@ -263,12 +315,11 @@ impl Engine {
                 code,
                 format!(
                     "session {} is not eligible for rescue: {}",
-                    status.session_id, status.reason
+                    session.id, reason
                 ),
             ));
         }
 
-        let session = self.rescue_session(&params.session_id).await?;
         let reason = params
             .reason
             .as_deref()
@@ -281,13 +332,8 @@ impl Engine {
             .map(|value| bounded_rescue_text(value, MAX_RESCUE_RECORDED_BY_CHARS))
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "operator".to_string());
-        let grant = build_rescue_grant(
-            &session,
-            &status.readiness,
-            status.no_progress_turns,
-            recorded_by,
-            reason,
-        );
+        let grant =
+            build_rescue_grant(&session, &readiness, no_progress_turns, recorded_by, reason);
 
         self.append_event(
             &session.id,
@@ -342,13 +388,9 @@ impl Engine {
         // serialized or two children can both observe zero grants. Manual
         // grants share the same process-wide lock via `grant_rescue` so a
         // manual grant and an auto grant cannot race into two active grants.
-        let budget = self.session_budget(&session.id).await?;
+        let budget = self.session_budget_with_run_clock(&session.id).await?;
         let readiness = self.session_readiness(&session.id).await?;
-        let no_progress_turns = budget
-            .state
-            .as_ref()
-            .map(|state| state.turns_without_progress)
-            .unwrap_or(0);
+        let no_progress_turns = self.rescue_no_progress_turns(&session.id, &budget).await?;
         let (eligible, _) =
             rescue_eligibility_internal(&session, &budget, &readiness, no_progress_turns, true);
         if !eligible {
@@ -576,6 +618,19 @@ fn rescue_recommendations(
         push("top_up");
     }
     recommendations
+}
+
+fn no_progress_turns_from_events(session_id: &str, events: &[vp_protocol::types::Event]) -> u32 {
+    let mut tracker = crate::auto_progress::ProgressTracker::new(session_id, None);
+    let mut turn = 1u64;
+    for event in events {
+        tracker.observe(event, turn);
+        if event.kind == "agent.turn_finished" {
+            tracker.finish_turn(turn);
+            turn = turn.saturating_add(1);
+        }
+    }
+    tracker.turns_without_progress()
 }
 
 fn rescue_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -1337,6 +1392,143 @@ mod tests {
             .await
             .expect_err("looping work is never rescued");
         assert_eq!(code(&error), Some(rescue_codes::RESCUE_NOT_ELIGIBLE));
+    }
+
+    #[tokio::test]
+    async fn fixed_looping_work_is_refused_by_manual_and_auto_rescue() {
+        let (_data, _repo, engine, session) = fixture(Some(10_000)).await;
+        for turn in 1..=3 {
+            engine
+                .append_event(
+                    &session.id,
+                    "agent.turn_finished",
+                    json!({"turn": turn, "parallel": false}),
+                )
+                .await
+                .unwrap();
+        }
+        let looping = engine.rescue_status(&session.id).await.unwrap();
+        assert_eq!(looping.no_progress_turns, 3);
+        assert_eq!(looping.reason, "looping");
+        assert!(!looping.eligible);
+        assert_eq!(looping.looping.len(), 1);
+        assert_eq!(looping.looping[0].status, "no_progress");
+        let error = engine
+            .grant_rescue(params(&session))
+            .await
+            .expect_err("a fixed looping session is never rescued");
+        assert_eq!(code(&error), Some(rescue_codes::RESCUE_NOT_ELIGIBLE));
+
+        set_auto_rescue(&engine, &session.project_id, true).await;
+        engine
+            .store()
+            .update_session_status(&session.id, "running")
+            .unwrap();
+        record_usage(&engine, &session.id, 9_000, 0).await;
+        assert!(
+            !engine
+                .maybe_auto_rescue(&session.id, "completion_reserve_tokens")
+                .await
+                .unwrap(),
+            "fixed looping work must not receive automatic rescue"
+        );
+        assert_eq!(
+            engine
+                .count_events_of_kind(&session.id, SESSION_RESCUE_EVENT)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A recorded task-stall observation is also looping evidence even when
+        // no completed turn events are present yet.
+        let (_data, _repo, engine, session) = fixture(Some(10_000)).await;
+        engine
+            .append_event(
+                &session.id,
+                "orchestration.stall",
+                json!({
+                    "session_id": session.id,
+                    "project_id": session.project_id,
+                    "plan_seq": 1,
+                    "task_id": "T1",
+                    "department": "impl",
+                    "title": "Stalled task",
+                    "status": "running",
+                    "attempts": 1,
+                    "age_secs": 3_600,
+                    "stall_count": 1,
+                    "last_progress_at": "2026-01-01T00:00:00Z",
+                    "last_turn": 2,
+                    "last_tool": "read_file",
+                    "observed_at": "2026-01-01T01:00:00Z"
+                }),
+            )
+            .await
+            .unwrap();
+        let stalled = engine.rescue_status(&session.id).await.unwrap();
+        assert_eq!(stalled.reason, "looping");
+        assert!(stalled.no_progress_turns > 0);
+        assert!(!stalled.eligible);
+    }
+
+    #[tokio::test]
+    async fn fixed_session_with_recent_progress_remains_rescue_eligible() {
+        let (_data, _repo, engine, session) = fixture(Some(10_000)).await;
+        for turn in 1..=3 {
+            engine
+                .append_event(
+                    &session.id,
+                    "agent.turn_finished",
+                    json!({"turn": turn, "parallel": false}),
+                )
+                .await
+                .unwrap();
+        }
+        engine
+            .append_event(
+                &session.id,
+                "session.checkpoint",
+                json!({"checkpoint_id": "cp-progress"}),
+            )
+            .await
+            .unwrap();
+        let status = engine.rescue_status(&session.id).await.unwrap();
+        assert_eq!(status.no_progress_turns, 0);
+        assert!(status.eligible, "{status:?}");
+        assert_eq!(status.reason, "eligible");
+        let granted = engine.grant_rescue(params(&session)).await.unwrap();
+        assert_eq!(granted.grant.no_progress_turns, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_manual_rescue_grants_serialize_to_one_active_grant() {
+        let (_data, _repo, engine, session) = fixture(Some(10_000)).await;
+        let (first, second) = tokio::join!(
+            engine.grant_rescue(params(&session)),
+            engine.grant_rescue(params(&session)),
+        );
+        let outcomes = [first, second];
+        let successes = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        let active_errors = outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome
+                    .as_ref()
+                    .err()
+                    .and_then(code)
+                    .is_some_and(|code| code == rescue_codes::RESCUE_ACTIVE)
+            })
+            .count();
+        assert_eq!(successes, 1);
+        assert_eq!(active_errors, 1);
+        assert_eq!(
+            engine
+                .count_events_of_kind(&session.id, SESSION_RESCUE_EVENT)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

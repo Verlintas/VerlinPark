@@ -812,11 +812,18 @@ pub(in crate::agent) async fn load_session_budget(
         workers,
         labour,
     ));
-    let elapsed_secs = status
-        .state
-        .as_ref()
-        .map(|state| state.elapsed_secs)
-        .unwrap_or(0);
+    // Only Auto sessions keep a cumulative cross-run wall clock. Fixed
+    // sessions use the legacy per-run active window and must not inherit
+    // retained Auto state elapsed time after a mode switch.
+    let elapsed_secs = if status.mode == BudgetMode::Auto {
+        status
+            .state
+            .as_ref()
+            .map(|state| state.elapsed_secs)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     if elapsed_secs > 0 {
         budget = budget.with_cumulative_elapsed(elapsed_secs);
     }

@@ -247,6 +247,10 @@ pub(super) struct ToolAuthorization {
     pub(super) skill_denied: Option<Skill>,
     pub(super) approval_wait_ms: Option<u64>,
     pub(super) cancelled: bool,
+    /// Contract mutation delta authorized for this call. The caller records it
+    /// only after the effect gate allows the call to proceed: a denied,
+    /// replayed, or blocked effect must not consume task mutation budget.
+    pub(super) contract_mutation: Option<crate::contract::MutationDelta>,
 }
 
 /// Non-mutating preview of the persisted approval broker. It runs the same
@@ -257,6 +261,13 @@ pub(super) struct ToolAuthorization {
 /// performs the single real evaluation (template use consumption plus
 /// `approval.template.matched` audit). This keeps `deny always wins` for a
 /// batched call without consuming a use-capped deny/escalate template twice.
+///
+/// The store reads are deliberately small and bounded (templates are capped at
+/// 100 rows by the store query, grants are project-scoped) and this helper is
+/// called synchronously from the run-loop's parallel eligibility pass. The
+/// authoritative evaluation and any template consumption still run through
+/// `Engine::evaluate_tool_permission` (off the async worker in
+/// `authorize_tool_call` below).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preview_tool_permission(
     engine: &Engine,
@@ -390,6 +401,7 @@ pub(super) async fn authorize_tool_call(
             skill_denied: None,
             approval_wait_ms: None,
             cancelled: false,
+            contract_mutation: None,
         });
     }
     if write_binding_risk_floor && assessment.risk < RiskLevel::WorkspaceWrite {
@@ -399,11 +411,19 @@ pub(super) async fn authorize_tool_call(
         );
     }
     if assessment.risk != RiskLevel::ReadOnly {
-        let daemon_safe = engine.store().active_custos_daemon_containment()?;
-        let project_safe = engine
-            .store()
-            .active_custos_project_containment(&session.project_id)?
-            .filter(|block| block.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE);
+        let store = engine.store().clone();
+        let project_id = session.project_id.clone();
+        let (daemon_safe, project_safe) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let daemon_safe = store.active_custos_daemon_containment()?;
+            let project_safe = store
+                .active_custos_project_containment(&project_id)?
+                .filter(|block| {
+                    block.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE
+                });
+            Ok((daemon_safe, project_safe))
+        })
+        .await
+        .context("CUSTOS containment probe task failed")??;
         if let Some(reason) = daemon_safe
             .as_ref()
             .map(|block| format!("daemon safe mode ({})", block.reason))
@@ -423,6 +443,7 @@ pub(super) async fn authorize_tool_call(
                 skill_denied: None,
                 approval_wait_ms: None,
                 cancelled: false,
+                contract_mutation: None,
             });
         }
     }
@@ -528,20 +549,42 @@ pub(super) async fn authorize_tool_call(
             crate::approvals::ApprovalDecisionSource::RiskPolicy,
         )
     } else {
-        match engine.evaluate_tool_permission(
-            &session.id,
-            &session.project_id,
-            &assessment,
-            tool_name,
-            input,
-            config.approval_mode,
-            spec.auto_approve,
-        ) {
-            Ok(evaluation) => (evaluation.decision, evaluation.source),
-            Err(error) => (
+        // The approval broker reads/writes SQLite (template use consumption
+        // and audit rows) and may block on the store mutex. Keep it off the
+        // async worker thread; fall back to a fail-closed deny on join errors.
+        let engine_for_eval = engine.clone();
+        let session_id = session.id.clone();
+        let project_id = session.project_id.clone();
+        let assessment_for_eval = assessment.clone();
+        let tool_for_eval = tool_name.to_string();
+        let input_for_eval = input.clone();
+        let mode = config.approval_mode;
+        let auto_approve = spec.auto_approve;
+        let evaluated = tokio::task::spawn_blocking(move || {
+            engine_for_eval.evaluate_tool_permission(
+                &session_id,
+                &project_id,
+                &assessment_for_eval,
+                &tool_for_eval,
+                &input_for_eval,
+                mode,
+                auto_approve,
+            )
+        })
+        .await;
+        match evaluated {
+            Ok(Ok(evaluation)) => (evaluation.decision, evaluation.source),
+            Ok(Err(error)) => (
                 crate::permissions::ApprovalDecision::Deny {
                     risk: assessment.risk,
                     reason: format!("approval evaluation failed: {error}"),
+                },
+                crate::approvals::ApprovalDecisionSource::RiskPolicy,
+            ),
+            Err(error) => (
+                crate::permissions::ApprovalDecision::Deny {
+                    risk: assessment.risk,
+                    reason: format!("approval evaluation task failed: {error}"),
                 },
                 crate::approvals::ApprovalDecisionSource::RiskPolicy,
             ),
@@ -710,6 +753,7 @@ pub(super) async fn authorize_tool_call(
                             skill_denied: None,
                             approval_wait_ms,
                             cancelled: true,
+                            contract_mutation: None,
                         });
                     }
                     if let (Some(reviewer), Some(budget)) = (&reviewer, budget) {
@@ -794,6 +838,7 @@ pub(super) async fn authorize_tool_call(
                                 skill_denied: None,
                                 approval_wait_ms,
                                 cancelled: true,
+                                contract_mutation: None,
                             });
                         }
                         if let Some(denial) = supervisor_denial.clone() {
@@ -818,6 +863,7 @@ pub(super) async fn authorize_tool_call(
                                 skill_denied: None,
                                 approval_wait_ms,
                                 cancelled: true,
+                                contract_mutation: None,
                             });
                         }
                     } else if let Some(denial) = supervisor_denial.clone() {
@@ -867,6 +913,7 @@ pub(super) async fn authorize_tool_call(
                                     skill_denied: None,
                                     approval_wait_ms,
                                     cancelled: true,
+                                    contract_mutation: None,
                                 });
                             }
                         }
@@ -897,22 +944,24 @@ pub(super) async fn authorize_tool_call(
             denied_reason = Some(format!("Blocked by the local permission policy: {reason}"));
         }
     }
-    if denied_reason.is_none()
-        && !scout_blocked
-        && active_skill.is_none_or(|skill| skill_allows_tool(skill, tool_name))
-        && let (Some(contract), Some(delta)) = (contract, contract_pending_mutation)
-    {
-        *contract_usage = engine.record_intent_mutation(contract, delta).await?;
-    }
     let skill_denied = active_skill
         .filter(|skill| !skill_allows_tool(skill, tool_name))
         .cloned();
+    let contract_allowed = denied_reason.is_none()
+        && !scout_blocked
+        && active_skill.is_none_or(|skill| skill_allows_tool(skill, tool_name))
+        && contract.is_some();
     Ok(ToolAuthorization {
         risk: assessment.risk,
         denied_reason,
         skill_denied,
         approval_wait_ms,
         cancelled: false,
+        contract_mutation: if contract_allowed {
+            contract_pending_mutation
+        } else {
+            None
+        },
     })
 }
 
@@ -921,6 +970,10 @@ pub(super) struct ToolEffectGate {
     pub(super) effect_override: Option<ToolOutput>,
     pub(super) effect_begin: Option<EffectReceipt>,
     pub(super) effect_duplicate: Option<EffectReceipt>,
+    /// True when a duplicate journal replay also hit an unresolved
+    /// `EffectPrepare::Blocked` receipt (intent/unknown). The caller must keep
+    /// the blocked-effect contract instead of returning the journaled success.
+    pub(super) effect_duplicate_blocked: bool,
     pub(super) journal_pair: Option<(vp_protocol::types::RunStep, vp_protocol::types::RunToolCall)>,
     pub(super) classification_failed: bool,
 }
@@ -974,9 +1027,27 @@ pub(super) async fn prepare_tool_effect_gate(
     };
     let effect_context = if planned_effect.is_some() {
         let worktree = spec.worktree.clone();
-        tokio::task::spawn_blocking(move || crate::worktree::head_commit(&worktree))
-            .await?
-            .unwrap_or_default()
+        let head = tokio::task::spawn_blocking(move || crate::worktree::head_commit(&worktree))
+            .await
+            .context("worktree head lookup task failed")?;
+        match head {
+            Ok(head) if !head.trim().is_empty() => head,
+            Ok(_) => {
+                return Err(anyhow!(
+                    "could not determine the worktree head for effect context: git returned an empty commit"
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    worktree = %spec.worktree.display(),
+                    "could not determine the worktree head for effect context; failing closed"
+                );
+                return Err(anyhow!(
+                    "could not determine the worktree head for effect context: {error:#}"
+                ));
+            }
+        }
     } else {
         String::new()
     };
@@ -984,6 +1055,7 @@ pub(super) async fn prepare_tool_effect_gate(
     let mut effect_override = classification_error;
     let mut effect_begin: Option<EffectReceipt> = None;
     let mut effect_duplicate: Option<EffectReceipt> = None;
+    let mut effect_duplicate_blocked = false;
     let mut journal_pair: Option<(vp_protocol::types::RunStep, vp_protocol::types::RunToolCall)> =
         None;
     if effect_override.is_some() {
@@ -997,10 +1069,8 @@ pub(super) async fn prepare_tool_effect_gate(
             .tool_replay_intent(engine, turn, call_id, tool_name, input)
             .await?;
         journal_pair = Some((step, tool));
-        if let Some(plan) = &planned_effect
-            && let crate::effect::EffectPrepare::Replay(receipt)
-            | crate::effect::EffectPrepare::Blocked(receipt)
-            | crate::effect::EffectPrepare::Proceed(receipt) = engine
+        if let Some(plan) = &planned_effect {
+            match engine
                 .prepare_tool_effect(
                     &session.id,
                     spec.task_id.as_deref(),
@@ -1009,8 +1079,16 @@ pub(super) async fn prepare_tool_effect_gate(
                     plan,
                 )
                 .await?
-        {
-            effect_duplicate = Some(receipt);
+            {
+                crate::effect::EffectPrepare::Replay(receipt)
+                | crate::effect::EffectPrepare::Proceed(receipt) => {
+                    effect_duplicate = Some(receipt);
+                }
+                crate::effect::EffectPrepare::Blocked(receipt) => {
+                    effect_duplicate = Some(receipt);
+                    effect_duplicate_blocked = true;
+                }
+            }
         }
     } else if let Some(plan) = &planned_effect {
         match engine
@@ -1061,6 +1139,7 @@ pub(super) async fn prepare_tool_effect_gate(
         effect_override,
         effect_begin,
         effect_duplicate,
+        effect_duplicate_blocked,
         journal_pair,
         classification_failed,
     })
@@ -1600,14 +1679,26 @@ pub(super) async fn wait_for_question(
     if *cancel_rx.borrow() || control.is_cancelled() || control.is_preempted() {
         return QuestionOutcome::Cancelled;
     }
-    tokio::select! {
-        _ = cancel_rx.changed() => QuestionOutcome::Cancelled,
-        _ = control.preempt.cancelled() => QuestionOutcome::Cancelled,
-        result = timeout(Duration::from_secs(timeout_secs), receiver) => match result {
-            Ok(Ok(answer)) => QuestionOutcome::Answered(answer),
-            Ok(Err(_)) => QuestionOutcome::TimedOut,
-            Err(_) => QuestionOutcome::TimedOut,
-        },
+    let receiver = receiver;
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    tokio::pin!(receiver);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return QuestionOutcome::Cancelled;
+                }
+            }
+            _ = control.preempt.cancelled() => return QuestionOutcome::Cancelled,
+            result = &mut receiver => {
+                return match result {
+                    Ok(answer) => QuestionOutcome::Answered(answer),
+                    Err(_) => QuestionOutcome::TimedOut,
+                };
+            }
+            _ = &mut deadline => return QuestionOutcome::TimedOut,
+        }
     }
 }
 
@@ -1641,13 +1732,84 @@ pub(super) async fn wait_for_approval_with(
         }
     };
     tokio::pin!(preempted);
-    tokio::select! {
-        _ = cancel_rx.changed() => ApprovalOutcome::Cancelled,
-        _ = &mut preempted => ApprovalOutcome::Cancelled,
-        result = timeout(timeout_duration, receiver) => match result {
-            Ok(Ok(true)) => ApprovalOutcome::Approved,
-            Ok(Ok(false)) | Ok(Err(_)) => ApprovalOutcome::Denied,
-            Err(_) => ApprovalOutcome::TimedOut,
-        },
+    let receiver = receiver;
+    let deadline = tokio::time::sleep(timeout_duration);
+    tokio::pin!(receiver);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            changed = cancel_rx.changed() => {
+                // A watch change only means cancellation when the value is
+                // actually true (or the control sender went away). A stray
+                // false transition must not cancel a pending approval.
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return ApprovalOutcome::Cancelled;
+                }
+            }
+            _ = &mut preempted => return ApprovalOutcome::Cancelled,
+            result = &mut receiver => {
+                return match result {
+                    Ok(true) => ApprovalOutcome::Approved,
+                    Ok(false) | Err(_) => ApprovalOutcome::Denied,
+                };
+            }
+            _ = &mut deadline => return ApprovalOutcome::TimedOut,
+        }
+    }
+}
+
+#[cfg(test)]
+mod approval_wait_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watch_false_transition_does_not_cancel_a_pending_approval() {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let keep_cancel_tx = cancel_tx.clone();
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        let changer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tx.send(false);
+        });
+        let outcome =
+            wait_for_approval_with(cancel_rx, None, approval_rx, Duration::from_millis(120)).await;
+        changer.await.unwrap();
+        drop(keep_cancel_tx);
+        drop(approval_tx);
+        assert!(matches!(outcome, ApprovalOutcome::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn watch_true_transition_cancels_a_pending_approval() {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (_approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        let changer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let outcome =
+            wait_for_approval_with(cancel_rx, None, approval_rx, Duration::from_secs(5)).await;
+        changer.await.unwrap();
+        assert!(matches!(outcome, ApprovalOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn preemption_still_cancels_a_pending_approval_wait() {
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (_approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        let token = crate::preemption::Token::disabled();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.trigger(
+                crate::preemption::Reason::Explicit,
+                crate::preemption::Phase::Tool,
+                true,
+            );
+        });
+        let outcome =
+            wait_for_approval_with(cancel_rx, Some(token), approval_rx, Duration::from_secs(5))
+                .await;
+        assert!(matches!(outcome, ApprovalOutcome::Cancelled));
     }
 }

@@ -362,15 +362,15 @@ pub(super) async fn commit_worker(spec: &AgentSpec, name: &str) -> Result<Option
     .await?
 }
 
-/// Record the local Worker commit as `done` evidence. The commit is already
-/// visible in the task branch; `rev-parse` supplies the postcondition and a
-/// duplicate logical commit (same task/branch/commit) returns the stored row.
-pub(super) async fn record_worker_commit_effect(
+/// Fallible worker-commit effect persistence used by callers that can
+/// propagate the failure. `record_worker_commit_effect` wraps this for legacy
+/// call sites and records `effect.persistence_failed` evidence.
+pub(super) async fn try_record_worker_commit_effect(
     engine: &Engine,
     session: &Session,
     spec: &AgentSpec,
     commit: &str,
-) {
+) -> Result<()> {
     let target = crate::effect::EffectTarget::new(
         crate::effect::kinds::GIT_COMMIT,
         format!(
@@ -379,7 +379,7 @@ pub(super) async fn record_worker_commit_effect(
             spec.task_id.as_deref().unwrap_or("session")
         ),
     );
-    let request = match crate::effect::canonical_request_hash(
+    let request = crate::effect::canonical_request_hash(
         "worker.commit",
         json!({
             "branch": spec.branch,
@@ -387,13 +387,7 @@ pub(super) async fn record_worker_commit_effect(
             "commit": commit,
             "task_id": spec.task_id,
         }),
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(%error, "failed to build the worker commit effect identity");
-            return;
-        }
-    };
+    )?;
     let mut receipt = crate::effect::runtime_receipt(
         &session.id,
         spec.task_id.as_deref(),
@@ -412,24 +406,8 @@ pub(super) async fn record_worker_commit_effect(
         branch: Some(spec.branch.clone()),
         ..Default::default()
     };
-    if let Err(error) = engine.record_settled_effect(receipt).await {
-        tracing::warn!(%error, "failed to record the worker commit effect receipt");
-        if let Err(emit_error) = emit(
-            engine,
-            &session.id,
-            spec,
-            "effect.persistence_failed",
-            serde_json::json!({
-                "kind": "worker.commit",
-                "commit": commit,
-                "detail": truncate(&format!("{error:#}")),
-            }),
-        )
-        .await
-        {
-            tracing::error!(%emit_error, "failed to emit effect.persistence_failed");
-        }
-    }
+    engine.record_settled_effect(receipt).await?;
+    Ok(())
 }
 
 /// Record the deterministic Integrator's merge as `done`. The exact merge
@@ -564,6 +542,25 @@ pub(super) async fn run_integration_command(
                     entry_id = %hit.entry.id,
                     "integration cache hit was a prior failure; running fresh"
                 );
+                if let Err(error) = engine
+                    .append_event(
+                        &session.id,
+                        "integration_cache.failure_invalidated",
+                        serde_json::json!({
+                            "entry_id": hit.entry.id,
+                            "inputs_hash": hit.entry.inputs_hash,
+                            "exit_code": hit.entry.exit_code,
+                            "detail": "cached integration failure is advisory; rerunning the command",
+                        }),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        session_id = %session.id,
+                        "failed to emit integration_cache.failure_invalidated"
+                    );
+                }
             }
             cache_key = Some(key);
             inputs_hash = Some(fingerprint.hash);
@@ -1114,7 +1111,7 @@ async fn rollback_and_describe(
     }
 }
 
-fn error_is_merge_conflict(error: &anyhow::Error) -> bool {
+pub(super) fn error_is_merge_conflict(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.downcast_ref::<worktree::GitMergeConflict>().is_some())
@@ -2026,58 +2023,21 @@ pub(super) struct VerificationCheckout {
     pub(super) path: PathBuf,
 }
 
-fn remove_verification_dir(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // A verifier can chmod a nested directory to 000; restore owner
-            // permissions recursively (without following symlinks) and retry
-            // once. If it still fails the drop logs the error for the sweeper.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fn relax(parent: &Path) {
-                    let Ok(entries) = std::fs::read_dir(parent) else {
-                        return;
-                    };
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                            continue;
-                        };
-                        if meta.file_type().is_symlink() {
-                            continue;
-                        }
-                        if meta.is_dir() {
-                            let _ = std::fs::set_permissions(
-                                &path,
-                                std::fs::Permissions::from_mode(0o700),
-                            );
-                            relax(&path);
-                        } else {
-                            let _ = std::fs::set_permissions(
-                                &path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
-                        }
-                    }
-                }
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                relax(path);
-            }
-            std::fs::remove_dir_all(path).map_err(|_| first)
-        }
-    }
-}
-
 impl Drop for VerificationCheckout {
     fn drop(&mut self) {
-        if let Err(error) = remove_verification_dir(&self.path) {
-            tracing::warn!(%error, path = %self.path.display(), "failed to remove verification checkout; a sweeper must reclaim it");
+        if let Err(error) = worktree::remove_verification_dir(&self.path) {
+            tracing::warn!(%error, path = %self.path.display(), "failed to remove verification checkout; the verify-checkout sweeper will reclaim it");
         }
     }
 }
 
+/// Verifier isolation model (MG-11): the Verifier runs in a disposable
+/// detached clone of the exact commit. Tool-layer authorization already
+/// restricts `process` to inspection actions and `local_http` to GET/HEAD and
+/// denies `remote_exec`; `shell` and `run_project_task` intentionally remain
+/// because verification must be able to run checks. After the run, the guard
+/// below rejects any HEAD move, tracked edit, or untracked file, and the clone
+/// is discarded (with the verify-checkout sweeper as cleanup fallback).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_worker(
     engine: &Engine,

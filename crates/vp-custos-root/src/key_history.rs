@@ -54,6 +54,11 @@ pub enum KeyHistoryError {
     NotFound(String),
     #[error("key history signature is invalid")]
     Signature,
+    #[error("key history rollback failed after {original}: {}", failures.join("; "))]
+    Rollback {
+        original: String,
+        failures: Vec<String>,
+    },
 }
 
 fn active(public_key: &[u8; 32]) -> CustosKeyRecord {
@@ -474,7 +479,12 @@ pub fn revoke_role(
         expected_uid,
         now_unix,
     ) {
-        let _ = restore(layout, before.as_deref(), expected_uid, ownership);
+        if let Err(rollback) = restore(layout, before.as_deref(), expected_uid, ownership) {
+            return Err(KeyHistoryError::Rollback {
+                original: error.to_string(),
+                failures: vec![rollback.to_string()],
+            });
+        }
         return Err(error);
     }
     Ok(history)
@@ -530,7 +540,12 @@ pub fn revoke_install(
         expected_uid,
         now_unix,
     ) {
-        let _ = restore(layout, before.as_deref(), expected_uid, ownership);
+        if let Err(rollback) = restore(layout, before.as_deref(), expected_uid, ownership) {
+            return Err(KeyHistoryError::Rollback {
+                original: error.to_string(),
+                failures: vec![rollback.to_string()],
+            });
+        }
         return Err(error);
     }
     Ok(history)

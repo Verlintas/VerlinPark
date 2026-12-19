@@ -42,16 +42,25 @@ test:
 
 fmt:
     cargo fmt --all
-    swiftformat apps/macos/VerlinPark apps/macos/VerlinParkTests apps/macos/VerlinParkBrowserHelper apps/macos/VerlinParkComputerHelper apps/macos/VerlinParkComputerHelperCore apps/macos/VerlinParkComputerHelperTests
+    ./scripts/swiftformat.sh format
 
 lint:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    swiftformat --lint apps/macos/VerlinPark apps/macos/VerlinParkTests apps/macos/VerlinParkBrowserHelper apps/macos/VerlinParkComputerHelper apps/macos/VerlinParkComputerHelperCore apps/macos/VerlinParkComputerHelperTests
+    ./scripts/swiftformat.sh lint
 
 clean:
     cargo clean
-    rm -rf apps/macos/build apps/macos/VerlinPark.xcodeproj
+    rm -rf apps/macos/build
+    @if [ -f apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved ]; then \
+      lockfile="$(mktemp)"; \
+      cp apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$lockfile"; \
+      rm -rf apps/macos/VerlinPark.xcodeproj; \
+      mkdir -p apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm; \
+      mv "$lockfile" apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved; \
+    else \
+      rm -rf apps/macos/VerlinPark.xcodeproj; \
+    fi
 
 release-preflight:
     ./scripts/release-preflight.sh full

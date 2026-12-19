@@ -533,21 +533,7 @@ impl BrowserManager {
         {
             let current = self.snapshot_generation(&key);
             if snapshot_generation_is_stale(requested, current) {
-                return Ok(ToolOutput::error_structured(
-                    format!(
-                        "browser {action} rejected: snapshot generation {requested} is stale; current generation is {current}"
-                    ),
-                    json!({
-                        "code": "STALE_REF",
-                        "action": action,
-                        "retryable": true,
-                        "auto_retry": false,
-                        "fresh_snapshot_required": true,
-                        "snapshot_generation": current,
-                        "provided_generation": requested,
-                        "hint": "take a fresh browser snapshot and use its generation and refs",
-                    }),
-                ));
+                return Ok(self.stale_generation_output(&action, requested, current));
             }
         }
         let ticket = match engine
@@ -579,7 +565,33 @@ impl BrowserManager {
             }
         };
         let mut outcome = GuiActionOutcome::new(action.clone());
-        let helper = match self.ensure_helper(target, &key).await {
+        let deadline = action_deadline(&action, &input);
+        let started = std::time::Instant::now();
+        let token = crate::preemption::current_token();
+        let helper = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        let snapshot = token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("browser"),
+                            )
+                        });
+                        self.invalidate_snapshot(&key);
+                        outcome.latency_ms = started.elapsed().as_millis() as u64;
+                        outcome.result = "preempted".to_string();
+                        outcome.error_code = Some("PREEMPTED".to_string());
+                        engine.gui_finish_action(&ticket, outcome).await;
+                        engine.gui_end_session(target.session_id, "preempted").await;
+                        return Ok(crate::preemption::tool_output("browser", &snapshot));
+                    }
+                    result = self.ensure_helper(target, &key) => result,
+                }
+            }
+            None => self.ensure_helper(target, &key).await,
+        };
+        let helper = match helper {
             Ok(helper) => helper,
             Err(error) => {
                 let message = error.to_string();
@@ -607,32 +619,69 @@ impl BrowserManager {
                 ));
             }
         };
-        let deadline = action_deadline(&action, &input);
-        let started = std::time::Instant::now();
-        let token = crate::preemption::current_token();
-        let mut preempted = None;
-        let result = {
-            let mut helper = helper.lock().await;
-            match token {
-                Some(token) => {
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            helper.shutdown().await;
-                            preempted = Some(token.snapshot().unwrap_or_else(|| {
-                                crate::preemption::fallback_snapshot(
-                                    crate::preemption::Phase::Tool,
-                                    Some("browser"),
-                                )
-                            }));
-                            Err(anyhow::anyhow!("browser action was preempted"))
-                        }
-                        result = helper.request(&action, params, deadline) => result,
+        let mut helper_guard = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        let snapshot = token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("browser"),
+                            )
+                        });
+                        // A preempted waiter must not shut down a helper that
+                        // another action is actively using.
+                        self.invalidate_snapshot(&key);
+                        outcome.latency_ms = started.elapsed().as_millis() as u64;
+                        outcome.result = "preempted".to_string();
+                        outcome.error_code = Some("PREEMPTED".to_string());
+                        engine.gui_finish_action(&ticket, outcome).await;
+                        engine.gui_end_session(target.session_id, "preempted").await;
+                        return Ok(crate::preemption::tool_output("browser", &snapshot));
                     }
+                    guard = helper.lock() => guard,
                 }
-                None => helper.request(&action, params, deadline).await,
             }
+            None => helper.lock().await,
+        };
+        // Revalidate the snapshot generation after waiting for the GUI lease
+        // and helper mutex, immediately before dispatch. Another action may
+        // have produced a newer snapshot while this call was queued.
+        if matches!(action.as_str(), "click" | "type" | "press" | "select")
+            && let Some(requested) = input.get("snapshot_generation").and_then(Value::as_u64)
+        {
+            let current = self.snapshot_generation(&key);
+            if snapshot_generation_is_stale(requested, current) {
+                drop(helper_guard);
+                outcome.latency_ms = started.elapsed().as_millis() as u64;
+                outcome.result = "error".to_string();
+                outcome.error_code = Some("STALE_REF".to_string());
+                outcome.target_window = non_empty(string_param(&input, "title", 200));
+                engine.gui_finish_action(&ticket, outcome).await;
+                return Ok(self.stale_generation_output(&action, requested, current));
+            }
+        }
+        let mut preempted = None;
+        let result = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        helper_guard.shutdown().await;
+                        preempted = Some(token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("browser"),
+                            )
+                        }));
+                        Err(anyhow::anyhow!("browser action was preempted"))
+                    }
+                    result = helper_guard.request(&action, params, deadline) => result,
+                }
+            }
+            None => helper_guard.request(&action, params, deadline).await,
         };
         if let Some(snapshot) = preempted {
+            drop(helper_guard);
             self.invalidate_snapshot(&key);
             outcome.latency_ms = started.elapsed().as_millis() as u64;
             outcome.result = "preempted".to_string();
@@ -645,6 +694,7 @@ impl BrowserManager {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
+                drop(helper_guard);
                 let protocol_error = error.downcast_ref::<BrowserProtocolError>();
                 let code = protocol_error
                     .map(|error| error.code.clone())
@@ -682,7 +732,18 @@ impl BrowserManager {
                 ));
             }
         };
-        let output = match self.render(action.clone(), &result, target, &input).await {
+        // Keep the helper mutex through snapshot state bookkeeping so a
+        // concurrent input cannot observe the previous generation between
+        // the helper response and `next_snapshot`.
+        let rendered = if action == "snapshot" {
+            let rendered = self.render(action.clone(), &result, target, &input).await;
+            drop(helper_guard);
+            rendered
+        } else {
+            drop(helper_guard);
+            self.render(action.clone(), &result, target, &input).await
+        };
+        let output = match rendered {
             Ok(output) => output,
             Err(error) => {
                 outcome.result = "error".to_string();
@@ -713,6 +774,24 @@ impl BrowserManager {
             .map(str::to_string);
         engine.gui_finish_action(&ticket, outcome).await;
         Ok(output)
+    }
+
+    fn stale_generation_output(&self, action: &str, requested: u64, current: u64) -> ToolOutput {
+        ToolOutput::error_structured(
+            format!(
+                "browser {action} rejected: snapshot generation {requested} is stale; current generation is {current}"
+            ),
+            json!({
+                "code": "STALE_REF",
+                "action": action,
+                "retryable": true,
+                "auto_retry": false,
+                "fresh_snapshot_required": true,
+                "snapshot_generation": current,
+                "provided_generation": requested,
+                "hint": "take a fresh browser snapshot and use its generation and refs",
+            }),
+        )
     }
 
     async fn ensure_helper(
@@ -754,17 +833,24 @@ impl BrowserManager {
             .lock()
             .ok()
             .and_then(|map| map.get(key).cloned())?;
-        let alive = {
-            let mut helper = helper.lock().await;
-            helper.touch();
-            helper.child.try_wait().ok().flatten().is_none()
+        // Never block on a helper mutex just to inspect liveness. A busy
+        // helper is already being used by a live action and must be returned
+        // without waiting; preemption/cancellation is then observed while
+        // acquiring the lock in `action`.
+        let alive = match helper.try_lock() {
+            Ok(mut guard) => {
+                guard.touch();
+                guard.child.try_wait().ok().flatten().is_none()
+            }
+            Err(_) => true,
         };
         if alive {
             return Some(helper);
         }
         let stale = self.helpers.lock().ok().and_then(|mut map| map.remove(key));
-        if let Some(stale) = stale {
-            let mut helper = stale.lock().await;
+        if let Some(stale) = stale
+            && let Ok(mut helper) = stale.try_lock()
+        {
             helper.shutdown().await;
             self.invalidate_snapshot(key);
         }
@@ -2376,5 +2462,266 @@ done
         assert!(error.to_string().contains("exceeds 1024 bytes"), "{error}");
         task.abort();
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod helper_lock_and_generation_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+    use vp_store::Store;
+
+    fn init_repo(path: &Path) {
+        let status = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(path.join("README.md"), "browser lock\n").unwrap();
+        let status = Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    async fn fixture() -> (
+        TempDir,
+        TempDir,
+        Engine,
+        Arc<BrowserManager>,
+        String,
+        PathBuf,
+        PathBuf,
+    ) {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let helper_path = data.path().join("fake-lock-browser-helper.sh");
+        write_script(
+            &helper_path,
+            r#"#!/bin/sh
+printf '{"event":"ready","version":"1","pid":%s}\n' "$$"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"action":"snapshot"'*)
+      echo snapshot >> "$0.calls"
+      printf '{"id":"%s","ok":true,"result":{"url":"file:///tmp/index.html","title":"Fake","tree":{"ref":"e1","role":"link","name":"Home","children":[]},"text":"Home","node_count":1,"truncated":false}}\n' "$id"
+      ;;
+    *'"action":"click"'*)
+      echo click >> "$0.calls"
+      printf '{"id":"%s","ok":true,"result":{"name":"Home","clicked":true}}\n' "$id"
+      ;;
+    *'"action":"close"'*)
+      printf '{"id":"%s","ok":true,"result":{"closed":true}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        );
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("browser lock".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "lock".into(), None)
+            .await
+            .unwrap();
+        let worktree = PathBuf::from(session.worktree.clone().unwrap());
+        let manager = Arc::new(BrowserManager::with_helper(
+            data.path().to_path_buf(),
+            helper_path.clone(),
+        ));
+        (
+            data,
+            repo,
+            engine,
+            manager,
+            session.id,
+            worktree,
+            helper_path,
+        )
+    }
+
+    #[tokio::test]
+    async fn stale_generation_is_revalidated_after_waiting_for_the_helper_lock() {
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            eprintln!("skipping: sandbox-exec is not available");
+            return;
+        }
+        let (_data, _repo, engine, manager, session_id, worktree, helper_path) = fixture().await;
+        let target = BrowserTarget {
+            session_id: &session_id,
+            worktree: &worktree,
+            agent_id: "agent",
+            agent_name: "Agent",
+        };
+        let key = helper_key(&target);
+        let first = manager
+            .action(&engine, &target, json!({"action": "snapshot"}))
+            .await
+            .unwrap();
+        assert!(!first.is_error, "{}", first.content);
+        assert_eq!(manager.snapshot_generation(&key), 1);
+        engine.gui_end_session(&session_id, "test_reset").await;
+        let helper = manager
+            .helpers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+            .expect("warm helper");
+        let guard = helper.lock().await;
+
+        let engine_for_click = engine.clone();
+        let manager_for_click = manager.clone();
+        let session_for_click = session_id.clone();
+        let worktree_for_click = worktree.clone();
+        let click = tokio::spawn(async move {
+            let target = BrowserTarget {
+                session_id: &session_for_click,
+                worktree: &worktree_for_click,
+                agent_id: "agent",
+                agent_name: "Agent",
+            };
+            manager_for_click
+                .action(
+                    &engine_for_click,
+                    &target,
+                    json!({"action": "click", "ref": "e1", "snapshot_generation": 1}),
+                )
+                .await
+                .unwrap()
+        });
+        // Wait until the click has passed its early generation check and the
+        // GUI lease acquisition, and is blocked on the helper mutex.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !engine.list_computer_leases().await.unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "click did not reach the helper lock wait"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!click.is_finished());
+        // Simulate another snapshot bumping the generation while this action
+        // waits for the helper.
+        let (generation, _) = manager.next_snapshot(&key);
+        assert_eq!(generation, 2);
+        manager.store_snapshot(&key, generation, Some(json!({"ref": "e1"})), "Home".into());
+        drop(guard);
+        let output = click.await.unwrap();
+        assert!(output.is_error, "{}", output.content);
+        let structured = output.structured.as_ref().unwrap();
+        assert_eq!(structured["code"], "STALE_REF");
+        assert_eq!(structured["snapshot_generation"], 2);
+        assert_eq!(structured["provided_generation"], 1);
+        let calls =
+            std::fs::read_to_string(helper_path.with_extension("sh.calls")).unwrap_or_default();
+        assert!(
+            !calls.contains("click"),
+            "stale click must not be dispatched to the helper: {calls}"
+        );
+        manager.stop_session(&session_id).await;
+    }
+
+    #[tokio::test]
+    async fn preemption_interrupts_waiting_for_the_helper_mutex_without_shutting_down_the_helper() {
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            eprintln!("skipping: sandbox-exec is not available");
+            return;
+        }
+        let (_data, _repo, engine, manager, session_id, worktree, _helper_path) = fixture().await;
+        let target = BrowserTarget {
+            session_id: &session_id,
+            worktree: &worktree,
+            agent_id: "agent",
+            agent_name: "Agent",
+        };
+        let key = helper_key(&target);
+        let first = manager
+            .action(&engine, &target, json!({"action": "snapshot"}))
+            .await
+            .unwrap();
+        assert!(!first.is_error, "{}", first.content);
+        engine.gui_end_session(&session_id, "test_reset").await;
+        let helper = manager
+            .helpers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+            .expect("warm helper");
+        let guard = helper.lock().await;
+
+        let token = crate::preemption::Token::disabled();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.trigger(
+                crate::preemption::Reason::Explicit,
+                crate::preemption::Phase::Tool,
+                true,
+            );
+        });
+        let started = std::time::Instant::now();
+        let output = crate::preemption::scope_token(token, async {
+            manager
+                .action(&engine, &target, json!({"action": "snapshot"}))
+                .await
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "preemption waited for the helper mutex: {elapsed:?}"
+        );
+        assert!(output.is_error, "{}", output.content);
+        let snapshot = crate::preemption::output_snapshot(&output).expect("typed preemption");
+        assert_eq!(snapshot.reason, crate::preemption::Reason::Explicit);
+        assert_eq!(snapshot.phase, crate::preemption::Phase::Tool);
+        assert_eq!(manager.warm_helpers(), 1);
+        assert!(
+            engine.list_computer_leases().await.unwrap().is_empty(),
+            "preempted waiter must release the GUI lease"
+        );
+        drop(guard);
+        // The helper was not shut down by a preempted waiter.
+        assert!(helper.try_lock().is_ok());
+        manager.stop_session(&session_id).await;
     }
 }

@@ -99,6 +99,19 @@ impl Default for CustosGuard {
     }
 }
 
+/// True when a guard configuration may be used. Verified root-owned guards are
+/// always allowed; test overrides (unsigned quorum-free fixtures or
+/// non-root-owner paths) are compiled into debug/test builds only. Release
+/// builds fail closed instead of accepting an injected guard from a future
+/// production call path.
+fn guard_override_allowed(
+    require_root_owner: bool,
+    verify_signature: bool,
+    debug_build: bool,
+) -> bool {
+    debug_build || (require_root_owner && verify_signature)
+}
+
 impl CustosGuard {
     /// Production guard: canonical root-owned marker and root-owner checks.
     pub fn production() -> Self {
@@ -108,8 +121,12 @@ impl CustosGuard {
     /// Inject a marker path. The marker signature is verified against the
     /// sibling install public key. Tests that inject an unsigned fixture use
     /// [`Self::at_unverified`]; production callers must keep the root-owner
-    /// requirement.
+    /// requirement. Non-root-owner fixtures are rejected in release builds.
     pub fn at(path: impl Into<PathBuf>, require_root_owner: bool) -> Self {
+        assert!(
+            guard_override_allowed(require_root_owner, true, cfg!(debug_assertions)),
+            "CUSTOS non-root-owner marker path is a test-only override and is disabled in release builds"
+        );
         Self {
             marker_path: path.into(),
             require_root_owner,
@@ -120,15 +137,55 @@ impl CustosGuard {
 
     /// Test-only constructor that skips marker signature verification. It is
     /// explicit so an unsigned fixture cannot be mistaken for production
-    /// authority.
+    /// authority, and release builds panic instead of accepting it.
     #[doc(hidden)]
     pub fn at_unverified(path: impl Into<PathBuf>, require_root_owner: bool) -> Self {
+        assert!(
+            guard_override_allowed(require_root_owner, false, cfg!(debug_assertions)),
+            "CustosGuard::at_unverified is a test-only constructor and is disabled in release builds"
+        );
+        let path = path.into();
+        assert!(
+            path != advanced_marker_path(),
+            "CustosGuard::at_unverified must not target the canonical production marker"
+        );
         Self {
-            marker_path: path.into(),
+            marker_path: path,
             require_root_owner,
             verify_signature: false,
             require_quorum: false,
         }
+    }
+
+    /// Report whether this guard uses a test-only override (unsigned or
+    /// non-root-owner). Release builds reject such guards fail closed in
+    /// [`Self::current_tier`] and [`Self::marker`].
+    pub fn is_test_override(&self) -> bool {
+        !self.verify_signature || !self.require_root_owner
+    }
+
+    /// Assert this guard is safe to install on a live Engine. Test overrides
+    /// are accepted only in debug/test builds; release builds fail closed.
+    /// Engine guard setters are expected to call this before replacing the
+    /// production guard.
+    pub fn assert_injectable(&self) {
+        let allowed = guard_override_allowed(
+            self.require_root_owner,
+            self.verify_signature,
+            cfg!(debug_assertions),
+        );
+        assert!(
+            allowed,
+            "CUSTOS test-only guard override cannot be installed in a release build"
+        );
+    }
+
+    fn overrides_allowed_in_this_build(&self) -> bool {
+        guard_override_allowed(
+            self.require_root_owner,
+            self.verify_signature,
+            cfg!(debug_assertions),
+        )
     }
 
     pub fn marker_path(&self) -> &Path {
@@ -164,6 +221,9 @@ impl CustosGuard {
     /// Current tier. A missing, invalid, or unsigned marker is Observer; there
     /// is no cached tier and no implicit Advanced fallback.
     pub fn current_tier(&self) -> CustosTier {
+        if !self.overrides_allowed_in_this_build() {
+            return CustosTier::Observer;
+        }
         if self.verify_signature {
             vp_protocol::custos::detect_verified_tier_at(&self.marker_path, self.require_root_owner)
         } else {
@@ -172,6 +232,9 @@ impl CustosGuard {
     }
 
     pub fn marker(&self) -> Option<vp_protocol::custos::CustosAdvancedMarker> {
+        if !self.overrides_allowed_in_this_build() {
+            return None;
+        }
         if self.verify_signature {
             vp_protocol::custos::read_verified_advanced_marker(
                 &self.marker_path,
@@ -619,6 +682,33 @@ mod tests {
                 .is_err()
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_only_guard_overrides_are_debug_build_only() {
+        assert!(guard_override_allowed(true, true, false));
+        assert!(!guard_override_allowed(false, true, false));
+        assert!(!guard_override_allowed(true, false, false));
+        assert!(!guard_override_allowed(false, false, false));
+        assert!(guard_override_allowed(false, false, true));
+
+        let production = CustosGuard::production();
+        assert!(!production.is_test_override());
+        production.assert_injectable();
+
+        let dir = temp_path("injectable");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = CustosGuard::at_unverified(dir.join("advanced.json"), false);
+        assert!(guard.is_test_override());
+        guard.assert_injectable();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let result =
+            std::panic::catch_unwind(|| CustosGuard::at_unverified(advanced_marker_path(), false));
+        assert!(
+            result.is_err(),
+            "the canonical production marker must never use at_unverified"
+        );
     }
 
     #[test]

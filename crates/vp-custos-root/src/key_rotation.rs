@@ -228,16 +228,32 @@ pub fn rotate_install_key(
     })();
 
     if let Err(error) = result {
-        restore(&options.layout, &snapshot, options.expected_uid, ownership);
-        let _ = crate::key_history::restore_generation(
+        let mut failures = restore(&options.layout, &snapshot, options.expected_uid, ownership);
+        if let Err(rollback) = crate::key_history::restore_generation(
             &options.layout,
             generation_before,
             options.expected_uid,
             ownership,
-        );
-        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
-        return Err(error);
+        ) {
+            failures.push(format!("restore key history generation: {rollback}"));
+        }
+        if let Err(rollback) =
+            crate::action::publish_public_keys(&options.layout, options.expected_uid)
+        {
+            failures.push(format!("republish public keys: {rollback}"));
+        }
+        if failures.is_empty()
+            && let Err(rollback) = crate::key_rotation_journal::clear_journal(&options.layout)
+        {
+            failures.push(format!("clear rotation journal: {rollback}"));
+        }
+        if failures.is_empty() {
+            return Err(error);
+        }
+        return Err(InstallError::Rollback {
+            original: error.to_string(),
+            failures,
+        });
     }
     crate::key_rotation_journal::clear_journal(&options.layout)?;
     Ok(RotateInstallKeyOutcome {
@@ -271,59 +287,89 @@ fn snapshot(layout: &RootLayout) -> Result<Snapshot, InstallError> {
     })
 }
 
-fn restore(layout: &RootLayout, snapshot: &Snapshot, expected_uid: u32, ownership: &dyn Ownership) {
-    let _ = write(
-        &layout.install_key_seed(),
-        &snapshot.seed,
-        0o400,
-        expected_uid,
-        0,
+fn restore(
+    layout: &RootLayout,
+    snapshot: &Snapshot,
+    expected_uid: u32,
+    ownership: &dyn Ownership,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut record = |context: &str, result: Result<(), InstallError>| {
+        if let Err(error) = result {
+            failures.push(format!("{context}: {error}"));
+        }
+    };
+    record(
         "restore install seed",
-        ownership,
+        write(
+            &layout.install_key_seed(),
+            &snapshot.seed,
+            0o400,
+            expected_uid,
+            0,
+            "restore install seed",
+            ownership,
+        ),
     );
-    let _ = write(
-        &layout.install_key_public(),
-        &snapshot.public,
-        FILE_PUBLIC_KEY_MODE,
-        expected_uid,
-        0,
+    record(
         "restore install public key",
-        ownership,
+        write(
+            &layout.install_key_public(),
+            &snapshot.public,
+            FILE_PUBLIC_KEY_MODE,
+            expected_uid,
+            0,
+            "restore install public key",
+            ownership,
+        ),
     );
-    let _ = write(
-        &layout.install_record(),
-        &snapshot.record,
-        FILE_MARKER_MODE,
-        expected_uid,
-        0,
+    record(
         "restore install record",
-        ownership,
-    );
-    let _ = write(
-        &layout.epoch_file(),
-        &snapshot.epoch,
-        FILE_PRIVATE_MODE,
-        expected_uid,
-        0,
-        "restore epoch",
-        ownership,
-    );
-    if let Some(bytes) = &snapshot.marker {
-        let _ = write(
-            &layout.advanced_marker(),
-            bytes,
+        write(
+            &layout.install_record(),
+            &snapshot.record,
             FILE_MARKER_MODE,
             expected_uid,
             0,
-            "restore Advanced marker",
+            "restore install record",
             ownership,
+        ),
+    );
+    record(
+        "restore epoch",
+        write(
+            &layout.epoch_file(),
+            &snapshot.epoch,
+            FILE_PRIVATE_MODE,
+            expected_uid,
+            0,
+            "restore epoch",
+            ownership,
+        ),
+    );
+    if let Some(bytes) = &snapshot.marker {
+        record(
+            "restore Advanced marker",
+            write(
+                &layout.advanced_marker(),
+                bytes,
+                FILE_MARKER_MODE,
+                expected_uid,
+                0,
+                "restore Advanced marker",
+                ownership,
+            ),
         );
     } else {
-        let _ = remove_if_exists(&layout.advanced_marker());
+        record(
+            "remove Advanced marker",
+            remove_if_exists(&layout.advanced_marker()),
+        );
     }
     match &snapshot.vault_manifest {
-        Some(bytes) => {
-            let _ = write(
+        Some(bytes) => record(
+            "restore vault manifest",
+            write(
                 &layout.vault_manifest(),
                 bytes,
                 FILE_PRIVATE_MODE,
@@ -331,15 +377,17 @@ fn restore(layout: &RootLayout, snapshot: &Snapshot, expected_uid: u32, ownershi
                 0,
                 "restore vault manifest",
                 ownership,
-            );
-        }
-        None => {
-            let _ = remove_if_exists(&layout.vault_manifest());
-        }
+            ),
+        ),
+        None => record(
+            "remove vault manifest",
+            remove_if_exists(&layout.vault_manifest()),
+        ),
     }
     match &snapshot.anchor {
-        Some(bytes) => {
-            let _ = write(
+        Some(bytes) => record(
+            "restore generation anchor",
+            write(
                 &layout.anchor_file(),
                 bytes,
                 FILE_PRIVATE_MODE,
@@ -347,15 +395,17 @@ fn restore(layout: &RootLayout, snapshot: &Snapshot, expected_uid: u32, ownershi
                 0,
                 "restore generation anchor",
                 ownership,
-            );
-        }
-        None => {
-            let _ = remove_if_exists(&layout.anchor_file());
-        }
+            ),
+        ),
+        None => record(
+            "remove generation anchor",
+            remove_if_exists(&layout.anchor_file()),
+        ),
     }
     match &snapshot.key_history {
-        Some(bytes) => {
-            let _ = write(
+        Some(bytes) => record(
+            "restore key history",
+            write(
                 &layout.published_key_history(),
                 bytes,
                 FILE_MARKER_MODE,
@@ -363,12 +413,14 @@ fn restore(layout: &RootLayout, snapshot: &Snapshot, expected_uid: u32, ownershi
                 0,
                 "restore key history",
                 ownership,
-            );
-        }
-        None => {
-            let _ = remove_if_exists(&layout.published_key_history());
-        }
+            ),
+        ),
+        None => record(
+            "remove key history",
+            remove_if_exists(&layout.published_key_history()),
+        ),
     }
+    failures
 }
 
 fn write(
@@ -403,18 +455,18 @@ fn remove_if_exists(path: &Path) -> Result<(), InstallError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
             fs::remove_file(path).map_err(|source| InstallError::Io {
-                context: "remove stale Advanced marker",
+                context: "remove rotation file",
                 path: path.to_path_buf(),
                 source,
             })
         }
         Ok(_) => Err(InstallError::Preflight(format!(
-            "refusing to remove non-file marker: {}",
+            "refusing to remove non-file: {}",
             path.display()
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(InstallError::Io {
-            context: "inspect Advanced marker",
+            context: "inspect rotation file",
             path: path.to_path_buf(),
             source,
         }),

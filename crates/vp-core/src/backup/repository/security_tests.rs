@@ -678,7 +678,9 @@ fn v2_repositories_are_readable_and_explicitly_unsigned() {
     .unwrap();
     assert!(!verified.signed);
     assert_eq!(verified.authenticity, "unsigned");
-    assert!(verified.valid);
+    assert!(!verified.valid);
+    assert!(verified.integrity_valid);
+    assert!(!verified.authentic);
     assert!(
         verified
             .issues
@@ -733,7 +735,9 @@ fn upgrading_a_v2_repository_reports_mixed_signatures() {
     assert_eq!(verified.authenticity, "mixed");
     assert_eq!(verified.signed_snapshots, 1);
     assert_eq!(verified.unsigned_snapshots, 1);
-    assert!(verified.valid);
+    assert!(!verified.valid);
+    assert!(verified.integrity_valid);
+    assert!(!verified.authentic);
     assert!(
         verified
             .issues

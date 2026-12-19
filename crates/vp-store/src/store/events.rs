@@ -31,11 +31,19 @@ impl Store {
         };
 
         if let Err(error) = self.append_event_mirror(&event) {
-            tracing::warn!(%error, "failed to append event mirror");
+            tracing::error!(%error, session_id = %event.session_id, seq = event.seq, "failed to append event mirror; error marker recorded");
         }
         Ok(event)
     }
 
+    /// Append one event to its per-session JSONL recovery mirror.
+    ///
+    /// The mirror is best-effort after the SQLite commit: failures write a
+    /// persistent `<session>/events.jsonl.error` marker surfaced by doctor and
+    /// return the error to the caller. We flush but intentionally do not
+    /// `sync_data`/`fsync` per event (documented in ADR-0301): per-event fsync
+    /// would dominate event throughput, while process-crash durability already
+    /// comes from the SQLite transaction; a power-loss window remains.
     pub(super) fn append_event_mirror(&self, event: &Event) -> Result<()> {
         validate_storage_id("session", &event.session_id)?;
         let dir = self.data_dir.join("sessions").join(&event.session_id);
@@ -57,6 +65,9 @@ impl Store {
                 options.mode(0o600);
             }
             let mut file = options.open(&path)?;
+            // Enforce 0600 explicitly on pre-existing mirrors as well as newly
+            // created ones (ST-12).
+            paths::ensure_private_file(&path)?;
             file.write_all(&line)?;
             file.flush()?;
             Ok(())
@@ -972,16 +983,36 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<SearchHit>> {
         let limit = limit.clamp(1, 500);
+        // ST-22: merge FTS and substring/LIKE hits instead of returning early
+        // on the first ASCII FTS hit. An ASCII query can match one message via
+        // its FTS token and another only as a mid-token substring; both must be
+        // returned, deduplicated and bounded by `limit`.
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         // unicode61 groups CJK runs into single tokens, so a substring query
         // such as "流程" would miss "部署流程" unless it is a token prefix.
-        // Keep the substring scan for non-ASCII queries to preserve recall.
+        // Keep the FTS path for ASCII queries and always merge the LIKE scan.
         if query.is_ascii() {
-            let hits = self.search_fts(query, project_id, limit as i64)?;
-            if !hits.is_empty() {
-                return Ok(hits);
+            for hit in self.search_fts(query, project_id, limit as i64)? {
+                if seen.insert((hit.source.clone(), hit.id.clone())) {
+                    merged.push(hit);
+                }
             }
         }
-        self.search_like(query, project_id, limit)
+        for hit in self.search_like(query, project_id, limit)? {
+            if seen.insert((hit.source.clone(), hit.id.clone())) {
+                merged.push(hit);
+            }
+        }
+        merged.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.source.cmp(&right.source))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        merged.truncate(limit as usize);
+        Ok(merged)
     }
 
     pub(super) fn search_fts(

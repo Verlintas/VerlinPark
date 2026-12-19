@@ -30,7 +30,9 @@
 //! `CTN-01`/`CTN-02` request the existing cooperative pause/preempt paths; they
 //! are not process kills. Later ADRs add process stop, GUI-lease release,
 //! quarantine, safe mode, and key rotation/history/revocation; L4 daemon
-//! restart and verified restore remain out of scope. The root executor verifies
+//! restart (REC-01) and verified restore (REC-02) are implemented with
+//! signed parameter binding, pre-effect receipts, and VM drills; non-baseline
+//! automatic repair and remote attestation remain out of scope. The root executor verifies
 //! the 2-of-3 quorum and the daemon independently verifies both the carried
 //! quorum and the install-key attestation against the published key history.
 //!
@@ -68,9 +70,10 @@ mod install_tests;
 mod tests;
 
 pub use action::{
-    ActionError, ActionOutcome, apply_action, daemon_restart_target_hash, parse_target_json,
-    publish_public_keys, read_discovery, restore_target_hash, sign_action_attestation,
-    target_helper, verify_action_intent, verify_restore_intent,
+    ActionError, ActionOutcome, apply_action, apply_action_for_owner, daemon_restart_target_hash,
+    parse_target_json, publish_public_keys, read_discovery, read_discovery_for_owner,
+    restore_target_hash, sign_action_attestation, target_helper, verify_action_intent,
+    verify_restore_intent,
 };
 pub use audit::{
     AuditChain, AuditEntry, AuditEvent, AuditRecord, append_audit, verify_audit_chain,

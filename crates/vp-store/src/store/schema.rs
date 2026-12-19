@@ -12,14 +12,12 @@ impl Store {
         paths::ensure_private_dir(&data_dir.join("run"))?;
         paths::ensure_private_dir(&data_dir.join("sessions"))?;
         paths::ensure_private_dir(&data_dir.join("logs"))?;
-        let conn = Connection::open(data_dir.join("verlinpark.db"))
+        let db_path = data_dir.join("verlinpark.db");
+        let conn = Connection::open(&db_path)
             .with_context(|| format!("opening database in {}", data_dir.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        let schema_version = super::schema_guard::check_downgrade(&conn)?;
-        conn.execute_batch(
+        let schema_version = super::schema_guard::prepare_connection(&conn, &db_path)?;
+        let schema_result = (|| -> Result<DaemonIdentity> {
+            conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS store_meta (
                 key   TEXT PRIMARY KEY,
@@ -51,7 +49,6 @@ impl Store {
                 read_jail       INTEGER NOT NULL DEFAULT 0,
                 updated_at      TEXT NOT NULL
             );
-
             -- Project-scoped task-contract policy. A missing row means the
             -- enabled/enforce default; it never means "no policy".
             CREATE TABLE IF NOT EXISTS project_contract_policies (
@@ -59,7 +56,6 @@ impl Store {
                 policy     TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-
             -- Project setting for durable Leader/Manager/Worker identities.
             -- A missing row means disabled, so upgrading never enables the
             -- program implicitly.
@@ -2437,137 +2433,137 @@ impl Store {
                 ON computer_leases(session_id);
             "#,
         )?;
-        super::schema_run_policy::ensure(&conn)?;
-        super::schema_custos_policy::ensure(&conn)?;
-        let fts_migrated = conn
-            .query_row(
-                "SELECT value FROM store_meta WHERE key = 'memory_fts'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if fts_migrated.is_none() {
-            conn.execute(
-                "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
-                [],
-            )?;
-            conn.execute(
-                "INSERT INTO store_meta (key, value) VALUES ('memory_fts', '1')
+            super::schema_run_policy::ensure(&conn)?;
+            super::schema_custos_policy::ensure(&conn)?;
+            let fts_migrated = conn
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key = 'memory_fts'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if fts_migrated.is_none() {
+                conn.execute(
+                    "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO store_meta (key, value) VALUES ('memory_fts', '1')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )?;
-        }
-        let search_fts_migrated = conn
-            .query_row(
-                "SELECT value FROM store_meta WHERE key = 'search_fts'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if search_fts_migrated.is_none() {
-            conn.execute(
-                "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
-                [],
-            )?;
-            conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", [])?;
-            conn.execute(
-                "INSERT INTO store_meta (key, value) VALUES ('search_fts', '1')
+                    [],
+                )?;
+            }
+            let search_fts_migrated = conn
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key = 'search_fts'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if search_fts_migrated.is_none() {
+                conn.execute(
+                    "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+                    [],
+                )?;
+                conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", [])?;
+                conn.execute(
+                    "INSERT INTO store_meta (key, value) VALUES ('search_fts', '1')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )?;
-        }
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+                    [],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
              CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status);
              CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(status);
              CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);",
-        )?;
-        ensure_column(
-            &conn,
-            "project_task_scheduler_policies",
-            "dispatch_tasks",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_task_scheduler_policies",
-            "include_intake",
-            "INTEGER NOT NULL DEFAULT 1",
-        )?;
-        ensure_column(&conn, "intake_tasks", "deps", "TEXT NOT NULL DEFAULT '[]'")?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "series_id",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "parent_continuation_id",
-            "TEXT",
-        )?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "recurrence_every_secs",
-            "INTEGER",
-        )?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "recurrence_max_runs",
-            "INTEGER NOT NULL DEFAULT 1",
-        )?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "run_count",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "session_continuations", "lease_owner", "TEXT")?;
-        ensure_column(&conn, "session_continuations", "lease_token", "TEXT")?;
-        ensure_column(&conn, "session_continuations", "lease_expires_at", "TEXT")?;
-        ensure_column(&conn, "session_continuations", "watch_gate_id", "TEXT")?;
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_continuations_gate_watch
+            )?;
+            ensure_column(
+                &conn,
+                "project_task_scheduler_policies",
+                "dispatch_tasks",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_task_scheduler_policies",
+                "include_intake",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_column(&conn, "intake_tasks", "deps", "TEXT NOT NULL DEFAULT '[]'")?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "series_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "parent_continuation_id",
+                "TEXT",
+            )?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "recurrence_every_secs",
+                "INTEGER",
+            )?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "recurrence_max_runs",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "run_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "session_continuations", "lease_owner", "TEXT")?;
+            ensure_column(&conn, "session_continuations", "lease_token", "TEXT")?;
+            ensure_column(&conn, "session_continuations", "lease_expires_at", "TEXT")?;
+            ensure_column(&conn, "session_continuations", "watch_gate_id", "TEXT")?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_continuations_gate_watch
                  ON session_continuations(watch_gate_id)
                  WHERE watch_gate_id IS NOT NULL
                    AND status IN ('pending', 'ready', 'delivering');",
-        )?;
-        ensure_column(
-            &conn,
-            "session_continuations",
-            "delivery_attempt",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "runtime_leases",
-            "owner_instance",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(
-            &conn,
-            "runtime_leases",
-            "lease_token",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(
-            &conn,
-            "runtime_leases",
-            "fencing_token",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "runtime_leases",
-            "renewed_at",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(&conn, "runtime_leases", "released_at", "TEXT")?;
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_runtime_leases_instance
+            )?;
+            ensure_column(
+                &conn,
+                "session_continuations",
+                "delivery_attempt",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "runtime_leases",
+                "owner_instance",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(
+                &conn,
+                "runtime_leases",
+                "lease_token",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(
+                &conn,
+                "runtime_leases",
+                "fencing_token",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "runtime_leases",
+                "renewed_at",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(&conn, "runtime_leases", "released_at", "TEXT")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_runtime_leases_instance
                  ON runtime_leases(owner_instance, expires_at);
              CREATE INDEX IF NOT EXISTS idx_session_continuations_claim
                  ON session_continuations(status, lease_expires_at);
@@ -2576,131 +2572,131 @@ impl Store {
                  fencing_token INTEGER NOT NULL DEFAULT 0,
                  updated_at    TEXT NOT NULL
              );",
-        )?;
-        ensure_column(
-            &conn,
-            "computer_leases",
-            "generation",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "sources", "collection", "TEXT")?;
-        ensure_column(
-            &conn,
-            "project_task_scheduler_policies",
-            "max_intake_parallel",
-            "INTEGER NOT NULL DEFAULT 2",
-        )?;
-        ensure_column(&conn, "sessions", "priority", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(&conn, "sessions", "worktree", "TEXT")?;
-        ensure_column(&conn, "sessions", "branch", "TEXT")?;
-        ensure_column(&conn, "sessions", "token_budget", "INTEGER")?;
-        ensure_column(&conn, "sessions", "cost_budget_usd", "REAL")?;
-        ensure_column(&conn, "sessions", "time_budget_secs", "INTEGER")?;
-        ensure_column(&conn, "sessions", "unlimited", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(
-            &conn,
-            "sessions",
-            "cost_spent_usd",
-            "REAL NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "sessions", "base_commit", "TEXT")?;
-        ensure_column(&conn, "sessions", "team_plan", "TEXT")?;
-        ensure_column(&conn, "sessions", "plan_runtime_snapshot", "TEXT")?;
-        // Existing sessions default to the legacy layout. New rows are written
-        // with the project default (normally 3) by `insert_session`.
-        ensure_column(
-            &conn,
-            "sessions",
-            "prompt_layout",
-            "INTEGER NOT NULL DEFAULT 2",
-        )?;
-        ensure_column(
-            &conn,
-            "artifacts",
-            "storage",
-            "TEXT NOT NULL DEFAULT 'inline'",
-        )?;
-        ensure_column(
-            &conn,
-            "artifacts",
-            "size_bytes",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "artifacts", "sha256", "TEXT NOT NULL DEFAULT ''")?;
-        ensure_column(&conn, "artifacts", "path", "TEXT")?;
-        ensure_column(&conn, "artifacts", "version", "INTEGER NOT NULL DEFAULT 1")?;
-        ensure_column(&conn, "artifacts", "provenance", "TEXT NOT NULL DEFAULT ''")?;
-        ensure_column(
-            &conn,
-            "artifacts",
-            "compression",
-            "TEXT NOT NULL DEFAULT 'none'",
-        )?;
-        ensure_column(
-            &conn,
-            "artifact_versions",
-            "provenance",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(&conn, "usage_ledger", "department", "TEXT")?;
-        ensure_column(
-            &conn,
-            "usage_ledger",
-            "cache_read_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "usage_ledger",
-            "cache_write_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_shell_policies",
-            "restrict_home",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_shell_policies",
-            "read_jail",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_mailbox_policies",
-            "delete_unread",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_mailbox_policies",
-            "auto_gc",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "agents", "name", "TEXT NOT NULL DEFAULT 'Agent'")?;
-        ensure_column(&conn, "agents", "title", "TEXT")?;
-        ensure_column(&conn, "agents", "profile", "TEXT")?;
-        ensure_column(&conn, "agents", "parent_id", "TEXT")?;
-        ensure_column(&conn, "agents", "worktree", "TEXT")?;
-        ensure_column(&conn, "agents", "branch", "TEXT")?;
-        ensure_column(&conn, "agents", "task_id", "TEXT")?;
-        ensure_column(&conn, "agents", "department", "TEXT")?;
-        // Nullable by design: every pre-S1 run record and every S1 run keeps
-        // `NULL` because session assignment is a later phase. No synthetic
-        // identities are backfilled.
-        ensure_column(&conn, "agents", "identity_id", "TEXT")?;
-        ensure_column(&conn, "agents", "workspace_id", "TEXT")?;
-        ensure_column(&conn, "agents", "parent_workspace_id", "TEXT")?;
-        ensure_column(
-            &conn,
-            "agent_identities",
-            "origin",
-            "TEXT NOT NULL DEFAULT 'local'",
-        )?;
-        conn.execute_batch(
-            "CREATE VIEW IF NOT EXISTS agent_runs AS
+            )?;
+            ensure_column(
+                &conn,
+                "computer_leases",
+                "generation",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "sources", "collection", "TEXT")?;
+            ensure_column(
+                &conn,
+                "project_task_scheduler_policies",
+                "max_intake_parallel",
+                "INTEGER NOT NULL DEFAULT 2",
+            )?;
+            ensure_column(&conn, "sessions", "priority", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&conn, "sessions", "worktree", "TEXT")?;
+            ensure_column(&conn, "sessions", "branch", "TEXT")?;
+            ensure_column(&conn, "sessions", "token_budget", "INTEGER")?;
+            ensure_column(&conn, "sessions", "cost_budget_usd", "REAL")?;
+            ensure_column(&conn, "sessions", "time_budget_secs", "INTEGER")?;
+            ensure_column(&conn, "sessions", "unlimited", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(
+                &conn,
+                "sessions",
+                "cost_spent_usd",
+                "REAL NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "sessions", "base_commit", "TEXT")?;
+            ensure_column(&conn, "sessions", "team_plan", "TEXT")?;
+            ensure_column(&conn, "sessions", "plan_runtime_snapshot", "TEXT")?;
+            // Existing sessions default to the legacy layout. New rows are written
+            // with the project default (normally 3) by `insert_session`.
+            ensure_column(
+                &conn,
+                "sessions",
+                "prompt_layout",
+                "INTEGER NOT NULL DEFAULT 2",
+            )?;
+            ensure_column(
+                &conn,
+                "artifacts",
+                "storage",
+                "TEXT NOT NULL DEFAULT 'inline'",
+            )?;
+            ensure_column(
+                &conn,
+                "artifacts",
+                "size_bytes",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "artifacts", "sha256", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(&conn, "artifacts", "path", "TEXT")?;
+            ensure_column(&conn, "artifacts", "version", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_column(&conn, "artifacts", "provenance", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(
+                &conn,
+                "artifacts",
+                "compression",
+                "TEXT NOT NULL DEFAULT 'none'",
+            )?;
+            ensure_column(
+                &conn,
+                "artifact_versions",
+                "provenance",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            ensure_column(&conn, "usage_ledger", "department", "TEXT")?;
+            ensure_column(
+                &conn,
+                "usage_ledger",
+                "cache_read_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "usage_ledger",
+                "cache_write_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_shell_policies",
+                "restrict_home",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_shell_policies",
+                "read_jail",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_mailbox_policies",
+                "delete_unread",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_mailbox_policies",
+                "auto_gc",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "agents", "name", "TEXT NOT NULL DEFAULT 'Agent'")?;
+            ensure_column(&conn, "agents", "title", "TEXT")?;
+            ensure_column(&conn, "agents", "profile", "TEXT")?;
+            ensure_column(&conn, "agents", "parent_id", "TEXT")?;
+            ensure_column(&conn, "agents", "worktree", "TEXT")?;
+            ensure_column(&conn, "agents", "branch", "TEXT")?;
+            ensure_column(&conn, "agents", "task_id", "TEXT")?;
+            ensure_column(&conn, "agents", "department", "TEXT")?;
+            // Nullable by design: every pre-S1 run record and every S1 run keeps
+            // `NULL` because session assignment is a later phase. No synthetic
+            // identities are backfilled.
+            ensure_column(&conn, "agents", "identity_id", "TEXT")?;
+            ensure_column(&conn, "agents", "workspace_id", "TEXT")?;
+            ensure_column(&conn, "agents", "parent_workspace_id", "TEXT")?;
+            ensure_column(
+                &conn,
+                "agent_identities",
+                "origin",
+                "TEXT NOT NULL DEFAULT 'local'",
+            )?;
+            conn.execute_batch(
+                "CREATE VIEW IF NOT EXISTS agent_runs AS
                  SELECT id,
                         identity_id,
                         session_id,
@@ -2712,51 +2708,51 @@ impl Store {
                         created_at AS started_at,
                         NULL AS ended_at
                  FROM agents;",
-        )?;
-        ensure_column(
-            &conn,
-            "acp_agents",
-            "transport",
-            "TEXT NOT NULL DEFAULT 'stdio'",
-        )?;
-        ensure_column(&conn, "acp_agents", "endpoint", "TEXT")?;
-        ensure_column(&conn, "acp_agents", "auth_header_env", "TEXT")?;
-        ensure_column(&conn, "acp_agents", "headers", "TEXT NOT NULL DEFAULT '{}'")?;
-        ensure_column(
-            &conn,
-            "acp_agents",
-            "connect_timeout_secs",
-            "INTEGER NOT NULL DEFAULT 30",
-        )?;
-        ensure_column(
-            &conn,
-            "acp_agents",
-            "allow_remote",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "memories",
-            "status",
-            "TEXT NOT NULL DEFAULT 'active'",
-        )?;
-        ensure_column(&conn, "memories", "source", "TEXT NOT NULL DEFAULT 'agent'")?;
-        ensure_column(&conn, "memories", "evidence", "TEXT NOT NULL DEFAULT '[]'")?;
-        ensure_column(
-            &conn,
-            "memories",
-            "supersedes",
-            "TEXT NOT NULL DEFAULT '[]'",
-        )?;
-        ensure_column(&conn, "memories", "superseded_by", "TEXT")?;
-        ensure_column(&conn, "memories", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(&conn, "memories", "use_count", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(&conn, "memories", "last_used_at", "TEXT")?;
-        ensure_column(&conn, "memories", "last_verified_at", "TEXT")?;
-        ensure_column(&conn, "memories", "verify_after", "TEXT")?;
-        ensure_column(&conn, "memories", "stale_reason", "TEXT")?;
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_memories_project_status
+            )?;
+            ensure_column(
+                &conn,
+                "acp_agents",
+                "transport",
+                "TEXT NOT NULL DEFAULT 'stdio'",
+            )?;
+            ensure_column(&conn, "acp_agents", "endpoint", "TEXT")?;
+            ensure_column(&conn, "acp_agents", "auth_header_env", "TEXT")?;
+            ensure_column(&conn, "acp_agents", "headers", "TEXT NOT NULL DEFAULT '{}'")?;
+            ensure_column(
+                &conn,
+                "acp_agents",
+                "connect_timeout_secs",
+                "INTEGER NOT NULL DEFAULT 30",
+            )?;
+            ensure_column(
+                &conn,
+                "acp_agents",
+                "allow_remote",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "memories",
+                "status",
+                "TEXT NOT NULL DEFAULT 'active'",
+            )?;
+            ensure_column(&conn, "memories", "source", "TEXT NOT NULL DEFAULT 'agent'")?;
+            ensure_column(&conn, "memories", "evidence", "TEXT NOT NULL DEFAULT '[]'")?;
+            ensure_column(
+                &conn,
+                "memories",
+                "supersedes",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )?;
+            ensure_column(&conn, "memories", "superseded_by", "TEXT")?;
+            ensure_column(&conn, "memories", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&conn, "memories", "use_count", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&conn, "memories", "last_used_at", "TEXT")?;
+            ensure_column(&conn, "memories", "last_verified_at", "TEXT")?;
+            ensure_column(&conn, "memories", "verify_after", "TEXT")?;
+            ensure_column(&conn, "memories", "stale_reason", "TEXT")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_memories_project_status
                  ON memories(project_id, status, created_at);
              CREATE INDEX IF NOT EXISTS idx_memories_project_kind_title
                  ON memories(project_id, kind, title);
@@ -2847,147 +2843,151 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_memory_embedding_assignments_generation
                  ON memory_embedding_assignments(generation, cluster);",
-        )?;
-        ensure_column(
-            &conn,
-            "project_memory_policies",
-            "task_result_verify_days",
-            "INTEGER NOT NULL DEFAULT 90",
-        )?;
-        ensure_column(
-            &conn,
-            "project_memory_policies",
-            "default_verify_days",
-            "INTEGER NOT NULL DEFAULT 365",
-        )?;
-        ensure_column(
-            &conn,
-            "project_memory_policies",
-            "auto_supersede",
-            "INTEGER NOT NULL DEFAULT 1",
-        )?;
-        ensure_column(
-            &conn,
-            "project_memory_policies",
-            "brief_max_chars",
-            "INTEGER NOT NULL DEFAULT 4000",
-        )?;
-        ensure_column(
-            &conn,
-            "project_memory_policies",
-            "sweep_stale",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "project_memory_policies", "embedding_json", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "pre_merge_commit", "TEXT")?;
-        ensure_column(
-            &conn,
-            "merge_queue",
-            "source",
-            "TEXT NOT NULL DEFAULT 'local'",
-        )?;
-        ensure_column(&conn, "merge_queue", "remote_host", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "remote_branch", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "bundle_sha256", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "imported_ref", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "verifier_approved", "INTEGER")?;
-        ensure_column(&conn, "merge_queue", "verifier_summary", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "environment_caveat", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "remote_test_evidence_id", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "remote_test_digest", "TEXT")?;
-        ensure_column(&conn, "merge_queue", "remote_test_status", "TEXT")?;
+            )?;
+            ensure_column(
+                &conn,
+                "project_memory_policies",
+                "task_result_verify_days",
+                "INTEGER NOT NULL DEFAULT 90",
+            )?;
+            ensure_column(
+                &conn,
+                "project_memory_policies",
+                "default_verify_days",
+                "INTEGER NOT NULL DEFAULT 365",
+            )?;
+            ensure_column(
+                &conn,
+                "project_memory_policies",
+                "auto_supersede",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_column(
+                &conn,
+                "project_memory_policies",
+                "brief_max_chars",
+                "INTEGER NOT NULL DEFAULT 4000",
+            )?;
+            ensure_column(
+                &conn,
+                "project_memory_policies",
+                "sweep_stale",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "project_memory_policies", "embedding_json", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "pre_merge_commit", "TEXT")?;
+            ensure_column(
+                &conn,
+                "merge_queue",
+                "source",
+                "TEXT NOT NULL DEFAULT 'local'",
+            )?;
+            ensure_column(&conn, "merge_queue", "remote_host", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "remote_branch", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "bundle_sha256", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "imported_ref", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "verifier_approved", "INTEGER")?;
+            ensure_column(&conn, "merge_queue", "verifier_summary", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "environment_caveat", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "remote_test_evidence_id", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "remote_test_digest", "TEXT")?;
+            ensure_column(&conn, "merge_queue", "remote_test_status", "TEXT")?;
 
-        ensure_column(
-            &conn,
-            "project_process_policies",
-            "restart_on_boot",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "project_process_policies",
-            "restart_max_attempts",
-            "INTEGER NOT NULL DEFAULT 3",
-        )?;
-        ensure_column(
-            &conn,
-            "project_process_policies",
-            "restart_backoff_secs",
-            "INTEGER NOT NULL DEFAULT 5",
-        )?;
-        ensure_column(
-            &conn,
-            "supervised_processes",
-            "restart_attempts",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "supervised_processes",
-            "restart_blocked_reason",
-            "TEXT",
-        )?;
-        ensure_column(&conn, "plan_tasks", "next_attempt_at", "TEXT")?;
-        ensure_column(
-            &conn,
-            "effect_receipts",
-            "settled_by_sweep",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "scaling_decisions", "replay_inputs_json", "TEXT")?;
-        ensure_column(&conn, "session_runs", "runtime_snapshot_json", "TEXT")?;
-        ensure_column(&conn, "approvals", "approval_risk", "TEXT")?;
-        ensure_column(&conn, "approvals", "approval_reason", "TEXT")?;
-        ensure_column(&conn, "approvals", "agent_id", "TEXT")?;
-        ensure_column(&conn, "approvals", "agent_name", "TEXT")?;
-        ensure_column(&conn, "approvals", "agent_role", "TEXT")?;
-        ensure_column(&conn, "approvals", "agent_title", "TEXT")?;
-        ensure_column(&conn, "approvals", "task_id", "TEXT")?;
-        ensure_column(&conn, "approvals", "scope_hash", "TEXT")?;
-        ensure_column(&conn, "approvals", "dedup_key", "TEXT")?;
-        ensure_column(
-            &conn,
-            "approvals",
-            "waiter_count",
-            "INTEGER NOT NULL DEFAULT 1",
-        )?;
-        ensure_column(&conn, "approvals", "template_id", "TEXT")?;
-        ensure_column(&conn, "approvals", "priority", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(&conn, "approvals", "expires_at", "TEXT")?;
-        ensure_column(&conn, "approvals", "notify", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(&conn, "approvals", "notify_key", "TEXT")?;
-        ensure_column(&conn, "sessions", "tokens_in", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(
-            &conn,
-            "sessions",
-            "tokens_out",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &conn,
-            "mcp_servers",
-            "transport",
-            "TEXT NOT NULL DEFAULT 'stdio'",
-        )?;
-        ensure_column(&conn, "mcp_servers", "url", "TEXT")?;
-        ensure_column(
-            &conn,
-            "project_team_templates",
-            "origin",
-            "TEXT NOT NULL DEFAULT 'local'",
-        )?;
-        ensure_column(
-            &conn,
-            "mcp_servers",
-            "headers",
-            "TEXT NOT NULL DEFAULT '{}'",
-        )?;
-        super::agent_events::backfill_agent_event_index(&conn)?; // one-time index backfill
-        super::schema_claims::ensure_claim_schema(&conn)?;
-        super::schema_custos_action::ensure_custos_action_schema(&conn)?;
-        super::schema_custos_containment::ensure_custos_containment_schema(&conn)?; // containment registry
-        let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;
-        super::schema_guard::mark_current(&conn, schema_version)?;
+            ensure_column(
+                &conn,
+                "project_process_policies",
+                "restart_on_boot",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "project_process_policies",
+                "restart_max_attempts",
+                "INTEGER NOT NULL DEFAULT 3",
+            )?;
+            ensure_column(
+                &conn,
+                "project_process_policies",
+                "restart_backoff_secs",
+                "INTEGER NOT NULL DEFAULT 5",
+            )?;
+            ensure_column(
+                &conn,
+                "supervised_processes",
+                "restart_attempts",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "supervised_processes",
+                "restart_blocked_reason",
+                "TEXT",
+            )?;
+            ensure_column(&conn, "plan_tasks", "next_attempt_at", "TEXT")?;
+            ensure_column(
+                &conn,
+                "effect_receipts",
+                "settled_by_sweep",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&conn, "scaling_decisions", "replay_inputs_json", "TEXT")?;
+            ensure_column(&conn, "session_runs", "runtime_snapshot_json", "TEXT")?;
+            ensure_column(&conn, "approvals", "approval_risk", "TEXT")?;
+            ensure_column(&conn, "approvals", "approval_reason", "TEXT")?;
+            ensure_column(&conn, "approvals", "agent_id", "TEXT")?;
+            ensure_column(&conn, "approvals", "agent_name", "TEXT")?;
+            ensure_column(&conn, "approvals", "agent_role", "TEXT")?;
+            ensure_column(&conn, "approvals", "agent_title", "TEXT")?;
+            ensure_column(&conn, "approvals", "task_id", "TEXT")?;
+            ensure_column(&conn, "approvals", "scope_hash", "TEXT")?;
+            ensure_column(&conn, "approvals", "dedup_key", "TEXT")?;
+            ensure_column(
+                &conn,
+                "approvals",
+                "waiter_count",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_column(&conn, "approvals", "template_id", "TEXT")?;
+            ensure_column(&conn, "approvals", "priority", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&conn, "approvals", "expires_at", "TEXT")?;
+            ensure_column(&conn, "approvals", "notify", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&conn, "approvals", "notify_key", "TEXT")?;
+            ensure_column(&conn, "sessions", "tokens_in", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(
+                &conn,
+                "sessions",
+                "tokens_out",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &conn,
+                "mcp_servers",
+                "transport",
+                "TEXT NOT NULL DEFAULT 'stdio'",
+            )?;
+            ensure_column(&conn, "mcp_servers", "url", "TEXT")?;
+            ensure_column(
+                &conn,
+                "project_team_templates",
+                "origin",
+                "TEXT NOT NULL DEFAULT 'local'",
+            )?;
+            ensure_column(
+                &conn,
+                "mcp_servers",
+                "headers",
+                "TEXT NOT NULL DEFAULT '{}'",
+            )?;
+            super::agent_events::backfill_agent_event_index(&conn)?; // one-time index backfill
+            super::schema_claims::ensure_claim_schema(&conn)?;
+            super::schema_custos_action::ensure_custos_action_schema(&conn)?;
+            super::schema_custos_containment::ensure_custos_containment_schema(&conn)?; // containment registry
+            let daemon_identity = crate::store::lease::load_or_create_daemon_identity(&conn)?;
+            super::schema_guard::mark_current(&conn, schema_version)?;
+            Ok(daemon_identity)
+        })();
+        let daemon_identity =
+            super::schema_guard::complete_connection(&conn, &db_path, schema_result)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir,

@@ -73,6 +73,7 @@ impl InstallLocations {
                     path.display()
                 )));
             }
+            crate::layout::validate_parent_components(path)?;
         }
         Ok(())
     }

@@ -2102,42 +2102,36 @@ pub fn rotate_role_key(
         },
         ownership,
     ) {
-        let _ = atomic_write_file(
-            &installed.private_key_path,
-            role_dir,
-            &old_seed,
-            WriteSpec {
-                mode: 0o400,
-                uid: installed.uid,
-                gid: installed.gid,
-                context: "restore role private seed",
-            },
-            ownership,
-        );
-        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
-        return Err(error);
-    }
-    if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
-        let _ = crate::key_history::restore(
-            &options.layout,
-            history_before.as_deref(),
-            options.expected_uid,
-            ownership,
-        );
-        restore_role_keys(
+        return Err(rollback_role_rotation_failure(
             options,
-            &installed.private_key_path,
+            installed,
             role_dir,
             &old_seed,
             role_uid,
-            installed.gid,
-            &installed.public_key_path,
             &old_public,
+            history_before.as_deref(),
+            generation_before,
+            marker_before,
+            &record_before,
             ownership,
-        );
-        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
-        return Err(error.into());
+            error,
+        ));
+    }
+    if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
+        return Err(rollback_role_rotation_failure(
+            options,
+            installed,
+            role_dir,
+            &old_seed,
+            role_uid,
+            &old_public,
+            history_before.as_deref(),
+            generation_before,
+            marker_before,
+            &record_before,
+            ownership,
+            error.into(),
+        ));
     }
     let rotated_history = match crate::key_history::rotate_role(
         &options.layout,
@@ -2152,32 +2146,20 @@ pub fn rotate_role_key(
     ) {
         Ok(history) => history,
         Err(error) => {
-            let _ = crate::key_history::restore(
-                &options.layout,
-                history_before.as_deref(),
-                options.expected_uid,
-                ownership,
-            );
-            let _ = crate::key_history::restore_generation(
-                &options.layout,
-                generation_before,
-                options.expected_uid,
-                ownership,
-            );
-            restore_role_keys(
+            return Err(rollback_role_rotation_failure(
                 options,
-                &installed.private_key_path,
+                installed,
                 role_dir,
                 &old_seed,
                 role_uid,
-                installed.gid,
-                &installed.public_key_path,
                 &old_public,
+                history_before.as_deref(),
+                generation_before,
+                marker_before,
+                &record_before,
                 ownership,
-            );
-            let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-            let _ = crate::key_rotation_journal::clear_journal(&options.layout);
-            return Err(error.into());
+                error.into(),
+            ));
         }
     };
     if let Err(error) = crate::key_history::bind_generation(
@@ -2186,44 +2168,20 @@ pub fn rotate_role_key(
         options.expected_uid,
         ownership,
     ) {
-        let _ = crate::key_history::restore(
-            &options.layout,
-            history_before.as_deref(),
-            options.expected_uid,
-            ownership,
-        );
-        let _ = crate::key_history::restore_generation(
-            &options.layout,
-            generation_before,
-            options.expected_uid,
-            ownership,
-        );
-        let _ = atomic_write_file(
-            &options.layout.install_record(),
-            options.layout.root(),
-            &record_before,
-            WriteSpec {
-                mode: FILE_MARKER_MODE,
-                uid: options.expected_uid,
-                gid: 0,
-                context: "restore install record after history bind failure",
-            },
-            ownership,
-        );
-        restore_role_keys(
+        return Err(rollback_role_rotation_failure(
             options,
-            &installed.private_key_path,
+            installed,
             role_dir,
             &old_seed,
             role_uid,
-            installed.gid,
-            &installed.public_key_path,
             &old_public,
+            history_before.as_deref(),
+            generation_before,
+            marker_before,
+            &record_before,
             ownership,
-        );
-        let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-        let _ = crate::key_rotation_journal::clear_journal(&options.layout);
-        return Err(error.into());
+            error.into(),
+        ));
     }
     if let Some((mut marker, _)) = marker_existing.as_ref().cloned() {
         let install_key = MarkerKey::from_seed(install_seed).map_err(InstallError::Marker)?;
@@ -2234,7 +2192,7 @@ pub fn rotate_role_key(
         if let Err(error) =
             crate::marker::write_marker(&options.layout, options.expected_uid, &marker)
         {
-            restore_role_rotation_state(
+            return Err(rollback_role_rotation_failure(
                 options,
                 installed,
                 role_dir,
@@ -2244,9 +2202,10 @@ pub fn rotate_role_key(
                 history_before.as_deref(),
                 generation_before,
                 marker_before,
+                &record_before,
                 ownership,
-            );
-            return Err(error.into());
+                error.into(),
+            ));
         }
     }
     let target_hash = crate::canonical::sha256_hex(
@@ -2273,7 +2232,7 @@ pub fn rotate_role_key(
             receipt_sha256: crate::canonical::sha256_hex(&new_public),
         },
     ) {
-        restore_role_rotation_state(
+        return Err(rollback_role_rotation_failure(
             options,
             installed,
             role_dir,
@@ -2283,9 +2242,10 @@ pub fn rotate_role_key(
             history_before.as_deref(),
             generation_before,
             marker_before,
+            &record_before,
             ownership,
-        );
-        return Err(error.into());
+            error.into(),
+        ));
     }
     crate::key_rotation_journal::clear_journal(&options.layout)?;
     Ok(RotateRoleOutcome {
@@ -2309,8 +2269,9 @@ fn restore_role_keys(
     public_path: &Path,
     old_public: &[u8; 32],
     ownership: &dyn Ownership,
-) {
-    let _ = atomic_write_file(
+) -> Result<(), Vec<String>> {
+    let mut failures = Vec::new();
+    if let Err(error) = atomic_write_file(
         private_path,
         role_dir,
         old_seed,
@@ -2321,8 +2282,10 @@ fn restore_role_keys(
             context: "restore role private seed",
         },
         ownership,
-    );
-    let _ = atomic_write_file(
+    ) {
+        failures.push(format!("restore role private seed: {error}"));
+    }
+    if let Err(error) = atomic_write_file(
         public_path,
         &options.layout.keys_dir(),
         old_public,
@@ -2333,11 +2296,22 @@ fn restore_role_keys(
             context: "restore role public key",
         },
         ownership,
-    );
+    ) {
+        failures.push(format!("restore role public key: {error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
 }
 
+/// Best-effort rollback of a failed role rotation that accumulates every
+/// failure. The journal is cleared only when every restore step succeeded; any
+/// failure returns `InstallError::Rollback` and leaves the journal in place for
+/// authenticated crash recovery and operator inspection.
 #[allow(clippy::too_many_arguments)]
-fn restore_role_rotation_state(
+fn rollback_role_rotation_failure(
     options: &RotateRoleOptions,
     installed: &crate::installer::InstalledRole,
     role_dir: &Path,
@@ -2347,21 +2321,42 @@ fn restore_role_rotation_state(
     history_before: Option<&[u8]>,
     generation_before: u64,
     marker_before: Option<&[u8]>,
+    record_before: &[u8],
     ownership: &dyn Ownership,
-) {
-    let _ = crate::key_history::restore(
+    original: InstallError,
+) -> InstallError {
+    let mut failures = Vec::new();
+    if let Err(error) = crate::key_history::restore(
         &options.layout,
         history_before,
         options.expected_uid,
         ownership,
-    );
-    let _ = crate::key_history::restore_generation(
+    ) {
+        failures.push(format!("restore key history: {error}"));
+    }
+    if let Err(error) = crate::key_history::restore_generation(
         &options.layout,
         generation_before,
         options.expected_uid,
         ownership,
-    );
-    restore_role_keys(
+    ) {
+        failures.push(format!("restore key history generation: {error}"));
+    }
+    if let Err(error) = atomic_write_file(
+        &options.layout.install_record(),
+        options.layout.root(),
+        record_before,
+        WriteSpec {
+            mode: FILE_MARKER_MODE,
+            uid: options.expected_uid,
+            gid: 0,
+            context: "restore install record after role rotation failure",
+        },
+        ownership,
+    ) {
+        failures.push(format!("restore install record: {error}"));
+    }
+    if let Err(mut keys) = restore_role_keys(
         options,
         &installed.private_key_path,
         role_dir,
@@ -2371,10 +2366,12 @@ fn restore_role_rotation_state(
         &installed.public_key_path,
         old_public,
         ownership,
-    );
+    ) {
+        failures.append(&mut keys);
+    }
     match marker_before {
         Some(bytes) => {
-            let _ = atomic_write_file(
+            if let Err(error) = atomic_write_file(
                 &options.layout.advanced_marker(),
                 &options.layout.public_dir(),
                 bytes,
@@ -2385,14 +2382,34 @@ fn restore_role_rotation_state(
                     context: "restore Advanced marker after role rotation failure",
                 },
                 ownership,
-            );
+            ) {
+                failures.push(format!("restore Advanced marker: {error}"));
+            }
         }
         None => {
-            let _ = fs::remove_file(options.layout.advanced_marker());
+            if let Err(error) = fs::remove_file(options.layout.advanced_marker())
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove Advanced marker: {error}"));
+            }
         }
     }
-    let _ = crate::action::publish_public_keys(&options.layout, options.expected_uid);
-    let _ = crate::key_rotation_journal::clear_journal(&options.layout);
+    if let Err(error) = crate::action::publish_public_keys(&options.layout, options.expected_uid) {
+        failures.push(format!("republish public keys: {error}"));
+    }
+    if failures.is_empty()
+        && let Err(error) = crate::key_rotation_journal::clear_journal(&options.layout)
+    {
+        failures.push(format!("clear rotation journal: {error}"));
+    }
+    if failures.is_empty() {
+        original
+    } else {
+        InstallError::Rollback {
+            original: original.to_string(),
+            failures,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2825,6 +2842,11 @@ pub enum InstallError {
         context: String,
         #[source]
         source: Box<RunnerError>,
+    },
+    #[error("rotation rollback incomplete (journal retained); original error: {original}; rollback failures: {}", failures.join("; "))]
+    Rollback {
+        original: String,
+        failures: Vec<String>,
     },
 }
 

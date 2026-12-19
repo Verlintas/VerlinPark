@@ -110,15 +110,40 @@ pub(crate) fn validate_team_plan(plan: &TeamPlan, max_managers: usize) -> Result
                 task.department
             ));
         };
-        let needs_write = !task.write_scope.is_empty()
-            || matches!(
-                task.kind.to_ascii_lowercase().as_str(),
-                "coding" | "code" | "implement" | "implementation" | "edit" | "fix"
-            );
+        let kind_lower = task.kind.to_ascii_lowercase();
         let resolved_profile = task
             .profile
             .as_deref()
             .unwrap_or(department.profile.as_str());
+        let coding_kind = matches!(
+            kind_lower.as_str(),
+            "coding" | "code" | "implement" | "implementation" | "edit" | "fix" | "refactor"
+        );
+        let explicit_read_only_kind = matches!(
+            kind_lower.as_str(),
+            "research"
+                | "review"
+                | "verification"
+                | "verify"
+                | "read_only"
+                | "readonly"
+                | "analysis"
+                | "audit"
+                | "inspection"
+        );
+        let generic_read_only = matches!(kind_lower.as_str(), "generic" | "task")
+            && !resolved_profile.eq_ignore_ascii_case("coding");
+        let needs_write = !task.write_scope.is_empty() || coding_kind;
+        if task.write_scope.is_empty()
+            && task.fanout_join_for.is_none()
+            && !explicit_read_only_kind
+            && !generic_read_only
+            && (coding_kind || resolved_profile.eq_ignore_ascii_case("coding"))
+        {
+            return Err(anyhow!(
+                "task '{id}' is a coding/implementation task and requires a non-empty write_scope; declare paths or [\"*\"] for explicit unrestricted access"
+            ));
+        }
         if needs_write && matches!(resolved_profile, "generic" | "verification") {
             if task.kind.eq_ignore_ascii_case("verification") || resolved_profile == "verification"
             {
@@ -334,4 +359,56 @@ pub(crate) fn validate_team_plan(plan: &TeamPlan, max_managers: usize) -> Result
         visit(&task.id, &plan.tasks, &mut state)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(kind: &str, profile: &str, scope: &[&str]) -> TeamPlan {
+        serde_json::from_value(serde_json::json!({
+            "goal": "scope policy",
+            "departments": [{
+                "name": "impl",
+                "manager_title": "Implementation",
+                "profile": profile,
+                "objective": "build"
+            }],
+            "tasks": [{
+                "id": "T1",
+                "department": "impl",
+                "title": "Task",
+                "kind": kind,
+                "acceptance": ["done"],
+                "write_scope": scope
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn coding_tasks_require_an_explicit_write_scope() {
+        for kind in ["coding", "implementation", "fix", "edit"] {
+            let error = validate_team_plan(&plan(kind, "coding", &[]), 5).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("requires a non-empty write_scope") && message.contains("[\"*\"]"),
+                "{kind}: {message}"
+            );
+        }
+        // An explicit wildcard or concrete paths are accepted.
+        validate_team_plan(&plan("coding", "coding", &["src/lib.rs"]), 5).unwrap();
+        validate_team_plan(&plan("coding", "coding", &["*"]), 5).unwrap();
+    }
+
+    #[test]
+    fn read_only_research_and_generic_kinds_may_omit_write_scope() {
+        validate_team_plan(&plan("research", "research", &[]), 5).unwrap();
+        validate_team_plan(&plan("review", "verification", &[]), 5).unwrap();
+        validate_team_plan(&plan("verification", "verification", &[]), 5).unwrap();
+        validate_team_plan(&plan("generic", "generic", &[]), 5).unwrap();
+        validate_team_plan(&plan("task", "generic", &[]), 5).unwrap();
+        // A generic-labelled task in a coding department still needs a scope.
+        assert!(validate_team_plan(&plan("task", "coding", &[]), 5).is_err());
+    }
 }

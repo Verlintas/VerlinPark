@@ -65,7 +65,6 @@ fn governor_inputs<'a>(
         dimensions,
         token_reserve_override: None,
         cost_reserve_override: None,
-        time_reserve_override: None,
         readiness_blocked: false,
         effects_blocked,
         unlimited: false,
@@ -579,6 +578,336 @@ async fn pending_critical_path_p90_can_drive_the_completion_reserve() {
         dispatch.details["completion_reserve_p90_tokens"],
         serde_json::json!(9_000)
     );
+}
+
+#[tokio::test]
+async fn fixed_session_elapsed_time_drives_resource_time_and_completion_reserve() {
+    let (_data, _repo, engine, session) = fixture().await;
+    engine
+        .set_session_budget(SetSessionBudgetParams {
+            session_id: session.id.clone(),
+            mode: Some(BudgetMode::Fixed),
+            time_budget_secs: Some(100),
+            ..SetSessionBudgetParams::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: Some(0.2),
+            attention_cap: Some(100),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    let now = vp_protocol::now_rfc3339();
+    let run = vp_protocol::types::SessionRun {
+        run_id: "run-fixed-clock".into(),
+        session_id: session.id.clone(),
+        project_id: session.project_id.clone(),
+        agent_id: "leader".into(),
+        agent_name: "Leader".into(),
+        agent_role: "leader".into(),
+        task_id: None,
+        department: None,
+        objective: "fixed clock".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        status: "running".into(),
+        attempt: 1,
+        resumed_from_run_id: None,
+        resume_root_id: "run-fixed-clock".into(),
+        top_level: true,
+        started_at: now.clone(),
+        updated_at: now.clone(),
+        ended_at: None,
+        budget: vp_protocol::types::RunBudgetSnapshot {
+            time_limit_secs: Some(100),
+            ..Default::default()
+        },
+        worktree_head: String::new(),
+        plan_revision: 0,
+        runtime_snapshot: None,
+        last_event_seq: 0,
+        failure: None,
+    };
+    engine.store().start_session_run(&run).unwrap();
+    let checkpoint = vp_protocol::types::RunCheckpoint {
+        checkpoint_id: "cp-fixed-clock".into(),
+        run_id: run.run_id.clone(),
+        session_id: session.id.clone(),
+        seq: 1,
+        turn: 1,
+        message_cursor: 0,
+        event_cursor: 0,
+        budget: vp_protocol::types::RunBudgetSnapshot {
+            time_limit_secs: Some(100),
+            elapsed_secs: 85,
+            ..Default::default()
+        },
+        worktree_head: String::new(),
+        plan_revision: 0,
+        created_at: now,
+    };
+    engine.store().record_run_checkpoint(&checkpoint).unwrap();
+
+    let status = engine
+        .session_budget_with_run_clock(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(status.elapsed_secs, 85);
+    assert_eq!(status.remaining_secs, Some(15));
+
+    let resources = engine.session_resources(&session.id).await.unwrap();
+    let time = resources
+        .dimensions
+        .iter()
+        .find(|dimension| dimension.key == "time")
+        .expect("time dimension");
+    assert_eq!(time.used, 85.0);
+    assert_eq!(time.remaining, Some(15.0));
+
+    let decision = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(decision.action, "defer", "{decision:?}");
+    assert_eq!(decision.reason, "completion_reserve_time");
+
+    // A finished run no longer applies a per-run clock to the next dispatch.
+    engine
+        .store()
+        .finish_session_run(&run.run_id, "completed", None)
+        .unwrap();
+    let status = engine
+        .session_budget_with_run_clock(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(status.elapsed_secs, 0);
+    assert_eq!(status.remaining_secs, Some(100));
+}
+
+#[tokio::test]
+async fn critical_path_cost_reserve_uses_pending_tasks_while_a_worker_runs() {
+    let (_data, _repo, engine, fixture_session) = fixture().await;
+    let session = engine
+        .store()
+        .create_session(&fixture_session.project_id, "cost reserve")
+        .unwrap();
+    let session = engine.ensure_session_worktree(&session.id).await.unwrap();
+    engine
+        .store()
+        .update_session_status(&session.id, "idle")
+        .unwrap();
+    // A running task and a pending task whose plan-envelope p90 cost is below
+    // the proportional reserve.
+    let plan = TeamPlan {
+        goal: "resource snapshot".into(),
+        departments: vec![PlanDepartment {
+            name: "impl".into(),
+            manager_title: "Implementation".into(),
+            profile: "coding".into(),
+            objective: "build it".into(),
+            token_budget: None,
+            cost_budget_usd: None,
+        }],
+        tasks: vec![
+            PlanTask {
+                id: "T1".into(),
+                department: "impl".into(),
+                title: "Running".into(),
+                kind: "coding".into(),
+                priority: 5,
+                profile: Some("coding".into()),
+                deps: Vec::new(),
+                write_scope: vec!["src/one.rs".into()],
+                acceptance: vec!["tests pass".into()],
+                token_budget: None,
+                cost_budget_usd: Some(10.0),
+                parent_task_id: None,
+                fanout_key: None,
+                fanout_join_for: None,
+            },
+            PlanTask {
+                id: "T2".into(),
+                department: "impl".into(),
+                title: "Pending".into(),
+                kind: "coding".into(),
+                priority: 5,
+                profile: Some("coding".into()),
+                deps: vec!["T1".into()],
+                write_scope: vec!["src/two.rs".into()],
+                acceptance: vec!["tests pass".into()],
+                token_budget: None,
+                cost_budget_usd: Some(0.5),
+                parent_task_id: None,
+                fanout_key: None,
+                fanout_join_for: None,
+            },
+        ],
+    };
+    engine.submit_team_plan(&session.id, &plan).await.unwrap();
+    let plan_seq = engine
+        .task_queue(None, Some(session.id.clone()))
+        .await
+        .unwrap()
+        .tasks[0]
+        .plan_seq;
+    engine
+        .store()
+        .claim_plan_tasks(&session.id, plan_seq, &["T1".to_string()])
+        .unwrap();
+    engine
+        .set_session_budget(SetSessionBudgetParams {
+            session_id: session.id.clone(),
+            mode: Some(BudgetMode::Fixed),
+            cost_budget_usd: Some(10.0),
+            ..SetSessionBudgetParams::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .record_agent_usage(
+            &session.id,
+            "worker-1",
+            "Worker",
+            "worker",
+            Some("T1".to_string()),
+            Some("impl".to_string()),
+            "test-model",
+            10,
+            0,
+            false,
+            9.4,
+        )
+        .await
+        .unwrap();
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: Some(0.2),
+            attention_cap: Some(100),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    // Budget 10, spent 9.4, remaining 0.6. Proportional reserve is capped at
+    // $0.75, but pending-only p90 cost is $0.50 so the reserve does not block.
+    let decision = engine
+        .resource_governor_turn_decision(&session.id)
+        .await
+        .unwrap();
+    assert_ne!(decision.reason, "completion_reserve_money", "{decision:?}");
+    assert_eq!(
+        decision.details["completion_reserve_source"],
+        "critical_path_p90"
+    );
+    assert_eq!(
+        decision.details["completion_reserve_p90_cost_usd"],
+        serde_json::json!(0.5)
+    );
+}
+
+#[tokio::test]
+async fn resource_decision_dedup_serializes_concurrent_appends_and_records_clear() {
+    let (_data, _repo, engine, session) = fixture().await;
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: None,
+            attention_cap: Some(1),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    let (_approval, _receiver) = engine
+        .request_approval_with_risk(
+            &session.id,
+            "call-decision-race",
+            "shell",
+            json!({"command": "git status"}),
+            None,
+            Some("host_state"),
+            Some("dedup"),
+        )
+        .await
+        .unwrap();
+    let blocked = engine
+        .resource_governor_decision(&session.id, "dispatch")
+        .await
+        .unwrap();
+    assert_eq!(blocked.reason, "attention_cap");
+    let (a, b, c, d) = tokio::join!(
+        engine.record_resource_decision(&blocked),
+        engine.record_resource_decision(&blocked),
+        engine.record_resource_decision(&blocked),
+        engine.record_resource_decision(&blocked),
+    );
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
+    d.unwrap();
+    let decision_events = |events: &[vp_protocol::types::Event]| {
+        events
+            .iter()
+            .filter(|event| event.kind == SESSION_RESOURCE_DECISION_EVENT)
+            .count()
+    };
+    let events = engine
+        .list_events(session.id.clone(), 0, 500)
+        .await
+        .unwrap();
+    assert_eq!(decision_events(&events), 1);
+    // Repeating the identical block still dedupes.
+    engine.record_resource_decision(&blocked).await.unwrap();
+    let events = engine
+        .list_events(session.id.clone(), 0, 500)
+        .await
+        .unwrap();
+    assert_eq!(decision_events(&events), 1);
+
+    // Raising the attention cap clears the block; one explicit continue event
+    // records the transition, and a repeated continue stays event-free.
+    engine
+        .set_run_contract(SetRunContractParams {
+            session_id: session.id.clone(),
+            profile: RunProfile::Balanced,
+            completion_reserve_ratio: None,
+            attention_cap: Some(100),
+            stop_policy: None,
+            updated_by: None,
+        })
+        .await
+        .unwrap();
+    let cleared = engine
+        .resource_governor_decision(&session.id, "dispatch")
+        .await
+        .unwrap();
+    assert_eq!(cleared.action, "continue", "{cleared:?}");
+    engine.record_resource_decision(&cleared).await.unwrap();
+    let events = engine
+        .list_events(session.id.clone(), 0, 500)
+        .await
+        .unwrap();
+    assert_eq!(decision_events(&events), 2);
+    let latest = events
+        .iter()
+        .rfind(|event| event.kind == SESSION_RESOURCE_DECISION_EVENT)
+        .unwrap();
+    assert_eq!(latest.payload["action"], "continue");
+    engine.record_resource_decision(&cleared).await.unwrap();
+    let events = engine
+        .list_events(session.id.clone(), 0, 500)
+        .await
+        .unwrap();
+    assert_eq!(decision_events(&events), 2);
 }
 
 #[tokio::test]
@@ -1193,6 +1522,15 @@ async fn turn_decision_uses_effects_blocked_under_token_pressure() {
     assert_eq!(decision.action, "defer", "{decision:?}");
     assert_eq!(decision.reason, "recovery_blocked_effect_unknown");
     assert_eq!(decision.bottleneck.as_deref(), Some("risk"));
+
+    // Dispatch applies the same effect-pressure rule before readiness so an
+    // effect-blocked session on a pressured budget gets the actionable reason.
+    let dispatch = engine
+        .resource_governor_decision(&session.id, "dispatch")
+        .await
+        .unwrap();
+    assert_eq!(dispatch.action, "defer", "{dispatch:?}");
+    assert_eq!(dispatch.reason, "recovery_blocked_effect_unknown");
 }
 
 #[test]

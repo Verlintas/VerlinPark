@@ -14,7 +14,7 @@ settings:
     CODE_SIGN_IDENTITY: "-"
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGNING_ALLOWED: NO
-    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_HARDENED_RUNTIME: YES
     DEVELOPMENT_TEAM: ""
     CLANG_ENABLE_MODULES: YES
 packages:
@@ -60,6 +60,16 @@ targets:
         PRODUCT_NAME: VerlinParkBrowserHelper
         PRODUCT_BUNDLE_IDENTIFIER: com.verlintas.VerlinParkBrowserHelper
         GENERATE_INFOPLIST_FILE: YES
+  VerlinParkBrowserHelperTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: VerlinParkBrowserHelper/BrowserHelperCore.swift
+      - path: VerlinParkBrowserHelperTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.verlintas.VerlinParkBrowserHelperTests
+        GENERATE_INFOPLIST_FILE: YES
   VerlinParkComputerHelper:
     type: tool
     platform: macOS
@@ -91,4 +101,5 @@ schemes:
     test:
       targets:
         - VerlinParkTests
+        - VerlinParkBrowserHelperTests
         - VerlinParkComputerHelperTests

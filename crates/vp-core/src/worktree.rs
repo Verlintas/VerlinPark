@@ -1118,6 +1118,158 @@ pub fn create_verification_checkout(
     Ok(path)
 }
 
+/// Maximum entries scanned by one verification-checkout sweep.
+pub const VERIFY_CHECKOUT_SWEEP_MAX_SCANNED: usize = 2_000;
+
+/// Remove a verification checkout directory, relaxing owner permissions on
+/// nested entries (without following symlinks) and retrying once. A verifier
+/// can chmod a nested directory to 000; exhausting the retry returns the
+/// original error for the sweeper/drop log.
+pub fn remove_verification_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if first.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fn relax(parent: &Path) {
+                    let Ok(entries) = std::fs::read_dir(parent) else {
+                        return;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                            relax(&path);
+                        } else {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                relax(path);
+            }
+            std::fs::remove_dir_all(path).map_err(|_| first)
+        }
+    }
+}
+
+/// Sweep stale verification checkout directories under `<data>/verify`.
+/// Only direct `<session>/<checkout>` directories under the canonical verify
+/// root are considered: symlinks and non-directories are skipped, active
+/// session ids are excluded, entries younger than `older_than_secs` are kept,
+/// and the scan/removal count is bounded.
+pub fn sweep_stale_verification_checkouts(
+    data_dir: &Path,
+    older_than_secs: u64,
+    skip_sessions: &HashSet<String>,
+    max_remove: usize,
+) -> Result<usize> {
+    let raw_root = data_dir.join("verify");
+    let root_meta = match std::fs::symlink_metadata(&raw_root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting verification root {}", raw_root.display()));
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(0);
+    }
+    let root = raw_root
+        .canonicalize()
+        .with_context(|| format!("resolving verification root {}", raw_root.display()))?;
+    let now = std::time::SystemTime::now();
+    let mut scanned = 0usize;
+    let mut removed = 0usize;
+    let sessions = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).with_context(|| "reading verification root"),
+    };
+    for session_entry in sessions.flatten() {
+        if scanned >= VERIFY_CHECKOUT_SWEEP_MAX_SCANNED || removed >= max_remove {
+            break;
+        }
+        let session_path = session_entry.path();
+        let Ok(session_meta) = std::fs::symlink_metadata(&session_path) else {
+            continue;
+        };
+        if session_meta.file_type().is_symlink() || !session_meta.is_dir() {
+            continue;
+        }
+        let Some(session_name) = session_entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if skip_sessions.contains(&session_name) {
+            continue;
+        }
+        let Ok(canonical_session) = session_path.canonicalize() else {
+            continue;
+        };
+        if !canonical_session.starts_with(&root) || canonical_session == root {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&canonical_session) else {
+            continue;
+        };
+        for child_entry in children.flatten() {
+            if scanned >= VERIFY_CHECKOUT_SWEEP_MAX_SCANNED || removed >= max_remove {
+                break;
+            }
+            scanned += 1;
+            let child_path = child_entry.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                continue;
+            }
+            let Some(child_name) = child_entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let candidate = canonical_session.join(&child_name);
+            if !candidate.starts_with(&root) || candidate == root {
+                continue;
+            }
+            let modified = child_meta.modified().unwrap_or(now);
+            let age = now.duration_since(modified).unwrap_or_default().as_secs();
+            if age < older_than_secs {
+                continue;
+            }
+            match remove_verification_dir(&candidate) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %candidate.display(),
+                        "stale verification checkout cleanup failed"
+                    );
+                }
+            }
+        }
+        // Remove the session directory only when it is now empty.
+        let _ = std::fs::remove_dir(&canonical_session);
+    }
+    Ok(removed)
+}
+
 pub fn tracked_changes(root: &Path) -> Result<Vec<String>> {
     let output = git_output_raw(
         root,
@@ -1621,6 +1773,55 @@ mod tests {
             conflict_markers(&task.path).unwrap(),
             vec!["conflict.txt".to_string()]
         );
+    }
+
+    #[test]
+    fn sweeps_only_stale_verification_directories_under_the_verify_root() {
+        let data = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "keep\n").unwrap();
+        let session_dir = data.path().join("verify/session-1");
+        let stale = session_dir.join("stale-checkout");
+        std::fs::create_dir_all(stale.join("nested")).unwrap();
+        std::fs::write(stale.join("nested/file.txt"), "tmp\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(stale.join("nested"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let fresh = session_dir.join("fresh-checkout");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("file.txt"), "fresh\n").unwrap();
+        // A symlink under the verify root must never be followed to an
+        // outside directory.
+        let link_session = data.path().join("verify/session-link");
+        std::fs::create_dir_all(&link_session).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), link_session.join("escape")).unwrap();
+        let active = data.path().join("verify/active-session/active-checkout");
+        std::fs::create_dir_all(&active).unwrap();
+
+        let mut skip = HashSet::new();
+        skip.insert("active-session".to_string());
+        let removed = sweep_stale_verification_checkouts(data.path(), 0, &skip, 10).unwrap();
+        assert_eq!(
+            removed, 2,
+            "both stale checkouts are removed while the active one and symlink target stay"
+        );
+        assert!(!stale.exists());
+        assert!(!fresh.exists());
+        assert!(active.exists(), "active session checkout is skipped");
+        assert!(outside.path().join("keep.txt").exists());
+
+        // With a high age threshold, a new checkout is retained.
+        let fresh = session_dir.join("new-fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        let removed = sweep_stale_verification_checkouts(data.path(), 3_600, &skip, 10).unwrap();
+        assert_eq!(removed, 0);
+        assert!(fresh.exists());
+        assert!(active.exists());
+        assert!(outside.path().join("keep.txt").exists());
     }
 
     #[test]

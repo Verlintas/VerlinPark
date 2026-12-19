@@ -45,18 +45,27 @@ for script in scripts/bundle-daemon.sh scripts/package-release.sh; do
   done
 done
 
+if [[ ! -f apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved ]]; then
+  echo "error: apps/macos Package.resolved is missing; regenerate the Xcode project" >&2
+  exit 1
+fi
+if ! git ls-files --error-unmatch \
+  apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved \
+  >/dev/null 2>&1; then
+  echo "error: apps/macos Package.resolved must be tracked in Git" >&2
+  exit 1
+fi
+
 echo "==> cargo fmt"
 cargo fmt --all -- --check
 echo "==> clippy"
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 echo "==> rust tests"
 cargo test --workspace --locked
 
 if [[ "$MODE" == "full" ]]; then
   echo "==> swiftformat"
-  swiftformat --lint apps/macos/VerlinPark apps/macos/VerlinParkTests \
-    apps/macos/VerlinParkBrowserHelper apps/macos/VerlinParkComputerHelper \
-    apps/macos/VerlinParkComputerHelperCore apps/macos/VerlinParkComputerHelperTests
+  ./scripts/swiftformat.sh lint
   echo "==> xcodebuild"
   (
     cd apps/macos

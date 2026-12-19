@@ -1568,6 +1568,10 @@ fn blob_verification_cap_reports_partial_and_does_not_advance_the_anchor() {
     .unwrap();
     assert_eq!(full.blob_verification, "full");
     assert_eq!(full.blobs_unverified, 0);
-    assert!(full.valid, "{:?}", full.issues);
+    // This repository is unsigned (plain_options), so the overall verdict is
+    // not `valid` even though integrity checks pass and the anchor advances.
+    assert!(!full.valid);
+    assert!(full.integrity_valid, "{:?}", full.issues);
+    assert!(!full.authentic);
     assert!(full.anchor_update.is_some());
 }

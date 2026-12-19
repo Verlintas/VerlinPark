@@ -464,6 +464,7 @@ pub(super) async fn execute_tool_calls(
         let approval_wait_ms = authorization.approval_wait_ms;
         let denied_reason = authorization.denied_reason;
         let skill_denied = authorization.skill_denied;
+        let contract_mutation = authorization.contract_mutation;
         // Effect receipts are written in the same transaction as the run
         // journal intent. A completed logical effect replays its stored
         // evidence without executing; an unresolved one blocks execution
@@ -491,8 +492,20 @@ pub(super) async fn execute_tool_calls(
         let effect_override = effect_gate.effect_override;
         let mut effect_begin = effect_gate.effect_begin;
         let effect_duplicate = effect_gate.effect_duplicate;
+        let effect_duplicate_blocked = effect_gate.effect_duplicate_blocked;
         let journal_pair = effect_gate.journal_pair;
         let effect_classification_failed = effect_gate.classification_failed;
+        // Contract mutation budget follows the effect gate: only a call that
+        // will actually execute (not a journal replay, effect replay, blocked
+        // effect, or denial) consumes task mutation accounting.
+        if effect_override.is_none()
+            && duplicate.is_none()
+            && denied_reason.is_none()
+            && skill_denied.is_none()
+            && let (Some(contract), Some(delta)) = (run_contract.as_ref(), contract_mutation)
+        {
+            *run_contract_usage = engine.record_intent_mutation(contract, delta).await?;
+        }
         if effect_override.is_some() {
             // No dispatch branch runs for a replayed or blocked effect, so
             // emit the same start marker the executing branches emit.
@@ -521,6 +534,7 @@ pub(super) async fn execute_tool_calls(
         let tool_token = crate::preemption::Token::tool_child(&control.preempt, tool_deadline);
         tool_token.set_phase(crate::preemption::Phase::Tool, Some(&call.name));
         let tool_started = Instant::now();
+        let mut tool_cancelled = false;
         let output = if let Some(mut output) = effect_override {
             if let Some(receipt) = &effect_begin {
                 annotate_effect_output(&mut output, receipt);
@@ -528,10 +542,11 @@ pub(super) async fn execute_tool_calls(
             output
         } else if let Some(mut output) = duplicate {
             if let Some(receipt) = &effect_duplicate {
-                // A resumed write whose receipt is UNKNOWN must keep the
-                // blocked-effect contract (reconcile before retry), not
-                // report the journaled success as an executable replay.
-                if receipt.state == EffectState::Unknown {
+                // A resumed write whose receipt is BLOCKED (intent or UNKNOWN)
+                // must keep the blocked-effect contract (reconcile before
+                // retry), not report the journaled success as an executable
+                // replay.
+                if effect_duplicate_blocked || receipt.state == EffectState::Unknown {
                     let mut blocked = effect_blocked_output(&call.name, receipt);
                     annotate_effect_output(&mut blocked, receipt);
                     blocked
@@ -614,7 +629,16 @@ pub(super) async fn execute_tool_calls(
             .await?
             {
                 ScriptToolOutcome::Output(output) => output,
-                ScriptToolOutcome::Cancelled => return Ok(Some(LoopOutcome::Cancelled)),
+                ScriptToolOutcome::Cancelled => {
+                    // Complete the outer effect/journal/tool.finished record
+                    // with a typed cancelled result before ending the run.
+                    tool_cancelled = true;
+                    ToolOutput::error_coded(
+                        "run_script",
+                        crate::tooling::errors::ToolErrorCode::SCRIPT_CANCELLED,
+                        "script stopped because the run was cancelled, preempted, or its task paused",
+                    )
+                }
             }
         } else if is_deliberate {
             emit(
@@ -1809,48 +1833,36 @@ pub(super) async fn execute_tool_calls(
                                 .await?;
                                 let mut child_conversation =
                                     vec![ChatMessage::user(child_objective.clone())];
-                                let workspace_lock = child_spec
-                                    .workspace_id
-                                    .as_ref()
-                                    .map(|workspace_id| engine.workspace_run_lock(workspace_id));
-                                let child_result = match workspace_lock {
-                                    Some(lock) => {
-                                        let _guard = lock.lock().await;
-                                        refresh_workspace_base(&mut child_spec).await;
-                                        run_loop(
-                                            engine,
-                                            config,
-                                            session,
-                                            project,
-                                            control,
-                                            budget,
-                                            &child_spec,
-                                            &child_objective,
-                                            &mut child_conversation,
-                                            None,
-                                            false,
-                                            None,
-                                        )
-                                        .await
-                                    }
-                                    None => {
-                                        run_loop(
-                                            engine,
-                                            config,
-                                            session,
-                                            project,
-                                            control,
-                                            budget,
-                                            &child_spec,
-                                            &child_objective,
-                                            &mut child_conversation,
-                                            None,
-                                            false,
-                                            None,
-                                        )
-                                        .await
-                                    }
+                                // Keep the workspace lock live through the
+                                // complete Worker/Labour lifecycle below
+                                // (including finish_worker/finish_labour),
+                                // not just run_loop, so a concurrent task
+                                // cannot see or commit this Worker's
+                                // uncommitted changes.
+                                let _workspace_guard = match child_spec.workspace_id.as_ref() {
+                                    Some(workspace_id) => Some(
+                                        engine.workspace_run_lock(workspace_id).lock_owned().await,
+                                    ),
+                                    None => None,
                                 };
+                                if _workspace_guard.is_some() {
+                                    refresh_workspace_base(&mut child_spec).await;
+                                }
+                                let child_result = run_loop(
+                                    engine,
+                                    config,
+                                    session,
+                                    project,
+                                    control,
+                                    budget,
+                                    &child_spec,
+                                    &child_objective,
+                                    &mut child_conversation,
+                                    None,
+                                    false,
+                                    None,
+                                )
+                                .await;
                                 match child_result {
                                     Ok(LoopOutcome::Verdict(_)) => ToolOutput::error(
                                         "a child agent returned a verdict unexpectedly",
@@ -2258,6 +2270,9 @@ pub(super) async fn execute_tool_calls(
             conversation_ids.push(Some(stored.id));
         } else {
             conversation_ids.push(None);
+        }
+        if tool_cancelled {
+            return Ok(Some(LoopOutcome::Cancelled));
         }
         if let Some(loop_stop) = tool_failure_guard.observe(&call.name, &output) {
             emit(

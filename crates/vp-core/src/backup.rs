@@ -39,6 +39,29 @@ const CUSTOS_RECEIPT_MANIFEST: &str = "manifest.json";
 const CUSTOS_IMPORTED_DIR: &str = "imported";
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
+/// ST-16: bounded restore limits for v1 ZIP archives. They are enforced from
+/// archive headers and manifest metadata before extraction writes any files.
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+const MAX_ENTRY_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_PRESERVED_ANCHOR_EVENTS_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct RestoreLimits {
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl Default for RestoreLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_ARCHIVE_ENTRIES,
+            max_entry_bytes: MAX_ENTRY_UNCOMPRESSED_BYTES,
+            max_total_bytes: MAX_TOTAL_UNCOMPRESSED_BYTES,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupEntry {
@@ -227,12 +250,21 @@ pub fn create_backup(
 /// signalled; restore refuses when discovery or the instance lock indicates one
 /// is running.
 pub fn restore_backup(input: &Path, data_dir: &Path, force: bool) -> Result<RestoreReport> {
+    restore_backup_with_limits(input, data_dir, force, RestoreLimits::default())
+}
+
+fn restore_backup_with_limits(
+    input: &Path,
+    data_dir: &Path,
+    force: bool,
+    limits: RestoreLimits,
+) -> Result<RestoreReport> {
     let file =
         File::open(input).with_context(|| format!("opening backup archive {}", input.display()))?;
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("reading backup archive {}", input.display()))?;
-    let plan = read_restore_plan(&mut archive)?;
-    verify_checksums(&mut archive, &plan)?;
+    let plan = read_restore_plan(&mut archive, limits)?;
+    verify_checksums(&mut archive, &plan, limits)?;
 
     let data_dir = if data_dir.is_absolute() {
         data_dir.to_path_buf()
@@ -297,6 +329,57 @@ pub fn restore_backup(input: &Path, data_dir: &Path, force: bool) -> Result<Rest
         }
     }
 
+    // ST-15: the v1 restore swaps the whole data directory. Preserve the local
+    // anti-rollback anchor (validated fail-closed) and its audit log instead of
+    // silently deleting them with the previous directory.
+    let anchor_store = anchor::AnchorStore::new(data_dir);
+    let preserved_anchor = if data_dir.join(anchor::ANCHOR_FILENAME).exists()
+        || fs::symlink_metadata(data_dir.join(anchor::ANCHOR_FILENAME)).is_ok()
+    {
+        Some(anchor_store.read()?)
+    } else {
+        None
+    };
+    let anchor_events_path = data_dir.join(anchor::ANCHOR_EVENTS_FILENAME);
+    let preserved_anchor_events = match fs::symlink_metadata(&anchor_events_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "refusing to restore over symlinked backup anchor audit log {}",
+                anchor_events_path.display()
+            );
+        }
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_PRESERVED_ANCHOR_EVENTS_BYTES {
+                bail!(
+                    "backup anchor audit log {} is larger than the {} byte limit",
+                    anchor_events_path.display(),
+                    MAX_PRESERVED_ANCHOR_EVENTS_BYTES
+                );
+            }
+            Some(fs::read(&anchor_events_path).with_context(|| {
+                format!(
+                    "reading backup anchor audit log {}",
+                    anchor_events_path.display()
+                )
+            })?)
+        }
+        Ok(_) => {
+            bail!(
+                "backup anchor audit log {} is not a regular file",
+                anchor_events_path.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "reading backup anchor audit log {}",
+                    anchor_events_path.display()
+                )
+            });
+        }
+    };
+
     let parent = non_empty_parent(data_dir);
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let parent =
@@ -346,6 +429,15 @@ pub fn restore_backup(input: &Path, data_dir: &Path, force: bool) -> Result<Rest
             .with_context(|| format!("moving restored data into {}", data_dir.display()));
     }
     scratch.disarm();
+    if let Some(anchor_file) = &preserved_anchor {
+        anchor_store
+            .write(anchor_file)
+            .context("restoring the anti-rollback anchor after the v1 restore swap")?;
+    }
+    if let Some(events) = &preserved_anchor_events {
+        write_private(&data_dir.join(anchor::ANCHOR_EVENTS_FILENAME), events)
+            .context("restoring the backup anchor audit log after the v1 restore swap")?;
+    }
     if let Some(previous) = previous
         && let Err(error) = fs::remove_dir_all(&previous)
     {
@@ -382,16 +474,38 @@ struct RestorePlan {
     artifact_entries: usize,
 }
 
-fn read_restore_plan(archive: &mut ZipArchive<File>) -> Result<RestorePlan> {
+fn read_restore_plan(archive: &mut ZipArchive<File>, limits: RestoreLimits) -> Result<RestorePlan> {
     if archive.is_empty() {
         bail!("backup archive is empty");
     }
+    if archive.len() > limits.max_entries {
+        bail!(
+            "backup archive contains {} entries; the limit is {}",
+            archive.len(),
+            limits.max_entries
+        );
+    }
+    let mut declared_total = 0u64;
     let mut index_by_name = BTreeMap::new();
     for index in 0..archive.len() {
         let file = archive
             .by_index(index)
             .with_context(|| format!("reading backup entry #{index}"))?;
         let name = file.name().to_string();
+        if file.size() > limits.max_entry_bytes {
+            bail!(
+                "backup entry {name:?} declares {} uncompressed bytes; the per-entry limit is {}",
+                file.size(),
+                limits.max_entry_bytes
+            );
+        }
+        declared_total = declared_total.saturating_add(file.size());
+        if declared_total > limits.max_total_bytes {
+            bail!(
+                "backup archive declares more than the {} byte total uncompressed limit",
+                limits.max_total_bytes
+            );
+        }
         if file.is_dir() || name.ends_with('/') {
             bail!("backup contains directory entry {name:?}; only files are allowed");
         }
@@ -441,11 +555,34 @@ fn read_restore_plan(archive: &mut ZipArchive<File>) -> Result<RestorePlan> {
         );
     }
 
+    if manifest.entries.len() > limits.max_entries.saturating_sub(1) {
+        bail!(
+            "backup manifest lists {} data entries; the limit is {}",
+            manifest.entries.len(),
+            limits.max_entries.saturating_sub(1)
+        );
+    }
+    let mut manifest_total = 0u64;
     let mut listed = BTreeSet::new();
     let mut database_entries = 0usize;
     let mut session_entries = 0usize;
     let mut artifact_entries = 0usize;
     for entry in &manifest.entries {
+        if entry.size > limits.max_entry_bytes {
+            bail!(
+                "backup manifest entry {:?} declares {} bytes; the per-entry limit is {}",
+                entry.path,
+                entry.size,
+                limits.max_entry_bytes
+            );
+        }
+        manifest_total = manifest_total.saturating_add(entry.size);
+        if manifest_total > limits.max_total_bytes {
+            bail!(
+                "backup manifest declares more than the {} byte total uncompressed limit",
+                limits.max_total_bytes
+            );
+        }
         let kind = classify_archive_path(&entry.path)?;
         if kind == ArchiveKind::Manifest {
             bail!("backup manifest must not list {MANIFEST_FILENAME} as a data entry");
@@ -502,14 +639,60 @@ fn read_restore_plan(archive: &mut ZipArchive<File>) -> Result<RestorePlan> {
     })
 }
 
-fn verify_checksums(archive: &mut ZipArchive<File>, plan: &RestorePlan) -> Result<()> {
+fn verify_checksums(
+    archive: &mut ZipArchive<File>,
+    plan: &RestorePlan,
+    limits: RestoreLimits,
+) -> Result<()> {
+    let mut total_hashed = 0u64;
     for entry in &plan.manifest.entries {
+        if entry.size > limits.max_entry_bytes {
+            bail!(
+                "backup entry {:?} exceeds the {} byte per-entry limit",
+                entry.path,
+                limits.max_entry_bytes
+            );
+        }
+        total_hashed = total_hashed.saturating_add(entry.size);
+        if total_hashed > limits.max_total_bytes {
+            bail!(
+                "backup entries exceed the {} byte total uncompressed limit",
+                limits.max_total_bytes
+            );
+        }
         let index = *plan
             .index_by_name
             .get(&entry.path)
             .ok_or_else(|| anyhow!("backup is missing entry {:?}", entry.path))?;
         let mut file = archive.by_index(index)?;
-        let (size, sha256) = hash_reader(&mut file)?;
+        if file.size() > entry.size {
+            bail!(
+                "size mismatch for {:?}: manifest says {} bytes, archive declares {}",
+                entry.path,
+                entry.size,
+                file.size()
+            );
+        }
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buffer = [0u8; HASH_BUFFER_BYTES];
+        loop {
+            let remaining = entry.size.saturating_sub(size);
+            let max_read = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..max_read])?;
+            if read == 0 {
+                break;
+            }
+            if read as u64 > remaining {
+                bail!(
+                    "size mismatch for {:?}: archive entry exceeds the manifest size of {} bytes",
+                    entry.path,
+                    entry.size
+                );
+            }
+            hasher.update(&buffer[..read]);
+            size += read as u64;
+        }
         if size != entry.size {
             bail!(
                 "size mismatch for {:?}: manifest says {} bytes, archive has {}",
@@ -518,6 +701,7 @@ fn verify_checksums(archive: &mut ZipArchive<File>, plan: &RestorePlan) -> Resul
                 size
             );
         }
+        let sha256 = hex_lower(&hasher.finalize());
         if sha256 != entry.sha256 {
             bail!(
                 "checksum mismatch for {:?}: manifest says {}, archive has {}",
@@ -543,6 +727,14 @@ fn extract_entry(
     if source.is_dir() || is_symlink_mode(source.unix_mode()) {
         bail!("backup entry {:?} is not a regular file", entry.path);
     }
+    if source.size() > entry.size {
+        bail!(
+            "size mismatch extracting {:?}: manifest says {} bytes, archive declares {}",
+            entry.path,
+            entry.size,
+            source.size()
+        );
+    }
     let relative = Path::new(&entry.path);
     let destination = root.join(relative);
     if let Some(parent) = destination.parent() {
@@ -553,9 +745,18 @@ fn extract_entry(
     let mut buffer = [0u8; HASH_BUFFER_BYTES];
     let mut written = 0u64;
     loop {
-        let read = source.read(&mut buffer)?;
+        let remaining = entry.size.saturating_sub(written);
+        let max_read = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let read = source.read(&mut buffer[..max_read])?;
         if read == 0 {
             break;
+        }
+        if read as u64 > remaining {
+            bail!(
+                "size mismatch extracting {:?}: archive entry exceeds the manifest size of {} bytes",
+                entry.path,
+                entry.size
+            );
         }
         hasher.update(&buffer[..read]);
         target.write_all(&buffer[..read])?;
@@ -606,6 +807,16 @@ fn verify_sqlite_header(path: &Path) -> Result<()> {
              supports ({}); restore refused",
             path.display(),
             vp_store::STORE_SCHEMA_VERSION
+        );
+    }
+    // ST-20: a checksum-valid but internally corrupt database must fail before
+    // the restore swaps it into place.
+    let result = vp_store::store::verify_sqlite_database_integrity(path)
+        .with_context(|| format!("checking restored database {}", path.display()))?;
+    if result != "ok" {
+        bail!(
+            "restored database {} failed SQLite integrity_check: {result}",
+            path.display()
         );
     }
     Ok(())
@@ -1097,6 +1308,7 @@ impl Drop for ScratchPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::anchor::AnchorStore;
     use serde_json::json;
     use tempfile::TempDir;
     use vp_protocol::types::{Project, Session};
@@ -1610,6 +1822,171 @@ mod tests {
             "unexpected error: {error:#}"
         );
         assert!(target.join("run/daemon.json").exists());
+    }
+    fn write_archive_entries(
+        path: &Path,
+        entries: Vec<(&str, Vec<u8>)>,
+        manifest_size_override: Option<u64>,
+    ) {
+        let file = File::create(path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o600);
+        let mut manifest_entries = Vec::new();
+        for (name, bytes) in &entries {
+            let sha256 = hex_lower(&Sha256::digest(bytes));
+            manifest_entries.push(BackupEntry {
+                path: (*name).to_string(),
+                size: manifest_size_override.unwrap_or(bytes.len() as u64),
+                sha256,
+            });
+        }
+        let manifest = BackupManifest {
+            format_version: BACKUP_FORMAT_VERSION,
+            created_at: now_rfc3339(),
+            app_version: APP_VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            includes_artifacts: false,
+            sqlite_filename: DATABASE_FILENAME.to_string(),
+            entries: manifest_entries,
+        };
+        writer.start_file(MANIFEST_FILENAME, options).unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        for (name, bytes) in entries {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn v1_restore_preserves_the_anti_rollback_anchor() {
+        let data = TempDir::new().unwrap();
+        let output = TempDir::new().unwrap();
+        let archive = output.path().join("backup.zip");
+        let (store, _) = seed_data_dir(data.path());
+        create_backup(data.path(), &archive, false).unwrap();
+        drop(store);
+
+        let repository_id = Uuid::new_v4().to_string();
+        let anchor = AnchorStore::new(data.path());
+        anchor
+            .record_verified(&repository_id, "/tmp/repo", None, 3, "backup", false)
+            .unwrap();
+        restore_backup(&archive, data.path(), true).unwrap();
+
+        let restored_anchor = AnchorStore::new(data.path());
+        let file = restored_anchor.read().unwrap();
+        assert_eq!(
+            file.anchor(&repository_id).unwrap().highest_generation,
+            3,
+            "v1 restore must preserve the anchor high-water mark"
+        );
+        let error = restored_anchor.check(&repository_id, 2, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("BACKUP_ROLLBACK_DETECTED"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn v1_restore_fails_closed_on_an_invalid_existing_anchor() {
+        let data = TempDir::new().unwrap();
+        let output = TempDir::new().unwrap();
+        let archive = output.path().join("backup.zip");
+        let (store, _) = seed_data_dir(data.path());
+        create_backup(data.path(), &archive, false).unwrap();
+        drop(store);
+        fs::write(data.path().join(anchor::ANCHOR_FILENAME), b"{not json").unwrap();
+        let error = restore_backup(&archive, data.path(), true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("anchor")
+                || format!("{error:#}").contains("BACKUP_ANCHOR"),
+            "unexpected error: {error:#}"
+        );
+        // Existing data directory was not replaced.
+        assert!(data.path().join(DATABASE_FILENAME).is_file());
+    }
+
+    #[test]
+    fn v1_restore_enforces_entry_count_and_entry_size_caps_before_extraction() {
+        let data = TempDir::new().unwrap();
+        let output = TempDir::new().unwrap();
+        let archive = output.path().join("backup.zip");
+        let (store, _) = seed_data_dir(data.path());
+        create_backup(data.path(), &archive, false).unwrap();
+        drop(store);
+
+        let too_many = output.path().join("too-many-target");
+        let error = restore_backup_with_limits(
+            &archive,
+            &too_many,
+            false,
+            RestoreLimits {
+                max_entries: 1,
+                ..RestoreLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("limit"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!too_many.exists());
+
+        let too_large = output.path().join("too-large-target");
+        let error = restore_backup_with_limits(
+            &archive,
+            &too_large,
+            false,
+            RestoreLimits {
+                max_entry_bytes: 8,
+                ..RestoreLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("limit") || format!("{error:#}").contains("per-entry"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!too_large.exists());
+    }
+
+    #[test]
+    fn v1_restore_rejects_an_entry_larger_than_the_manifest_before_writing() {
+        let output = TempDir::new().unwrap();
+        let archive = output.path().join("oversize.zip");
+        let actual = vec![b'x'; 4096];
+        write_archive_entries(&archive, vec![(DATABASE_FILENAME, actual)], Some(16));
+        let target = output.path().join("target");
+        let error = restore_backup(&archive, &target, false).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("size mismatch") || text.contains("exceeds"),
+            "unexpected error: {text}"
+        );
+        assert!(!target.exists(), "target must stay untouched");
+        assert_no_scratch(output.path());
+    }
+
+    #[test]
+    fn v1_restore_rejects_a_checksum_valid_but_corrupt_sqlite_database() {
+        let output = TempDir::new().unwrap();
+        let archive = output.path().join("corrupt-db.zip");
+        let mut fake = vec![0u8; 100];
+        fake[..16].copy_from_slice(b"SQLite format 3\0");
+        fake[60..64].copy_from_slice(&(vp_store::STORE_SCHEMA_VERSION as u32).to_be_bytes());
+        write_archive_entries(&archive, vec![(DATABASE_FILENAME, fake)], None);
+        let target = output.path().join("target");
+        let error = restore_backup(&archive, &target, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("integrity") || format!("{error:#}").contains("database"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!target.exists(), "corrupt database must not be swapped in");
     }
 }
 

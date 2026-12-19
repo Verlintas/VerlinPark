@@ -103,6 +103,17 @@ pub struct RepositoryVerifyReport {
     /// Revoked-key signatures accepted because `allow_revoked` was explicit.
     #[serde(default)]
     pub revoked_signature_warnings: Vec<String>,
+    /// Integrity-only verdict: chain, tombstones, blobs, and head all verify,
+    /// regardless of whether the repository is signed/authentic (ST-14).
+    #[serde(default)]
+    pub integrity_valid: bool,
+    /// True only when the repository and every snapshot are signed by a
+    /// verified key (not unsigned or a mixed v2→v3 chain).
+    #[serde(default)]
+    pub authentic: bool,
+    /// Overall verdict: `integrity_valid && authentic` and no remaining
+    /// issues (including unsigned/mixed-chain issues). Unsigned and mixed
+    /// repositories are never reported `valid` (ST-14).
     pub valid: bool,
     pub issues: Vec<String>,
     pub checked_at: String,
@@ -303,7 +314,7 @@ pub fn verify_repository(
     let tombstones_valid = session.metadata.validate_structure().is_ok();
     let chain_valid = format::validate_chain(&session.metadata, &snapshots).is_ok();
     let signed_head_consistent = head_issues.is_empty();
-    let valid = issues.is_empty()
+    let integrity_valid = issues.is_empty()
         && chain_valid
         && tombstones_valid
         && entries_valid
@@ -312,9 +323,11 @@ pub fn verify_repository(
         && signed_head_consistent;
     // Record the anchor only after a structurally valid verification. A
     // corrupt repository must not advance the high-water mark and block a
-    // later restore of the last known-good generation.
+    // later restore of the last known-good generation. An integrity-valid but
+    // unsigned repository still records the observed generation because v2
+    // repositories remain readable; the overall `valid` flag stays false.
     let mut anchor_update = None;
-    if valid
+    if integrity_valid
         && generation > 0
         && let Some(anchor) = options.anchor
     {
@@ -363,6 +376,11 @@ pub fn verify_repository(
             ),
         );
     }
+    // ST-14: compute the overall verdict AFTER every issue (including the
+    // unsigned/mixed-chain issues above) is known, and split authenticity out.
+    let authentic =
+        authenticity == "signed" && metadata_signature.is_verified() && signed_head_consistent;
+    let valid = integrity_valid && authentic && issues.is_empty();
     Ok(RepositoryVerifyReport {
         repository: session.root.to_string_lossy().to_string(),
         format_version: session.metadata.format_version,
@@ -393,6 +411,8 @@ pub fn verify_repository(
         rollback,
         anchor_update,
         revoked_signature_warnings,
+        integrity_valid,
+        authentic,
         valid,
         issues,
         checked_at: now_rfc3339(),

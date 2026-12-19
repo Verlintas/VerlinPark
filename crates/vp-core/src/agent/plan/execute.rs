@@ -470,9 +470,10 @@ pub(in crate::agent) async fn execute_team_plan(
                     .iter()
                     .map(|scope| normalize_scope(scope))
                     .collect::<Vec<_>>();
-                // Reject unsupported glob scopes at the execution boundary;
-                // empty scope remains the documented legacy unrestricted form
-                // and is serialized alone by select_plan_batch.
+                // Reject unsupported glob scopes at the execution boundary.
+                // Plan validation requires a non-empty scope for coding and
+                // implementation tasks; empty scopes remain only for research,
+                // generic, and read-only kinds and are serialized alone.
                 worktree::validate_scope_entries(&write_scope, false)
                     .map_err(|error| anyhow!("task {} write_scope: {error}", task.id))?;
                 let worker_name = format!("{} · {}", task.department, truncate_to(&task.title, 48));

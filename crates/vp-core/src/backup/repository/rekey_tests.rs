@@ -631,7 +631,9 @@ fn rekey_preserves_unsigned_history_in_a_mixed_upgrade() {
         },
     )
     .unwrap();
-    assert!(verified.valid, "{:?}", verified.issues);
+    assert!(!verified.valid);
+    assert!(verified.integrity_valid);
+    assert!(!verified.authentic);
     assert_eq!(verified.authenticity, "mixed");
     assert_eq!(verified.signed_snapshots, 1);
     assert_eq!(verified.unsigned_snapshots, 1);

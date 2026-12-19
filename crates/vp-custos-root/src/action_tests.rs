@@ -2089,3 +2089,200 @@ fn receipt_schema_is_the_shared_contract() {
     assert_eq!(receipt.status, "applied");
     assert!(!receipt.replayed);
 }
+
+#[test]
+fn discovery_owner_is_checked_against_expected_daemon_uid() {
+    let fixture = Fixture::new();
+    let discovery = crate::action::read_discovery_for_owner(&fixture.data_dir, fixture.uid)
+        .expect("matching owner");
+    assert_eq!(discovery.port, 4242);
+    let error = crate::action::read_discovery_for_owner(&fixture.data_dir, fixture.uid + 1)
+        .expect_err("wrong owner must fail");
+    assert!(error.to_string().contains("expected daemon uid"), "{error}");
+
+    let link_parent = fixture._temp.path().join("data-link");
+    std::os::unix::fs::symlink(&fixture.data_dir, &link_parent).unwrap();
+    assert!(
+        crate::action::read_discovery_for_owner(&link_parent, fixture.uid).is_err(),
+        "data dir symlink must be rejected"
+    );
+
+    let target = fixture.lease();
+    let signed = fixture.signed_intent(&target);
+    let transport = fixture.transport(Behavior::Success);
+    let error = crate::action::apply_action_for_owner(
+        &fixture.layout,
+        fixture.uid,
+        &fixture.record,
+        &signed,
+        &target,
+        &fixture.data_dir,
+        fixture.uid + 1,
+        NOW,
+        Duration::from_millis(500),
+        &transport,
+    )
+    .expect_err("redirected owner must fail before RPC");
+    assert!(error.to_string().contains("expected daemon uid"), "{error}");
+    assert!(transport.seen.lock().expect("seen").is_empty());
+}
+
+#[test]
+fn discovery_run_dir_permissions_fail_closed() {
+    let fixture = Fixture::new();
+    let run_dir = fixture.data_dir.join("run");
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o777)).expect("mode");
+    let error = crate::action::read_discovery_for_owner(&fixture.data_dir, fixture.uid)
+        .expect_err("world-writable run dir must fail");
+    assert!(
+        error.to_string().contains("group/other writable"),
+        "{error}"
+    );
+}
+
+#[test]
+fn self_04_rejects_wrong_service_identity_or_stopped_state() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    for stdout in [
+        b"system/com.other = {\n state = running\n pid = 101\n}\n".to_vec(),
+        b"system/com.verlintas.custos-core = {\n state = exited\n}\n".to_vec(),
+    ] {
+        let fixture = Fixture::new();
+        let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+        let runner = FakeRunner::with_handler(move |request| {
+            if request.args.first().map(String::as_str) == Some("print") {
+                FakeResponse::ok(stdout.clone())
+            } else {
+                FakeResponse::ok(Vec::new())
+            }
+        });
+        let error = apply_local_service_restart(
+            &fixture.layout,
+            fixture.uid,
+            &fixture.record,
+            &signed,
+            &target,
+            NOW,
+            &runner,
+        )
+        .expect_err("weak launchctl postcondition must fail");
+        assert!(
+            error.to_string().contains("launchctl print postcondition"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn self_04_requires_a_new_pid_after_kickstart_but_accepts_running_change() {
+    let verify = |first_pid: u32, second_pid: u32, expect_ok: bool| {
+        let fixture = Fixture::new();
+        let target = fixture.service();
+        let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+        let prints = std::sync::atomic::AtomicUsize::new(0);
+        let runner = FakeRunner::with_handler(move |request| {
+            if request.args.first().map(String::as_str) == Some("print") {
+                let index = prints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let pid = if index == 0 { first_pid } else { second_pid };
+                FakeResponse::ok(
+                    format!(
+                        "system/com.verlintas.custos-core = {{\n state = running\n pid = {pid}\n}}\n"
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                FakeResponse::ok(Vec::new())
+            }
+        });
+        let result = apply_local_service_restart(
+            &fixture.layout,
+            fixture.uid,
+            &fixture.record,
+            &signed,
+            &target,
+            NOW,
+            &runner,
+        );
+        assert_eq!(result.is_ok(), expect_ok, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("unchanged pid"), "{error}");
+        }
+    };
+    verify(100, 100, false);
+    verify(100, 101, true);
+}
+
+#[test]
+fn rec_01_rejects_print_without_domain_identity_and_checks_pid() {
+    let fixture = Fixture::new();
+    let target = fixture.daemon_safe_mode();
+    let owner_uid: u32 = 501;
+    let hash =
+        crate::action::daemon_restart_target_hash(&target, owner_uid).expect("REC-01 binding");
+    let signed = fixture.signed_intent_with_hash(REC_01, &hash, NOW - 10, NOW + 60);
+    let prints = std::sync::atomic::AtomicUsize::new(0);
+    let runner = FakeRunner::with_handler(move |request| {
+        if request.args.first().map(String::as_str) == Some("print") {
+            let index = prints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let pid = if index == 0 { 40 } else { 41 };
+            FakeResponse::ok(
+                format!(
+                    "gui/{owner_uid}/com.verlinpark.daemon = {{\n state = running\n pid = {pid}\n}}\n"
+                )
+                .into_bytes(),
+            )
+        } else {
+            FakeResponse::ok(Vec::new())
+        }
+    });
+    let outcome = apply_local_daemon_restart(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect("valid pid change succeeds");
+    assert_eq!(outcome.receipt.action_id, REC_01);
+
+    let fixture = Fixture::new();
+    let signed = fixture.signed_intent_with_hash(REC_01, &hash, NOW - 10, NOW + 60);
+    let runner = FakeRunner::with_handler(move |request| {
+        if request.args.first().map(String::as_str) == Some("print") {
+            FakeResponse::ok(b"gui/501/other.daemon = {\n state = running\n pid = 9\n}\n".to_vec())
+        } else {
+            FakeResponse::ok(Vec::new())
+        }
+    });
+    let error = apply_local_daemon_restart(
+        &fixture.layout,
+        fixture.uid,
+        owner_uid,
+        &fixture.record,
+        &signed,
+        &target,
+        NOW,
+        &runner,
+    )
+    .expect_err("wrong service identity must fail");
+    assert!(error.to_string().contains("expected service"), "{error}");
+}
+
+#[test]
+fn publish_public_keys_has_explicit_expected_owner_and_mode() {
+    let fixture = Fixture::new();
+    let dir = crate::action::publish_public_keys(&fixture.layout, fixture.uid).expect("publish");
+    assert_eq!(dir, fixture.layout.public_keys_dir());
+    for path in [
+        fixture.layout.published_install_key_public(),
+        fixture.layout.published_role_key(Role::Core),
+    ] {
+        let metadata = fs::metadata(&path).expect("published key metadata");
+        assert_eq!(metadata.uid(), fixture.uid);
+        assert_eq!(metadata.mode() & 0o777, 0o444);
+    }
+}

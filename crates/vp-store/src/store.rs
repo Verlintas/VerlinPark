@@ -1599,12 +1599,28 @@ pub struct ProjectManifestSnapshot {
     pub skills: Vec<Skill>,
 }
 
+pub const MAX_PROJECT_MANIFEST_LINE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Read the latest project snapshot for each project from `projects.jsonl`.
 ///
-/// Malformed lines, explicit truncation markers, and legacy bounded snapshots
-/// are hard errors: a rebuild must not silently use an older or partial
-/// manifest as authoritative state.
+/// Malformed lines, explicit truncation markers, legacy bounded snapshots, and
+/// oversized manifest lines/files are hard errors (ST-26): a rebuild must not
+/// silently use an older/partial manifest or exhaust memory on a corrupt one.
 pub fn read_project_manifest(data_dir: &Path) -> Result<Vec<ProjectManifestSnapshot>> {
+    read_project_manifest_bounded(
+        data_dir,
+        MAX_PROJECT_MANIFEST_LINE_BYTES,
+        MAX_PROJECT_MANIFEST_BYTES,
+    )
+}
+
+pub(crate) fn read_project_manifest_bounded(
+    data_dir: &Path,
+    max_line_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<ProjectManifestSnapshot>> {
+    use std::io::Read as _;
     let path = data_dir.join("projects.jsonl");
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -1614,25 +1630,68 @@ pub fn read_project_manifest(data_dir: &Path) -> Result<Vec<ProjectManifestSnaps
                 .with_context(|| format!("opening project manifest {}", path.display()));
         }
     };
+    if let Ok(metadata) = file.metadata()
+        && metadata.len() > max_total_bytes
+    {
+        return Err(anyhow!(
+            "project manifest {} is {} bytes, larger than the {} byte limit",
+            path.display(),
+            metadata.len(),
+            max_total_bytes
+        ));
+    }
     let mut latest: std::collections::HashMap<String, ProjectManifestSnapshot> =
         std::collections::HashMap::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line_number = index + 1;
-        let line = line.with_context(|| {
-            format!(
-                "reading project manifest {} line {line_number}",
-                path.display()
-            )
-        })?;
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut line_number = 0usize;
+    let mut total_read = 0u64;
+    loop {
+        line.clear();
+        let read = {
+            let mut limited = (&mut reader).take(max_line_bytes.saturating_add(2));
+            limited
+                .read_until(b'\n', &mut line)
+                .with_context(|| format!("reading project manifest {}", path.display()))?
+        };
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        total_read = total_read.saturating_add(read as u64);
+        if total_read > max_total_bytes {
+            return Err(anyhow!(
+                "project manifest {} exceeds the {} byte total limit at line {line_number}",
+                path.display(),
+                max_total_bytes
+            ));
+        }
+        let read_u64 = read as u64;
+        if read_u64 > max_line_bytes.saturating_add(1)
+            || (!line.ends_with(b"\n") && read_u64 > max_line_bytes)
+        {
+            return Err(anyhow!(
+                "project manifest {} line {line_number} exceeds the {} byte line limit",
+                path.display(),
+                max_line_bytes
+            ));
+        }
+        while line
+            .last()
+            .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+        {
+            line.pop();
+        }
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let snapshot: ProjectManifestSnapshot = serde_json::from_str(&line).with_context(|| {
-            format!(
-                "parsing project manifest {} line {line_number}; the manifest may be truncated or corrupt",
-                path.display()
-            )
-        })?;
+        let snapshot: ProjectManifestSnapshot =
+            serde_json::from_slice(&line).with_context(|| {
+                format!(
+                    "parsing project manifest {} line {line_number}; the manifest may be truncated or corrupt",
+                    path.display()
+                )
+            })?;
         if snapshot.truncated {
             return Err(anyhow!(
                 "project manifest {} line {line_number} for project {} is marked truncated; \
@@ -1699,6 +1758,19 @@ pub struct DaemonMetricsSnapshot {
     /// emitted the field (or the legacy character count fallback).
     pub preamble_tokens_estimate: Option<u64>,
     pub cost_spent_usd: f64,
+}
+
+/// Run SQLite's `PRAGMA integrity_check` on an offline database file without
+/// opening it through `Store::open` (so no schema migrations or writes run).
+/// Used by backup restore validation before swapping a database into place.
+pub fn verify_sqlite_database_integrity(path: &Path) -> Result<String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening database {} for integrity check", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let result: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .with_context(|| format!("checking database integrity {}", path.display()))?;
+    Ok(result)
 }
 
 /// Copy a SQLite database with `VACUUM INTO`.
@@ -3802,6 +3874,23 @@ const SESSION_CONTINUATION_COLUMNS: &str = "id, session_id, project_id, body, wa
     series_id, parent_continuation_id, recurrence_every_secs, recurrence_max_runs, run_count,
     watch_gate_id, lease_owner, lease_expires_at, delivery_attempt";
 
+fn decode_stored_json<T: serde::de::DeserializeOwned>(
+    column: usize,
+    label: &str,
+    raw: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed stored {label} JSON: {error}"),
+            )),
+        )
+    })
+}
+
 fn map_session_continuation(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionContinuation> {
     let watch_task_ids = row.get::<_, String>(4)?;
     let outcomes = row.get::<_, String>(11)?;
@@ -3810,14 +3899,18 @@ fn map_session_continuation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session
         session_id: row.get(1)?,
         project_id: row.get(2)?,
         body: row.get(3)?,
-        watch_task_ids: serde_json::from_str(&watch_task_ids).unwrap_or_default(),
+        watch_task_ids: decode_stored_json(
+            4,
+            "session continuation watch_task_ids",
+            &watch_task_ids,
+        )?,
         watch_mode: row.get(5)?,
         deadline_at: row.get(6)?,
         status: row.get(7)?,
         attempts: row.get::<_, i64>(8)?.max(0) as u32,
         max_attempts: row.get::<_, i64>(9)?.max(1) as u32,
         wake_reason: row.get(10)?,
-        outcomes: serde_json::from_str(&outcomes).unwrap_or_default(),
+        outcomes: decode_stored_json(11, "session continuation outcomes", &outcomes)?,
         last_error: row.get(12)?,
         next_attempt_at: row.get(13)?,
         created_at: row.get(14)?,
@@ -4435,15 +4528,22 @@ fn map_session_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRun> {
         started_at: row.get(16)?,
         updated_at: row.get(17)?,
         ended_at: row.get(18)?,
-        budget: serde_json::from_str::<RunBudgetSnapshot>(&budget_json).unwrap_or_default(),
+        budget: decode_stored_json(19, "session run budget", &budget_json)?,
         worktree_head: row.get(20)?,
         plan_revision: row.get::<_, i64>(21)?.max(0) as u32,
-        runtime_snapshot: runtime_snapshot_json.and_then(|json| {
-            serde_json::from_str::<vp_protocol::runtime::RuntimeSnapshot>(&json).ok()
-        }),
+        runtime_snapshot: match runtime_snapshot_json {
+            Some(json) => Some(decode_stored_json(
+                24,
+                "session run runtime_snapshot",
+                &json,
+            )?),
+            None => None,
+        },
         last_event_seq: row.get::<_, i64>(22)?.max(0) as u64,
-        failure: failure_json
-            .and_then(|json| serde_json::from_str::<vp_protocol::types::RunFailure>(&json).ok()),
+        failure: match failure_json {
+            Some(json) => Some(decode_stored_json(23, "session run failure", &json)?),
+            None => None,
+        },
     })
 }
 
@@ -6431,10 +6531,12 @@ fn parse_rfc3339(value: &str) -> Option<time::OffsetDateTime> {
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    let exists = names.filter_map(Result::ok).any(|name| name == column);
-    if !exists {
+    let names = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !names.iter().any(|name| name == column) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
             [],
@@ -6492,8 +6594,8 @@ fn map_acp_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcpAgent> {
         id: row.get(0)?,
         name: row.get(1)?,
         command: row.get(2)?,
-        args: serde_json::from_str(&args).unwrap_or_default(),
-        env: serde_json::from_str(&env).unwrap_or_default(),
+        args: decode_stored_json(3, "ACP agent args", &args)?,
+        env: decode_stored_json(4, "ACP agent env", &env)?,
         enabled: row.get::<_, i64>(5)? != 0,
         auto_approve: row.get::<_, i64>(6)? != 0,
         timeout_secs: row.get::<_, i64>(7)? as u64,
@@ -6501,7 +6603,7 @@ fn map_acp_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcpAgent> {
         transport: AcpTransport::parse(&transport).unwrap_or_default(),
         endpoint: row.get(10)?,
         auth_header_env: row.get(11)?,
-        headers: serde_json::from_str(&headers).unwrap_or_default(),
+        headers: decode_stored_json(12, "ACP agent headers", &headers)?,
         connect_timeout_secs: row.get::<_, i64>(13)?.max(1) as u64,
         allow_remote: row.get::<_, i64>(14)? != 0,
     })
@@ -6516,17 +6618,27 @@ fn map_mcp_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
         id: row.get(0)?,
         name: row.get(1)?,
         command: row.get(2)?,
-        args: serde_json::from_str(&args).unwrap_or_default(),
-        env: serde_json::from_str(&env).unwrap_or_default(),
+        args: decode_stored_json(3, "MCP server args", &args)?,
+        env: decode_stored_json(4, "MCP server env", &env)?,
         enabled: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
         transport: match transport.as_str() {
             "http" => McpTransport::Http,
             "sse" => McpTransport::Sse,
-            _ => McpTransport::Stdio,
+            "stdio" | "" => McpTransport::Stdio,
+            other => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("malformed stored MCP transport {other:?}"),
+                    )),
+                ));
+            }
         },
         url: row.get(8)?,
-        headers: serde_json::from_str(&headers).unwrap_or_default(),
+        headers: decode_stored_json(9, "MCP server headers", &headers)?,
     })
 }
 
@@ -6718,17 +6830,48 @@ fn escape_like(query: &str) -> String {
 }
 
 fn search_snippet(text: &str, query: &str) -> String {
-    let lower = text.to_lowercase();
+    // ST-21: map lowercased characters back to their original character
+    // indices. Unicode case folding can change length (for example `İ`
+    // lowercases to `i` + a combining mark), so slicing the original string by
+    // lowercased char offsets can shift the excerpt or lose the match.
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut lower = String::new();
+    let mut lower_to_original: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    for (index, character) in chars.iter().enumerate() {
+        for lowered in character.to_lowercase() {
+            lower.push(lowered);
+            lower_to_original.push(index);
+        }
+    }
+    lower_to_original.push(chars.len());
     let needle = query
         .split_whitespace()
         .map(str::to_lowercase)
         .find(|term| !term.is_empty() && lower.contains(term))
         .unwrap_or_else(|| query.to_lowercase());
-    let start = lower.find(&needle).unwrap_or(0);
-    let char_start = lower[..start].chars().count();
-    let chars = text.chars().collect::<Vec<_>>();
-    let from = char_start.saturating_sub(60).min(chars.len());
-    let to = (char_start + needle.chars().count() + 120).min(chars.len());
+    let (original_start, original_match_len) = match lower.find(&needle) {
+        Some(byte_start) => {
+            let lower_char_start = lower[..byte_start].chars().count();
+            let lower_char_len = needle.chars().count().max(1);
+            let original_start = lower_to_original
+                .get(lower_char_start)
+                .copied()
+                .unwrap_or(chars.len())
+                .min(chars.len());
+            let original_end = lower_to_original
+                .get(lower_char_start.saturating_add(lower_char_len))
+                .copied()
+                .unwrap_or(chars.len())
+                .min(chars.len());
+            (
+                original_start,
+                original_end.saturating_sub(original_start).max(1),
+            )
+        }
+        None => (0, 1),
+    };
+    let from = original_start.saturating_sub(60).min(chars.len());
+    let to = (original_start + original_match_len + 120).min(chars.len());
     let mut snippet = chars[from..to]
         .iter()
         .collect::<String>()
@@ -6818,3 +6961,141 @@ pub use lease::{
 #[cfg(test)]
 #[path = "store/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod schema_hardening_tests;
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn project_manifest_enforces_line_and_total_size_caps() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("projects.jsonl");
+        let long_line = format!("{{\"padding\":\"{}\"}}", "x".repeat(200));
+        std::fs::write(&path, format!("{long_line}\n")).unwrap();
+        let error = read_project_manifest_bounded(dir.path(), 32, 1024).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("line limit"),
+            "unexpected error: {error:#}"
+        );
+        let error = read_project_manifest_bounded(dir.path(), 1024, 32).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("size") || format!("{error:#}").contains("limit"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn search_snippet_maps_unicode_case_folding_offsets() {
+        let text = format!("{} important needle tail", "İ".repeat(20));
+        let snippet = search_snippet(&text, "needle");
+        assert!(snippet.contains("needle"), "snippet: {snippet}");
+        let snippet = search_snippet(&text, "important");
+        assert!(snippet.contains("important"), "snippet: {snippet}");
+    }
+
+    #[test]
+    fn search_merges_fts_and_substring_hits() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("search merge"))
+            .unwrap();
+        let session = store.create_session(&project.id, "search merge").unwrap();
+        store
+            .append_message(
+                &session.id,
+                "user",
+                "alpha token starts here",
+                &serde_json::json!([]),
+                None,
+            )
+            .unwrap();
+        store
+            .append_message(
+                &session.id,
+                "user",
+                "xalpha appears only mid-token",
+                &serde_json::json!([]),
+                None,
+            )
+            .unwrap();
+        let hits = store.search("alpha", Some(&project.id), 10).unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().any(|hit| hit.snippet.contains("token starts")));
+        assert!(hits.iter().any(|hit| hit.snippet.contains("mid-token")));
+
+        let unicode_text = format!("{} important unicode needle", "İ".repeat(12));
+        store
+            .append_message(
+                &session.id,
+                "assistant",
+                &unicode_text,
+                &serde_json::json!([]),
+                None,
+            )
+            .unwrap();
+        let hits = store.search("important", Some(&project.id), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].snippet.contains("important"),
+            "{:?}",
+            hits[0].snippet
+        );
+    }
+
+    #[test]
+    fn per_project_manifest_recording_preserves_other_projects_and_snapshots_consistently() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let other_repo = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("one"))
+            .unwrap();
+        let other = store
+            .add_project(other_repo.path().to_str().unwrap(), Some("two"))
+            .unwrap();
+        store
+            .set_preemption_policy(
+                &project.id,
+                &vp_protocol::types::PreemptionPolicy {
+                    provider_grace_ms: 123,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.record_project_manifest().unwrap();
+        let snapshots = read_project_manifest(data.path()).unwrap();
+        assert_eq!(snapshots.len(), 2);
+
+        store
+            .set_preemption_policy(
+                &other.id,
+                &vp_protocol::types::PreemptionPolicy {
+                    provider_grace_ms: 456,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .record_project_manifest_for_project(&other.id)
+            .unwrap();
+        let snapshots = read_project_manifest(data.path()).unwrap();
+        assert_eq!(snapshots.len(), 2);
+        let one = snapshots
+            .iter()
+            .find(|snapshot| snapshot.project.id == project.id)
+            .unwrap();
+        let two = snapshots
+            .iter()
+            .find(|snapshot| snapshot.project.id == other.id)
+            .unwrap();
+        assert_eq!(one.preemption_policy.provider_grace_ms, 123);
+        assert_eq!(two.preemption_policy.provider_grace_ms, 456);
+    }
+}

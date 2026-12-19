@@ -507,6 +507,20 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Bounded cross-session listing used by background reconciliation sweeps.
+    /// Oldest-updated rows sort first; callers still apply their own status and
+    /// age filters.
+    pub fn list_all_merge_queue_entries(&self, limit: usize) -> Result<Vec<MergeQueueEntry>> {
+        let conn = self.lock()?;
+        let limit = limit.clamp(1, 10_000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, agent_id, agent_name, task_id, branch, commit_hash, base_commit, pre_merge_commit, status, attempt, detail, source, remote_host, remote_branch, bundle_sha256, imported_ref, verifier_approved, verifier_summary, environment_caveat, remote_test_evidence_id, remote_test_digest, remote_test_status, created_at, updated_at
+             FROM merge_queue ORDER BY updated_at ASC, id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], map_merge_queue_entry)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Remote-sourced queue rows for a project, newest first. Local rows are
     /// excluded even if a caller later filters by session.
     pub fn list_remote_merge_queue(

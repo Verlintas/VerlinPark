@@ -2241,3 +2241,88 @@ fn installed_file_modes_are_restrictive() {
         receipt_assert(&fixture.layout.bin_dir().join(binary), 0o755);
     }
 }
+
+struct FailOnPathOwnership {
+    needle: &'static str,
+}
+
+impl Ownership for FailOnPathOwnership {
+    fn chown(&self, path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
+        if path.to_string_lossy().contains(self.needle) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected ownership failure",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn rotate_install_key_rollback_failure_retains_journal_and_reports_degraded() {
+    let (fixture, _ownership, record) = install_fixture();
+    let old_public = fs::read(&record.install_key_public).expect("old public");
+    let error = crate::key_rotation::rotate_install_key(
+        &crate::key_rotation::RotateInstallKeyOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            now_unix: NOW,
+            grace_secs: 0,
+        },
+        &FailOnPathOwnership {
+            needle: "key-history.generation",
+        },
+    )
+    .expect_err("injected generation failure must fail");
+    assert!(
+        matches!(error, crate::install::InstallError::Rollback { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("journal retained"), "{error}");
+    assert!(
+        fixture.layout.pending_key_rotation().exists(),
+        "journal must be retained when rollback is incomplete"
+    );
+    assert_eq!(
+        fs::read(&record.install_key_public).expect("restored public"),
+        old_public,
+        "rollback restores the old public key while surfacing degraded generation"
+    );
+}
+
+#[test]
+fn rotate_role_key_rollback_failure_retains_journal_and_reports_degraded() {
+    let (fixture, _ownership, record) = install_fixture();
+    let installed = record.role(Role::Core).expect("core role");
+    let old_public = fs::read(&installed.public_key_path).expect("old public");
+    let error = rotate_role_key(
+        &RotateRoleOptions {
+            layout: fixture.layout.clone(),
+            locations: fixture.locations.clone(),
+            expected_uid: fixture.uid,
+            role: Role::Core,
+            now_unix: NOW,
+            grace_secs: 0,
+            role_uid_override: Some(fixture.uid),
+        },
+        &FailOnPathOwnership {
+            needle: "key-history.generation",
+        },
+    )
+    .expect_err("injected generation failure must fail");
+    assert!(
+        matches!(error, crate::install::InstallError::Rollback { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("journal retained"), "{error}");
+    assert!(
+        fixture.layout.pending_key_rotation().exists(),
+        "journal must be retained when rollback is incomplete"
+    );
+    assert_eq!(
+        fs::read(&installed.public_key_path).expect("restored public"),
+        old_public,
+        "rollback restores the old role public key while surfacing degraded generation"
+    );
+}

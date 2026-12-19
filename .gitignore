@@ -31,8 +31,15 @@ xcuserdata/
 timeline.xctimeline
 playground.xcworkspace
 
-# Generated Xcode project (XcodeGen)
-apps/macos/*.xcodeproj/
+# Generated Xcode project (XcodeGen). Keep only the shared SwiftPM lockfile.
+apps/macos/*.xcodeproj/*
+!apps/macos/*.xcodeproj/project.xcworkspace/
+apps/macos/*.xcodeproj/project.xcworkspace/*
+!apps/macos/*.xcodeproj/project.xcworkspace/xcshareddata/
+apps/macos/*.xcodeproj/project.xcworkspace/xcshareddata/*
+!apps/macos/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+apps/macos/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/*
+!apps/macos/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 apps/macos/*.xcworkspace/
 
 # SwiftPM

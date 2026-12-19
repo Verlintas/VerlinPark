@@ -1478,7 +1478,42 @@ fn scrub_text(input: &str) -> String {
 
 fn scrub_line(line: &str) -> String {
     let line = scrub_urls(line);
-    scrub_absolute_paths(&line)
+    let line = scrub_absolute_paths(&line);
+    scrub_known_tokens(&line)
+}
+
+fn scrub_known_tokens(line: &str) -> String {
+    const PREFIXES: &[&str] = &["sk-", "ghp_", "gho_", "ghs_", "xoxb-", "xoxp-", "AKIA"];
+    let bytes = line.as_bytes();
+    let mut output = String::with_capacity(line.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary =
+            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        if boundary
+            && let Some(prefix) = PREFIXES
+                .iter()
+                .find(|prefix| line[index..].starts_with(**prefix))
+        {
+            let mut end = index + prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+            {
+                end += 1;
+            }
+            if end.saturating_sub(index + prefix.len()) >= 8 {
+                output.push_str("[redacted-token]");
+                index = end;
+                continue;
+            }
+        }
+        let Some(character) = line[index..].chars().next() else {
+            break;
+        };
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
 }
 
 fn is_sensitive_line(line: &str) -> bool {
@@ -1989,6 +2024,24 @@ mod tests {
         assert_eq!(zips, 1);
         assert_eq!(result.bytes.len(), 1);
         assert!(result.bytes.contains_key("standard"));
+    }
+
+    #[test]
+    fn scrubber_redacts_known_unlabelled_token_prefixes() {
+        let scrubbed = scrub_line(
+            "leaked sk-1234567890abcdef and ghp_ABCDEFGH12345678 plus AKIAIOSFODNN7EXAMPLE but keep task-name",
+        );
+        assert!(!scrubbed.contains("1234567890abcdef"), "{scrubbed}");
+        assert!(!scrubbed.contains("ABCDEFGH12345678"), "{scrubbed}");
+        assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"), "{scrubbed}");
+        assert_eq!(
+            scrubbed.matches("[redacted-token]").count(),
+            3,
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("task-name"), "{scrubbed}");
+        // Short non-secret fragments and ordinals are not rewritten.
+        assert_eq!(scrub_line("risk-1234 and AKIA123"), "risk-1234 and AKIA123");
     }
 
     #[test]

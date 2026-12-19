@@ -12,6 +12,56 @@ impl Engine {
         if bundle.session.project_id != bundle.project.id {
             anyhow::bail!("bundle session/project ids do not match");
         }
+        // ST-17: a bundle may only attach to an already-registered project
+        // with the same root, or create a project whose root is a real local
+        // seeded git repository. It may not create a project row pointing at an
+        // arbitrary directory such as /tmp or /.
+        let existing_project = {
+            let store = self.store.clone();
+            let project_id = bundle.project.id.clone();
+            tokio::task::spawn_blocking(move || store.get_project(&project_id)).await??
+        };
+        let project_was_new = existing_project.is_none();
+        match &existing_project {
+            Some(existing) => {
+                let existing_root = PathBuf::from(&existing.root);
+                let (left, right) = (
+                    root.canonicalize().with_context(|| {
+                        format!("resolving bundle project root {}", bundle.project.root)
+                    })?,
+                    existing_root.canonicalize().with_context(|| {
+                        format!("resolving registered project root {}", existing.root)
+                    })?,
+                );
+                if left != right {
+                    anyhow::bail!(
+                        "project {} is registered at {} but the bundle root is {}",
+                        existing.id,
+                        existing.root,
+                        bundle.project.root
+                    );
+                }
+            }
+            None => {
+                let canonical = root.canonicalize().with_context(|| {
+                    format!("resolving bundle project root {}", bundle.project.root)
+                })?;
+                if !is_git_work_tree(&canonical)? {
+                    let non_empty = std::fs::read_dir(&canonical)
+                        .with_context(|| {
+                            format!("reading bundle project root {}", canonical.display())
+                        })?
+                        .next()
+                        .is_some();
+                    if canonical.parent().is_none() || non_empty {
+                        anyhow::bail!(
+                            "bundle project root {} is not a git repository and is not an empty import directory; attach the archive to an existing project or import into a real repository",
+                            bundle.project.root
+                        );
+                    }
+                }
+            }
+        }
         // A self-consistent hash is not enough: validate the portable shape
         // before a tampered archive can persist a malformed template record.
         for record in &bundle.team_templates {
@@ -29,7 +79,6 @@ impl Engine {
         let store = self.store.clone();
         let event =
             tokio::task::spawn_blocking(move || store.import_session_bundle(&bundle)).await??;
-        let _ = self.events.send(event);
         // Imported archives keep their raw events; rebuild the derived
         // coordination and decision projections so the archive is inspectable.
         let projection_store = self.store.clone();
@@ -84,7 +133,7 @@ impl Engine {
         } else {
             Some(bundle_remote_test_evidence.clone())
         };
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        let projections_result: Result<()> = tokio::task::spawn_blocking(move || -> Result<()> {
             projection_store.replace_coordination_notes(&projection_id, &notes, &events)?;
             projection_store.replace_orchestration_decisions(
                 &projection_id,
@@ -164,7 +213,36 @@ impl Engine {
             }
             Ok(())
         })
-        .await??;
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        if let Err(error) = projections_result {
+            // Compensate the already-committed bundle import so a failure in
+            // any post-commit projection rebuild does not leave a partially
+            // rebuilt imported archive behind (ST-17).
+            let store = self.store.clone();
+            let rollback_session = session_id.clone();
+            let rollback_project = project_id.clone();
+            let rollback_result = tokio::task::spawn_blocking(move || {
+                store.rollback_imported_session_bundle(
+                    &rollback_session,
+                    &rollback_project,
+                    project_was_new,
+                )
+            })
+            .await;
+            match rollback_result {
+                Ok(Ok(())) => {}
+                Ok(Err(rollback_error)) => {
+                    tracing::error!(%rollback_error, session_id = %session_id, "failed to roll back partial bundle import");
+                }
+                Err(join_error) => {
+                    tracing::error!(%join_error, session_id = %session_id, "rollback task for partial bundle import failed");
+                }
+            }
+            return Err(error);
+        }
+        let _ = self.events.send(event);
         Ok(SessionImportResult {
             project_id,
             session_id,
@@ -403,6 +481,16 @@ fn bundle_contract_usage_row_to_store(
         commits: row.commits,
         updated_at: row.updated_at.clone(),
     }
+}
+
+fn is_git_work_tree(root: &Path) -> Result<bool> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .with_context(|| format!("checking whether {} is a git repository", root.display()))?;
+    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
 /// Build the narrow projection repair used by archive import. The session

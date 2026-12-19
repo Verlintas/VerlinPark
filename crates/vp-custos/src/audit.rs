@@ -21,6 +21,13 @@ const MAX_AUDIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_KIND_BYTES: usize = 80;
 
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuditHead {
     schema: String,
@@ -135,12 +142,28 @@ pub fn append(data_dir: &Path, kind: &str, payload: Value) -> Result<AuditEntry>
     {
         bail!("audit log path is not a regular file: {}", path.display());
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened = file.metadata()?;
+        let expected = fs::symlink_metadata(&path)?;
+        if opened.dev() != expected.dev()
+            || opened.ino() != expected.ino()
+            || !opened.file_type().is_file()
+        {
+            bail!("audit log changed while opening: {}", path.display());
+        }
+    }
     set_mode(&path, 0o600)?;
     file.lock_exclusive()?;
     let result = (|| -> Result<AuditEntry> {
@@ -221,7 +244,28 @@ pub fn verify(data_dir: &Path) -> Result<AuditReport> {
         report.errors.push("audit log exceeds size cap".to_string());
         return Ok(report);
     }
-    let file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened = file.metadata()?;
+        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            report.state = "invalid".to_string();
+            report
+                .errors
+                .push("audit log changed while opening".to_string());
+            return Ok(report);
+        }
+    }
     file.lock_shared()?;
     let verified = (|| -> Result<AuditReport> {
         let mut reader = file.try_clone()?;

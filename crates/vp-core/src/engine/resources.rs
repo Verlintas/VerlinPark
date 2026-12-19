@@ -92,7 +92,6 @@ pub(crate) fn enforced_time_cap(budget: &SessionBudgetStatus) -> Option<u64> {
 struct CompletionReserveOverride {
     tokens: Option<f64>,
     cost_usd: Option<f64>,
-    time_secs: Option<f64>,
     /// `proportional`, `critical_path_p90`, or `critical_path_unavailable`.
     source: &'static str,
     p90_tokens: Option<u64>,
@@ -175,6 +174,47 @@ impl Engine {
         let store = self.store.clone();
         let id = session_id.to_string();
         tokio::task::spawn_blocking(move || store.latest_session_seq(&id)).await?
+    }
+
+    /// Budget status with the active fixed-run clock applied. Auto sessions
+    /// already persist cumulative elapsed time in their state; fixed sessions
+    /// use a per-run window whose latest elapsed value lives on the durable run
+    /// checkpoint (`RunBudgetSnapshot.elapsed_secs`) and excludes operator
+    /// pause intervals because it comes from the run-local clock.
+    pub(crate) async fn session_budget_with_run_clock(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionBudgetStatus> {
+        let mut status = self.session_budget(session_id).await?;
+        if status.mode == BudgetMode::Fixed
+            && !status.unlimited
+            && let Some(elapsed) = self.fixed_session_run_elapsed_secs(session_id).await?
+        {
+            crate::auto_budget::apply_reported_elapsed(&mut status, elapsed);
+        }
+        Ok(status)
+    }
+
+    async fn fixed_session_run_elapsed_secs(&self, session_id: &str) -> Result<Option<u64>> {
+        let store = self.store.clone();
+        let id = session_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<u64>> {
+            let runs = store.list_session_runs(&id, 100)?;
+            let Some(run) = runs
+                .iter()
+                .find(|run| run.top_level && run.status == "running")
+                .or_else(|| runs.iter().find(|run| run.status == "running"))
+            else {
+                return Ok(None);
+            };
+            let checkpoints = store.list_run_checkpoints(&run.run_id)?;
+            let elapsed = checkpoints
+                .last()
+                .map(|checkpoint| checkpoint.budget.elapsed_secs)
+                .unwrap_or(run.budget.elapsed_secs);
+            Ok(Some(elapsed))
+        })
+        .await?
     }
 
     fn cache_readiness(&self, session_id: &str, seq: u64, snapshot: &ReadinessSnapshot) {
@@ -420,7 +460,7 @@ impl Engine {
             .as_ref()
             .and_then(|value| value.attention_cap)
             .unwrap_or(project_run_policy.attention_cap);
-        let budget = self.session_budget(session_id).await?;
+        let budget = self.session_budget_with_run_clock(session_id).await?;
         let usage = self.usage_totals(session_id).await?;
         let context = self.session_context_status(session_id).await?;
         let approvals = self.list_approvals(Some(session_id.to_string())).await?;
@@ -631,7 +671,7 @@ impl Engine {
     /// and governor actions; R1 only exposes the effective envelope.
     pub async fn run_contract_view(&self, session_id: &str) -> Result<RunContractView> {
         let session = self.resource_session(session_id).await?;
-        let budget = self.session_budget(session_id).await?;
+        let budget = self.session_budget_with_run_clock(session_id).await?;
         let plan = self.get_team_plan(session_id).await?;
         let effects = self.session_effects(session_id, None, false, 200).await?;
         let (project_run_policy, project_run_policy_updated_at) =
@@ -883,8 +923,8 @@ impl Engine {
         // reserve. Once a plan exists, only work that has not started needs a
         // reserve; the currently running task must be allowed to reach a clean
         // commit instead of being interrupted mid-edit.
-        let plan = match self.get_team_plan(session_id).await {
-            Ok(Some(plan)) => plan,
+        match self.get_team_plan(session_id).await {
+            Ok(Some(_)) => {}
             Ok(None) => return fallback,
             Err(error) => {
                 tracing::warn!(%error, session_id, "completion reserve plan probe failed; using proportional reserve");
@@ -893,7 +933,7 @@ impl Engine {
                     ..CompletionReserveOverride::default()
                 };
             }
-        };
+        }
         let queue = match self.task_queue(None, Some(session_id.to_string())).await {
             Ok(queue) => queue.tasks,
             Err(error) => {
@@ -904,7 +944,6 @@ impl Engine {
                 };
             }
         };
-        let has_running = queue.iter().any(|task| task.status == "running");
         let pending = queue.iter().any(|task| {
             task.status != "running" && crate::critical_path::is_remaining_status(&task.status)
         });
@@ -912,7 +951,6 @@ impl Engine {
             return CompletionReserveOverride {
                 tokens: Some(0.0),
                 cost_usd: Some(0.0),
-                time_secs: None,
                 source: "no_pending_work",
                 p90_tokens: Some(0),
                 p90_cost_usd: Some(0.0),
@@ -941,6 +979,7 @@ impl Engine {
         let mut tokens = 0u64;
         let mut token_complete = true;
         let mut selected = 0usize;
+        let mut selected_ids = Vec::new();
         for task in &preview.tasks {
             let status = statuses
                 .get(&task.task_id)
@@ -953,31 +992,54 @@ impl Engine {
                 continue;
             }
             selected += 1;
+            selected_ids.push(task.task_id.clone());
             match task.p90_tokens.filter(|value| *value > 0) {
                 Some(value) => tokens = tokens.saturating_add(value),
                 None => token_complete = false,
             }
         }
-        if selected == 0 || !token_complete {
+        if selected == 0 {
             return CompletionReserveOverride {
                 source: "critical_path_unavailable",
                 ..CompletionReserveOverride::default()
             };
         }
-        // The plan object is intentionally only probed; task budgets and
-        // statuses are the source of truth. Keep the variable meaningful for
-        // future per-department reserve extensions.
-        let _ = plan;
-        let cost = (!has_running)
-            .then_some(preview.feasibility.p90_cost_usd)
-            .flatten()
-            .filter(|value| value.is_finite() && *value > 0.0);
+        let cost_estimates = match self.allocation_task_cost_p90(session_id).await {
+            Ok(estimates) => estimates,
+            Err(error) => {
+                tracing::warn!(%error, session_id, "completion reserve cost probe failed; using proportional reserve");
+                return CompletionReserveOverride {
+                    source: "critical_path_unavailable",
+                    ..CompletionReserveOverride::default()
+                };
+            }
+        };
+        let mut cost = 0.0f64;
+        let mut cost_complete = true;
+        for task_id in &selected_ids {
+            match cost_estimates
+                .get(task_id)
+                .copied()
+                .flatten()
+                .filter(|value| value.is_finite() && *value > 0.0)
+            {
+                Some(value) => cost += value,
+                None => cost_complete = false,
+            }
+        }
+        let tokens = token_complete.then_some(tokens as f64);
+        let cost = cost_complete.then_some(cost);
+        if tokens.is_none() && cost.is_none() {
+            return CompletionReserveOverride {
+                source: "critical_path_unavailable",
+                ..CompletionReserveOverride::default()
+            };
+        }
         CompletionReserveOverride {
-            tokens: Some(tokens as f64),
+            tokens,
             cost_usd: cost,
-            time_secs: None,
             source: "critical_path_p90",
-            p90_tokens: Some(tokens),
+            p90_tokens: tokens.map(|value| value.max(0.0) as u64),
             p90_cost_usd: cost,
         }
     }
@@ -1000,7 +1062,7 @@ impl Engine {
         }
         let snapshot = self.session_resources(session_id).await?;
         let contract = self.run_contract_view(session_id).await?;
-        let budget = self.session_budget(session_id).await?;
+        let budget = self.session_budget_with_run_clock(session_id).await?;
         let unlimited = budget.unlimited;
         // The completion reserve is a fraction of the current effective
         // allowance, not the hard cap that may be far above it. Auto sessions
@@ -1034,7 +1096,6 @@ impl Engine {
             dimensions: &snapshot.dimensions,
             token_reserve_override: reserve_override.tokens,
             cost_reserve_override: reserve_override.cost_usd,
-            time_reserve_override: reserve_override.time_secs,
             readiness_blocked: snapshot
                 .readiness
                 .as_ref()
@@ -1078,7 +1139,7 @@ impl Engine {
         session_id: &str,
     ) -> Result<ResourceGovernorDecision> {
         let session = self.resource_session(session_id).await?;
-        let budget = self.session_budget(session_id).await?;
+        let budget = self.session_budget_with_run_clock(session_id).await?;
         let usage = self.usage_totals(session_id).await?;
         let (project_run_policy, _) = self.project_run_policy_record(&session.project_id).await?;
         let contract_override = self.run_contract_override(session_id).await?;
@@ -1182,7 +1243,6 @@ impl Engine {
             dimensions: &dimensions,
             token_reserve_override: reserve_override.tokens,
             cost_reserve_override: reserve_override.cost_usd,
-            time_reserve_override: reserve_override.time_secs,
             readiness_blocked: false,
             effects_blocked: effects.blocked,
             unlimited: budget.unlimited,
@@ -1224,6 +1284,10 @@ impl Engine {
         &self,
         decision: &ResourceGovernorDecision,
     ) -> Result<()> {
+        // Serialize the read-check-append sequence across all concurrent turn
+        // boundaries in this daemon. Without this lock two identical deferral
+        // evaluations can both observe the prior event and append duplicates.
+        let _decision_guard = resource_decision_lock().lock().await;
         if decision.action == "continue" {
             // A prior defer/pause decision needs an explicit clear transition
             // when the governor resumes continuing; repeated continues stay
@@ -1283,6 +1347,11 @@ impl Engine {
         .await?;
         Ok(())
     }
+}
+
+fn resource_decision_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn top_up_u64(current: Option<u64>, add: Option<u64>, hard: Option<u64>) -> (Option<u64>, bool) {
@@ -1518,7 +1587,6 @@ struct ResourceGovernorInputs<'a> {
     dimensions: &'a [ResourceDimension],
     token_reserve_override: Option<f64>,
     cost_reserve_override: Option<f64>,
-    time_reserve_override: Option<f64>,
     readiness_blocked: bool,
     /// Unresolved effect receipts (`session_effects(..).blocked`). They are a
     /// correctness gate: no merge is possible, so a recovery run must not burn
@@ -1531,9 +1599,6 @@ struct ResourceGovernorInputs<'a> {
 }
 
 fn resource_governor_action(inputs: &ResourceGovernorInputs<'_>) -> (String, String) {
-    if inputs.readiness_blocked {
-        return ("defer".to_string(), "readiness_blocked".to_string());
-    }
     if inputs.attention_interrupts >= inputs.attention_cap {
         return ("defer".to_string(), "attention_cap".to_string());
     }
@@ -1556,7 +1621,10 @@ fn resource_governor_action(inputs: &ResourceGovernorInputs<'_>) -> (String, Str
     // Unresolved effect receipts block integration, so continuing to spend a
     // scarce allowance on recovery cannot produce a mergeable result. Pause at
     // the turn boundary only when the budget is actually under pressure; a
-    // healthy-budget session may still reconcile (`effect_reconcile`).
+    // healthy-budget session may still reconcile (`effect_reconcile`). Checked
+    // before readiness so dispatch reports the effect-specific reason instead
+    // of the readiness level that the same blocked effects produced, while
+    // hard caps still report their own resource reason first.
     if !inputs.unlimited
         && inputs.effects_blocked
         && effects_block_budget_pressure(inputs.dimensions)
@@ -1565,6 +1633,9 @@ fn resource_governor_action(inputs: &ResourceGovernorInputs<'_>) -> (String, Str
             "defer".to_string(),
             "recovery_blocked_effect_unknown".to_string(),
         );
+    }
+    if inputs.readiness_blocked {
+        return ("defer".to_string(), "readiness_blocked".to_string());
     }
     if !inputs.unlimited {
         for (key, hard) in [
@@ -1588,7 +1659,6 @@ fn resource_governor_action(inputs: &ResourceGovernorInputs<'_>) -> (String, Str
             let proportional = completion_reserve(hard, inputs.completion_reserve_ratio, cap);
             let reserve = match key {
                 "tokens" => pick_completion_reserve(proportional, inputs.token_reserve_override),
-                "time" => pick_completion_reserve(proportional, inputs.time_reserve_override),
                 _ => proportional,
             };
             if remaining < reserve {

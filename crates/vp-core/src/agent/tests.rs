@@ -1476,6 +1476,14 @@ impl Provider for RoundtableProvider {
                 StreamEvent::TextDelta("deliberation complete".into()),
                 StreamEvent::Done,
             ]
+        } else if last.map(|message| message.role.as_str()) == Some("system") {
+            // The delivery gate may inject a system nudge for a stored plan
+            // with a real write scope. Acknowledge it without re-submitting the
+            // plan (which would reuse the same tool_call_id).
+            vec![
+                StreamEvent::TextDelta("deliberation complete".into()),
+                StreamEvent::Done,
+            ]
         } else {
             let plan = serde_json::json!({
                 "goal": "deliberate the plan",
@@ -1485,7 +1493,7 @@ impl Provider for RoundtableProvider {
                 ],
                 "tasks": [
                     {"id": "T1", "department": "sources", "title": "Research", "kind": "research", "deps": [], "acceptance": ["sources"]},
-                    {"id": "T2", "department": "implementation", "title": "Build", "kind": "coding", "deps": ["T1"], "acceptance": ["tests"]}
+                    {"id": "T2", "department": "implementation", "title": "Build", "kind": "coding", "deps": ["T1"], "acceptance": ["tests"], "write_scope": ["build.txt"]}
                 ]
             });
             vec![
@@ -4204,8 +4212,8 @@ async fn rejects_cyclic_team_plans() {
             "objective": "build"
         }],
         "tasks": [
-            {"id": "A", "department": "impl", "title": "A", "kind": "coding", "deps": ["B"], "acceptance": ["done"]},
-            {"id": "B", "department": "impl", "title": "B", "kind": "coding", "deps": ["A"], "acceptance": ["done"]}
+            {"id": "A", "department": "impl", "title": "A", "kind": "coding", "deps": ["B"], "acceptance": ["done"], "write_scope": ["a.txt"]},
+            {"id": "B", "department": "impl", "title": "B", "kind": "coding", "deps": ["A"], "acceptance": ["done"], "write_scope": ["b.txt"]}
         ]
     });
     let provider: Arc<dyn Provider> = Arc::new(QueueProvider {
@@ -4931,6 +4939,7 @@ fn rejects_plans_with_more_than_eight_acceptance_items() {
             "department": "impl",
             "title": "One task doing everything",
             "kind": "coding",
+            "write_scope": ["src"],
             "acceptance": (0..9).map(|index| format!("item {index}")).collect::<Vec<_>>()
         }]
     }))
@@ -7308,6 +7317,7 @@ fn team_plan_validates_task_and_department_budgets() {
             "title": "Task",
             "kind": "coding",
             "acceptance": ["done"],
+            "write_scope": ["src/lib.rs"],
             "token_budget": 40,
             "cost_budget_usd": 0.4
         }]
@@ -7337,8 +7347,8 @@ fn team_plan_validates_task_and_department_budgets() {
 
     let mut sum_over_department = base;
     sum_over_department["tasks"] = serde_json::json!([
-        {"id": "T1", "department": "impl", "title": "One", "kind": "coding", "acceptance": ["done"], "token_budget": 60},
-        {"id": "T2", "department": "impl", "title": "Two", "kind": "coding", "acceptance": ["done"], "token_budget": 60}
+        {"id": "T1", "department": "impl", "title": "One", "kind": "coding", "acceptance": ["done"], "write_scope": ["src/one.rs"], "token_budget": 60},
+        {"id": "T2", "department": "impl", "title": "Two", "kind": "coding", "acceptance": ["done"], "write_scope": ["src/two.rs"], "token_budget": 60}
     ]);
     assert!(validate_team_plan(&serde_json::from_value(sum_over_department).unwrap(), 5).is_err());
 }

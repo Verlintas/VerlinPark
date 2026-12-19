@@ -167,6 +167,62 @@ impl Engine {
             .await?
     }
 
+    /// Per-task cost p90 estimates for the completion-reserve calculation. The
+    /// allocation preview's aggregate feasibility p90 includes running tasks;
+    /// the governor needs a pending-only partial p90 so cost matches the token
+    /// reserve policy while a Worker is still running.
+    pub(crate) async fn allocation_task_cost_p90(
+        &self,
+        session_id: &str,
+    ) -> Result<HashMap<String, Option<f64>>> {
+        let session = self.allocation_session(session_id).await?;
+        let plan = self.get_team_plan(session_id).await?;
+        let queue = self.task_queue(None, Some(session.id.clone())).await?.tasks;
+        let usage = self.usage_totals(&session.id).await?;
+        let history = self
+            .project_usage_history(&session.project_id, MAX_ALLOCATION_HISTORY)
+            .await?;
+        let effective_budgets = match plan.as_ref() {
+            Some(plan) => self.runtime_envelope_budgets(&session, plan).await?,
+            None => HashMap::new(),
+        };
+        let session_buckets = usage
+            .by_task
+            .iter()
+            .map(|bucket| (bucket.key.clone(), bucket.clone()))
+            .collect::<HashMap<_, _>>();
+        let project_actuals = ProjectActuals::from_entries(&history);
+        let department_envelopes = plan.as_ref().map(department_envelopes).unwrap_or_default();
+        let rows = allocation_task_rows(plan.as_ref(), &queue);
+        let mut estimates = HashMap::new();
+        for row in rows {
+            let effective =
+                effective_budgets
+                    .get(&row.task_id)
+                    .copied()
+                    .unwrap_or(EffectiveBudget {
+                        tokens: row.token_budget,
+                        cost_usd: row.cost_budget_usd,
+                    });
+            let mut estimate_row = row.clone();
+            estimate_row.token_budget = effective.tokens;
+            estimate_row.cost_budget_usd = effective.cost_usd;
+            let estimate = estimate_task(
+                &estimate_row,
+                &session_buckets,
+                &project_actuals,
+                &department_envelopes,
+            );
+            estimates.insert(
+                row.task_id,
+                estimate
+                    .p90_cost_usd
+                    .filter(|value| value.is_finite() && *value > 0.0),
+            );
+        }
+        Ok(estimates)
+    }
+
     /// Bounded, read-only R3 allocation preview. It appends no event and never
     /// mutates a task, budget, approval, effect, capacity, or merge row.
     pub async fn session_allocation(
@@ -174,7 +230,7 @@ impl Engine {
         params: SessionAllocationParams,
     ) -> Result<AllocationPreview> {
         let session = self.allocation_session(&params.session_id).await?;
-        let budget = self.session_budget(&session.id).await?;
+        let budget = self.session_budget_with_run_clock(&session.id).await?;
         let contract = self.run_contract_view(&session.id).await?;
         let readiness = self.session_readiness(&session.id).await?;
         let plan = self.get_team_plan(&session.id).await?;

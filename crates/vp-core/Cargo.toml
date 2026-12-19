@@ -14,7 +14,6 @@ dirs = { workspace = true }
 ring = "0.17"
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
-eventsource-stream = { workspace = true }
 futures-channel = "0.3"
 futures-util = { workspace = true }
 globset = { workspace = true }

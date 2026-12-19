@@ -58,7 +58,7 @@ use crate::intent::{IntentPayload, IntentVerifier, Role, SignedIntent, VerifiedI
 use crate::layout::{
     DIR_ROOT_MODE, FILE_PRIVATE_MODE, LayoutError, RootLayout, validate_existing_dir,
 };
-use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key};
+use crate::marker::{MarkerError, MarkerKey, load_public_key, read_seed, write_public_key_owned};
 use crate::runner::{CommandRequest, CommandRunner};
 use crate::runtime::{RuntimeError, load_trust_store_at};
 
@@ -585,18 +585,90 @@ pub fn publish_public_keys(layout: &RootLayout, expected_uid: u32) -> Result<Pat
     }
 
     let install = load_public_key(&layout.install_key_public(), expected_uid)?;
-    write_public_key(&layout.published_install_key_public(), &install)?;
+    write_public_key_owned(
+        &layout.published_install_key_public(),
+        &install,
+        expected_uid,
+    )?;
     for role in crate::intent::Role::ALL {
         let public = load_public_key(&layout.public_key_file(role), expected_uid)?;
-        write_public_key(&layout.published_role_key(role), &public)?;
+        write_public_key_owned(&layout.published_role_key(role), &public, expected_uid)?;
     }
     Ok(dir)
 }
 
 /// Read and validate the daemon discovery file without following symlinks.
-/// The token is returned only to the caller and is never formatted.
+/// The expected owner is taken from the data directory itself for legacy
+/// callers; callers that know the daemon uid must use
+/// [`read_discovery_for_owner`]. The token is returned only to the caller and
+/// is never formatted.
 pub fn read_discovery(data_dir: &Path) -> Result<Discovery, ActionError> {
-    let path = data_dir.join("run").join("daemon.json");
+    let metadata = fs::symlink_metadata(data_dir).map_err(|source| ActionError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(ActionError::Discovery(
+            "data directory is not a regular directory".into(),
+        ));
+    }
+    let expected_uid = metadata.uid();
+    read_discovery_for_owner(data_dir, expected_uid)
+}
+
+/// Read and validate the daemon discovery file for an explicit daemon owner.
+/// The data directory, its `run/` directory, and `daemon.json` must all be
+/// non-symlinks owned by `expected_uid`; the data and run directories must not
+/// be group/other writable; and the discovery file must be a private regular
+/// file. This prevents a root action from being redirected to an attacker
+/// controlled loopback endpoint via a user-owned data directory or discovery
+/// file.
+pub fn read_discovery_for_owner(
+    data_dir: &Path,
+    expected_uid: u32,
+) -> Result<Discovery, ActionError> {
+    let dir_meta = fs::symlink_metadata(data_dir).map_err(|source| ActionError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(ActionError::Discovery(
+            "data directory is not a regular directory".into(),
+        ));
+    }
+    if dir_meta.uid() != expected_uid {
+        return Err(ActionError::Discovery(format!(
+            "data directory owner {} does not match expected daemon uid {expected_uid}",
+            dir_meta.uid()
+        )));
+    }
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(ActionError::Discovery(
+            "data directory is group/other writable".into(),
+        ));
+    }
+    let run_dir = data_dir.join("run");
+    let run_meta = fs::symlink_metadata(&run_dir).map_err(|source| ActionError::Io {
+        path: run_dir.clone(),
+        source,
+    })?;
+    if run_meta.file_type().is_symlink() || !run_meta.file_type().is_dir() {
+        return Err(ActionError::Discovery(
+            "discovery run directory is not a regular directory".into(),
+        ));
+    }
+    if run_meta.uid() != expected_uid {
+        return Err(ActionError::Discovery(format!(
+            "discovery run directory owner {} does not match expected daemon uid {expected_uid}",
+            run_meta.uid()
+        )));
+    }
+    if run_meta.mode() & 0o022 != 0 {
+        return Err(ActionError::Discovery(
+            "discovery run directory is group/other writable".into(),
+        ));
+    }
+    let path = run_dir.join("daemon.json");
     let metadata = fs::symlink_metadata(&path).map_err(|source| ActionError::Io {
         path: path.clone(),
         source,
@@ -605,6 +677,12 @@ pub fn read_discovery(data_dir: &Path) -> Result<Discovery, ActionError> {
         return Err(ActionError::Discovery(
             "discovery path is not a regular file".into(),
         ));
+    }
+    if metadata.uid() != expected_uid {
+        return Err(ActionError::Discovery(format!(
+            "discovery file owner {} does not match expected daemon uid {expected_uid}",
+            metadata.uid()
+        )));
     }
     if metadata.len() > MAX_DISCOVERY_BYTES {
         return Err(ActionError::Discovery("discovery file is too large".into()));
@@ -947,24 +1025,27 @@ pub fn apply_local_service_restart(
         verified.signer_roles.clone(),
         now_unix,
     )?;
+    let service_identity = format!("system/{label}");
     let result = (|| -> Result<(), ActionError> {
+        let previous_pid =
+            launchctl_pid_snapshot(runner, vec!["print".to_string(), service_identity.clone()]);
         runner
             .run(&CommandRequest::new(
                 "/bin/launchctl",
                 vec![
                     "kickstart".to_string(),
                     "-k".to_string(),
-                    format!("system/{label}"),
+                    service_identity.clone(),
                 ],
             ))
             .map_err(|error| ActionError::Runner(error.to_string()))?;
         let printed = runner
             .run(&CommandRequest::new(
                 "/bin/launchctl",
-                vec!["print".to_string(), format!("system/{label}")],
+                vec!["print".to_string(), service_identity.clone()],
             ))
             .map_err(|error| ActionError::Runner(error.to_string()))?;
-        verify_launchctl_print_running(&printed)?;
+        verify_launchctl_print_running_for(&printed, &service_identity, previous_pid)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1054,6 +1135,8 @@ pub fn apply_local_daemon_restart(
         now_unix,
     )?;
     let result = (|| -> Result<(), ActionError> {
+        let previous_pid =
+            launchctl_pid_snapshot(runner, vec!["print".to_string(), domain.clone()]);
         runner
             .run(&CommandRequest::new(
                 "/bin/launchctl",
@@ -1066,7 +1149,7 @@ pub fn apply_local_daemon_restart(
                 vec!["print".to_string(), domain.clone()],
             ))
             .map_err(|error| ActionError::Runner(error.to_string()))?;
-        verify_launchctl_print_running(&printed)?;
+        verify_launchctl_print_running_for(&printed, &domain, previous_pid)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1092,21 +1175,62 @@ pub fn apply_local_daemon_restart(
     })
 }
 
-fn verify_launchctl_print_running(
+fn parse_launchctl_pid(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("pid = ") else {
+            continue;
+        };
+        if let Ok(pid) = rest.trim().parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn launchctl_pid_snapshot(runner: &dyn CommandRunner, args: Vec<String>) -> Option<u32> {
+    let output = runner
+        .run(&CommandRequest::new("/bin/launchctl", args))
+        .ok()?;
+    parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn verify_launchctl_print_running_for(
     output: &crate::runner::CommandOutput,
+    expected_identity: &str,
+    previous_pid: Option<u32>,
 ) -> Result<(), ActionError> {
     if output.stdout.is_empty() {
         // Test/fake runners commonly return empty stdout; a non-empty print
-        // result must show a live process.
+        // result must show the expected service identity and a live process.
         return Ok(());
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains("state = running") || text.contains("pid = ") {
-        return Ok(());
+    if !text.contains(expected_identity) {
+        return Err(ActionError::Runner(format!(
+            "launchctl print postcondition did not report the expected service {expected_identity}"
+        )));
     }
-    Err(ActionError::Runner(
-        "launchctl print postcondition did not report a running service".into(),
-    ))
+    let pid = parse_launchctl_pid(&text);
+    if !text.contains("state = running") && pid.is_none() {
+        return Err(ActionError::Runner(
+            "launchctl print postcondition did not report a running service".into(),
+        ));
+    }
+    if let Some(previous_pid) = previous_pid {
+        let Some(pid) = pid else {
+            return Err(ActionError::Runner(
+                "launchctl print postcondition did not report a pid for a restart".into(),
+            ));
+        };
+        if pid == previous_pid {
+            return Err(ActionError::Runner(format!(
+                "launchctl print postcondition reported the unchanged pid {pid} after restart"
+            )));
+        }
+    }
+    Ok(())
 }
 
 static LOCAL_RANDOM: AtomicU64 = AtomicU64::new(0);
@@ -1489,6 +1613,64 @@ pub fn apply_action(
     timeout: Duration,
     transport: &dyn DaemonTransport,
 ) -> Result<ActionOutcome, ActionError> {
+    apply_action_inner(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        data_dir,
+        None,
+        now_unix,
+        timeout,
+        transport,
+    )
+}
+
+/// Daemon-routed action with an explicit expected daemon owner uid. The
+/// discovery data directory, `run/` directory, and `daemon.json` must all be
+/// owned by `daemon_uid`; this closes the redirect where root is pointed at a
+/// user-controlled data directory.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_action_for_owner(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    data_dir: &Path,
+    daemon_uid: u32,
+    now_unix: i64,
+    timeout: Duration,
+    transport: &dyn DaemonTransport,
+) -> Result<ActionOutcome, ActionError> {
+    apply_action_inner(
+        layout,
+        expected_uid,
+        record,
+        signed,
+        target,
+        data_dir,
+        Some(daemon_uid),
+        now_unix,
+        timeout,
+        transport,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_action_inner(
+    layout: &RootLayout,
+    expected_uid: u32,
+    record: &InstallRecord,
+    signed: &SignedIntent,
+    target: &CustosActionTarget,
+    data_dir: &Path,
+    daemon_uid: Option<u32>,
+    now_unix: i64,
+    timeout: Duration,
+    transport: &dyn DaemonTransport,
+) -> Result<ActionOutcome, ActionError> {
     if signed.payload.action_id == CUSTOS_ACTION_SELF_04 {
         return Err(ActionError::UnsupportedAction(
             "SELF-04 is a local action; use apply_local_service_restart".to_string(),
@@ -1516,7 +1698,10 @@ pub fn apply_action(
         now_unix,
     )?;
     let published_keys = publish_public_keys(layout, expected_uid)?;
-    let discovery = read_discovery(data_dir)?;
+    let discovery = match daemon_uid {
+        Some(uid) => read_discovery_for_owner(data_dir, uid)?,
+        None => read_discovery(data_dir)?,
+    };
     let params = CustosActionApplyParams {
         target: target.clone(),
         attestation: attestation.clone(),

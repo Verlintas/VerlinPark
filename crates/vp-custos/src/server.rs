@@ -1,8 +1,12 @@
-//! Read-only Custos admin server.
+//! Read-only Custos admin server plus local diagnostics generation.
 //!
-//! This first slice exposes only `status`, `health`, `charter`, and `ping` on a
-//! 0600 Unix-domain socket. There is no mutation method, token, TCP listener,
-//! or agent-facing surface.
+//! This slice exposes `status`, `health`, `charter`, and `ping` on a 0600
+//! Unix-domain socket. It also exposes `diagnostics.generate`, which writes
+//! local standard/forensic ZIP bundles into the user's diagnostics directory
+//! (owner-only 0600 files, 0700 directory). That method is the only
+//! mutating/disk-writing method; it is serialized and rate-limited, performs
+//! no network/upload/provider call, and never changes VerlinPark state. There
+//! is no other mutation method, token, TCP listener, or agent-facing surface.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +40,36 @@ use crate::vault::{self, VaultState};
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_REQUESTS_PER_CONNECTION: usize = 32;
+/// Minimum interval between diagnostics bundle generations. The generation
+/// lock is held for the whole run, so concurrent requests also serialize.
+const DIAGNOSTICS_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct DiagnosticsGate {
+    last_started: Mutex<Option<Instant>>,
+}
+
+impl DiagnosticsGate {
+    /// Serialize diagnostics generation and enforce a cooldown. The returned
+    /// guard must be held until generation completes. On rate limiting the
+    /// error is the approximate retry delay in seconds.
+    async fn acquire(
+        &self,
+        now: Instant,
+        cooldown: Duration,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, Option<Instant>>, u64> {
+        let mut guard = self.last_started.lock().await;
+        if let Some(previous) = *guard {
+            let elapsed = now.saturating_duration_since(previous);
+            if elapsed < cooldown {
+                let retry_secs = cooldown.saturating_sub(elapsed).as_secs().max(1);
+                return Err(retry_secs);
+            }
+        }
+        *guard = Some(now);
+        Ok(guard)
+    }
+}
 
 type VaultCache = Arc<Mutex<Option<(Instant, Option<VaultView>)>>>;
 
@@ -100,6 +134,7 @@ struct AppState {
     cache: Arc<Mutex<Option<(Instant, ProbeReport)>>>,
     process_cache: ProcessCache,
     vault_cache: VaultCache,
+    diagnostics_gate: Arc<DiagnosticsGate>,
 }
 
 pub async fn run(config: ServerConfig) -> Result<()> {
@@ -139,6 +174,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         cache: Arc::new(Mutex::new(None)),
         process_cache: ProcessCache::new(),
         vault_cache: Arc::new(Mutex::new(None)),
+        diagnostics_gate: Arc::new(DiagnosticsGate::default()),
     };
     if let Err(error) = audit::append(
         &config.data_dir,
@@ -409,6 +445,22 @@ async fn dispatch(state: &AppState, request: RpcRequest) -> RpcResponse {
             serde_json::to_value(charter::view(state.observe_only)).unwrap_or(Value::Null),
         ),
         "diagnostics.generate" => {
+            let _generation_guard = match state
+                .diagnostics_gate
+                .acquire(Instant::now(), DIAGNOSTICS_COOLDOWN)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(retry_secs) => {
+                    return RpcResponse::error(
+                        request.id,
+                        "DIAGNOSTICS_RATE_LIMITED",
+                        format!(
+                            "diagnostics generation is rate limited; retry in about {retry_secs}s"
+                        ),
+                    );
+                }
+            };
             let data_dir = state.data_dir.clone();
             match tokio::task::spawn_blocking(move || {
                 diagnostics::generate(&data_dir, BundleMode::Both)
@@ -912,6 +964,43 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let config = ServerConfig::new(dir.path().to_path_buf(), CustosRole::Core, true);
         assert!(config.socket_path.ends_with("custos/custos.sock"));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_gate_serializes_and_rate_limits() {
+        let gate = Arc::new(DiagnosticsGate::default());
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(30);
+        let first = gate.acquire(base, cooldown).await.expect("first allowed");
+        drop(first);
+        let retry = gate
+            .acquire(base + Duration::from_secs(1), cooldown)
+            .await
+            .expect_err("second within cooldown rejected");
+        assert_eq!(retry, 29);
+        // A concurrent request waits for the in-flight guard and then sees the
+        // same cooldown rather than starting a second generation.
+        let in_flight = gate
+            .acquire(base + Duration::from_secs(31), cooldown)
+            .await
+            .expect("after cooldown allowed");
+        let waiter_gate = gate.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_gate
+                .acquire(base + Duration::from_secs(32), cooldown)
+                .await
+                .map(|_| ())
+        });
+        tokio::task::yield_now().await;
+        drop(in_flight);
+        let waiter_result = waiter.await.unwrap();
+        assert_eq!(waiter_result, Err(29));
+        // A fresh acquisition after a longer interval succeeds.
+        assert!(
+            gate.acquire(base + Duration::from_secs(62), cooldown)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

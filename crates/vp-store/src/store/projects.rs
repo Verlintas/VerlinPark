@@ -73,7 +73,11 @@ impl Store {
         if exists.is_none() {
             return Err(anyhow!("project not found: {project_id}"));
         }
-        let child_counts = project_child_counts(&conn, project_id)?;
+        // Project configuration/policy rows are not session work and must not
+        // block removing an otherwise empty project. Delete them atomically
+        // with the project row only after the work guard passes.
+        let configured_tables = project_config_tables(&conn)?;
+        let child_counts = project_child_counts_excluding(&conn, project_id, &configured_tables)?;
         if !child_counts.is_empty() {
             let summary = child_counts
                 .iter()
@@ -84,7 +88,15 @@ impl Store {
                 "project still has project-scoped rows ({summary}); remove or archive that work before removing the project"
             ));
         }
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        let tx = conn.unchecked_transaction()?;
+        for table in &configured_tables {
+            tx.execute(
+                &format!("DELETE FROM \"{table}\" WHERE project_id = ?1"),
+                params![project_id],
+            )?;
+        }
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        tx.commit()?;
         drop(conn);
         if self.list_projects()?.is_empty() {
             let path = self.data_dir.join("projects.jsonl");
@@ -297,129 +309,92 @@ impl Store {
             .manifest_lock
             .lock()
             .map_err(|_| anyhow!("project manifest mutex poisoned"))?;
-        let mut line_buffer = Vec::new();
+        // Refresh derived performance on the live connection first; the
+        // manifest itself is then captured from one read-only SQLite snapshot
+        // (ST-19) so concurrent writers cannot interleave across the ~40 reads.
+        let mut projects_with_policies = Vec::with_capacity(projects.len());
         for project in projects {
             let retirement_policy =
                 crate::store::employment::get_retirement_policy(self, &project.id)?.policy;
-            // The performance projection is derived. Refresh it before
-            // recording the manifest so the snapshot is evidence-current rather
-            // than a stale read of the last explicit replay.
             crate::store::employment::rebuild_agent_performance(
                 self,
                 &project.id,
                 retirement_policy.lookback_days,
                 OffsetDateTime::now_utc(),
             )?;
-            let (team_templates, project_team_templates, team_template_events) =
-                crate::store::team_template::manifest_records(self, &project.id)?;
-            let (run_policy, run_policy_updated_at) =
-                self.get_project_run_policy_record(&project.id)?;
-            let (custos_policy, custos_policy_updated_at) =
-                self.get_project_custos_policy_record(&project.id)?;
-            let snapshot = ProjectManifestSnapshot {
-                version: PROJECT_MANIFEST_VERSION,
-                truncated: false,
-                recorded_at: now_rfc3339(),
-                shell_policy: self.get_shell_policy(&project.id)?,
-                contract_policy: self.get_contract_policy(&project.id)?,
-                agent_identity_policy: self.get_agent_identity_policy(&project.id)?,
-                agent_identities: self.list_agent_identities(&project.id, None, None)?,
-                agent_identity_events: self
-                    .list_agent_identity_events_for_project(&project.id, None)?,
-                session_agent_assignments: self.list_agent_assignments_for_replay(&project.id)?,
-                agent_inbox: self.list_agent_inbox_for_replay(&project.id)?,
-                agent_coordination_events: self
-                    .list_agent_coordination_events_for_project(&project.id, None)?,
-                agent_workspaces: self.list_agent_workspaces_for_replay(&project.id)?,
-                session_worker_workspaces: self.list_session_workspaces_for_replay(&project.id)?,
-                agent_workspace_events: self
-                    .list_agent_workspace_events_for_project(&project.id, None)?,
-                agent_memories: crate::store::identity_memory::list_agent_memories_for_replay(
-                    self,
-                    &project.id,
-                )?,
-                agent_memory_events:
-                    crate::store::identity_memory::list_agent_memory_events_for_project(
-                        self,
-                        &project.id,
-                        None,
-                    )?,
-                agent_retirement_policy: retirement_policy,
-                agent_retirement_proposals:
-                    crate::store::employment::list_retirement_proposals_for_replay(
-                        self,
-                        &project.id,
-                    )?,
-                agent_employment_events: crate::store::employment::list_employment_events(
-                    self,
-                    &project.id,
-                    None,
-                )?,
-                agent_performance: crate::store::employment::list_agent_performance(
-                    self,
-                    &project.id,
-                    None,
-                )?,
-                agent_hire_requests: crate::store::employment::list_hire_requests_for_replay(
-                    self,
-                    &project.id,
-                )?,
-                team_templates,
-                project_team_templates,
-                team_template_events,
-                effect_policy: self.get_effect_policy(&project.id)?,
-                gate_policy: self.get_gate_policy(&project.id)?,
-                otel_policy: self.get_otel_policy(&project.id)?,
-                policy_snapshots: self.list_policy_snapshots(&project.id, 10_000)?,
-                mcp_tool_pins: self.list_mcp_tool_pins(&project.id, None)?,
-                cache_policy: self.get_cache_policy(&project.id)?,
-                execution_host: self.get_execution_host(&project.id)?,
-                remote_integration_policy: self.get_remote_integration_policy(&project.id)?,
-                remote_test_policy: self.get_remote_test_policy(&project.id)?,
-                remote_bootstrap_records: self.list_remote_bootstrap_records(&project.id)?,
-                integration_policy: self.get_integration_policy(&project.id)?,
-                gui_policy: self.get_gui_policy(&project.id)?,
-                artifact_policy: self.get_artifact_policy(&project.id)?,
-                tool_output_policy: self.get_tool_output_policy(&project.id)?,
-                test_cache_policy: self.get_test_cache_policy(&project.id)?,
-                mailbox_policy: self.get_mailbox_policy(&project.id)?,
-                worktree_policy: self.get_worktree_policy(&project.id)?,
-                checkpoint_policy: self.get_checkpoint_policy(&project.id)?,
-                context_checkpoint_policy: self.get_context_checkpoint_policy(&project.id)?,
-                process_policy: self.get_process_policy(&project.id)?,
-                preemption_policy: self.get_preemption_policy(&project.id)?,
-                auto_budget_policy: self.get_project_auto_budget_policy(&project.id)?,
-                project_auto_budget_events: self
-                    .list_project_auto_budget_events(&project.id, None)?,
-                budget: self.get_project_budget(&project.id)?,
-                task_scheduler_policy: self.get_task_scheduler_policy(&project.id)?,
-                scaling_policy: self.get_scaling_policy(&project.id)?,
-                session_run_policy: self.get_session_run_policy(&project.id)?,
-                run_policy: run_policy_updated_at.map(|_| run_policy),
-                custos_policy: custos_policy_updated_at.as_ref().map(|_| custos_policy),
-                custos_policy_updated_at,
-                memory_policy: self.get_memory_policy(&project.id)?,
-                source_embedding_policy: self.get_source_embedding_policy(&project.id)?,
-                source_retrieval_policy: self.get_source_retrieval_policy(&project.id)?,
-                orchestration_policy: self.get_orchestration_policy(&project.id)?,
-                critical_path_policy: self.get_critical_path_policy(&project.id)?,
-                approval_grants: self.list_approval_grants(&project.id)?,
-                approval_templates: self.list_approval_templates(&project.id)?,
-                attention_policy: self.get_attention_policy(&project.id)?,
-                approval_audit: self.list_approval_audit(&project.id, Some(100_000))?,
-                intake_tasks: self.list_intake_tasks(Some(&project.id), None, None)?,
-                programs: self.list_programs(Some(&project.id), None, None)?,
-                program_milestones: self.list_program_milestones_for_project(&project.id)?,
-                program_events: self.list_program_events_for_project(&project.id, None)?,
-                skills: self.list_skills(Some(&project.id), true)?,
-                project,
-            };
+            projects_with_policies.push((project, retirement_policy));
+        }
+        let snapshot_store = self.open_manifest_snapshot_store()?;
+        let mut line_buffer = Vec::new();
+        for (project, retirement_policy) in projects_with_policies {
+            let snapshot =
+                capture_project_manifest_snapshot(&snapshot_store, project, retirement_policy)?;
             serde_json::to_writer(&mut line_buffer, &snapshot)?;
             line_buffer.push(b'\n');
         }
+        drop(snapshot_store);
         write_project_manifest_atomic(&self.data_dir, &line_buffer, preserve_previous)
             .with_context(|| format!("writing project manifest {}", path.display()))?;
         Ok(())
+    }
+
+    /// Record a manifest snapshot for one project without rebuilding/reading
+    /// every other project's history (ST-19). Other projects keep their latest
+    /// existing manifest snapshot. The captured target snapshot is read from a
+    /// single SQLite read snapshot.
+    pub fn record_project_manifest_for_project(&self, project_id: &str) -> Result<()> {
+        let _guard = self
+            .manifest_lock
+            .lock()
+            .map_err(|_| anyhow!("project manifest mutex poisoned"))?;
+        let project = self
+            .get_project(project_id)?
+            .ok_or_else(|| anyhow!("project not found: {project_id}"))?;
+        let retirement_policy =
+            crate::store::employment::get_retirement_policy(self, project_id)?.policy;
+        crate::store::employment::rebuild_agent_performance(
+            self,
+            project_id,
+            retirement_policy.lookback_days,
+            OffsetDateTime::now_utc(),
+        )?;
+        let mut snapshots = read_project_manifest(&self.data_dir)?;
+        let snapshot_store = self.open_manifest_snapshot_store()?;
+        let snapshot =
+            capture_project_manifest_snapshot(&snapshot_store, project, retirement_policy)?;
+        drop(snapshot_store);
+        snapshots.retain(|existing| existing.project.id != project_id);
+        snapshots.push(snapshot);
+        snapshots.sort_by(|left, right| left.project.created_at.cmp(&right.project.created_at));
+        let mut line_buffer = Vec::new();
+        for snapshot in &snapshots {
+            serde_json::to_writer(&mut line_buffer, snapshot)?;
+            line_buffer.push(b'\n');
+        }
+        let path = self.data_dir.join("projects.jsonl");
+        write_project_manifest_atomic(&self.data_dir, &line_buffer, true)
+            .with_context(|| format!("writing project manifest {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Open a read-only connection with an open read transaction. All queries
+    /// through the returned `Store` see one consistent WAL snapshot.
+    fn open_manifest_snapshot_store(&self) -> Result<Store> {
+        let db_path = self.data_dir.join("verlinpark.db");
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| {
+                format!("opening manifest snapshot connection {}", db_path.display())
+            })?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch("BEGIN")?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+            data_dir: self.data_dir.clone(),
+            mirror_lock: self.mirror_lock.clone(),
+            receipt_mirror_lock: self.receipt_mirror_lock.clone(),
+            manifest_lock: self.manifest_lock.clone(),
+            daemon_identity: self.daemon_identity.clone(),
+        })
     }
 
     pub fn insert_project_snapshot(&self, project: &Project) -> Result<()> {
@@ -668,6 +643,112 @@ impl Store {
     }
 }
 
+fn capture_project_manifest_snapshot(
+    store: &Store,
+    project: Project,
+    retirement_policy: vp_protocol::types::AgentRetirementPolicy,
+) -> Result<ProjectManifestSnapshot> {
+    let (team_templates, project_team_templates, team_template_events) =
+        crate::store::team_template::manifest_records(store, &project.id)?;
+    let (run_policy, run_policy_updated_at) = store.get_project_run_policy_record(&project.id)?;
+    let (custos_policy, custos_policy_updated_at) =
+        store.get_project_custos_policy_record(&project.id)?;
+    let snapshot = ProjectManifestSnapshot {
+        version: PROJECT_MANIFEST_VERSION,
+        truncated: false,
+        recorded_at: now_rfc3339(),
+        shell_policy: store.get_shell_policy(&project.id)?,
+        contract_policy: store.get_contract_policy(&project.id)?,
+        agent_identity_policy: store.get_agent_identity_policy(&project.id)?,
+        agent_identities: store.list_agent_identities(&project.id, None, None)?,
+        agent_identity_events: store.list_agent_identity_events_for_project(&project.id, None)?,
+        session_agent_assignments: store.list_agent_assignments_for_replay(&project.id)?,
+        agent_inbox: store.list_agent_inbox_for_replay(&project.id)?,
+        agent_coordination_events: store
+            .list_agent_coordination_events_for_project(&project.id, None)?,
+        agent_workspaces: store.list_agent_workspaces_for_replay(&project.id)?,
+        session_worker_workspaces: store.list_session_workspaces_for_replay(&project.id)?,
+        agent_workspace_events: store.list_agent_workspace_events_for_project(&project.id, None)?,
+        agent_memories: crate::store::identity_memory::list_agent_memories_for_replay(
+            store,
+            &project.id,
+        )?,
+        agent_memory_events: crate::store::identity_memory::list_agent_memory_events_for_project(
+            store,
+            &project.id,
+            None,
+        )?,
+        agent_retirement_policy: retirement_policy,
+        agent_retirement_proposals: crate::store::employment::list_retirement_proposals_for_replay(
+            store,
+            &project.id,
+        )?,
+        agent_employment_events: crate::store::employment::list_employment_events(
+            store,
+            &project.id,
+            None,
+        )?,
+        agent_performance: crate::store::employment::list_agent_performance(
+            store,
+            &project.id,
+            None,
+        )?,
+        agent_hire_requests: crate::store::employment::list_hire_requests_for_replay(
+            store,
+            &project.id,
+        )?,
+        team_templates,
+        project_team_templates,
+        team_template_events,
+        effect_policy: store.get_effect_policy(&project.id)?,
+        gate_policy: store.get_gate_policy(&project.id)?,
+        otel_policy: store.get_otel_policy(&project.id)?,
+        policy_snapshots: store.list_policy_snapshots(&project.id, 10_000)?,
+        mcp_tool_pins: store.list_mcp_tool_pins(&project.id, None)?,
+        cache_policy: store.get_cache_policy(&project.id)?,
+        execution_host: store.get_execution_host(&project.id)?,
+        remote_integration_policy: store.get_remote_integration_policy(&project.id)?,
+        remote_test_policy: store.get_remote_test_policy(&project.id)?,
+        remote_bootstrap_records: store.list_remote_bootstrap_records(&project.id)?,
+        integration_policy: store.get_integration_policy(&project.id)?,
+        gui_policy: store.get_gui_policy(&project.id)?,
+        artifact_policy: store.get_artifact_policy(&project.id)?,
+        tool_output_policy: store.get_tool_output_policy(&project.id)?,
+        test_cache_policy: store.get_test_cache_policy(&project.id)?,
+        mailbox_policy: store.get_mailbox_policy(&project.id)?,
+        worktree_policy: store.get_worktree_policy(&project.id)?,
+        checkpoint_policy: store.get_checkpoint_policy(&project.id)?,
+        context_checkpoint_policy: store.get_context_checkpoint_policy(&project.id)?,
+        process_policy: store.get_process_policy(&project.id)?,
+        preemption_policy: store.get_preemption_policy(&project.id)?,
+        auto_budget_policy: store.get_project_auto_budget_policy(&project.id)?,
+        project_auto_budget_events: store.list_project_auto_budget_events(&project.id, None)?,
+        budget: store.get_project_budget(&project.id)?,
+        task_scheduler_policy: store.get_task_scheduler_policy(&project.id)?,
+        scaling_policy: store.get_scaling_policy(&project.id)?,
+        session_run_policy: store.get_session_run_policy(&project.id)?,
+        run_policy: run_policy_updated_at.map(|_| run_policy),
+        custos_policy: custos_policy_updated_at.as_ref().map(|_| custos_policy),
+        custos_policy_updated_at,
+        memory_policy: store.get_memory_policy(&project.id)?,
+        source_embedding_policy: store.get_source_embedding_policy(&project.id)?,
+        source_retrieval_policy: store.get_source_retrieval_policy(&project.id)?,
+        orchestration_policy: store.get_orchestration_policy(&project.id)?,
+        critical_path_policy: store.get_critical_path_policy(&project.id)?,
+        approval_grants: store.list_approval_grants(&project.id)?,
+        approval_templates: store.list_approval_templates(&project.id)?,
+        attention_policy: store.get_attention_policy(&project.id)?,
+        approval_audit: store.list_approval_audit(&project.id, Some(100_000))?,
+        intake_tasks: store.list_intake_tasks(Some(&project.id), None, None)?,
+        programs: store.list_programs(Some(&project.id), None, None)?,
+        program_milestones: store.list_program_milestones_for_project(&project.id)?,
+        program_events: store.list_program_events_for_project(&project.id, None)?,
+        skills: store.list_skills(Some(&project.id), true)?,
+        project,
+    };
+    Ok(snapshot)
+}
+
 /// Write the complete manifest through a private temp file and an atomic
 /// rename. A crash can leave the previous complete manifest or the new one,
 /// never a half-written line. The previous snapshot is preserved as
@@ -735,7 +816,39 @@ fn write_project_manifest_atomic(
 /// Count rows in every project-scoped table that would be cascade-deleted with
 /// the project row. This keeps `remove_project` an empty-project recovery path
 /// instead of a silent knowledge/evidence purge (ST-8).
-fn project_child_counts(conn: &Connection, project_id: &str) -> Result<Vec<(String, i64)>> {
+/// Project-scoped configuration/policy tables. These are not session work or
+/// evidence; removing an otherwise empty project must delete them instead of
+/// reporting them as unremovable child rows (ST-8).
+fn project_config_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'
+         ORDER BY name ASC",
+    )?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tables
+        .into_iter()
+        .filter(|table| {
+            table.ends_with("_policies")
+                || matches!(
+                    table.as_str(),
+                    "project_execution_hosts" | "project_budgets" | "project_auto_budget_events"
+                )
+        })
+        .collect())
+}
+
+fn project_child_counts_excluding(
+    conn: &Connection,
+    project_id: &str,
+    excluded: &[String],
+) -> Result<Vec<(String, i64)>> {
+    let excluded = excluded
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>();
     let mut table_statement = conn.prepare(
         "SELECT name FROM sqlite_master
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'
@@ -747,6 +860,9 @@ fn project_child_counts(conn: &Connection, project_id: &str) -> Result<Vec<(Stri
     drop(table_statement);
     let mut non_empty = Vec::new();
     for table in tables {
+        if excluded.contains(table.as_str()) {
+            continue;
+        }
         let has_project_id = {
             let mut info = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
             let columns = info

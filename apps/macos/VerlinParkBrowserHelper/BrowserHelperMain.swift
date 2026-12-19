@@ -20,38 +20,6 @@ import CryptoKit
 import Foundation
 import WebKit
 
-private let protocolVersion = "1"
-private let maxConsoleEntries = 300
-private let maxConsoleEntryBytes = 4096
-private let maxSnapshotNodes = 1200
-private let maxSnapshotTextChars = 24000
-private let maxGenericTextChars = 16000
-
-private func canonicalPath(_ path: String) -> String {
-    guard let resolved = realpath(path, nil) else { return path }
-    defer { free(resolved) }
-    return String(cString: resolved)
-}
-
-struct HelperError: Error {
-    let code: String
-    let message: String
-}
-
-extension HelperError {
-    static func invalid(_ message: String) -> HelperError {
-        HelperError(code: "INVALID_ARGUMENT", message: message)
-    }
-
-    static func denied(_ message: String) -> HelperError {
-        HelperError(code: "URL_DENIED", message: message)
-    }
-
-    static func timeout(_ message: String) -> HelperError {
-        HelperError(code: "TIMEOUT", message: message)
-    }
-}
-
 final class LineWriter {
     private let lock = NSLock()
     private let handle = FileHandle.standardOutput
@@ -72,45 +40,6 @@ final class LineWriter {
         } catch {
             // stdout is gone; the daemon will observe the closed pipe.
         }
-    }
-}
-
-final class ConsoleRing {
-    struct Entry {
-        let level: String
-        let text: String
-        let at: String
-    }
-
-    private var entries: [Entry] = []
-    private var dropped = 0
-
-    func append(level: String, text: String) {
-        let text = String(text.prefix(maxConsoleEntryBytes))
-        entries.append(
-            Entry(
-                level: String(level.prefix(20)),
-                text: text,
-                at: ISO8601DateFormatter().string(from: Date())
-            )
-        )
-        while entries.count > maxConsoleEntries {
-            entries.removeFirst()
-            dropped += 1
-        }
-    }
-
-    func snapshot(clear: Bool) -> [String: Any] {
-        let payload: [String: Any] = [
-            "entries": entries.map { ["level": $0.level, "text": $0.text, "at": $0.at] },
-            "count": entries.count,
-            "dropped": dropped,
-        ]
-        if clear {
-            entries.removeAll()
-            dropped = 0
-        }
-        return payload
     }
 }
 
@@ -202,26 +131,19 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     func handle(_ line: Data) {
-        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-            writer.send([
-                "id": "?",
-                "ok": false,
-                "error": ["code": "PROTOCOL_ERROR", "message": "request is not a JSON object"],
-            ])
-            return
-        }
-        let id = object["id"] as? String ?? "?"
-        guard let action = object["action"] as? String else {
-            respond(id: id, error: HelperError.invalid("action is required"))
-            return
-        }
-        let params = object["params"] as? [String: Any] ?? [:]
-        do {
-            try dispatch(id: id, action: action, params: params)
-        } catch let error as HelperError {
-            respond(id: id, error: error)
-        } catch {
-            respond(id: id, error: HelperError(code: "INTERNAL", message: "\(error)"))
+        let decoded = BrowserProtocol.decode(line)
+        switch decoded.result {
+        case let .failure(error):
+            respond(id: decoded.id, error: error)
+        case let .success(request):
+            let id = request.id
+            do {
+                try dispatch(id: id, action: request.action, params: request.params)
+            } catch let error as HelperError {
+                respond(id: id, error: error)
+            } catch {
+                respond(id: id, error: HelperError(code: "INTERNAL", message: "\(error)"))
+            }
         }
     }
 
@@ -338,7 +260,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             evaluateAsync(id: id, script: script, arguments: [:]) { [weak self] result in
                 switch result {
                 case let .success(value):
-                    self?.respond(id: id, result: ["value": Self.jsonSafe(value)])
+                    self?.respond(id: id, result: ["value": BrowserJSON.safe(value)])
                 case let .failure(error):
                     self?.respond(id: id, error: error)
                 }
@@ -485,7 +407,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     private func respond(id: String, result: [String: Any]) {
-        let safe = Self.jsonSafe(result)
+        let safe = BrowserJSON.safe(result)
         writer.send([
             "id": id,
             "ok": true,
@@ -501,69 +423,8 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         ])
     }
 
-    private static func jsonSafe(_ value: Any) -> Any {
-        switch value {
-        case let value as [String: Any]:
-            value.mapValues { jsonSafe($0) }
-        case let value as [Any]:
-            value.map { jsonSafe($0) }
-        case let value as NSNumber:
-            if value.doubleValue.isFinite {
-                value
-            } else {
-                String(describing: value)
-            }
-        case let value as String:
-            String(value.prefix(maxGenericTextChars))
-        case is NSNull:
-            NSNull()
-        default:
-            String(describing: value)
-        }
-    }
-
     private func validate(url raw: String) throws -> URL {
-        let raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, let url = URL(string: raw) else {
-            throw HelperError.denied("invalid URL")
-        }
-        if url.absoluteString == "about:blank" {
-            return url
-        }
-        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            guard url.user == nil, url.password == nil else {
-                throw HelperError.denied("URL credentials are not allowed")
-            }
-            guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-                  ["localhost", "127.0.0.1", "::1"].contains(host)
-            else {
-                throw HelperError.denied("only localhost HTTP(S) URLs are allowed")
-            }
-            return url
-        }
-        if url.isFileURL {
-            guard let worktree else {
-                throw HelperError.denied("file URLs are not allowed without a worktree")
-            }
-            let standardized = URL(fileURLWithPath: canonicalPath(url.path))
-            let root = URL(fileURLWithPath: canonicalPath(worktree.path))
-            guard standardized.path == root.path || standardized.path.hasPrefix(root.path + "/") else {
-                throw HelperError.denied("file URL leaves the worktree")
-            }
-            if standardized.pathComponents.contains(where: {
-                $0.caseInsensitiveCompare(".git") == .orderedSame
-            }) {
-                throw HelperError.denied("file URL points into Git metadata")
-            }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDirectory),
-                  !isDirectory.boolValue
-            else {
-                throw HelperError.denied("file URL is not a regular file")
-            }
-            return URL(fileURLWithPath: standardized.path)
-        }
-        throw HelperError.denied("unsupported URL scheme")
+        try BrowserURLPolicy.validate(raw: raw, worktree: worktree)
     }
 
     // MARK: - WKNavigationDelegate

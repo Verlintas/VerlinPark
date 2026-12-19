@@ -19,7 +19,7 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 echo "==> building release binaries"
-cargo build --release -p vp-daemon -p vp-cli -p vp-remote-agent -p vp-custos
+cargo build --release --locked -p vp-daemon -p vp-cli -p vp-remote-agent -p vp-custos
 
 echo "==> building release app"
 (
@@ -69,6 +69,11 @@ if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$HELPER_DIR/vp-remote-agent"
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$HELPER_DIR/custosd"
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$HELPER_DIR/custos"
+  for helper in VerlinParkBrowserHelper VerlinParkComputerHelper; do
+    if [[ -x "$HELPER_DIR/$helper" ]]; then
+      codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$HELPER_DIR/$helper"
+    fi
+  done
   codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP"
   SIGNED=1
@@ -78,6 +83,11 @@ else
   codesign --force --sign - "$HELPER_DIR/vp-remote-agent"
   codesign --force --sign - "$HELPER_DIR/custosd"
   codesign --force --sign - "$HELPER_DIR/custos"
+  for helper in VerlinParkBrowserHelper VerlinParkComputerHelper; do
+    if [[ -x "$HELPER_DIR/$helper" ]]; then
+      codesign --force --sign - "$HELPER_DIR/$helper"
+    fi
+  done
   codesign --force --deep --sign - "$APP"
 fi
 

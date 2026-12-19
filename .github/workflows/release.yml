@@ -9,12 +9,31 @@ permissions:
   contents: write
 
 jobs:
-  dmg:
+  quality-gate:
     runs-on: macos-15-arm64
-    timeout-minutes: 45
+    timeout-minutes: 75
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen swiftformat just
+      - name: Release preflight (lint, tests, backup drill, harness, release binaries)
+        run: ./scripts/release-preflight.sh full
+
+  dmg:
+    needs: quality-gate
+    runs-on: macos-15-arm64
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - run: brew install xcodegen swiftformat just
       - name: Import Developer ID certificate (optional)
@@ -66,6 +85,8 @@ jobs:
           echo "VERLINPARK_NOTARY_PROFILE=$PROFILE" >> "$GITHUB_ENV"
           echo "VERLINPARK_NOTARIZED=1" >> "$GITHUB_ENV"
       - run: just package
+      - name: Verify DMG
+        run: ./scripts/verify-dmg.sh
       - name: Generate Homebrew cask
         run: scripts/generate-homebrew-cask.sh "$GITHUB_REF_NAME"
       - name: Publish Homebrew tap (optional)

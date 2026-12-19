@@ -264,6 +264,68 @@ impl Store {
         self.receipt_mirror_dir().join("manifest.json")
     }
 
+    fn receipt_mirror_error(&self) -> PathBuf {
+        self.receipt_mirror_dir().join("mirror.error")
+    }
+
+    fn record_receipt_mirror_failure(&self, intent_id: &str, error: &str) {
+        let path = self.receipt_mirror_error();
+        let write = (|| -> Result<()> {
+            self.ensure_receipt_mirror_dir()?;
+            if let Ok(metadata) = fs::symlink_metadata(&path)
+                && (metadata.file_type().is_symlink() || !metadata.file_type().is_file())
+            {
+                bail!("receipt mirror error marker path is unsafe");
+            }
+            let payload = serde_json::json!({
+                "intent_id": intent_id,
+                "error": error.chars().take(512).collect::<String>(),
+                "recorded_at": vp_protocol::now_rfc3339(),
+            });
+            fs::write(&path, serde_json::to_vec(&payload)?)?;
+            crate::paths::ensure_private_file(&path)?;
+            Ok(())
+        })();
+        if let Err(marker_error) = write {
+            tracing::error!(
+                %marker_error,
+                intent_id,
+                "failed to write CUSTOS receipt mirror error marker"
+            );
+        }
+    }
+
+    fn clear_receipt_mirror_failure(&self) {
+        let path = self.receipt_mirror_error();
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to clear CUSTOS receipt mirror error marker");
+        }
+    }
+
+    fn receipt_mirror_failure_issue(&self) -> Option<String> {
+        let path = self.receipt_mirror_error();
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Some("receipt mirror append failure marker is not a regular file".to_string());
+        }
+        let detail = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "unreadable marker".to_string());
+        Some(format!(
+            "previous receipt mirror append failed ({}); reconcile or verify the mirror",
+            detail.chars().take(200).collect::<String>()
+        ))
+    }
+
     fn imported_bundles_dir(&self) -> PathBuf {
         self.receipt_mirror_dir().join("imported")
     }
@@ -633,6 +695,7 @@ impl Store {
         let (project_id, scope) = match self.custos_receipt_scope(receipt) {
             Ok(value) => value,
             Err(error) => {
+                self.record_receipt_mirror_failure(&receipt.intent_id, &format!("{error:#}"));
                 tracing::warn!(%error, intent_id = %receipt.intent_id, "failed to resolve CUSTOS receipt scope for mirror");
                 return;
             }
@@ -640,6 +703,7 @@ impl Store {
         let content_sha256 = match receipt_content_hash(receipt) {
             Ok(content_sha256) => content_sha256,
             Err(error) => {
+                self.record_receipt_mirror_failure(&receipt.intent_id, &format!("{error:#}"));
                 tracing::warn!(%error, intent_id = %receipt.intent_id, "failed to hash CUSTOS receipt for mirror");
                 return;
             }
@@ -669,10 +733,16 @@ impl Store {
             // repaired from the committed row. This is best-effort; the next
             // startup reconcile performs the same repair.
             if let Err(error) = self.reconcile_custos_receipt_mirror() {
+                self.record_receipt_mirror_failure(&receipt.intent_id, &format!("{error:#}"));
                 tracing::warn!(%error, "failed to reconcile CUSTOS receipt mirror after append failure");
             } else if let Err(error) = self.append_receipt_mirror_record(body) {
+                self.record_receipt_mirror_failure(&receipt.intent_id, &format!("{error:#}"));
                 tracing::warn!(%error, intent_id = %receipt.intent_id, "failed to append CUSTOS receipt mirror after reconcile");
+            } else {
+                self.clear_receipt_mirror_failure();
             }
+        } else {
+            self.clear_receipt_mirror_failure();
         }
     }
 
@@ -805,6 +875,10 @@ impl Store {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let db = self.read_receipt_db_state().unwrap_or_default();
+                let mut issues = vec![error.to_string()];
+                if let Some(issue) = self.receipt_mirror_failure_issue() {
+                    issues.push(issue);
+                }
                 return Ok(CustosReceiptMirrorStatus {
                     mirror_present: self.receipt_mirror_log().exists(),
                     mirror_valid: false,
@@ -820,13 +894,16 @@ impl Store {
                         .filter(|tombstone| !tombstone.mirrored)
                         .count() as u64,
                     drift: 0,
-                    issues: vec![error.to_string()],
+                    issues,
                 });
             }
         };
         let db = self.read_receipt_db_state()?;
         let folded = Self::fold_receipt_mirror(&snapshot);
         let mut issues = Vec::new();
+        if let Some(issue) = self.receipt_mirror_failure_issue() {
+            issues.push(issue);
+        }
         if snapshot.manifest_stale {
             issues.push("mirror manifest is behind the record log".to_string());
         }
@@ -1014,6 +1091,7 @@ impl Store {
             )?;
         }
         drop(_guard);
+        self.clear_receipt_mirror_failure();
         self.custos_receipt_mirror_status()
     }
 
@@ -1638,6 +1716,34 @@ mod tests {
             postcondition: "daemon_safe_mode".to_string(),
             now_unix,
         }
+    }
+
+    #[test]
+    fn receipt_mirror_failure_marker_is_reported_and_cleared_by_reconcile() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store.record_receipt_mirror_failure("intent-failed", "disk full");
+        let marker = store.receipt_mirror_error();
+        assert!(marker.is_file(), "failure marker must be written");
+        let status = store.custos_receipt_mirror_status().unwrap();
+        assert!(
+            status
+                .issues
+                .iter()
+                .any(|issue| issue.contains("receipt mirror append failed")),
+            "{:?}",
+            status.issues
+        );
+        let reconciled = store.reconcile_custos_receipt_mirror().unwrap();
+        assert!(!marker.exists(), "successful reconcile clears the marker");
+        assert!(
+            !reconciled
+                .issues
+                .iter()
+                .any(|issue| issue.contains("receipt mirror append failed")),
+            "{:?}",
+            reconciled.issues
+        );
     }
 
     #[test]

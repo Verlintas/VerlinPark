@@ -43,7 +43,7 @@ APP="$MOUNT/VerlinPark.app"
   echo "DMG does not contain VerlinPark.app" >&2
   exit 1
 }
-for helper in verlinpadd custosd custos vp-remote-agent; do
+for helper in verlinpadd custosd custos vp-remote-agent VerlinParkBrowserHelper VerlinParkComputerHelper; do
   [[ -x "$APP/Contents/Helpers/$helper" ]] || {
     echo "missing executable helper: Contents/Helpers/$helper" >&2
     exit 1

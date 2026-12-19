@@ -5,27 +5,45 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     runs-on: macos-15-arm64
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Backup/restore drill
+        run: |
+          cargo build --locked -p vp-cli -p vp-daemon
+          ./scripts/backup-restore-drill.sh
+      - name: Scale/fault/prompt harness
+        run: |
+          cargo run --locked -q -p vp-cli -- bench scale
+          cargo run --locked -q -p vp-cli -- bench fault
+          cargo run --locked -q -p vp-cli -- bench prompt-audit --baseline docs/prompt-audit-baseline.json
 
   macos:
     runs-on: macos-15-arm64
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen swiftformat
-      - run: swiftformat --lint apps/macos/VerlinPark apps/macos/VerlinParkTests
+      - run: ./scripts/swiftformat.sh lint
+      - name: Check Package.resolved is tracked
+        run: |
+          test -f apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          git ls-files --error-unmatch \
+            apps/macos/VerlinPark.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
       - run: cd apps/macos && xcodegen generate
       - run: |
           cd apps/macos
@@ -36,4 +54,6 @@ jobs:
             -destination 'platform=macOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
+            -testLanguage en \
+            -testRegion US \
             test

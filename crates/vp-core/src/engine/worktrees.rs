@@ -653,6 +653,144 @@ impl Engine {
         Ok((scanned, removed, skipped, entries))
     }
 
+    /// Sweep stale verification checkouts under `<data>/verify`. Active sessions
+    /// and unexpired runtime leases are excluded; the scan/removal count is
+    /// bounded and the helper never follows symlinks.
+    pub async fn sweep_stale_verification_checkouts(&self, older_than_secs: u64) -> Result<usize> {
+        let store = self.store.clone();
+        let sessions = tokio::task::spawn_blocking(move || store.list_sessions(None)).await??;
+        let mut skip = std::collections::HashSet::new();
+        for session in sessions {
+            if crate::is_active_session_status(&session.status) {
+                skip.insert(session.id);
+            }
+        }
+        let now = time::OffsetDateTime::now_utc();
+        for lease in self.list_runtime_leases().await? {
+            let Some(session_id) = lease.session_id else {
+                continue;
+            };
+            let Ok(expires) = time::OffsetDateTime::parse(
+                &lease.expires_at,
+                &time::format_description::well_known::Rfc3339,
+            ) else {
+                continue;
+            };
+            if expires > now {
+                skip.insert(session_id);
+            }
+        }
+        let data_dir = self.store.data_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            worktree::sweep_stale_verification_checkouts(&data_dir, older_than_secs, &skip, 200)
+        })
+        .await?
+    }
+
+    /// Sweep orphan remote-integration temporary import refs, remote worktrees
+    /// and branches not referenced by a retryable queue row, and stale
+    /// downloaded bundles under `<data>/tmp/remote-bundles`. Only the private
+    /// `refs/verlinpark/remote/` and `verlinpark/<session>--remote-*` namespaces
+    /// are touched. Returns the number of removed artifacts.
+    pub async fn sweep_remote_integration_orphans(&self, stale_after_secs: u64) -> Result<usize> {
+        let store = self.store.clone();
+        let projects = tokio::task::spawn_blocking(move || store.list_projects()).await??;
+        let store = self.store.clone();
+        let sessions = tokio::task::spawn_blocking(move || store.list_sessions(None)).await??;
+        let store = self.store.clone();
+        let queue = tokio::task::spawn_blocking(move || store.list_all_merge_queue_entries(5_000))
+            .await??;
+        let session_project = sessions
+            .into_iter()
+            .map(|session| (session.id, session.project_id))
+            .collect::<std::collections::HashMap<String, String>>();
+        let mut protected_refs: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        let mut protected_branches: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        for entry in queue
+            .iter()
+            .filter(|entry| entry.source == vp_protocol::types::MERGE_SOURCE_REMOTE)
+        {
+            let Some(project_id) = session_project.get(&entry.session_id) else {
+                continue;
+            };
+            let keep = self
+                .get_remote_integration_policy(project_id)
+                .await
+                .map(|policy| policy.keep_import_refs)
+                .unwrap_or(true);
+            let retryable = entry.status != "merged";
+            if (keep || retryable)
+                && let Some(reference) = entry.imported_ref.as_ref()
+            {
+                protected_refs
+                    .entry(project_id.clone())
+                    .or_default()
+                    .insert(reference.clone());
+            }
+            if retryable {
+                protected_branches
+                    .entry(project_id.clone())
+                    .or_default()
+                    .insert(entry.branch.clone());
+            }
+        }
+        let data_dir = self.store.data_dir().to_path_buf();
+        let bundle_dir = data_dir.clone();
+        let mut removed = tokio::task::spawn_blocking(move || {
+            remote_integration::sweep_stale_remote_bundles(&bundle_dir, stale_after_secs, 200)
+        })
+        .await?
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "remote bundle orphan sweep failed");
+            0
+        });
+        for project in projects {
+            let root = PathBuf::from(&project.root);
+            let refs = protected_refs.remove(&project.id).unwrap_or_default();
+            let branches = protected_branches.remove(&project.id).unwrap_or_default();
+            let project_id = project.id.clone();
+            let project_root = root.clone();
+            let data_dir = data_dir.clone();
+            let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+                let mut removed = 0usize;
+                match remote_integration::sweep_orphan_import_refs(
+                    &project_root,
+                    &refs,
+                    stale_after_secs,
+                    200,
+                ) {
+                    Ok(count) => removed += count,
+                    Err(error) => {
+                        tracing::warn!(%error, project_id = %project_id, "orphan import ref sweep failed");
+                    }
+                }
+                match remote_integration::sweep_orphan_remote_worktrees(
+                    &project_root,
+                    &data_dir,
+                    &project_id,
+                    &branches,
+                    stale_after_secs,
+                    200,
+                ) {
+                    Ok(count) => removed += count,
+                    Err(error) => {
+                        tracing::warn!(%error, project_id = %project_id, "orphan remote worktree sweep failed");
+                    }
+                }
+                Ok(removed)
+            })
+            .await??;
+            removed += result;
+        }
+        Ok(removed)
+    }
+
     // ---------------------------------------------------------------------
     // Task contracts and intent authorization
     // ---------------------------------------------------------------------
@@ -872,5 +1010,125 @@ mod tests {
             "an active session's task worktrees are never swept: {:?}",
             active.entries
         );
+    }
+
+    #[tokio::test]
+    async fn verification_sweep_skips_active_sessions_and_removes_stale_orphans() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("verify-sweep".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id.clone(), "verify sweep".into(), None)
+            .await
+            .unwrap();
+        engine
+            .update_session_status(&session.id, "running")
+            .await
+            .unwrap();
+        let active = data.path().join("verify").join(&session.id).join("active");
+        let orphan = data.path().join("verify/orphan-session/stale");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&orphan).unwrap();
+        let removed = engine.sweep_stale_verification_checkouts(0).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(active.exists(), "active session checkout must be kept");
+        assert!(!orphan.exists(), "orphan checkout must be swept");
+    }
+
+    #[tokio::test]
+    async fn remote_orphan_sweep_protects_retryable_entries_and_cleans_merged_ones() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("remote-sweep".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id.clone(), "remote sweep".into(), None)
+            .await
+            .unwrap();
+        std::fs::write(repo.path().join("remote.txt"), "remote\n").unwrap();
+        crate::worktree::commit_all(repo.path(), "remote change").unwrap();
+        let head = crate::worktree::head_commit(repo.path()).unwrap();
+        let bundle_dir = TempDir::new().unwrap();
+        let bundle = bundle_dir.path().join("remote.bundle");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["bundle", "create", bundle.to_str().unwrap(), "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let imported = crate::remote_integration::import_bundle(
+            repo.path(),
+            &bundle,
+            &head,
+            None,
+            &session.id,
+            "import-1",
+            true,
+        )
+        .unwrap();
+        let worktree = crate::remote_integration::create_remote_worktree(
+            repo.path(),
+            data.path(),
+            &project.id,
+            &session.id,
+            "import-1",
+            &imported.imported_ref,
+        )
+        .unwrap();
+        let entry = engine
+            .enqueue_merge_with_source(
+                &session.id,
+                "remote-worker",
+                "Remote Worker",
+                Some("T1".into()),
+                &worktree.branch,
+                &head,
+                &head,
+                Some("remote".into()),
+                vp_protocol::types::MergeQueueSource::remote(
+                    "build.example.com",
+                    "main",
+                    "bundle-sha",
+                    imported.imported_ref.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let removed = engine.sweep_remote_integration_orphans(0).await.unwrap();
+        assert_eq!(removed, 0);
+        assert!(crate::remote_integration::import_ref_exists(
+            repo.path(),
+            &imported.imported_ref
+        ));
+        assert!(worktree.path.exists());
+        engine
+            .update_merge_queue_entry(&entry.id, "merged", Some("merged".into()))
+            .await
+            .unwrap();
+        let removed = engine.sweep_remote_integration_orphans(0).await.unwrap();
+        assert!(removed >= 2, "ref and worktree should be swept: {removed}");
+        assert!(!crate::remote_integration::import_ref_exists(
+            repo.path(),
+            &imported.imported_ref
+        ));
+        assert!(!worktree.path.exists());
     }
 }

@@ -20,7 +20,10 @@ use vp_protocol::types::{ContextCheckpoint, ContextStructuredState, Event};
 pub const MAX_CONTEXT_CHECKPOINT_SUMMARY_BYTES: usize =
     vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 /// Serialized structured state is authoritative task metadata, not a prompt
-/// transcript. Sixteen KiB is far above the practical plan-task fields.
+/// transcript. It shares the 8 MiB authoritative-text event cap
+/// (`AUTHORITATIVE_TEXT_MAX_BYTES`, currently 8 MiB), far above practical
+/// plan-task fields; oversized states are shrunk deterministically before the
+/// event is written.
 pub const MAX_CONTEXT_CHECKPOINT_STRUCTURED_BYTES: usize =
     vp_protocol::types::AUTHORITATIVE_TEXT_MAX_BYTES;
 pub const MAX_CONTEXT_CHECKPOINT_LABEL_CHARS: usize = 120;
@@ -176,12 +179,24 @@ pub(crate) fn truncate_at_char_boundary(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+/// Character-count cap for fields whose contract is expressed in characters
+/// (`*_CHARS`). Unlike `truncate_at_char_boundary`, CJK/emoji text is not
+/// truncated early by UTF-8 byte width.
+pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match value.char_indices().nth(max_chars) {
+        Some((byte_index, _)) => &value[..byte_index],
+        None => value,
+    }
+}
+
 /// Clamp one structured-state block to bounded, deterministic values. The
 /// model summary is advisory, but this block is authoritative for recovery, so
 /// truncation is explicit and stable rather than silent JSON loss.
 pub(crate) fn bound_structured_state(mut state: ContextStructuredState) -> ContextStructuredState {
-    state.goal =
-        truncate_at_char_boundary(state.goal.trim(), MAX_CONTEXT_CHECKPOINT_GOAL_CHARS).to_string();
+    state.goal = truncate_chars(state.goal.trim(), MAX_CONTEXT_CHECKPOINT_GOAL_CHARS).to_string();
     if let Some(task_id) = state.active_task_id.take() {
         let task_id = task_id.trim();
         state.active_task_id =
@@ -218,10 +233,10 @@ pub(crate) fn bound_structured_state(mut state: ContextStructuredState) -> Conte
     state
 }
 
-fn clamp_list(items: &mut Vec<String>, max_items: usize, max_chars: usize) {
+fn clamp_list(items: &mut Vec<String>, max_items: usize, max_bytes: usize) {
     items.truncate(max_items);
     for item in items.iter_mut() {
-        *item = truncate_at_char_boundary(item.trim(), max_chars).to_string();
+        *item = truncate_at_char_boundary(item.trim(), max_bytes).to_string();
     }
     items.retain(|item| !item.is_empty());
 }
@@ -262,7 +277,7 @@ fn shrink_structured_state(mut state: ContextStructuredState) -> Result<ContextS
 
 fn bound_label(label: &str, checkpoint_id: &str) -> String {
     let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
-    let label = truncate_at_char_boundary(&normalized, MAX_CONTEXT_CHECKPOINT_LABEL_CHARS);
+    let label = truncate_chars(&normalized, MAX_CONTEXT_CHECKPOINT_LABEL_CHARS);
     if label.trim().is_empty() {
         let suffix = checkpoint_id.chars().take(8).collect::<String>();
         format!("context checkpoint {suffix}")
@@ -339,8 +354,16 @@ pub(crate) fn bound_context_checkpoint(
         );
         checkpoint.structured_state = Some(shrink_structured_state(state)?);
     }
-    if checkpoint.created_at.trim().is_empty() {
+    let created_at = checkpoint.created_at.trim().to_string();
+    if created_at.is_empty() {
         checkpoint.created_at = vp_protocol::now_rfc3339();
+    } else {
+        if time::OffsetDateTime::parse(&created_at, &time::format_description::well_known::Rfc3339)
+            .is_err()
+        {
+            bail!("context checkpoint created_at must be a valid RFC3339 timestamp");
+        }
+        checkpoint.created_at = created_at;
     }
     Ok(checkpoint)
 }
@@ -400,12 +423,16 @@ pub(crate) fn checkpoints_from_events(events: &[Event]) -> Option<Vec<ContextChe
 
 /// RFC3339 strings are not lexicographically chronological when fractional
 /// digits vary in length (`…23.9Z` sorts after `…23.10Z`). Replay must use the
-/// same numeric ordering as the SQLite `julianday()` projection query.
-fn checkpoint_time_key(value: &str) -> (i128, &str) {
-    let nanos = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+/// same numeric ordering as the SQLite `julianday()` projection query:
+/// SQLite `julianday()` returns NULL for an invalid timestamp, which sorts
+/// before numeric values in the ascending oldest-first view (and SQLite's
+/// `DESC, id DESC` + reverse yields id ascending for all NULL rows). We match
+/// that by mapping invalid timestamps to `i128::MIN` and letting the id
+/// tie-break decide, without comparing the raw timestamp string.
+fn checkpoint_time_key(value: &str) -> i128 {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .map(|timestamp| timestamp.unix_timestamp_nanos())
-        .unwrap_or(i128::MIN);
-    (nanos, value)
+        .unwrap_or(i128::MIN)
 }
 
 pub(crate) fn context_checkpoints_match(
@@ -750,6 +777,81 @@ mod boundary_tests {
         }
         assert_eq!(truncate_at_char_boundary(value, value.len()), value);
         assert_eq!(truncate_at_char_boundary(value, value.len() + 1), value);
+    }
+
+    #[test]
+    fn char_limits_do_not_truncate_cjk_by_byte_width() {
+        let mut checkpoint = base_checkpoint();
+        checkpoint.label = "中".repeat(MAX_CONTEXT_CHECKPOINT_LABEL_CHARS + 10);
+        checkpoint.structured_state = Some(ContextStructuredState {
+            goal: "中".repeat(200),
+            ..ContextStructuredState::default()
+        });
+        let bounded = bound_context_checkpoint(checkpoint).unwrap();
+        assert_eq!(
+            bounded.label.chars().count(),
+            MAX_CONTEXT_CHECKPOINT_LABEL_CHARS
+        );
+        assert_eq!(
+            bounded
+                .structured_state
+                .as_ref()
+                .unwrap()
+                .goal
+                .chars()
+                .count(),
+            200
+        );
+        assert_eq!(truncate_chars(&"中".repeat(10), 4).chars().count(), 4);
+    }
+
+    #[test]
+    fn invalid_created_at_is_rejected_and_invalid_events_sort_deterministically() {
+        let mut checkpoint = base_checkpoint();
+        checkpoint.created_at = "not-a-timestamp".into();
+        assert!(
+            bound_context_checkpoint(checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("RFC3339")
+        );
+
+        let mut invalid_b = base_checkpoint();
+        invalid_b.id = "ctx-b".into();
+        invalid_b.created_at = "not-a-timestamp".into();
+        let mut invalid_a = base_checkpoint();
+        invalid_a.id = "ctx-a".into();
+        invalid_a.created_at = "also-not-a-timestamp".into();
+        let mut valid = base_checkpoint();
+        valid.id = "ctx-valid".into();
+        valid.created_at = "2026-11-11T00:00:01Z".into();
+        let events = vec![
+            Event {
+                session_id: "ses-1".into(),
+                seq: 1,
+                kind: CONTEXT_CHECKPOINT_CREATED_EVENT.into(),
+                payload: serde_json::to_value(&invalid_b).unwrap(),
+                created_at: "2026-11-11T00:00:01Z".into(),
+            },
+            Event {
+                session_id: "ses-1".into(),
+                seq: 2,
+                kind: CONTEXT_CHECKPOINT_CREATED_EVENT.into(),
+                payload: serde_json::to_value(&invalid_a).unwrap(),
+                created_at: "2026-11-11T00:00:02Z".into(),
+            },
+            Event {
+                session_id: "ses-1".into(),
+                seq: 3,
+                kind: CONTEXT_CHECKPOINT_CREATED_EVENT.into(),
+                payload: serde_json::to_value(&valid).unwrap(),
+                created_at: "2026-11-11T00:00:03Z".into(),
+            },
+        ];
+        let rows = checkpoints_from_events(&events).unwrap();
+        // Invalid timestamps share the lowest key; tie-break by id, then valid.
+        let ids = rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["ctx-a", "ctx-b", "ctx-valid"]);
     }
 
     #[test]

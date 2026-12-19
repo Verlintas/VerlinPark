@@ -391,9 +391,37 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
                 )?;
             }
             for record in &snapshot.team_templates {
-                if record.template.template_id != record.id {
+                if record.id.trim().is_empty() || record.template.template_id != record.id {
                     anyhow::bail!(
                         "team template {} body id does not match its record",
+                        record.id
+                    );
+                }
+                let recomputed =
+                    vp_protocol::types::compute_team_template_hash(&record.template).map_err(
+                        |error| {
+                            anyhow::anyhow!(
+                                "team template {} cannot be hashed: {error}",
+                                record.id
+                            )
+                        },
+                    )?;
+                if record.template.content_hash != record.content_hash
+                    || record.content_hash != recomputed
+                    || record.template.name != record.name
+                    || record.template.version != record.version
+                    || record.template.schema_version != record.schema_version
+                {
+                    anyhow::bail!(
+                        "team template {} metadata does not match its portable body or recomputed hash",
+                        record.id
+                    );
+                }
+                if record.template.schema_version
+                    != vp_protocol::types::TEAM_TEMPLATE_SCHEMA_VERSION
+                {
+                    anyhow::bail!(
+                        "team template {} has an unsupported schema",
                         record.id
                     );
                 }

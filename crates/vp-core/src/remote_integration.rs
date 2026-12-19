@@ -13,7 +13,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -182,10 +183,33 @@ pub fn validate_import_id(value: &str) -> Result<(), RemoteIntegrationFailure> {
     Ok(())
 }
 
-/// Temporary ref for one import. It includes the session id and a bounded
-/// import id so two sessions cannot collide and an operator can identify it.
-pub fn import_ref(session_id: &str, import_id: &str) -> Result<String, RemoteIntegrationFailure> {
-    validate_import_id(import_id)?;
+fn validate_safe_component(value: &str, what: &str) -> Result<(), RemoteIntegrationFailure> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 80 {
+        return Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("{what} must be 1..=80 characters"),
+        ));
+    }
+    if value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.starts_with('.')
+        || value.contains('/')
+        || value.contains('\\')
+        || !value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("{what} is not safe for a local path or temporary Git ref"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_session_id_component(session_id: &str) -> Result<String, RemoteIntegrationFailure> {
     let session = session_id.trim();
     if session.is_empty()
         || session.chars().count() > 80
@@ -198,6 +222,19 @@ pub fn import_ref(session_id: &str, import_id: &str) -> Result<String, RemoteInt
             "session id is not safe for a temporary Git ref",
         ));
     }
+    Ok(session.to_string())
+}
+
+pub fn validate_project_id_component(project_id: &str) -> Result<String, RemoteIntegrationFailure> {
+    validate_safe_component(project_id, "project id")?;
+    Ok(project_id.trim().to_string())
+}
+
+/// Temporary ref for one import. It includes the session id and a bounded
+/// import id so two sessions cannot collide and an operator can identify it.
+pub fn import_ref(session_id: &str, import_id: &str) -> Result<String, RemoteIntegrationFailure> {
+    validate_import_id(import_id)?;
+    let session = validate_session_id_component(session_id)?;
     Ok(format!("{REMOTE_IMPORT_REF_PREFIX}/{session}/{import_id}"))
 }
 
@@ -253,7 +290,164 @@ pub fn sha256_file(path: &Path) -> Result<String, RemoteIntegrationFailure> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
+const LOCAL_GIT_TIMEOUT_SECS: u64 = 60;
+const LOCAL_GIT_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const LOCAL_GIT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct BoundedGitOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+fn local_git_timeout() -> Duration {
+    let seconds = std::env::var("VERLINPARK_LOCAL_GIT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(LOCAL_GIT_TIMEOUT_SECS)
+        .clamp(5, 600);
+    Duration::from_secs(seconds)
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `process_group(0)` makes the child a process-group leader, so
+        // killing `-pid` targets the child and every descendant it spawned.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if bytes.len() < limit {
+                        let take = (limit - bytes.len()).min(count);
+                        bytes.extend_from_slice(&buffer[..take]);
+                        if take < count {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send((bytes, truncated));
+    });
+    receiver
+}
+
+fn receive_bounded_reader(
+    receiver: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    timeout: Duration,
+) -> Option<(Vec<u8>, bool)> {
+    receiver.recv_timeout(timeout).ok()
+}
+
+/// Run one local process with a timeout, process-group kill, and bounded
+/// stdout/stderr capture. The child starts in its own process group so a
+/// helper-like Git child cannot keep pipes open or outlive a timeout.
+fn run_bounded_process(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    context: &str,
+) -> Result<BoundedGitOutput> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("spawning {context}"))?;
+    let pid = child.id();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("{context}: stdout pipe unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("{context}: stderr pipe unavailable"))?;
+    let stdout_rx = spawn_bounded_reader(stdout, stdout_limit);
+    let stderr_rx = spawn_bounded_reader(stderr, stderr_limit);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = receive_bounded_reader(stdout_rx, Duration::from_millis(500));
+                    let _ = receive_bounded_reader(stderr_rx, Duration::from_millis(500));
+                    return Err(anyhow::anyhow!(
+                        "{context} timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).with_context(|| format!("waiting for {context}"));
+            }
+        }
+    };
+    // A descendant that inherited stdout/stderr can keep the pipes open after
+    // the direct child exits. Kill the process group rather than blocking
+    // forever on reader joins; surface that as an error instead of silently
+    // returning partial output.
+    let stdout = receive_bounded_reader(stdout_rx, Duration::from_secs(2));
+    let stderr = receive_bounded_reader(stderr_rx, Duration::from_secs(2));
+    if stdout.is_none() || stderr.is_none() {
+        kill_process_group(pid);
+        return Err(anyhow::anyhow!(
+            "{context} left a descendant holding stdout/stderr open after exit"
+        ));
+    }
+    let (stdout, stdout_truncated) = stdout.unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr.unwrap_or_default();
+    Ok(BoundedGitOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<BoundedGitOutput> {
     let mut command = Command::new("git");
     let path = std::env::var_os("PATH")
         .unwrap_or_else(|| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".into());
@@ -269,7 +463,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
         .arg("-C")
         .arg(root)
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .env_clear()
         .env("PATH", path)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -285,7 +479,13 @@ fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     if let Some(tmpdir) = tmpdir {
         command.env("TMPDIR", tmpdir);
     }
-    command.output().context("running local git")
+    run_bounded_process(
+        command,
+        local_git_timeout(),
+        LOCAL_GIT_MAX_STDOUT_BYTES,
+        LOCAL_GIT_MAX_STDERR_BYTES,
+        "local git",
+    )
 }
 
 fn git_stdout(root: &Path, args: &[&str]) -> Result<String> {
@@ -295,6 +495,13 @@ fn git_stdout(root: &Path, args: &[&str]) -> Result<String> {
             "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if output.stdout_truncated {
+        bail!(
+            "git {} output exceeded the {} byte bound",
+            args.join(" "),
+            LOCAL_GIT_MAX_STDOUT_BYTES
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -314,9 +521,14 @@ fn git_command(root: &Path, args: &[&str], context: &str) -> Result<(), RemoteIn
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
+    let suffix = if output.stderr_truncated {
+        " (stderr truncated)"
+    } else {
+        ""
+    };
     Err(RemoteIntegrationFailure::new(
         ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
-        format!("{context}: {}", truncate_chars(&detail, 2_000)),
+        format!("{context}: {}{suffix}", truncate_chars(&detail, 2_000)),
     ))
 }
 
@@ -607,6 +819,8 @@ pub fn create_remote_worktree(
     imported_ref: &str,
 ) -> Result<RemoteWorktree, RemoteIntegrationFailure> {
     validate_import_id(import_id)?;
+    let project_id = validate_project_id_component(project_id)?;
+    let session_id = validate_session_id_component(session_id)?;
     let root = project_root.canonicalize().map_err(|error| {
         RemoteIntegrationFailure::new(
             ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
@@ -616,8 +830,8 @@ pub fn create_remote_worktree(
     let branch = format!("verlinpark/{session_id}--remote-{import_id}");
     let path = data_dir
         .join("worktrees")
-        .join(project_id)
-        .join(session_id)
+        .join(&project_id)
+        .join(&session_id)
         .join(format!("remote-{import_id}"));
     let base_commit = git_stdout(
         &root,
@@ -664,26 +878,445 @@ pub fn create_remote_worktree(
     })
 }
 
+/// Validate a remote integration worktree/branch name. Sweeps and cleanup only
+/// touch `verlinpark/<session>--remote-<import>` branches.
+pub fn validate_remote_worktree_branch(branch: &str) -> Result<(), RemoteIntegrationFailure> {
+    let valid = branch.starts_with("verlinpark/")
+        && branch.contains("--remote-")
+        && crate::worktree::validate_git_ref(branch).is_ok();
+    if !valid {
+        return Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("refusing to clean up non-remote branch: {branch}"),
+        ));
+    }
+    Ok(())
+}
+
+fn worktree_registered(root: &Path, worktree: &Path) -> bool {
+    let Ok(output) = run_git(root, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let target = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            return false;
+        };
+        let path = PathBuf::from(path.trim());
+        let candidate = path.canonicalize().unwrap_or(path);
+        candidate == target
+    })
+}
+
 /// Remove a remote integration worktree and its local branch. Used when the
-/// Verifier rejects before any queue entry exists. The imported ref is removed
-/// separately.
+/// Verifier rejects before any queue entry exists and by the orphan sweeper.
+/// The imported ref is removed separately. Cleanup failures are surfaced
+/// instead of silently ignored; an already-absent worktree/branch is fine.
 pub fn remove_remote_worktree(
     project_root: &Path,
     worktree: &Path,
     branch: &str,
 ) -> Result<(), RemoteIntegrationFailure> {
+    validate_remote_worktree_branch(branch)?;
+    let file_name = worktree
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !file_name.starts_with("remote-") {
+        return Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!(
+                "refusing to remove non-remote worktree path {}",
+                worktree.display()
+            ),
+        ));
+    }
     let root = project_root.canonicalize().map_err(|error| {
         RemoteIntegrationFailure::new(
             ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
             format!("cannot resolve project root: {error}"),
         )
     })?;
-    let _ = run_git(
+    let mut problems = Vec::new();
+    let existed = worktree.exists() || worktree_registered(&root, worktree);
+    if existed {
+        let output = run_git(
+            &root,
+            &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+        )
+        .map_err(|error| {
+            RemoteIntegrationFailure::new(
+                ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+                format!("cannot remove remote worktree: {error}"),
+            )
+        })?;
+        if !output.status.success() {
+            problems.push(format!(
+                "git worktree remove failed: {}",
+                truncate_chars(String::from_utf8_lossy(&output.stderr).trim(), 500)
+            ));
+        } else if worktree.exists() {
+            problems.push(format!(
+                "git worktree remove left {} behind",
+                worktree.display()
+            ));
+        }
+    }
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = run_git(&root, &["rev-parse", "--verify", "--quiet", &branch_ref])
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if branch_exists {
+        let output = run_git(&root, &["branch", "-D", branch]);
+        match output {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => problems.push(format!(
+                "git branch -D failed: {}",
+                truncate_chars(String::from_utf8_lossy(&output.stderr).trim(), 500)
+            )),
+            Err(error) => problems.push(format!("git branch -D failed: {error}")),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("remote cleanup failed: {}", problems.join("; ")),
+        ))
+    }
+}
+
+/// Remove stale temporary bundles under `<data>/tmp/remote-bundles`. Only
+/// regular files older than the threshold are touched; symlinks and
+/// directories are skipped.
+pub fn sweep_stale_remote_bundles(
+    data_dir: &Path,
+    stale_after_secs: u64,
+    max_remove: usize,
+) -> Result<usize, RemoteIntegrationFailure> {
+    let root = data_dir.join("tmp").join("remote-bundles");
+    let metadata = match std::fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return failure(
+                ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+                format!("cannot inspect remote bundle directory: {error}"),
+            );
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(0);
+    }
+    let canonical = root.canonicalize().map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot resolve remote bundle directory: {error}"),
+        )
+    })?;
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    let entries = std::fs::read_dir(&canonical).map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot read remote bundle directory: {error}"),
+        )
+    })?;
+    for entry in entries.flatten() {
+        if removed >= max_remove {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !path.starts_with(&canonical) {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        let age = now.duration_since(modified).unwrap_or_default().as_secs();
+        if age < stale_after_secs {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+    Ok(removed)
+}
+
+fn ref_file_age_secs(root: &Path, reference: &str, now: std::time::SystemTime) -> Option<u64> {
+    let output = run_git(root, &["rev-parse", "--git-path", reference]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    Some(now.duration_since(modified).unwrap_or_default().as_secs())
+}
+
+/// Delete stale orphan temporary import refs under
+/// `refs/verlinpark/remote/`. Refs in `protected_refs` are never touched, and a
+/// ref whose age cannot be proven from its loose ref file is left alone.
+pub fn sweep_orphan_import_refs(
+    project_root: &Path,
+    protected_refs: &std::collections::HashSet<String>,
+    stale_after_secs: u64,
+    max_remove: usize,
+) -> Result<usize, RemoteIntegrationFailure> {
+    let root = project_root.canonicalize().map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot resolve project root: {error}"),
+        )
+    })?;
+    let prefix = format!("{REMOTE_IMPORT_REF_PREFIX}/");
+    let output = run_git(
         &root,
-        &["worktree", "remove", "--force", &worktree.to_string_lossy()],
-    );
-    let _ = run_git(&root, &["branch", "-D", branch]);
-    Ok(())
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            REMOTE_IMPORT_REF_PREFIX,
+        ],
+    )
+    .map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot list temporary import refs: {error}"),
+        )
+    })?;
+    if !output.status.success() {
+        return Err(RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!(
+                "cannot list temporary import refs: {}",
+                truncate_chars(String::from_utf8_lossy(&output.stderr).trim(), 500)
+            ),
+        ));
+    }
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for reference in String::from_utf8_lossy(&output.stdout).lines() {
+        if removed >= max_remove {
+            break;
+        }
+        let reference = reference.trim();
+        if !reference.starts_with(&prefix) || protected_refs.contains(reference) {
+            continue;
+        }
+        let Some(age) = ref_file_age_secs(&root, reference, now) else {
+            continue;
+        };
+        if age < stale_after_secs {
+            continue;
+        }
+        if delete_import_ref(&root, reference).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Remove stale `data/worktrees/<project>/<session>/remote-*` worktrees and
+/// their `verlinpark/<session>--remote-*` branches. Protected branches (rows
+/// still retryable) are never touched. Returns the number of worktrees/refs
+/// removed.
+pub fn sweep_orphan_remote_worktrees(
+    project_root: &Path,
+    data_dir: &Path,
+    project_id: &str,
+    protected_branches: &std::collections::HashSet<String>,
+    stale_after_secs: u64,
+    max_remove: usize,
+) -> Result<usize, RemoteIntegrationFailure> {
+    let project_id = validate_project_id_component(project_id)?;
+    let root = project_root.canonicalize().map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot resolve project root: {error}"),
+        )
+    })?;
+    let project_root = data_dir.join("worktrees").join(&project_id);
+    let project_meta = match std::fs::symlink_metadata(&project_root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return failure(
+                ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+                format!("cannot inspect project worktrees: {error}"),
+            );
+        }
+    };
+    if project_meta.file_type().is_symlink() || !project_meta.is_dir() {
+        return Ok(0);
+    }
+    let canonical_project = project_root.canonicalize().map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot resolve project worktrees: {error}"),
+        )
+    })?;
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    let sessions = match std::fs::read_dir(&canonical_project) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return failure(
+                ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+                format!("cannot read project worktrees: {error}"),
+            );
+        }
+    };
+    for session_entry in sessions.flatten() {
+        if removed >= max_remove {
+            break;
+        }
+        let session_path = session_entry.path();
+        let Ok(session_meta) = std::fs::symlink_metadata(&session_path) else {
+            continue;
+        };
+        if session_meta.file_type().is_symlink() || !session_meta.is_dir() {
+            continue;
+        }
+        let Some(session_name) = session_entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if validate_session_id_component(&session_name).is_err() {
+            continue;
+        }
+        let Ok(canonical_session) = session_path.canonicalize() else {
+            continue;
+        };
+        if !canonical_session.starts_with(&canonical_project)
+            || canonical_session == canonical_project
+        {
+            continue;
+        }
+        let children = match std::fs::read_dir(&canonical_session) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for child in children.flatten() {
+            if removed >= max_remove {
+                break;
+            }
+            let child_path = child.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = child.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(import_id) = dir_name.strip_prefix("remote-") else {
+                continue;
+            };
+            if validate_import_id(import_id).is_err() {
+                continue;
+            }
+            let branch = format!("verlinpark/{session_name}--remote-{import_id}");
+            if protected_branches.contains(&branch) {
+                continue;
+            }
+            if validate_remote_worktree_branch(&branch).is_err() {
+                continue;
+            }
+            let modified = child_meta.modified().unwrap_or(now);
+            let age = now.duration_since(modified).unwrap_or_default().as_secs();
+            if age < stale_after_secs {
+                continue;
+            }
+            match remove_remote_worktree(&root, &child_path, &branch) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %child_path.display(),
+                        "stale remote worktree cleanup failed"
+                    );
+                }
+            }
+        }
+    }
+    // Branches whose worktree directory is already gone but which still match
+    // the private remote namespace are swept only when old enough.
+    let branch_output = run_git(
+        &root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/verlinpark/",
+        ],
+    )
+    .map_err(|error| {
+        RemoteIntegrationFailure::new(
+            ToolErrorCode::REMOTE_BUNDLE_IMPORT_FAILED,
+            format!("cannot list remote worktree branches: {error}"),
+        )
+    })?;
+    if branch_output.status.success() {
+        for reference in String::from_utf8_lossy(&branch_output.stdout).lines() {
+            if removed >= max_remove {
+                break;
+            }
+            let Some(branch) = reference.trim().strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if !branch.contains("--remote-") || protected_branches.contains(branch) {
+                continue;
+            }
+            if validate_remote_worktree_branch(branch).is_err() {
+                continue;
+            }
+            let Some(age) = ref_file_age_secs(&root, &format!("refs/heads/{branch}"), now) else {
+                continue;
+            };
+            if age < stale_after_secs {
+                continue;
+            }
+            // A branch still checked out by a live worktree must not be force
+            // deleted; leave it for the next sweep.
+            let full_branch = format!("refs/heads/{branch}");
+            if let Ok(output) = run_git(&root, &["worktree", "list", "--porcelain"])
+                && output.status.success()
+                && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    line.strip_prefix("branch ").map(str::trim) == Some(full_branch.as_str())
+                })
+            {
+                continue;
+            }
+            if run_git(&root, &["branch", "-D", branch])
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn environment_caveat() -> &'static str {
@@ -1108,6 +1741,161 @@ mod tests {
         let wrapped: anyhow::Error = failure.into();
         let rpc_data = failure_data(&wrapped).unwrap();
         assert_eq!(rpc_data["code"], "REMOTE_BUNDLE_TAMPERED");
+    }
+
+    #[test]
+    fn rejects_unsafe_project_and_session_ids_when_creating_remote_worktrees() {
+        let project = repo();
+        let data = TempDir::new().unwrap();
+        let (_dir, bundle, remote_head) = bundle_from(project.path(), "main");
+        let imported = import_bundle(
+            project.path(),
+            &bundle,
+            &remote_head,
+            None,
+            "session-1",
+            "import-1",
+            true,
+        )
+        .unwrap();
+        for (project_id, session_id) in [
+            ("../escape", "session-1"),
+            ("project-1", "../escape"),
+            ("project-1", "session/escape"),
+            ("project-1", ".hidden"),
+        ] {
+            let error = create_remote_worktree(
+                project.path(),
+                data.path(),
+                project_id,
+                session_id,
+                "import-1",
+                &imported.imported_ref,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "REMOTE_BUNDLE_IMPORT_FAILED");
+        }
+    }
+
+    #[test]
+    fn remove_remote_worktree_surfaces_failures_instead_of_swallowing_them() {
+        let project = repo();
+        let data = TempDir::new().unwrap();
+        let bogus = data.path().join("remote-not-a-worktree");
+        std::fs::create_dir_all(&bogus).unwrap();
+        std::fs::write(bogus.join("file.txt"), "x").unwrap();
+        let error = remove_remote_worktree(
+            project.path(),
+            &bogus,
+            "verlinpark/session-1--remote-import-1",
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "REMOTE_BUNDLE_IMPORT_FAILED");
+        assert!(error.to_string().contains("remote cleanup failed"));
+        // Non-remote branches or paths are rejected without touching Git.
+        let error = remove_remote_worktree(project.path(), &bogus, "refs/heads/main").unwrap_err();
+        assert!(error.to_string().contains("non-remote branch"));
+    }
+
+    #[test]
+    fn bounded_local_git_times_out_and_caps_output() {
+        let mut sleeper = Command::new("/bin/sh");
+        sleeper.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let error = run_bounded_process(
+            sleeper,
+            Duration::from_millis(150),
+            1024,
+            1024,
+            "test sleeper",
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must kill the process group promptly"
+        );
+
+        let mut noisy = Command::new("/bin/sh");
+        noisy.args(["-c", "printf '%0100d' 0"]);
+        let output =
+            run_bounded_process(noisy, Duration::from_secs(5), 16, 16, "test noisy").unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 16);
+        assert!(output.stdout_truncated);
+        assert!(!output.stderr_truncated);
+    }
+
+    #[test]
+    fn sweeps_orphan_import_refs_bundles_and_worktrees_with_bounds() {
+        let project = repo();
+        let data = TempDir::new().unwrap();
+        let (_dir, bundle, remote_head) = bundle_from(project.path(), "main");
+        let orphan = import_bundle(
+            project.path(),
+            &bundle,
+            &remote_head,
+            None,
+            "session-1",
+            "import-orphan",
+            true,
+        )
+        .unwrap();
+        let kept = import_bundle(
+            project.path(),
+            &bundle,
+            &remote_head,
+            None,
+            "session-1",
+            "import-kept",
+            true,
+        )
+        .unwrap();
+        let worktree = create_remote_worktree(
+            project.path(),
+            data.path(),
+            "project-1",
+            "session-1",
+            "import-orphan",
+            &orphan.imported_ref,
+        )
+        .unwrap();
+        let bundle_dir = data.path().join("tmp/remote-bundles");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let stale_bundle = bundle_dir.join("stale.bundle");
+        std::fs::write(&stale_bundle, b"bundle").unwrap();
+        let protected = std::collections::HashSet::from([kept.imported_ref.clone()]);
+        let removed_refs = sweep_orphan_import_refs(project.path(), &protected, 0, 10).unwrap();
+        assert_eq!(removed_refs, 1);
+        assert!(!import_ref_exists(project.path(), &orphan.imported_ref));
+        assert!(import_ref_exists(project.path(), &kept.imported_ref));
+        let removed_bundles = sweep_stale_remote_bundles(data.path(), 0, 10).unwrap();
+        assert_eq!(removed_bundles, 1);
+        assert!(!stale_bundle.exists());
+
+        let protected_branches = std::collections::HashSet::from([worktree.branch.clone()]);
+        let removed = sweep_orphan_remote_worktrees(
+            project.path(),
+            data.path(),
+            "project-1",
+            &protected_branches,
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(removed, 0, "protected retry worktree must stay");
+        assert!(worktree.path.exists());
+        let removed = sweep_orphan_remote_worktrees(
+            project.path(),
+            data.path(),
+            "project-1",
+            &std::collections::HashSet::new(),
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!worktree.path.exists());
     }
 
     #[test]

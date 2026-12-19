@@ -652,6 +652,99 @@ pub(crate) fn spawn_source_embedding_reconciler(engine: Engine) {
     });
 }
 
+/// Periodic merge-queue reconciliation. It only acts on stale
+/// `queued`/`interrupted` rows with no active lease/owner, and settles rows it
+/// cannot process as `failed` with an audit event instead of leaving them
+/// stranded. `0` disables the sweep.
+pub(crate) fn spawn_merge_queue_sweeper(agent: AgentService) {
+    let Some(seconds) = sweep_interval_secs(env_lookup, "VERLINPARK_MERGE_QUEUE_SWEEP_SECS", 30)
+    else {
+        return;
+    };
+    let stale_secs = std::env::var("VERLINPARK_MERGE_QUEUE_STALE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30)
+        .max(30);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(seconds.max(5)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match agent.reconcile_stale_merge_queue(stale_secs, 100).await {
+                Ok(0) => {}
+                Ok(handled) => tracing::warn!(
+                    handled,
+                    "merge queue sweep retried or settled stale entries"
+                ),
+                Err(error) => tracing::warn!(%error, "merge queue sweep failed"),
+            }
+        }
+    });
+}
+
+/// Reclaim stale `<data>/verify/<session>/<checkout>` directories left behind
+/// by failed verification-checkout cleanup. Active sessions/leases are
+/// excluded and the sweep is bounded. `0` disables the sweep.
+pub(crate) fn spawn_verify_checkout_sweeper(engine: Engine) {
+    let Some(seconds) = sweep_interval_secs(env_lookup, "VERLINPARK_VERIFY_SWEEP_SECS", 3_600)
+    else {
+        return;
+    };
+    let stale_secs = std::env::var("VERLINPARK_VERIFY_STALE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(3_600)
+        .clamp(60, 30 * 86_400);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(seconds.max(30)));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match engine.sweep_stale_verification_checkouts(stale_secs).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "verify-checkout sweeper removed stale directories");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "verify-checkout sweep failed"),
+            }
+        }
+    });
+}
+
+/// Reclaim orphan remote-integration import refs, worktrees/branches, and
+/// stale downloaded bundles. Retryable queue rows are protected by the engine
+/// sweep. `0` disables the sweep.
+pub(crate) fn spawn_remote_orphan_sweeper(engine: Engine) {
+    let Some(seconds) =
+        sweep_interval_secs(env_lookup, "VERLINPARK_REMOTE_ORPHAN_SWEEP_SECS", 3_600)
+    else {
+        return;
+    };
+    let stale_secs = std::env::var("VERLINPARK_REMOTE_ORPHAN_STALE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(3_600)
+        .clamp(60, 30 * 86_400);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(seconds.max(30)));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match engine.sweep_remote_integration_orphans(stale_secs).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(
+                        removed,
+                        "remote integration orphan sweep removed stale state"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "remote integration orphan sweep failed"),
+            }
+        }
+    });
+}
+
 /// Deterministic same-scope conflict detection. This tick never resolves a
 /// conflict and never mutates memory status; operator resolution stays explicit.
 pub(crate) fn spawn_memory_conflict_scanner(engine: Engine) {

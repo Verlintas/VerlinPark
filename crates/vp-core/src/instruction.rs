@@ -156,12 +156,23 @@ impl InstructionSectionKey {
 
     /// True for sections whose stored bytes define the session/run identity.
     /// Once materialized, these are reused verbatim while the blob verifies;
-    /// a later generator change does not rewrite an existing session.
+    /// a later generator change does not rewrite an existing session, except
+    /// for [`Self::core_instruction`] safety-critical sections which use a
+    /// versioned invalidation path.
     pub fn pinned(self) -> bool {
         matches!(
             self,
             Self::CoreCharter | Self::CoreRecipes | Self::SessionContext | Self::RunTask
         )
+    }
+
+    /// Built-in safety/tool-guidance sections. Unlike session/run sections,
+    /// these must be able to pick up shipped safety-rule and recipe changes.
+    /// The content hash is the version: unchanged bytes reuse the pinned blob
+    /// exactly (cache-stable), while a changed generator candidate becomes the
+    /// new authoritative bytes and records a bounded rebuild diagnostic.
+    pub fn core_instruction(self) -> bool {
+        matches!(self, Self::CoreCharter | Self::CoreRecipes)
     }
 
     /// Identity sections are stable for one identity generation, not forever.
@@ -274,6 +285,9 @@ pub enum InstructionRebuildReason {
     MissingBlob,
     HashMismatch,
     MissingState,
+    /// A pinned built-in core instruction section changed in a newer runtime
+    /// version. Content-hash versioning replaced the old pinned bytes.
+    CoreInstructionChanged,
 }
 
 impl InstructionRebuildReason {
@@ -282,6 +296,7 @@ impl InstructionRebuildReason {
             Self::MissingBlob => "missing_blob",
             Self::HashMismatch => "hash_mismatch",
             Self::MissingState => "missing_state",
+            Self::CoreInstructionChanged => "core_instruction_changed",
         }
     }
 }
@@ -697,6 +712,15 @@ pub fn materialize(
                 // rendered candidate is the new authoritative identity bytes.
                 chosen_text = Some(candidate.text.clone());
                 chosen_hash = desired_hash.clone();
+            } else if candidate.key.core_instruction() && existing.hash != desired_hash {
+                // Built-in safety rules and tool recipes are content-versioned:
+                // an upgraded runtime replaces stale pinned core bytes and
+                // records the change instead of preserving outdated policy
+                // forever. Unchanged content takes the pinned path below and
+                // stays byte-identical with zero blob writes.
+                chosen_text = Some(candidate.text.clone());
+                chosen_hash = desired_hash.clone();
+                rebuilt_reason = Some(InstructionRebuildReason::CoreInstructionChanged);
             } else if candidate.key.pinned() || candidate.key.generation_scoped() {
                 match store.get_instruction_blob(&existing.hash) {
                     Ok(Some(blob)) if verify_blob(&blob) => {
@@ -1383,6 +1407,68 @@ mod tests {
         );
         assert_ne!(first.stable_prefix_hash(), second.stable_prefix_hash());
         assert!(second.rebuilds.is_empty());
+    }
+
+    #[test]
+    fn changed_core_instructions_invalidate_pinned_core_while_unchanged_stays_stable() {
+        let (_dir, store) = store();
+        let first = materialize(&store, "ses-1", &candidates(), true).unwrap();
+        let first_charter_hash = first
+            .section(InstructionSectionKey::CoreCharter)
+            .unwrap()
+            .hash
+            .clone();
+        let first_prefix = first.stable_prefix_hash();
+
+        // Unchanged built-in core bytes keep the pinned blob and prefix stable.
+        let stable = materialize(&store, "ses-1", &candidates(), true).unwrap();
+        assert_eq!(
+            stable.exact_text(InstructionSectionKey::CoreCharter),
+            Some("charter v1")
+        );
+        assert_eq!(stable.stable_prefix_hash(), first_prefix);
+        assert!(!stable.state_changed);
+        assert!(stable.rebuilds.is_empty());
+        assert_eq!(stable.blob_writes, 0);
+
+        // A new runtime candidate for the safety-critical charter replaces the
+        // pinned bytes with a bounded diagnostic and hash change.
+        let mut upgraded = candidates();
+        for candidate in &mut upgraded {
+            if candidate.key == InstructionSectionKey::CoreCharter {
+                candidate.text = "charter v2: new safety rule".to_string();
+            }
+        }
+        let second = materialize(&store, "ses-1", &upgraded, true).unwrap();
+        assert_eq!(
+            second.exact_text(InstructionSectionKey::CoreCharter),
+            Some("charter v2: new safety rule")
+        );
+        assert_ne!(second.stable_prefix_hash(), first_prefix);
+        assert!(second.state_changed);
+        assert!(second.blob_writes > 0);
+        assert_eq!(second.rebuilds.len(), 1);
+        assert_eq!(second.rebuilds[0].key, InstructionSectionKey::CoreCharter);
+        assert_eq!(
+            second.rebuilds[0].reason,
+            InstructionRebuildReason::CoreInstructionChanged
+        );
+        assert_eq!(
+            second.rebuilds[0].old_hash.as_deref(),
+            Some(first_charter_hash.as_str())
+        );
+        assert_eq!(
+            second.exact_text(InstructionSectionKey::CoreRecipes),
+            Some("recipes v1"),
+            "unchanged core sections stay pinned"
+        );
+
+        // Subsequent runs on the new version are stable again.
+        let third = materialize(&store, "ses-1", &upgraded, true).unwrap();
+        assert_eq!(third.stable_prefix_hash(), second.stable_prefix_hash());
+        assert!(!third.state_changed);
+        assert!(third.rebuilds.is_empty());
+        assert_eq!(third.blob_writes, 0);
     }
 
     #[test]

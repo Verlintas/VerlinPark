@@ -1,5 +1,22 @@
 use super::*;
 
+/// True when a `context.compacted` payload is a session-owned Leader boundary.
+/// Legacy agent-only events and non-Leader roles are rejected so manual
+/// checkpoints and restore preflight cannot claim another agent's boundary.
+pub(in crate::agent) fn compaction_boundary_owned_by_leader(payload: &serde_json::Value) -> bool {
+    let scope = payload.get("scope").and_then(serde_json::Value::as_str);
+    let persistent = payload
+        .get("persistent")
+        .and_then(serde_json::Value::as_bool);
+    if scope == Some("agent") || persistent == Some(false) {
+        return false;
+    }
+    let agent_role = payload
+        .get("agent_role")
+        .and_then(serde_json::Value::as_str);
+    !agent_role.is_some_and(|role| !role.eq_ignore_ascii_case("leader"))
+}
+
 impl AgentService {
     pub(in crate::agent) fn configured_agent(&self) -> Result<AgentConfig> {
         self.config
@@ -78,13 +95,13 @@ impl AgentService {
                 .rev()
                 .find(|event| {
                     let payload = &event.payload;
+                    if !compaction_boundary_owned_by_leader(payload) {
+                        return false;
+                    }
                     let scope = payload.get("scope").and_then(serde_json::Value::as_str);
                     let persistent = payload
                         .get("persistent")
                         .and_then(serde_json::Value::as_bool);
-                    if scope == Some("agent") || persistent == Some(false) {
-                        return false;
-                    }
                     let through = payload
                         .get("through_message_id")
                         .and_then(serde_json::Value::as_str)
@@ -218,6 +235,12 @@ impl AgentService {
             worktree_head: checkpoint.worktree_head.clone(),
             ..ContextRestorePreflight::default()
         };
+        if checkpoint.session_id != session.id {
+            preflight.errors.push(format!(
+                "checkpoint belongs to session {}, not {}",
+                checkpoint.session_id, session.id
+            ));
+        }
         if session.status == "imported" {
             preflight
                 .errors
@@ -227,6 +250,22 @@ impl AgentService {
                 "session must be idle, failed, or cancelled before restoring context; current status is {}",
                 session.status
             ));
+        }
+        // Ownership check: a checkpoint captured from an agent-scoped or
+        // legacy non-Leader compaction boundary cannot be restored as the
+        // session-wide Leader boundary.
+        if let Some(source_seq) = checkpoint.source_compaction_seq {
+            let events = self
+                .engine
+                .recent_events_of_kind(&session.id, "context.compacted", 1_000)
+                .await?;
+            if let Some(event) = events.iter().find(|event| event.seq == source_seq)
+                && !compaction_boundary_owned_by_leader(&event.payload)
+            {
+                preflight.errors.push(format!(
+                    "checkpoint source compaction {source_seq} is agent-scoped or non-Leader and cannot restore the session boundary"
+                ));
+            }
         }
         let store = self.engine.store().clone();
         let imported_session = session.id.clone();
@@ -590,5 +629,29 @@ impl AgentService {
         .await;
         self.end_operation(session_id);
         result
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn only_session_leader_boundaries_are_checkpoint_owners() {
+        assert!(compaction_boundary_owned_by_leader(
+            &serde_json::json!({"scope": "session", "persistent": true, "agent_role": "leader"})
+        ));
+        assert!(compaction_boundary_owned_by_leader(
+            &serde_json::json!({"through_message_id": "msg-1"})
+        ));
+        assert!(!compaction_boundary_owned_by_leader(
+            &serde_json::json!({"scope": "agent", "persistent": false, "agent_role": "worker"})
+        ));
+        assert!(!compaction_boundary_owned_by_leader(
+            &serde_json::json!({"agent_role": "worker", "through_message_id": "msg-1"})
+        ));
+        assert!(!compaction_boundary_owned_by_leader(
+            &serde_json::json!({"scope": "session", "persistent": true, "agent_role": "manager"})
+        ));
     }
 }

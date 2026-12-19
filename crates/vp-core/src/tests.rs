@@ -995,10 +995,10 @@ async fn shell_policy_round_trips_and_validates() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        engine.get_shell_policy(&project.id).await.unwrap(),
-        ShellPolicy::default()
-    );
+    let default_policy = engine.get_shell_policy(&project.id).await.unwrap();
+    assert_eq!(default_policy.network, "deny");
+    assert!(default_policy.restrict_home);
+    assert!(default_policy.read_jail);
     assert!(engine.get_shell_policy("missing-project").await.is_err());
     let deny_path = data.path().join("secret.txt");
     let saved = engine
@@ -1812,7 +1812,7 @@ async fn doctor_reports_missing_worktrees_and_clean_mirrors() {
     assert!(
         checks
             .iter()
-            .any(|check| check.name == "shell trust" && check.status == "warn")
+            .any(|check| check.name == "shell trust" && check.status == "ok")
     );
     let mut policy = engine.get_shell_policy(&session.project_id).await.unwrap();
     policy.network = "deny".into();

@@ -472,7 +472,30 @@ impl ComputerManager {
         input: &Value,
         outcome: &mut GuiActionOutcome,
     ) -> ToolOutput {
-        let helper = match self.ensure_helper(target, key).await {
+        let deadline = action_deadline(action, input);
+        let started = std::time::Instant::now();
+        let token = crate::preemption::current_token();
+        let helper = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        let snapshot = token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("computer"),
+                            )
+                        });
+                        outcome.latency_ms = started.elapsed().as_millis() as u64;
+                        outcome.result = "preempted".to_string();
+                        outcome.error_code = Some("PREEMPTED".to_string());
+                        return crate::preemption::tool_output("computer", &snapshot);
+                    }
+                    result = self.ensure_helper(target, key) => result,
+                }
+            }
+            None => self.ensure_helper(target, key).await,
+        };
+        let helper = match helper {
             Ok(helper) => helper,
             Err(error) => {
                 let message = error.to_string();
@@ -506,32 +529,47 @@ impl ComputerManager {
                 message,
             );
         }
-        let deadline = action_deadline(action, input);
-        let started = std::time::Instant::now();
-        let token = crate::preemption::current_token();
-        let mut preempted = None;
-        let result = {
-            let mut helper = helper.lock().await;
-            match token {
-                Some(token) => {
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            helper.shutdown().await;
-                            preempted = Some(token.snapshot().unwrap_or_else(|| {
-                                crate::preemption::fallback_snapshot(
-                                    crate::preemption::Phase::Tool,
-                                    Some("computer"),
-                                )
-                            }));
-                            Err(anyhow::anyhow!("computer action was preempted"))
-                        }
-                        result = helper.request(action, params.clone(), deadline) => result,
+        let mut helper_guard = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        let snapshot = token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("computer"),
+                            )
+                        });
+                        outcome.latency_ms = started.elapsed().as_millis() as u64;
+                        outcome.result = "preempted".to_string();
+                        outcome.error_code = Some("PREEMPTED".to_string());
+                        return crate::preemption::tool_output("computer", &snapshot);
                     }
+                    guard = helper.lock() => guard,
                 }
-                None => helper.request(action, params.clone(), deadline).await,
             }
+            None => helper.lock().await,
+        };
+        let mut preempted = None;
+        let result = match token.as_ref() {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        helper_guard.shutdown().await;
+                        preempted = Some(token.snapshot().unwrap_or_else(|| {
+                            crate::preemption::fallback_snapshot(
+                                crate::preemption::Phase::Tool,
+                                Some("computer"),
+                            )
+                        }));
+                        Err(anyhow::anyhow!("computer action was preempted"))
+                    }
+                    result = helper_guard.request(action, params.clone(), deadline) => result,
+                }
+            }
+            None => helper_guard.request(action, params.clone(), deadline).await,
         };
         if let Some(snapshot) = preempted {
+            drop(helper_guard);
             outcome.latency_ms = started.elapsed().as_millis() as u64;
             outcome.result = "preempted".to_string();
             outcome.error_code = Some("PREEMPTED".to_string());
@@ -541,6 +579,7 @@ impl ComputerManager {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
+                drop(helper_guard);
                 let protocol_error = error.downcast_ref::<ComputerProtocolError>();
                 let code = protocol_error
                     .map(|error| error.code.clone())
@@ -567,13 +606,10 @@ impl ComputerManager {
         if action == "snapshot"
             && let Some(generation) = result.get("snapshot_generation").and_then(Value::as_u64)
         {
-            let mut helper = helper.lock().await;
-            helper.last_snapshot_generation = generation;
+            helper_guard.last_snapshot_generation = generation;
         }
-        let helper_generation = {
-            let helper = helper.lock().await;
-            helper.last_snapshot_generation
-        };
+        let helper_generation = helper_guard.last_snapshot_generation;
+        drop(helper_guard);
         let output = match self
             .render(engine, action.to_string(), &result, target, input)
             .await
@@ -695,17 +731,21 @@ impl ComputerManager {
             .lock()
             .ok()
             .and_then(|map| map.get(key).cloned())?;
-        let alive = {
-            let mut helper = helper.lock().await;
-            helper.touch();
-            helper.child.try_wait().ok().flatten().is_none()
+        // A busy helper is in active use; do not block on its mutex here.
+        let alive = match helper.try_lock() {
+            Ok(mut guard) => {
+                guard.touch();
+                guard.child.try_wait().ok().flatten().is_none()
+            }
+            Err(_) => true,
         };
         if alive {
             return Some(helper);
         }
         let stale = self.helpers.lock().ok().and_then(|mut map| map.remove(key));
-        if let Some(stale) = stale {
-            let mut helper = stale.lock().await;
+        if let Some(stale) = stale
+            && let Ok(mut helper) = stale.try_lock()
+        {
             helper.shutdown().await;
         }
         None
@@ -5059,5 +5099,149 @@ done
         // The renderer treats a helper success frame as a match; the helper
         // returns TIMEOUT instead. This asserts the render path stays bounded.
         assert!(timeout.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod helper_lock_preemption_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+    use vp_store::Store;
+
+    fn init_repo(path: &Path) {
+        let status = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(path.join("README.md"), "computer lock\n").unwrap();
+        let status = Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preemption_interrupts_waiting_for_the_helpers_mutex() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let helper_path = data.path().join("fake-lock-computer-helper.sh");
+        write_script(
+            &helper_path,
+            r#"#!/bin/sh
+printf '{"event":"ready","version":"1","pid":%s}\n' "$$"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"action":"apps"'*)
+      printf '{"id":"%s","ok":true,"result":{"apps":[],"count":0,"truncated":false}}\n' "$id"
+      ;;
+    *'"action":"close"'*)
+      printf '{"id":"%s","ok":true,"result":{"closed":true}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{"id":"%s","ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        );
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("computer lock".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "lock".into(), None)
+            .await
+            .unwrap();
+        let worktree = PathBuf::from(session.worktree.clone().unwrap());
+        let manager = ComputerManager::with_helper(data.path().to_path_buf(), helper_path);
+        let target = ComputerTarget {
+            session_id: &session.id,
+            worktree: &worktree,
+            agent_id: "agent",
+            agent_name: "Agent",
+            task_id: None,
+        };
+        let first = manager
+            .action(&engine, &target, json!({"action": "apps"}))
+            .await
+            .unwrap();
+        assert!(!first.is_error, "{}", first.content);
+        engine.gui_end_session(&session.id, "test_reset").await;
+        let key = helper_key(&target);
+        let helper = manager
+            .helpers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+            .expect("warm helper");
+        let guard = helper.lock().await;
+
+        let token = crate::preemption::Token::disabled();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.trigger(
+                crate::preemption::Reason::Explicit,
+                crate::preemption::Phase::Tool,
+                true,
+            );
+        });
+        let started = std::time::Instant::now();
+        let output = crate::preemption::scope_token(token, async {
+            manager
+                .action(&engine, &target, json!({"action": "apps"}))
+                .await
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "preemption waited for the helper mutex: {elapsed:?}"
+        );
+        assert!(output.is_error, "{}", output.content);
+        let snapshot = crate::preemption::output_snapshot(&output).expect("typed preemption");
+        assert_eq!(snapshot.reason, crate::preemption::Reason::Explicit);
+        assert_eq!(snapshot.phase, crate::preemption::Phase::Tool);
+        assert_eq!(manager.warm_helpers(), 1);
+        assert!(
+            engine.list_computer_leases().await.unwrap().is_empty(),
+            "preempted waiter must release the GUI lease"
+        );
+        drop(guard);
+        assert!(helper.try_lock().is_ok());
+        manager.stop_session(&session.id).await;
     }
 }

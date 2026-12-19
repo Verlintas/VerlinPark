@@ -86,7 +86,7 @@ impl Engine {
     /// profile, and never routes a model or changes an approval/merge gate.
     pub async fn session_tradeoffs(&self, params: SessionTradeoffsParams) -> Result<TradeoffView> {
         let session = self.tradeoffs_session(&params.session_id).await?;
-        let budget = self.session_budget(&session.id).await?;
+        let budget = self.session_budget_with_run_clock(&session.id).await?;
         let contract = self.run_contract_view(&session.id).await?;
         let readiness = self.session_readiness(&session.id).await?;
         let queue = self.task_queue(None, Some(session.id.clone())).await?.tasks;

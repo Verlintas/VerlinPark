@@ -17,6 +17,23 @@ pub(super) struct ScriptInnerOutcome {
     pub(super) cancelled: bool,
 }
 
+/// Boundary gate shared by the script event loop and inner call dispatch:
+/// honors cooperative pause, task pause/cancel, run cancellation/preemption,
+/// and the tool token before issuing another host call. Returns false when the
+/// script must stop.
+async fn script_boundary_ready(
+    engine: &Engine,
+    session_id: &str,
+    spec: &AgentSpec,
+    control: &RunControl,
+    tool_token: &crate::preemption::Token,
+) -> Result<bool> {
+    if !wait_for_task_resume(engine, session_id, spec, control).await? {
+        return Ok(false);
+    }
+    Ok(!(control.is_cancelled() || control.is_preempted() || tool_token.is_preempted()))
+}
+
 /// Run one Code Mode script and route every inner call back through the
 /// dispatcher gates. The outer `run_script` call is already journaled and
 /// approval-classified by the caller; this function owns only the inner calls.
@@ -107,7 +124,7 @@ pub(super) async fn run_script_tool(
     let mut records: Vec<Value> = Vec::new();
     let mut cancel_rx = control.cancelled.subscribe();
     loop {
-        if control.is_cancelled() {
+        if control.is_cancelled() || control.is_preempted() || tool_token.is_preempted() {
             return Ok(ScriptToolOutcome::Cancelled);
         }
         let event = tokio::select! {
@@ -193,6 +210,21 @@ pub(super) async fn run_script_tool(
                 )));
             }
             crate::script::ScriptEvent::Call(request) => {
+                // Pause/resume and plan-task pause/cancel are honored between
+                // host calls, matching the sequential tool dispatcher. A long
+                // script cannot keep issuing host calls while paused or after
+                // its task was cancelled.
+                if !script_boundary_ready(engine, &session.id, spec, control, tool_token).await? {
+                    let _ = request.reply.send(crate::script::ScriptReply {
+                        output: ToolOutput::error_coded(
+                            &request.tool,
+                            crate::tooling::errors::ToolErrorCode::SCRIPT_CANCELLED,
+                            "script stopped because the run was cancelled, preempted, or its task paused",
+                        ),
+                        aborted: true,
+                    });
+                    return Ok(ScriptToolOutcome::Cancelled);
+                }
                 let outcome = execute_script_inner_call(
                     engine,
                     config,
@@ -391,6 +423,7 @@ pub(super) async fn execute_script_inner_call(
     approval_wait_ms = authorization.approval_wait_ms;
     let denied_reason = authorization.denied_reason;
     let skill_denied = authorization.skill_denied;
+    let contract_mutation = authorization.contract_mutation;
     let effect_gate = prepare_tool_effect_gate(
         engine,
         session,
@@ -413,7 +446,16 @@ pub(super) async fn execute_script_inner_call(
     let effect_override = effect_gate.effect_override;
     let mut effect_begin = effect_gate.effect_begin;
     let effect_duplicate = effect_gate.effect_duplicate;
+    let effect_duplicate_blocked = effect_gate.effect_duplicate_blocked;
     let journal_pair = effect_gate.journal_pair;
+    if effect_override.is_none()
+        && duplicate.is_none()
+        && denied_reason.is_none()
+        && skill_denied.is_none()
+        && let (Some(contract), Some(delta)) = (run_contract, contract_mutation)
+    {
+        *run_contract_usage = engine.record_intent_mutation(contract, delta).await?;
+    }
     let mut output = if let Some(mut output) = effect_override {
         if let Some(receipt) = &effect_begin {
             annotate_effect_output(&mut output, receipt);
@@ -421,9 +463,17 @@ pub(super) async fn execute_script_inner_call(
         output
     } else if let Some(mut output) = duplicate.take() {
         if let Some(receipt) = &effect_duplicate {
-            annotate_effect_output(&mut output, receipt);
+            if effect_duplicate_blocked || receipt.state == EffectState::Unknown {
+                let mut blocked = effect_blocked_output(tool_name, receipt);
+                annotate_effect_output(&mut blocked, receipt);
+                blocked
+            } else {
+                annotate_effect_output(&mut output, receipt);
+                output
+            }
+        } else {
+            output
         }
-        output
     } else if let Some(reason) = denied_reason {
         ToolOutput::error_coded(
             tool_name,
@@ -516,4 +566,139 @@ pub(super) async fn execute_script_inner_call(
         duration_ms,
         cancelled: false,
     })
+}
+
+#[cfg(test)]
+mod script_boundary_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+    use vp_store::Store;
+
+    fn init_repo(path: &std::path::Path) {
+        let status = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(path.join("README.md"), "script boundary\n").unwrap();
+        let status = Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    async fn fixture() -> (TempDir, TempDir, Engine, Session, AgentSpec) {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("script boundary".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id, "script boundary".into(), None)
+            .await
+            .unwrap();
+        let worktree = std::path::PathBuf::from(session.worktree.clone().unwrap());
+        let spec = AgentSpec {
+            id: "leader-1".into(),
+            role: AgentRole::Leader,
+            name: "Leader".into(),
+            depth: 0,
+            parent_name: None,
+            title: None,
+            task_id: None,
+            department: None,
+            identity_id: None,
+            identity_generation: None,
+            profile: AgentProfile::Generic,
+            allow_delegation: true,
+            task_kind: None,
+            auto_approve: false,
+            worktree: worktree.clone(),
+            branch: session.branch.clone().unwrap_or_default(),
+            session_worktree: worktree,
+            session_branch: session.branch.clone().unwrap_or_default(),
+            write_scope: Vec::new(),
+            base_commit: session.base_commit.clone().unwrap_or_default(),
+            workspace_id: None,
+            session_workspace_id: None,
+            parent_workspace_id: None,
+        };
+        (data, repo, engine, session, spec)
+    }
+
+    #[tokio::test]
+    async fn boundary_stops_while_paused_and_resumes_after_resume() {
+        let (_data, _repo, engine, session, spec) = fixture().await;
+        let control = RunControl::new();
+        let token = crate::preemption::Token::disabled();
+        control.pause();
+        let mut paused = Box::pin(script_boundary_ready(
+            &engine,
+            &session.id,
+            &spec,
+            &control,
+            &token,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut paused)
+                .await
+                .is_err(),
+            "a paused script must wait at the inner-call boundary"
+        );
+        control.resume();
+        let ready = tokio::time::timeout(Duration::from_secs(2), paused)
+            .await
+            .expect("resume must release the boundary")
+            .unwrap();
+        assert!(ready);
+    }
+
+    #[tokio::test]
+    async fn boundary_returns_false_on_cancel_and_preemption() {
+        let (_data, _repo, engine, session, spec) = fixture().await;
+        let control = RunControl::new();
+        let token = crate::preemption::Token::disabled();
+        control.cancel();
+        assert!(
+            !script_boundary_ready(&engine, &session.id, &spec, &control, &token)
+                .await
+                .unwrap()
+        );
+
+        let control = RunControl::new();
+        token.trigger(
+            crate::preemption::Reason::Explicit,
+            crate::preemption::Phase::Tool,
+            true,
+        );
+        assert!(
+            !script_boundary_ready(&engine, &session.id, &spec, &control, &token)
+                .await
+                .unwrap()
+        );
+    }
 }

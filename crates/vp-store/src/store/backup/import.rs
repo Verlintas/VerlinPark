@@ -16,23 +16,48 @@ impl StagedBlobFiles {
     }
 
     fn commit(&mut self) -> Result<()> {
-        for (temp, final_path) in self.entries.drain(..) {
+        let entries = std::mem::take(&mut self.entries);
+        let mut moved: Vec<PathBuf> = Vec::new();
+        for (temp, final_path) in &entries {
             if final_path.is_file() {
-                if let Err(error) = std::fs::remove_file(&temp)
+                if let Err(error) = std::fs::remove_file(temp)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
                     tracing::warn!(%error, temp = %temp.display(), "failed to remove staged artifact blob");
                 }
                 continue;
             }
-            std::fs::rename(&temp, &final_path).with_context(|| {
+            let result = std::fs::rename(temp, final_path).with_context(|| {
                 format!(
                     "moving staged artifact blob {} to {}",
                     temp.display(),
                     final_path.display()
                 )
-            })?;
-            paths::ensure_private_file(&final_path)?;
+            });
+            if let Err(error) = result {
+                // Remove any files already moved in this call and the remaining
+                // staged temp files so a failed finalize never leaves partial
+                // artifact blobs behind (ST-17).
+                for moved_path in moved.iter().rev() {
+                    if let Err(cleanup_error) = std::fs::remove_file(moved_path)
+                        && cleanup_error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%cleanup_error, path = %moved_path.display(), "failed to remove moved artifact blob during rollback");
+                    }
+                }
+                for (remaining_temp, _) in &entries {
+                    if let Err(cleanup_error) = std::fs::remove_file(remaining_temp)
+                        && cleanup_error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%cleanup_error, temp = %remaining_temp.display(), "failed to remove staged artifact temp during rollback");
+                    }
+                }
+                return Err(error);
+            }
+            if let Err(error) = paths::ensure_private_file(final_path) {
+                tracing::warn!(%error, path = %final_path.display(), "failed to enforce private artifact blob permissions");
+            }
+            moved.push(final_path.clone());
         }
         self.committed = true;
         Ok(())
@@ -84,6 +109,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
+        let project_was_new = existing_root.is_none();
         match existing_root {
             Some(root) if root != bundle.project.root => {
                 return Err(anyhow!(
@@ -1484,19 +1510,150 @@ impl Store {
             }),
         )?;
         tx.commit()?;
-        staged_blobs.commit()?;
+        if let Err(error) = staged_blobs.commit() {
+            // The SQL transaction is committed but staged blob finalization
+            // failed; compensate so no partial imported session remains.
+            match rollback_imported_session_rows(
+                &conn,
+                &self.data_dir,
+                &bundle.session.id,
+                &bundle.project.id,
+                project_was_new,
+            ) {
+                Ok(()) => {}
+                Err(rollback_error) => {
+                    tracing::error!(%rollback_error, "failed to compensate partial bundle import");
+                }
+            }
+            return Err(error);
+        }
         for event in &bundle.events {
             if let Err(error) = self.append_event_mirror(event) {
-                tracing::warn!(%error, "failed to append event mirror");
+                tracing::error!(%error, session_id = %event.session_id, seq = event.seq, "failed to append event mirror during bundle import; error marker recorded");
             }
         }
         for event in [&status_event, &imported_event] {
             if let Err(error) = self.append_event_mirror(event) {
-                tracing::warn!(%error, "failed to append event mirror");
+                tracing::error!(%error, session_id = %event.session_id, seq = event.seq, "failed to append event mirror during bundle import; error marker recorded");
             }
         }
         Ok(imported_event)
     }
+
+    /// Compensate a failed engine-level bundle import: remove the imported
+    /// session and, when the import created the project row, every row created
+    /// for that project, then remove artifact blobs that no other artifact
+    /// references (ST-17). Imported archives are the only callers; live data
+    /// from another session is never touched.
+    pub fn rollback_imported_session_bundle(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        project_was_new: bool,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        rollback_imported_session_rows(
+            &conn,
+            &self.data_dir,
+            session_id,
+            project_id,
+            project_was_new,
+        )
+    }
+}
+
+fn tables_with_column(conn: &Connection, column: &str) -> Result<Vec<String>> {
+    let mut table_statement = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'
+         ORDER BY name ASC",
+    )?;
+    let tables = table_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(table_statement);
+    let mut matches = Vec::new();
+    for table in tables {
+        let has_column = {
+            let mut info = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+            let columns = info
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            columns.iter().any(|name| name == column)
+        };
+        if has_column {
+            matches.push(table);
+        }
+    }
+    Ok(matches)
+}
+
+fn rollback_imported_session_rows(
+    conn: &Connection,
+    data_dir: &Path,
+    session_id: &str,
+    project_id: &str,
+    project_was_new: bool,
+) -> Result<()> {
+    validate_storage_id("session", session_id)?;
+    validate_storage_id("project", project_id)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+    let artifact_paths: Vec<String> = {
+        let mut stmt =
+            tx.prepare("SELECT path FROM artifacts WHERE session_id = ?1 AND path IS NOT NULL")?;
+        let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let session_tables = tables_with_column(&tx, "session_id")?;
+    for table in &session_tables {
+        tx.execute(
+            &format!("DELETE FROM \"{table}\" WHERE session_id = ?1"),
+            params![session_id],
+        )?;
+    }
+    tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+    if project_was_new {
+        let project_tables = tables_with_column(&tx, "project_id")?;
+        for table in &project_tables {
+            tx.execute(
+                &format!("DELETE FROM \"{table}\" WHERE project_id = ?1"),
+                params![project_id],
+            )?;
+        }
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+    }
+    tx.commit()?;
+    let blobs_dir = data_dir.join("artifacts").join("blobs");
+    for path in artifact_paths {
+        let path = PathBuf::from(path);
+        if !path.starts_with(&blobs_dir) {
+            continue;
+        }
+        let still_referenced: bool = conn
+            .query_row(
+                "SELECT 1 FROM artifacts WHERE path = ?1 LIMIT 1",
+                params![path.to_string_lossy()],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if still_referenced {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to remove rolled-back artifact blob");
+        }
+    }
+    let session_dir = data_dir.join("sessions").join(session_id);
+    if session_dir.is_dir()
+        && let Err(error) = std::fs::remove_dir_all(&session_dir)
+    {
+        tracing::warn!(%error, path = %session_dir.display(), "failed to remove rolled-back session mirror directory");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1559,5 +1716,143 @@ mod tests {
         assert_eq!(tasks[0].status, "pending");
         assert_eq!(tasks[0].attempts, 2);
         assert_eq!(tasks[0].next_attempt_at.as_deref(), Some(retry_at));
+    }
+
+    fn bundle_json_with_artifact(
+        project: &vp_protocol::types::Project,
+        session: &vp_protocol::types::Session,
+        duplicate_usage: bool,
+    ) -> serde_json::Value {
+        let now = now_rfc3339();
+        let usage = if duplicate_usage {
+            vec![
+                serde_json::json!({
+                    "id": "usage-dup",
+                    "session_id": session.id,
+                    "agent_id": "agent-1",
+                    "agent_name": "Leader",
+                    "role": "leader",
+                    "model": "test/model",
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "created_at": now,
+                }),
+                serde_json::json!({
+                    "id": "usage-dup",
+                    "session_id": session.id,
+                    "agent_id": "agent-1",
+                    "agent_name": "Leader",
+                    "role": "leader",
+                    "model": "test/model",
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "created_at": now,
+                }),
+            ]
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "version": 1,
+            "exported_at": now,
+            "project": serde_json::to_value(project).unwrap(),
+            "session": serde_json::to_value(session).unwrap(),
+            "events": [],
+            "agents": [],
+            "messages": [],
+            "todos": [],
+            "merge_queue": [],
+            "tasks": [],
+            "artifacts": [{
+                "id": "artifact-1",
+                "session_id": session.id,
+                "agent_id": "agent-1",
+                "agent_name": "Leader",
+                "name": "Blob",
+                "kind": "note",
+                "mime_type": "text/plain",
+                "data_base64": "aGVsbG8=",
+                "created_at": now,
+            }],
+            "usage": usage,
+        })
+    }
+
+    #[test]
+    fn failed_bundle_import_leaves_no_session_project_or_staged_blob() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let source = Store::open(data.path()).unwrap();
+        let project = source
+            .add_project(repo.path().to_str().unwrap(), Some("source"))
+            .unwrap();
+        let session = source
+            .create_session(&project.id, "import failure")
+            .unwrap();
+        let bundle_json = bundle_json_with_artifact(&project, &session, true);
+        let bundle: SessionBundle = serde_json::from_value(bundle_json).unwrap();
+
+        let imported_data = TempDir::new().unwrap();
+        let imported = Store::open(imported_data.path()).unwrap();
+        let error = imported.import_session_bundle(&bundle).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("usage_ledger") || text.contains("UNIQUE") || text.contains("constraint"),
+            "unexpected error: {text}"
+        );
+        assert!(imported.get_session(&session.id).unwrap().is_none());
+        assert!(imported.get_project(&project.id).unwrap().is_none());
+        let blob = imported_data.path().join(
+            "artifacts/blobs/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824.zst",
+        );
+        assert!(!blob.exists(), "failed import must not leave a final blob");
+        let blobs_dir = imported_data.path().join("artifacts/blobs");
+        if blobs_dir.is_dir() {
+            let leftovers = std::fs::read_dir(&blobs_dir).unwrap().count();
+            assert_eq!(leftovers, 0, "failed import must not leave staged blobs");
+        }
+        assert!(
+            !imported_data
+                .path()
+                .join("sessions")
+                .join(&session.id)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn rollback_imported_session_bundle_removes_session_project_and_blob() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let source = Store::open(data.path()).unwrap();
+        let project = source
+            .add_project(repo.path().to_str().unwrap(), Some("source"))
+            .unwrap();
+        let session = source
+            .create_session(&project.id, "import rollback")
+            .unwrap();
+        let bundle_json = bundle_json_with_artifact(&project, &session, false);
+        let bundle: SessionBundle = serde_json::from_value(bundle_json).unwrap();
+
+        let imported_data = TempDir::new().unwrap();
+        let imported = Store::open(imported_data.path()).unwrap();
+        imported.import_session_bundle(&bundle).unwrap();
+        let blob = imported_data.path().join(
+            "artifacts/blobs/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824.zst",
+        );
+        assert!(blob.is_file());
+        imported
+            .rollback_imported_session_bundle(&session.id, &project.id, true)
+            .unwrap();
+        assert!(imported.get_session(&session.id).unwrap().is_none());
+        assert!(imported.get_project(&project.id).unwrap().is_none());
+        assert!(!blob.exists());
+        assert!(
+            !imported_data
+                .path()
+                .join("sessions")
+                .join(&session.id)
+                .exists()
+        );
     }
 }

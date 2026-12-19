@@ -12,7 +12,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,6 +34,13 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 pub const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
 /// Bound on chain length for one verification pass.
 pub const MAX_AUDIT_ENTRIES: u64 = 1_000_000;
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0;
 
 /// One audited event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +112,34 @@ pub fn append_audit(
     result
 }
 
+fn open_validated_file(
+    path: &Path,
+    expected_uid: u32,
+    allowed_mode: u32,
+    write: bool,
+) -> Result<File, AuditError> {
+    let before = validate_existing_file(path, expected_uid, allowed_mode)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(write).custom_flags(O_NOFOLLOW);
+    let file = options.open(path).map_err(|source| AuditError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let after = file.metadata().map_err(|source| AuditError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !after.file_type().is_file()
+        || after.uid() != expected_uid
+        || (after.mode() & 0o7777) & !allowed_mode != 0
+        || after.dev() != before.dev()
+        || after.ino() != before.ino()
+    {
+        return Err(AuditError::PathChanged(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
 fn open_audit_lock(layout: &RootLayout, expected_uid: u32) -> Result<File, AuditError> {
     let path = layout.audit_lock();
     let create = OpenOptions::new()
@@ -115,15 +151,7 @@ fn open_audit_lock(layout: &RootLayout, expected_uid: u32) -> Result<File, Audit
     let file = match create {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|source| AuditError::Io {
-                    path: path.clone(),
-                    source,
-                })?
+            open_validated_file(&path, expected_uid, FILE_PRIVATE_MODE, true)?
         }
         Err(source) => {
             return Err(AuditError::Io {
@@ -137,12 +165,107 @@ fn open_audit_lock(layout: &RootLayout, expected_uid: u32) -> Result<File, Audit
     Ok(file)
 }
 
+fn scan_chain_for_append(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, AuditError> {
+    if let Some(anchor) = read_head_anchor(layout, expected_uid)?
+        && let Some(chain) = chain_tail_matches_anchor(layout, expected_uid, &anchor)?
+    {
+        return Ok(chain);
+    }
+    scan_chain(layout, expected_uid)
+}
+
+fn chain_tail_matches_anchor(
+    layout: &RootLayout,
+    expected_uid: u32,
+    anchor: &AuditHeadAnchor,
+) -> Result<Option<AuditChain>, AuditError> {
+    let path = layout.audit_log();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((anchor.entries == 0).then(empty_chain));
+        }
+        Err(source) => {
+            return Err(AuditError::Io {
+                path: path.clone(),
+                source,
+            });
+        }
+    }
+    let file = open_validated_file(&path, expected_uid, FILE_PRIVATE_MODE, false)?;
+    let length = file
+        .metadata()
+        .map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?
+        .len();
+    if anchor.entries == 0 {
+        return Ok((length == 0).then(empty_chain));
+    }
+    if length == 0 {
+        return Ok(None);
+    }
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let window = (MAX_AUDIT_LINE_BYTES as u64).saturating_add(1).min(length);
+    let mut reader = file;
+    reader
+        .seek(SeekFrom::Start(length - window))
+        .map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if bytes.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    let trimmed = &bytes[..bytes.len().saturating_sub(1)];
+    let start = match trimmed
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|i| i + 1)
+    {
+        Some(start) => start,
+        None if length > window => return Ok(None),
+        None => 0,
+    };
+    let Some(last_line) = trimmed.get(start..) else {
+        return Ok(None);
+    };
+    let Ok(record) = serde_json::from_slice::<AuditRecord>(last_line) else {
+        return Ok(None);
+    };
+    if record.entry.schema != AUDIT_SCHEMA
+        || record.entry.seq != anchor.entries
+        || record.hash != anchor.head_hash
+    {
+        return Ok(None);
+    }
+    let recomputed = match audit_hash(&record.entry) {
+        Ok(hash) => hash,
+        Err(_) => return Ok(None),
+    };
+    if recomputed != record.hash {
+        return Ok(None);
+    }
+    Ok(Some(AuditChain {
+        entries: anchor.entries,
+        head_hash: anchor.head_hash.clone(),
+    }))
+}
+
 fn append_locked(
     layout: &RootLayout,
     expected_uid: u32,
     event: AuditEvent,
 ) -> Result<AuditRecord, AuditError> {
-    let chain = scan_chain(layout, expected_uid)?;
+    let chain = scan_chain_for_append(layout, expected_uid)?;
     if chain.entries >= MAX_AUDIT_ENTRIES {
         return Err(AuditError::TooManyEntries);
     }
@@ -169,15 +292,30 @@ fn append_locked(
     let mut line = serde_json::to_vec(&record).map_err(AuditError::Json)?;
     line.push(b'\n');
     let path = layout.audit_log();
-    let mut file = OpenOptions::new()
+    if fs::symlink_metadata(&path).is_ok() {
+        validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
+    }
+    let file = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(FILE_PRIVATE_MODE)
+        .custom_flags(O_NOFOLLOW)
         .open(&path)
         .map_err(|source| AuditError::Io {
             path: path.clone(),
             source,
         })?;
+    let metadata = file.metadata().map_err(|source| AuditError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != expected_uid
+        || (metadata.mode() & 0o7777) & !FILE_PRIVATE_MODE != 0
+    {
+        return Err(AuditError::PathChanged(path));
+    }
+    let mut file = file;
     file.set_permissions(fs::Permissions::from_mode(FILE_PRIVATE_MODE))
         .map_err(|source| AuditError::Io {
             path: path.clone(),
@@ -278,15 +416,16 @@ fn read_head_anchor(
             return Err(AuditError::Io { path, source });
         }
     }
-    validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
-    let metadata = fs::symlink_metadata(&path).map_err(|source| AuditError::Io {
+    let mut file = open_validated_file(&path, expected_uid, FILE_PRIVATE_MODE, false)?;
+    let metadata = file.metadata().map_err(|source| AuditError::Io {
         path: path.clone(),
         source,
     })?;
     if metadata.len() > 4096 {
         return Err(AuditError::InvalidHead("head anchor is too large".into()));
     }
-    let bytes = fs::read(&path).map_err(|source| AuditError::Io {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|source| AuditError::Io {
         path: path.clone(),
         source,
     })?;
@@ -336,14 +475,12 @@ pub fn verify_audit_chain(
 fn existing_lock(layout: &RootLayout, expected_uid: u32) -> Result<Option<File>, AuditError> {
     let path = layout.audit_lock();
     match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
-            let file = File::open(&path).map_err(|source| AuditError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            Ok(Some(file))
-        }
+        Ok(_) => Ok(Some(open_validated_file(
+            &path,
+            expected_uid,
+            FILE_PRIVATE_MODE,
+            false,
+        )?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(AuditError::Io { path, source }),
     }
@@ -352,16 +489,11 @@ fn existing_lock(layout: &RootLayout, expected_uid: u32) -> Result<Option<File>,
 fn scan_chain(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, AuditError> {
     let path = layout.audit_log();
     match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            validate_existing_file(&path, expected_uid, FILE_PRIVATE_MODE)?;
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(empty_chain()),
         Err(source) => return Err(AuditError::Io { path, source }),
     }
-    let file = File::open(&path).map_err(|source| AuditError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let file = open_validated_file(&path, expected_uid, FILE_PRIVATE_MODE, false)?;
 
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -513,4 +645,6 @@ pub enum AuditError {
     },
     #[error("audit head anchor invalid: {0}")]
     InvalidHead(String),
+    #[error("audit path changed or is not safe: {0}")]
+    PathChanged(std::path::PathBuf),
 }

@@ -38,9 +38,10 @@ use crate::sweepers::{
     spawn_computer_sweeper, spawn_coordination_sweeper, spawn_effect_sweeper, spawn_gate_sweeper,
     spawn_gui_grace_sweeper, spawn_gui_timeline_retention_sweeper, spawn_memory_conflict_scanner,
     spawn_memory_embedding_reconciler, spawn_memory_stale_sweeper, spawn_memory_sweeper,
-    spawn_orchestration_controller, spawn_process_sweeper, spawn_runtime_lease_sweeper,
-    spawn_source_embedding_reconciler, spawn_stall_recovery_reconciler, spawn_task_stall_sweeper,
-    spawn_terminal_sweeper, spawn_tool_output_sweeper, spawn_worktree_sweeper,
+    spawn_merge_queue_sweeper, spawn_orchestration_controller, spawn_process_sweeper,
+    spawn_remote_orphan_sweeper, spawn_runtime_lease_sweeper, spawn_source_embedding_reconciler,
+    spawn_stall_recovery_reconciler, spawn_task_stall_sweeper, spawn_terminal_sweeper,
+    spawn_tool_output_sweeper, spawn_verify_checkout_sweeper, spawn_worktree_sweeper,
 };
 
 #[derive(Debug, Parser)]
@@ -283,4 +284,7 @@ async fn start_background_work(state: &AppState) {
     spawn_approval_sweeper(state.engine.clone());
     spawn_runtime_lease_sweeper(state.engine.clone());
     spawn_orchestration_controller(state.engine.clone());
+    spawn_merge_queue_sweeper(state.agent.clone());
+    spawn_verify_checkout_sweeper(state.engine.clone());
+    spawn_remote_orphan_sweeper(state.engine.clone());
 }

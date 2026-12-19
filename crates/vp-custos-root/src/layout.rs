@@ -59,6 +59,7 @@ impl RootLayout {
         {
             return Err(LayoutError::ParentComponent(root));
         }
+        validate_parent_components(&root)?;
         Ok(Self { root })
     }
 
@@ -231,6 +232,7 @@ impl RootLayout {
     /// chowns anything, so a caller running as root must chown the result
     /// before treating it as an installed Advanced root.
     pub fn ensure_directories(&self) -> Result<(), LayoutError> {
+        validate_parent_components(&self.root)?;
         create_dir_mode(&self.root, DIR_ROOT_MODE)?;
         for path in [
             self.bin_dir(),
@@ -344,6 +346,47 @@ impl Default for RootLayout {
     }
 }
 
+/// Reject a symlinked ancestor on the path to a root/location. Only the
+/// standard macOS top-level `/var`, `/tmp`, and `/etc` symlinks into
+/// `/private` are tolerated (temporary test directories resolve through them);
+/// any other symlinked parent fails closed so a custom root cannot be
+/// redirected through a user-created parent symlink.
+pub(crate) fn validate_parent_components(path: &Path) -> Result<(), LayoutError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component.as_os_str());
+        if current == Path::new("/") || current.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&current).unwrap_or_default();
+                let allowed_system_link = matches!(
+                    (current.to_str(), target.to_str()),
+                    (Some("/var"), Some("private/var"))
+                        | (Some("/tmp"), Some("private/tmp"))
+                        | (Some("/etc"), Some("private/etc"))
+                );
+                if !allowed_system_link {
+                    return Err(LayoutError::SymlinkParent(current));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(LayoutError::Io {
+                    path: current,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate a directory: not a symlink, a directory, owned by `expected_uid`,
 /// and no mode bits outside `allowed_mode`.
 pub fn validate_existing_dir(
@@ -453,6 +496,8 @@ pub enum LayoutError {
     ParentComponent(PathBuf),
     #[error("custos path is a symlink: {0}")]
     Symlink(PathBuf),
+    #[error("custos parent directory is a symlink: {0}")]
+    SymlinkParent(PathBuf),
     #[error("custos path is not a directory: {0}")]
     NotDirectory(PathBuf),
     #[error("custos path is not a regular file: {0}")]
@@ -487,4 +532,22 @@ pub enum LayoutError {
     InvalidMarker(PathBuf),
     #[error("custos installer plan is invalid: {0}")]
     PlanInvalid(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_symlink_is_rejected_but_temp_root_works() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = RootLayout::new(link.join("state")).expect_err("symlink parent");
+        assert!(matches!(error, LayoutError::SymlinkParent(_)), "{error}");
+        let ok = RootLayout::new(temp.path().join("state")).expect("normal root");
+        ok.ensure_directories().expect("directories");
+    }
 }

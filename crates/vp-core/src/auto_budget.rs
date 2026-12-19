@@ -294,11 +294,10 @@ pub fn budget_status(
         .cost_budget_usd
         .map(|budget| (budget - session.cost_spent_usd).max(0.0));
     let elapsed_secs = state.as_ref().map(|state| state.elapsed_secs).unwrap_or(0);
-    // Fixed sessions use a per-run clock that is not persisted in auto state;
-    // their elapsed time is enforced by the run loop preemption deadline. The
-    // governor's time dimension must not present retained cumulative Auto state
-    // as fixed-mode spend; the session budget status reports 0 here, and the
-    // turn decision applies the active run clock separately when available.
+    // Auto sessions persist cumulative elapsed state here. Fixed sessions use a
+    // per-run active clock; the engine reads the active run checkpoint and
+    // applies it with `apply_reported_elapsed` so retained Auto state cannot be
+    // mistaken for fixed-mode elapsed time.
     let remaining_secs = session
         .time_budget_secs
         .map(|budget| budget.saturating_sub(elapsed_secs));
@@ -333,6 +332,25 @@ pub fn budget_status(
         forecast,
         updated_at: record.map(|row| row.updated_at.clone()),
     }
+}
+
+/// Apply a reported active-run elapsed time to a budget status view. Used for
+/// fixed sessions whose per-run clock comes from the active run journal rather
+/// than the Auto controller's persisted cumulative state.
+pub fn apply_reported_elapsed(status: &mut SessionBudgetStatus, elapsed_secs: u64) {
+    status.elapsed_secs = elapsed_secs;
+    let cap = match (
+        status.effective_time_budget_secs,
+        status.hard_wall_clock_secs,
+    ) {
+        (Some(effective), Some(hard)) => Some(effective.min(hard)),
+        (Some(effective), None) => Some(effective),
+        (None, Some(hard)) => Some(hard),
+        (None, None) => None,
+    };
+    status.remaining_secs = cap.map(|budget| budget.saturating_sub(elapsed_secs));
+    status.forecast.remaining_secs = status.remaining_secs;
+    status.forecast.runway_secs = status.remaining_secs;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +536,26 @@ mod tests {
         assert!(status.unlimited);
         assert_eq!(status.hard_token_cap, Some(5_000));
         assert_eq!(status.remaining_tokens, Some(600));
+    }
+
+    #[test]
+    fn reported_elapsed_updates_fixed_time_remaining_and_forecast() {
+        let mut status = budget_status(
+            &session(),
+            None,
+            &[],
+            &AutoBudgetPolicy::default(),
+            "2026-11-21T01:00:00Z",
+        );
+        assert_eq!(status.elapsed_secs, 0);
+        assert_eq!(status.remaining_secs, Some(60));
+        apply_reported_elapsed(&mut status, 51);
+        assert_eq!(status.elapsed_secs, 51);
+        assert_eq!(status.remaining_secs, Some(9));
+        assert_eq!(status.forecast.remaining_secs, Some(9));
+        assert_eq!(status.forecast.runway_secs, Some(9));
+        apply_reported_elapsed(&mut status, 1_000);
+        assert_eq!(status.remaining_secs, Some(0));
     }
 
     #[test]

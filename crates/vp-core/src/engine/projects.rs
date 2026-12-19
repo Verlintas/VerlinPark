@@ -9,9 +9,29 @@ impl Engine {
         tokio::task::spawn_blocking(move || preflight_project_root(&root)).await?
     }
 
+    /// Add a project and record the hardened default shell trust policy
+    /// (network deny, HOME restriction, and the wider read jail). Callers that
+    /// intend the explicit `standard` posture must overwrite the policy with
+    /// `set_shell_policy` immediately and treat that as an explicit opt-out of
+    /// the hardened baseline.
     pub async fn add_project(&self, root: String, name: Option<String>) -> Result<Project> {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.add_project(&root, name.as_deref())).await?
+        let project =
+            tokio::task::spawn_blocking(move || store.add_project(&root, name.as_deref()))
+                .await??;
+        let policy = hardened_shell_policy();
+        let store = self.store.clone();
+        let project_id = project.id.clone();
+        match tokio::task::spawn_blocking(move || store.set_shell_policy(&project_id, &policy))
+            .await?
+        {
+            Ok(()) => Ok(project),
+            Err(error) => {
+                // Do not leave a project without its recorded hardened policy.
+                let _ = self.remove_project(project.id.clone()).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn remove_project(&self, project_id: String) -> Result<()> {
@@ -825,6 +845,17 @@ impl Engine {
         let store = self.store.clone();
         let id = project_id.to_string();
         tokio::task::spawn_blocking(move || store.project_usage(&id)).await?
+    }
+}
+
+/// Default shell trust for new projects: deny network access, restrict reads
+/// to the HOME exception list, and jail reads under the home parent/volumes.
+pub(crate) fn hardened_shell_policy() -> ShellPolicy {
+    ShellPolicy {
+        network: "deny".into(),
+        read_deny: Vec::new(),
+        restrict_home: true,
+        read_jail: true,
     }
 }
 

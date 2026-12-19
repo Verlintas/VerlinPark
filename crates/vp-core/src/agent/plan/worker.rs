@@ -79,7 +79,7 @@ pub(in crate::agent) async fn finish_worker(
         });
     };
 
-    record_worker_commit_effect(engine, session, worker_spec, &commit).await;
+    try_record_worker_commit_effect(engine, session, worker_spec, &commit).await?;
     let changed_paths = bounded_worker_changed_paths(worker_spec, &commit);
     // The provider run has finished; keep the team graph truthful while the
     // independent Verifier and Integrator work on this commit.
@@ -413,7 +413,7 @@ pub(in crate::agent) async fn finish_labour(
             success: !worker_report_reports_failure(summary),
         });
     };
-    record_worker_commit_effect(engine, session, labour_spec, &commit).await;
+    try_record_worker_commit_effect(engine, session, labour_spec, &commit).await?;
     let workspace_id = parent_spec
         .workspace_id
         .as_deref()

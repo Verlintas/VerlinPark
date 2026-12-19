@@ -616,8 +616,85 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
     use vp_protocol::custos::CONTAINMENT_STATUS_CLEARED;
+
+    #[test]
+    fn containment_mirror_failure_writes_and_recovers_marker() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("containment mirror"))
+            .unwrap();
+        let session = store.create_session(&project.id, "mirror").unwrap();
+        let now = vp_protocol::now_rfc3339();
+        let mirror = data
+            .path()
+            .join("sessions")
+            .join(&session.id)
+            .join("events.jsonl");
+        if mirror.is_file() {
+            fs::remove_file(&mirror).unwrap();
+        }
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        let row = store
+            .set_custos_containment(
+                &project.id,
+                &session.id,
+                CONTAINMENT_KIND_WORKTREE,
+                &format!("{}:branch", session.id),
+                "test quarantine",
+                Some("intent-mirror"),
+                &now,
+            )
+            .unwrap();
+        let marker = data
+            .path()
+            .join("sessions")
+            .join(&session.id)
+            .join("events.jsonl.error");
+        assert!(
+            marker.is_file(),
+            "containment mirror failure must leave a doctor-visible marker"
+        );
+        assert!(
+            fs::read_to_string(&marker)
+                .unwrap()
+                .contains("custos.containment.applied")
+        );
+        // SQLite remains authoritative and the containment is active.
+        assert!(
+            store
+                .active_custos_containment(
+                    &project.id,
+                    CONTAINMENT_KIND_WORKTREE,
+                    &format!("{}:branch", session.id)
+                )
+                .unwrap()
+                .is_some()
+        );
+        // Once the mirror path is repaired, the next successful event append
+        // clears the failure marker (log_status/doctor still compare content).
+        fs::remove_dir(&mirror).unwrap();
+        store
+            .append_event(
+                &session.id,
+                "message.created",
+                serde_json::json!({"ok": true}),
+            )
+            .unwrap();
+        assert!(
+            !marker.exists(),
+            "marker must clear after a successful append"
+        );
+        let cleared = store
+            .clear_custos_containment(&row.id, &now, "health check")
+            .unwrap();
+        assert!(cleared.is_some());
+    }
 
     #[test]
     fn set_list_block_and_clear_are_exact() {

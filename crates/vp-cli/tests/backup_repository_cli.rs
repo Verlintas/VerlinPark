@@ -585,10 +585,16 @@ fn cli_signed_keyring_round_trip_and_unsigned_v2_reporting() {
         "--data-dir",
         path(data.path()),
     ]);
-    assert_success(&v2_verify);
+    // Unsigned v2 repositories are encrypted/MACed but not authentic, so
+    // verify reports integrity valid without claiming full `valid`.
+    assert_eq!(v2_verify.status.code(), Some(1));
+    assert!(stderr(&v2_verify).contains("BACKUP_VERIFY_FAILED"));
     let value = stdout_json(&v2_verify);
     assert_eq!(value["signed"].as_bool(), Some(false));
     assert_eq!(value["authenticity"], "unsigned");
+    assert_eq!(value["valid"].as_bool(), Some(false));
+    assert_eq!(value["authentic"].as_bool(), Some(false));
+    assert_eq!(value["integrity_valid"].as_bool(), Some(true));
 
     // Missing keyring for a signed repository is typed and actionable.
     let missing_keyring = run_with_env(

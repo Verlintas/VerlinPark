@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use vp_custos_root::action::{
-    apply_action, apply_local_daemon_restart, apply_local_service_restart,
+    apply_action_for_owner, apply_local_daemon_restart, apply_local_service_restart,
     apply_local_verified_restore, parse_target_json, target_helper, verify_action_intent,
 };
 use vp_custos_root::audit::verify_audit_chain;
@@ -348,13 +348,17 @@ fn apply(mut args: Vec<String>) -> Result<(), String> {
         );
         return Ok(());
     }
-    let outcome = apply_action(
+    let Some(daemon_uid) = daemon_uid else {
+        return Err("daemon actions require --daemon-uid".to_string());
+    };
+    let outcome = apply_action_for_owner(
         &layout,
         0,
         &record,
         &signed,
         &target,
         &data_dir,
+        daemon_uid,
         unix_now(),
         Duration::from_secs(timeout),
         &TcpDaemonTransport,

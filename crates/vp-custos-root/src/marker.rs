@@ -126,6 +126,17 @@ pub fn write_public_key(path: &Path, public_key: &[u8; 32]) -> Result<(), Marker
     write_mode_file(path, public_key, FILE_PUBLIC_KEY_MODE)
 }
 
+/// Publish a public key with an explicit expected owner. The temp file is
+/// chowned before the atomic rename (never a path-based chown after the
+/// rename), then the final path is validated for owner and mode.
+pub fn write_public_key_owned(
+    path: &Path,
+    public_key: &[u8; 32],
+    expected_uid: u32,
+) -> Result<(), MarkerError> {
+    write_mode_file_inner(path, public_key, FILE_PUBLIC_KEY_MODE, Some(expected_uid))
+}
+
 /// Verify the marker's schema, root key id, and Ed25519 signature.
 pub fn verify_marker(
     marker: &CustosAdvancedMarker,
@@ -247,6 +258,15 @@ fn public_key_bytes(pair: &Ed25519KeyPair) -> [u8; 32] {
 }
 
 fn write_mode_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MarkerError> {
+    write_mode_file_inner(path, bytes, mode, None)
+}
+
+fn write_mode_file_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    expected_owner: Option<u32>,
+) -> Result<(), MarkerError> {
     let parent = path.parent().ok_or_else(|| MarkerError::Io {
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"),
@@ -292,11 +312,20 @@ fn write_mode_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MarkerErr
                 path: temp.clone(),
                 source,
             })?;
+        if let Some(uid) = expected_owner {
+            std::os::unix::fs::chown(&temp, Some(uid), None).map_err(|source| MarkerError::Io {
+                path: temp.clone(),
+                source,
+            })?;
+        }
         drop(file);
         fs::rename(&temp, path).map_err(|source| MarkerError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        if let Some(uid) = expected_owner {
+            validate_existing_file(path, uid, mode)?;
+        }
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
