@@ -357,3 +357,21 @@
 **验证：** Rust **5,455 passed / 0 failed / 6 ignored**；Swift **840 passed**（694 app + 8 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
 
 **仍开放：** 审计报告剩余 MEDIUM/LOW；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root-action 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 进一步拆分/localization/accessibility/UI 自动化；Verifier 专用只读 Seatbelt；daemon-signed CUSTOS challenge-response。
+
+
+---
+
+## 十一、第五轮修复进展（2026-12-21）
+
+**已修复（ADR 0319–0325，新增回归测试）：**
+- **Store（ADR-0319）**：malformed program/milestone JSON 与未知 status 行转换失败；bundle template 拒绝空 name/version/department；import rehydrate 需要可用 base commit；manifest refresh 覆盖 project config 与 source collection/label mutators。
+- **审批（ADR-0320）**：补充 supervisor lineage 歧义/跨 session 与严格 parser 边界测试；并发 operator vs timeout 解析仅一个事务/事件胜出。
+- **Providers/Remote（ADR-0321）**：ACP prompt 与 probe 共享 protocol-version 校验且 probe fail-closed；malformed remote ledger completion 保持 InProgress。
+- **Verifier/Runtime（ADR-0322）**：Verifier shell/run_project_task 上下文禁止网络、源项目读取（read jail）、remote 访问、durable process supervision、test-cache 复用和 Git branch 写；verification clone 使用 `--no-hardlinks --dissociate`；integration command 轮询 persisted cancellation 并触发 preemption/rollback。
+- **CUSTOS（ADR-0323）**：launchctl 校验 plist/program/owner 身份；audit 拒绝 torn tail 与 anchor 存在但日志缺失；LaunchAgent plist/head 检查 no-follow；CUSTOS socket 使用 exclusive lock + stale-socket probe。daemon-signed challenge-response 仍未实现并记录。
+- **Swift（ADR-0324）**：`AppModel.swift` 拆出 TerminalConsole/Events/Notices extensions（约 12.8k 行）；CUSTOS/Dashboard/Manage Dash/Presence 本地化与 accessibility labels/values；新增 localization 测试。
+- **质量（ADR-0325）**：`tool_bundle`、`team_template`、`run_journal`、`prompt_cache`、`contract`、`forge` 拆为薄 parent + 子模块（所有生成文件 <3,000 行）并从 governance allowlist 移除。
+
+**验证：** Rust **5,466 passed / 0 failed / 6 ignored**；Swift **844 passed**（696 app + 10 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
+
+**仍开放：** 审计报告剩余 MEDIUM/LOW（包括 PC-22..30 部分、store 其余 mapper、AP-7 provider failure/timeout 端到端测试、CUSTOS daemon-signed challenge-response、Verifier 进一步只读边界）；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 进一步拆分/localization/accessibility/UI 自动化。

@@ -331,7 +331,10 @@ fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool 
         return method.ends_with(".set")
             || matches!(
                 method,
-                "project.add" | "project.remove" | "project.fork.repair"
+                "project.add"
+                    | "project.remove"
+                    | "project.fork.repair"
+                    | "project.execution_host.remove"
             );
     }
     if matches!(
@@ -373,6 +376,17 @@ fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool 
             | "host.update"
             | "host.remove"
             | "remote.bootstrap"
+            | "project.execution_host.set"
+            | "project.execution_host.remove"
+            | "project.budget.set"
+            | "project.auto_budget.set"
+            | "project.prompt_layout.set"
+            | "project.worktree_policy.set"
+            | "project.checkpoint_policy.set"
+            | "project.retirement_policy.set"
+            | "project.agent_identity_policy.set"
+            | "source.set_collection"
+            | "source.set_labels"
             | "source.embedding.reindex"
             | "mcp.pin.approve"
             | "mcp.pin.reject"
@@ -564,6 +578,17 @@ mod manifest_refresh_tests {
             "program.create",
             "remote.bootstrap",
             "workspace.land",
+            "project.execution_host.set",
+            "project.execution_host.remove",
+            "project.budget.set",
+            "project.auto_budget.set",
+            "project.prompt_layout.set",
+            "project.worktree_policy.set",
+            "project.checkpoint_policy.set",
+            "project.retirement_policy.set",
+            "project.agent_identity_policy.set",
+            "source.set_collection",
+            "source.set_labels",
         ] {
             assert!(
                 should_record_project_manifest(method, &ok),

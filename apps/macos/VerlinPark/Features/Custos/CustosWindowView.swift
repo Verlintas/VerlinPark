@@ -119,13 +119,14 @@ private struct CustosStateColumn: View {
                 .tracking(1.8)
                 .foregroundStyle(CustosTheme.textTertiary)
 
-            Text(model.stateWord)
+            Text(L10n.t(model.stateWord))
                 .font(.system(size: 36, weight: .black, design: .monospaced))
                 .tracking(1.5)
                 .minimumScaleFactor(0.55)
                 .lineLimit(1)
                 .foregroundStyle(tint)
-                .accessibilityLabel("Custos state \(model.stateWord)")
+                .accessibilityLabel(L10n.t("CUSTOS status"))
+                .accessibilityValue(L10n.t(model.stateWord))
 
             CustosDiamondView(state: model.state)
                 .frame(width: 118, height: 118)

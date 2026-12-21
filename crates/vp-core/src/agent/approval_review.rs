@@ -545,11 +545,53 @@ fn parse_review_object(json: &str) -> Option<(bool, String)> {
     if json.len() > REVIEW_REPLY_BYTES {
         return None;
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Reply {
         decision: String,
         reason: String,
+    }
+    impl<'de> serde::Deserialize<'de> for Reply {
+        fn deserialize<D>(d: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Reply;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an approval review object")
+                }
+                fn visit_map<A>(self, mut m: A) -> std::result::Result<Reply, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut decision = None;
+                    let mut reason = None;
+                    while let Some(key) = m.next_key::<String>()? {
+                        match key.as_str() {
+                            "decision" if decision.is_none() => decision = Some(m.next_value()?),
+                            "reason" if reason.is_none() => reason = Some(m.next_value()?),
+                            "decision" | "reason" => {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate field `{key}`"
+                                )));
+                            }
+                            _ => {
+                                return Err(serde::de::Error::unknown_field(
+                                    &key,
+                                    &["decision", "reason"],
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Reply {
+                        decision: decision
+                            .ok_or_else(|| serde::de::Error::missing_field("decision"))?,
+                        reason: reason.ok_or_else(|| serde::de::Error::missing_field("reason"))?,
+                    })
+                }
+            }
+            d.deserialize_map(V)
+        }
     }
     let reply: Reply = serde_json::from_str(json).ok()?;
     let approved = match reply.decision.as_str() {
@@ -1189,6 +1231,27 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_lineage_rejects_cross_session_and_duplicate_identity_ambiguity() {
+        let mut agents = vec![
+            agent("leader", "leader", None),
+            agent("manager", "manager", Some("leader")),
+            agent("worker", "worker", Some("manager")),
+        ];
+        agents[1].identity_id = Some("same-identity".into());
+        agents[2].identity_id = Some("same-identity".into());
+        assert!(select_supervisor(&agents, "worker").is_none());
+
+        agents[1].identity_id = None;
+        agents[2].identity_id = None;
+        agents[1].session_id = "other-session".into();
+        assert!(select_supervisor(&agents, "worker").is_none());
+
+        agents[1].session_id = "s".into();
+        agents[0].session_id = "other-session".into();
+        assert!(select_supervisor(&agents, "worker").is_none());
+    }
+
+    #[test]
     fn supervisor_resolution_reason_is_bounded_and_redacted() {
         let reason = sanitize_review_reason(&format!(
             "token=sk_live_abcdefgh1234 {}",
@@ -1230,6 +1293,14 @@ mod tests {
             r#"{"decision":"approve","decision":"deny","reason":"ok"}"#,
             r#"{"decision":"approve","reason":"ok","extra":true}"#,
             r#"{"decision":"approve","reason":""}"#,
+        ] {
+            assert!(parse_review_reply(invalid).is_none(), "{invalid}");
+        }
+        for invalid in [
+            r#"{"decision":"approve","reason":"ok"} trailing"#,
+            r#"{"decision":"APPROVE","reason":"ok"}"#,
+            r#"{"decision":"approve","reason":"ok","reason":"override"}"#,
+            "```json\r\n{\"decision\":\"approve\",\"reason\":\"ok\"}\r\n```",
         ] {
             assert!(parse_review_reply(invalid).is_none(), "{invalid}");
         }

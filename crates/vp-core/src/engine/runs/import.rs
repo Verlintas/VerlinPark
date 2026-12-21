@@ -277,7 +277,13 @@ impl Engine {
             .branch
             .clone()
             .unwrap_or_else(|| format!("verlinpark/{session_id}"));
-        let base_commit = session.base_commit.clone().unwrap_or_default();
+        let base_commit = session
+            .base_commit
+            .clone()
+            .filter(|commit| !commit.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("imported session has no base commit; cannot rehydrate safely")
+            })?;
         let target = match worktree {
             Some(path) => PathBuf::from(path),
             None => self

@@ -1451,7 +1451,7 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
     let fixture = Fixture::new();
     let target = fixture.service();
     let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
-    let runner = fake_restart_runner();
+    let runner = fake_restart_runner(&fixture);
     let outcome = apply_local_service_restart(
         &fixture.layout,
         fixture.uid,
@@ -1496,14 +1496,23 @@ fn self_04_restarts_one_fixed_service_without_daemon_rpc() {
     );
 }
 
-fn fake_restart_runner() -> FakeRunner {
+fn installed_service_print_fields(fixture: &Fixture) -> String {
+    format!(
+        " path = {}/com.verlintas.custos-core.plist\n program = {}/custos-role\n username = _custos_core",
+        fixture.record.layout.launch_daemons_dir.display(),
+        fixture.layout.bin_dir().display(),
+    )
+}
+
+fn fake_restart_runner(fixture: &Fixture) -> FakeRunner {
+    let fields = installed_service_print_fields(fixture);
     let prints = std::sync::atomic::AtomicUsize::new(0);
     FakeRunner::with_handler(move |request| {
         if request.args.first().map(String::as_str) == Some("print") {
             let pid = 100 + prints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return FakeResponse::ok(
                 format!(
-                    "{} = {{\n state = running\n pid = {pid}\n}}\n",
+                    "{} = {{\n state = running\n pid = {pid}\n{fields}\n}}\n",
                     request.args[1]
                 )
                 .into_bytes(),
@@ -1664,7 +1673,7 @@ fn rec_01_restarts_the_daemon_user_agent_without_daemon_rpc() {
     let hash =
         crate::action::daemon_restart_target_hash(&target, owner_uid).expect("REC-01 binding");
     let signed = fixture.signed_intent_with_hash(REC_01, &hash, NOW - 10, NOW + 60);
-    let runner = fake_restart_runner();
+    let runner = fake_restart_runner(&fixture);
     let outcome = apply_local_daemon_restart(
         &fixture.layout,
         fixture.uid,
@@ -1922,7 +1931,7 @@ fn local_actions_reject_replayed_intent_without_second_side_effect() {
     let fixture = Fixture::new();
     let target = fixture.service();
     let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
-    let runner = fake_restart_runner();
+    let runner = fake_restart_runner(&fixture);
     apply_local_service_restart(
         &fixture.layout,
         fixture.uid,
@@ -2192,6 +2201,49 @@ fn self_04_rejects_wrong_service_identity_or_stopped_state() {
 }
 
 #[test]
+fn self_04_rejects_launchctl_path_program_and_owner_mismatch() {
+    for (expected, replacement) in [
+        ("com.verlintas.custos-core.plist", "other.plist"),
+        ("/custos-role", "/other-program"),
+        ("_custos_core", "_custos_warden"),
+    ] {
+        let fixture = Fixture::new();
+        let fields = installed_service_print_fields(&fixture).replace(expected, replacement);
+        let target = fixture.service();
+        let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+        let prints = std::sync::atomic::AtomicUsize::new(0);
+        let runner = FakeRunner::with_handler(move |request| {
+            if request.args.first().map(String::as_str) == Some("print") {
+                let pid = 100 + prints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return FakeResponse::ok(
+                    format!(
+                        "system/com.verlintas.custos-core = {{\n state = running\n pid = {pid}\n{fields}\n}}\n"
+                    )
+                    .into_bytes(),
+                );
+            }
+            FakeResponse::ok(Vec::new())
+        });
+        let result = apply_local_service_restart(
+            &fixture.layout,
+            fixture.uid,
+            &fixture.record,
+            &signed,
+            &target,
+            NOW,
+            &runner,
+        );
+        assert!(result.unwrap_err().to_string().contains("installed plist"));
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.args[0] == "kickstart")
+        );
+    }
+}
+
+#[test]
 fn self_04_rejects_empty_launchctl_print_output() {
     let fixture = Fixture::new();
     let target = fixture.service();
@@ -2216,6 +2268,7 @@ fn self_04_requires_a_new_pid_after_kickstart_but_accepts_running_change() {
         let fixture = Fixture::new();
         let target = fixture.service();
         let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+        let fields = installed_service_print_fields(&fixture);
         let prints = std::sync::atomic::AtomicUsize::new(0);
         let runner = FakeRunner::with_handler(move |request| {
             if request.args.first().map(String::as_str) == Some("print") {
@@ -2223,7 +2276,7 @@ fn self_04_requires_a_new_pid_after_kickstart_but_accepts_running_change() {
                 let pid = if index == 0 { first_pid } else { second_pid };
                 FakeResponse::ok(
                     format!(
-                        "system/com.verlintas.custos-core = {{\n state = running\n pid = {pid}\n}}\n"
+                        "system/com.verlintas.custos-core = {{\n state = running\n pid = {pid}\n{fields}\n}}\n"
                     )
                     .into_bytes(),
                 )

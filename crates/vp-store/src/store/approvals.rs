@@ -1189,3 +1189,61 @@ impl Store {
         Ok(approvals)
     }
 }
+
+#[cfg(test)]
+mod approval_resolution_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn concurrent_operator_and_timeout_resolution_keep_the_first_transaction_winner() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        let project = store
+            .add_project(repo.path().to_str().unwrap(), Some("approval-race"))
+            .unwrap();
+        let session = store.create_session(&project.id, "approval race").unwrap();
+        let approval = store
+            .create_approval(
+                &session.id,
+                "call",
+                "shell",
+                &serde_json::json!({}),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let operator_store = store.clone();
+        let timeout_store = store.clone();
+        let id = approval.id.clone();
+        let operator = std::thread::spawn(move || {
+            operator_store.resolve_approval_with_actor(&id, true, "operator", None)
+        });
+        let id = approval.id.clone();
+        let timeout = std::thread::spawn(move || {
+            timeout_store.resolve_approval_with_actor(&id, false, "timeout", None)
+        });
+        let operator_result = operator.join().unwrap().unwrap();
+        let timeout_result = timeout.join().unwrap().unwrap();
+
+        assert_ne!(operator_result.is_some(), timeout_result.is_some());
+        let expected = if operator_result.is_some() {
+            "approved"
+        } else {
+            "denied"
+        };
+        assert_eq!(
+            store.get_approval(&approval.id).unwrap().unwrap().status,
+            expected
+        );
+        let events = store.list_events(&session.id, 0, 100).unwrap();
+        let resolutions = events
+            .iter()
+            .filter(|event| event.kind == "approval.resolved")
+            .collect::<Vec<_>>();
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(resolutions[0].payload["status"], expected);
+    }
+}

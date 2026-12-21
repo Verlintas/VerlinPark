@@ -383,8 +383,23 @@ fn map_program(row: &rusqlite::Row<'_>) -> rusqlite::Result<Program> {
         id: row.get(0)?,
         project_id: row.get(1)?,
         goal: row.get(2)?,
-        status: ProgramStatus::parse(&status).unwrap_or_default(),
-        policy: serde_json::from_str(&policy).unwrap_or_default(),
+        status: ProgramStatus::parse(&status).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown program status {status:?}"),
+                )),
+            )
+        })?,
+        policy: serde_json::from_str(&policy).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
         token_budget: row
             .get::<_, Option<i64>>(5)?
             .map(|value| value.max(0) as u64),
@@ -408,10 +423,31 @@ fn map_program_milestone(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProgramMil
         key: row.get(2)?,
         title: row.get(3)?,
         objective: row.get(16)?,
-        acceptance: serde_json::from_str(&acceptance).unwrap_or_default(),
-        deps: serde_json::from_str(&deps).unwrap_or_default(),
+        acceptance: serde_json::from_str(&acceptance).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        deps: serde_json::from_str(&deps).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
         priority: row.get(6)?,
-        status: ProgramMilestoneStatus::parse(&status).unwrap_or_default(),
+        status: ProgramMilestoneStatus::parse(&status).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown milestone status {status:?}"),
+                )),
+            )
+        })?,
         session_id: row.get(8)?,
         plan_revision: row
             .get::<_, Option<i64>>(9)?
@@ -422,7 +458,13 @@ fn map_program_milestone(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProgramMil
         result: row.get(13)?,
         last_error: row.get(14)?,
         profile: row.get(17)?,
-        write_scope: serde_json::from_str(&write_scope).unwrap_or_default(),
+        write_scope: serde_json::from_str(&write_scope).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                15,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
         token_budget: row
             .get::<_, Option<i64>>(18)?
             .map(|value| value.max(0) as u64),
@@ -2447,6 +2489,15 @@ fn validate_session_bundle(bundle: &SessionBundle) -> Result<()> {
         if record.template.schema_version != vp_protocol::types::TEAM_TEMPLATE_SCHEMA_VERSION {
             return Err(anyhow!(
                 "bundle template {} has an unsupported schema",
+                record.id
+            ));
+        }
+        if record.template.name.trim().is_empty()
+            || record.template.version.trim().is_empty()
+            || record.template.departments.is_empty()
+        {
+            return Err(anyhow!(
+                "bundle template {} has invalid portable shape",
                 record.id
             ));
         }

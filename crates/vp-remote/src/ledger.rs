@@ -227,7 +227,6 @@ impl OperationLedger {
                 "ledger entry requires method and request hash",
             ));
         }
-        self.inflight.remove(&entry.operation_id);
         if entry.success && entry.error.is_some() {
             return Err(RemoteError::new(
                 RemoteErrorCode::LedgerError,
@@ -238,6 +237,7 @@ impl OperationLedger {
             self.order.retain(|id| id != &entry.operation_id);
         }
         entry.completed_at = vp_protocol::now_rfc3339();
+        self.inflight.remove(&entry.operation_id);
         self.order.push_back(entry.operation_id.clone());
         self.entries
             .insert(entry.operation_id.clone(), entry.clone());
@@ -542,6 +542,20 @@ mod tests {
         assert_eq!(
             ledger.get("op").and_then(|entry| entry.result.clone()),
             Some(serde_json::json!(1))
+        );
+    }
+
+    #[test]
+    fn invalid_completion_does_not_release_inflight_operation() {
+        let mut ledger = OperationLedger::in_memory(8);
+        let hash = OperationLedger::request_hash("exec", &serde_json::json!({}));
+        ledger.begin("op", "exec", &hash).unwrap();
+        let mut invalid = entry("op", "exec", &hash, serde_json::json!(1));
+        invalid.error = Some(RemoteError::new(RemoteErrorCode::Timeout, "timeout"));
+        assert!(ledger.complete(invalid).is_err());
+        assert_eq!(
+            ledger.begin("op", "exec", &hash).unwrap(),
+            LedgerBegin::InProgress
         );
     }
 }

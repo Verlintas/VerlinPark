@@ -17,6 +17,8 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -324,7 +326,7 @@ pub fn install(
     fs::create_dir_all(&paths.log_dir)
         .with_context(|| format!("creating {}", paths.log_dir.display()))?;
     set_private_dir(&paths.log_dir)?;
-    write_plist_atomic(&plist_path, &plist)?;
+    write_plist_atomic(&plist_path, &plist, paths, uid)?;
 
     let plist_arg = plist_path.to_string_lossy().into_owned();
     let bootstrap = runner.run(&["bootstrap", domain.as_str(), plist_arg.as_str()]);
@@ -542,11 +544,34 @@ fn gui_domain(uid: u32) -> String {
     format!("gui/{uid}")
 }
 
-fn write_plist_atomic(path: &Path, contents: &str) -> Result<()> {
+fn validate_launch_agents_paths(paths: &LaunchdPaths, uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let library = paths.home.join("Library");
+    if paths.agents_dir != library.join("LaunchAgents") {
+        bail!("LaunchAgents directory is not under the configured home");
+    }
+    for dir in [&paths.home, &library, &paths.agents_dir] {
+        match fs::symlink_metadata(dir) {
+            Ok(metadata)
+                if metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0 => {}
+            Err(error) if dir != &paths.home && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("checking {}", dir.display())),
+            Ok(_) => bail!(
+                "LaunchAgent directory is not an owner-controlled directory: {}",
+                dir.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn write_plist_atomic(path: &Path, contents: &str, paths: &LaunchdPaths, uid: u32) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
+    validate_launch_agents_paths(paths, uid)?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    validate_launch_agents_paths(paths, uid)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -561,6 +586,7 @@ fn write_plist_atomic(path: &Path, contents: &str) -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp)
             .with_context(|| format!("creating {}", temp.display()))?;
         file.write_all(contents.as_bytes())
@@ -777,6 +803,17 @@ mod tests {
     fn write_installed_plist(paths: &LaunchdPaths, role: CustosRole) {
         fs::create_dir_all(&paths.agents_dir).unwrap();
         fs::write(paths.plist_path(role), b"plist").unwrap();
+    }
+
+    #[test]
+    fn plist_write_refuses_a_symlinked_library() {
+        let (root, paths) = fixture();
+        let alternate = root.path().join("alternate");
+        fs::create_dir(&alternate).unwrap();
+        std::os::unix::fs::symlink(&alternate, paths.home.join("Library")).unwrap();
+        let path = paths.plist_path(CustosRole::Core);
+        assert!(write_plist_atomic(&path, "plist", &paths, uid().unwrap()).is_err());
+        assert!(!alternate.join("LaunchAgents").exists());
     }
 
     #[test]

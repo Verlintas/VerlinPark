@@ -618,11 +618,33 @@ async fn run_integration_command_with_context(
         .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
         .map(|remaining| remaining.min(HARD_TIMEOUT))
         .unwrap_or(HARD_TIMEOUT);
-    let (exit, text) = if let Some(token) = token {
-        let run = crate::tools::run_sandboxed_login_shell(&context, &command, timeout);
-        token.scoped(run).await?
-    } else {
-        crate::tools::run_sandboxed_login_shell(&context, &command, timeout).await?
+    // Keep the persisted cancel path live while the integration command is in
+    // flight. The shell runner already terminates its process group when the
+    // scoped token fires, so this closes the former boundary-only gap without
+    // changing the normal command result.
+    let command_token = token
+        .as_ref()
+        .map(|parent| vp_providers::PreemptToken::tool_child(parent, None))
+        .unwrap_or_else(vp_providers::PreemptToken::disabled);
+    let run = command_token.scoped(crate::tools::run_sandboxed_login_shell(
+        &context, &command, timeout,
+    ));
+    tokio::pin!(run);
+    let (exit, text) = loop {
+        tokio::select! {
+            result = &mut run => break result?,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if let Some(reason) = merge_cancel_reason(engine, &session.id, task_id).await? {
+                    command_token.trigger(
+                        vp_providers::PreemptReason::Explicit,
+                        vp_providers::PreemptPhase::Tool,
+                        true,
+                    );
+                    let _ = (&mut run).await;
+                    return Err(anyhow!("{reason}; integration command was terminated"));
+                }
+            }
+        }
     };
     let text = truncate(&text);
     if let (Some(access), Some(key), Some(hash), Some(generation)) =
@@ -1760,6 +1782,17 @@ pub(super) async fn process_merge_entry_fenced(
         Ok(detail) => detail,
         Err(error) => {
             let mut detail = format!("integration check failed: {error}");
+            let failure_reason =
+                if merge_cancel_reason(engine, &session.id, entry.task_id.as_deref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    "cancelled_during_integration_command"
+                } else {
+                    "integration_check_failed"
+                };
             // A new owner may have merged on top while the check command was
             // running. Only the generation that owns the key may reset its own
             // merge commit; otherwise leave the worktree for operator
@@ -1769,7 +1802,7 @@ pub(super) async fn process_merge_entry_fenced(
                 &session.id,
                 spec,
                 &entry.id,
-                "integration_check_failed",
+                failure_reason,
                 lease,
                 spec.session_worktree.clone(),
                 actual_base.clone(),
@@ -1793,7 +1826,7 @@ pub(super) async fn process_merge_entry_fenced(
                 spec,
                 &entry.id,
                 &detail,
-                "integration_check_failed",
+                failure_reason,
             )
             .await;
             return Err(anyhow!(detail));
@@ -2061,9 +2094,10 @@ impl Drop for VerificationCheckout {
 /// detached clone of the exact commit. Tool-layer authorization already
 /// restricts `process` to inspection actions and `local_http` to GET/HEAD and
 /// denies `remote_exec`; `shell` and `run_project_task` remain available for
-/// checks and currently use the normal project shell policy. They can therefore
-/// read with daemon-user authority and use project-permitted network. After the
-/// run, the guard below rejects any HEAD move, tracked edit, or untracked file,
+/// checks. The run-loop marks their ToolContext as verification-only: network,
+/// remote access, durable background processes, cache reuse, and source-project
+/// reads are denied while the existing toolchain allowlist remains available.
+/// After the run, the guard below rejects any HEAD move, tracked edit, or untracked file,
 /// and the clone is discarded (with the verify-checkout sweeper as fallback).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_worker(

@@ -95,7 +95,7 @@ final class CustosModel {
     }
 
     var menuBarAccessibilityLabel: String {
-        "CUSTOS \(stateWord)"
+        L10n.format("CUSTOS %@", L10n.t(stateWord))
     }
 
     func start() {

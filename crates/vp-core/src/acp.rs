@@ -180,12 +180,7 @@ pub async fn run_prompt(
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
-                if initialized.protocol_version != ProtocolVersion::V1 {
-                    return Err(agent_client_protocol::util::internal_error(format!(
-                        "unsupported ACP protocol version {}",
-                        initialized.protocol_version
-                    )));
-                }
+                validate_probe_protocol(initialized.protocol_version.clone())?;
                 let agent_name = initialized
                     .agent_info
                     .as_ref()
@@ -334,6 +329,7 @@ pub async fn probe_with_options(
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
+                validate_probe_protocol(initialized.protocol_version.clone())?;
                 let mcp_servers =
                     supported_mcp_servers(&initialized.agent_capabilities, &mcp_server_configs);
                 let session_created = if create_session {
@@ -374,6 +370,18 @@ pub async fn probe_with_options(
         },
     )
     .await
+}
+
+fn validate_probe_protocol(
+    version: ProtocolVersion,
+) -> std::result::Result<(), agent_client_protocol::Error> {
+    if version == ProtocolVersion::V1 {
+        Ok(())
+    } else {
+        Err(agent_client_protocol::util::internal_error(format!(
+            "unsupported ACP protocol version {version}"
+        )))
+    }
 }
 
 type BoxMain<T> =

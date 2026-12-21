@@ -469,6 +469,21 @@ fn audit_chain_verification_detects_tampering() {
 }
 
 #[test]
+fn audit_chain_verification_detects_torn_tail() {
+    let fixture = Fixture::new();
+    let signed = fixture.sign(fixture.payload(12), &[&fixture.core, &fixture.warden]);
+    fixture.execute(&signed).expect("first");
+    let path = fixture.layout.audit_log();
+    let mut bytes = fs::read(&path).expect("audit bytes");
+    bytes.pop();
+    fs::write(&path, bytes).expect("truncate tail");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+    assert!(verify_audit_chain(&fixture.layout, fixture.uid).is_err());
+    fs::remove_file(path).expect("remove log but keep its head");
+    assert!(verify_audit_chain(&fixture.layout, fixture.uid).is_err());
+}
+
+#[test]
 fn layout_rejects_symlink_root() {
     let temp = tempfile::tempdir().expect("tempdir");
     let real = temp.path().join("real");

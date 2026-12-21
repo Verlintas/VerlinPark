@@ -18,6 +18,9 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use vp_providers::ToolSchema;
 
+mod network_policy;
+use network_policy::*;
+
 pub(crate) const MAX_TOOL_OUTPUT: usize = vp_protocol::types::AUTHORITATIVE_TEXT_MAX_CHARS;
 /// Files above this size are not loaded into memory by read_file. The agent can
 /// use shell tools (head/sed/grep) for targeted reads instead.
@@ -70,6 +73,23 @@ pub struct ToolContext {
     /// deterministic Integrator command, and any context that must never reuse
     /// an executed result.
     pub test_cache: Option<Arc<crate::test_cache::TestCacheAccess>>,
+}
+
+impl ToolContext {
+    /// Verifiers check a disposable, self-contained checkout. They cannot
+    /// borrow project Git metadata, network access, or durable processes.
+    pub(crate) fn restrict_for_verification(&mut self) {
+        self.secret_roots.push(self.project_root.clone());
+        self.project_root = self.root.clone();
+        self.network_allowed = false;
+        self.restrict_home = true;
+        self.read_jail = true;
+        self.git_branch = None;
+        self.remote = None;
+        self.process_supervisor = None;
+        // Do not accept evidence from a run under a different execution policy.
+        self.test_cache = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -566,72 +586,6 @@ fn sanitize_evidence_url(raw: &str) -> String {
 
 fn sanitize_fetch_output_url(raw: &str) -> String {
     sanitize_evidence_url(raw)
-}
-
-fn allowed_toolchain_path(path: &Path, home: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    path.starts_with(&home)
-        || path.starts_with("/Library/Developer")
-        || path.starts_with("/Applications/Xcode.app/Contents/Developer")
-        || path.starts_with("/opt/homebrew")
-        || path.starts_with("/usr/local/Cellar")
-        || path.starts_with("/usr/local/opt")
-}
-
-fn is_blocked_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_blocked_ipv4(ip),
-        IpAddr::V6(ip) => is_blocked_ipv6(ip),
-    }
-}
-
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let [a, b, c, _] = octets;
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || a == 0
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 240
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(mapped);
-    }
-    let segments = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-        || ip.is_multicast()
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        || (segments[0] == 0x2001 && segments[1] == 0)
-        || segments[0] == 0x2002
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b)
-        || (segments[0] & 0xffc0) == 0xfec0
-        || (segments[..6].iter().all(|segment| *segment == 0)
-            && segments[6..].iter().any(|segment| *segment != 0))
 }
 
 async fn resolve_public_address(host: &str, port: u16) -> Result<SocketAddr> {
@@ -2928,3 +2882,103 @@ pub(crate) fn truncate(mut content: String) -> String {
 
 #[cfg(test)]
 mod test_suite;
+
+#[cfg(test)]
+mod verifier_context_tests {
+    use super::*;
+
+    #[test]
+    fn verification_context_disables_external_and_durable_capabilities() {
+        let mut context = ToolContext {
+            root: PathBuf::from("/clone"),
+            project_root: PathBuf::from("/source"),
+            sandbox_root: PathBuf::from("/scratch"),
+            secret_roots: Vec::new(),
+            network_allowed: true,
+            home: PathBuf::from("/home/user"),
+            restrict_home: false,
+            read_jail: false,
+            git_branch: Some("worker".to_string()),
+            remote: None,
+            session_id: None,
+            agent_id: None,
+            task_id: None,
+            process_supervisor: None,
+            test_cache: None,
+        };
+        context.restrict_for_verification();
+        assert_eq!(context.project_root, context.root);
+        assert_eq!(context.secret_roots, vec![PathBuf::from("/source")]);
+        assert!(!context.network_allowed);
+        assert!(context.restrict_home && context.read_jail);
+        assert!(context.git_branch.is_none());
+        assert!(context.remote.is_none() && context.process_supervisor.is_none());
+        assert!(context.test_cache.is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod verifier_sandbox_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verifier_shell_denies_source_home_network_and_host_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("clone");
+        let source = dir.path().join("source");
+        let home = dir.path().join("home");
+        for path in [&root, &source, &home] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("visible"), "fixture").unwrap();
+        }
+        let mut context = ToolContext {
+            root: root.clone(),
+            project_root: source,
+            home,
+            sandbox_root: dir.path().join("scratch"),
+            secret_roots: vec![],
+            network_allowed: true,
+            restrict_home: false,
+            read_jail: false,
+            git_branch: Some("worker".into()),
+            remote: None,
+            session_id: None,
+            agent_id: None,
+            task_id: None,
+            process_supervisor: None,
+            test_cache: None,
+        };
+        context.restrict_for_verification();
+        assert_eq!(context.project_root, root);
+        assert!(!context.network_allowed && context.restrict_home && context.read_jail);
+        assert!(context.git_branch.is_none() && context.process_supervisor.is_none());
+        let allowed = Shell
+            .execute(
+                &context,
+                json!({"command":
+                    "cat visible; cat /etc/hosts >/dev/null; echo ok >$VERLINPARK_SCRATCH/probe"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!allowed.is_error, "{}", allowed.content);
+        for command in [
+            "cat ../source/visible",
+            "cat ../home/visible",
+            "echo bad >../escaped",
+            "curl --noproxy '*' -sS --max-time 1 http://127.0.0.1:9",
+        ] {
+            let denied = Shell
+                .execute(&context, json!({"command": command}))
+                .await
+                .unwrap();
+            assert!(denied.is_error, "{command}: {}", denied.content);
+        }
+        let denied = Shell
+            .execute(&context, json!({"command": "sleep 10", "background": true}))
+            .await
+            .unwrap();
+        assert!(denied.is_error);
+        assert!(!dir.path().join("escaped").exists());
+    }
+}

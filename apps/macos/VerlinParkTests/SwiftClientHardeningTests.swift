@@ -2,6 +2,25 @@
 import XCTest
 
 final class SwiftClientHardeningTests: XCTestCase {
+    func testSupportedLanguagesExposeImmediateLocaleAndShortLabels() {
+        XCTAssertEqual(AppLanguage.english.locale.identifier, "en")
+        XCTAssertEqual(AppLanguage.simplifiedChinese.locale.identifier, "zh-Hans")
+        XCTAssertEqual(AppLanguage.english.shortLabel, "EN")
+        XCTAssertEqual(AppLanguage.simplifiedChinese.shortLabel, "中")
+        XCTAssertEqual(AppLanguage.allCases.map(\.rawValue), ["en", "zh-Hans"])
+    }
+
+    func testLocalizationResourcesContainPresenceAndDashboardKeys() {
+        for key in [
+            "ENABLE", "PAUSE 15M", "ENROLL FACE", "CUSTOS status",
+            "Presence state", "Project selector", "Session selector",
+        ] {
+            XCTAssertEqual(L10n.t(key, language: .english), key)
+            XCTAssertNotEqual(L10n.t(key, language: .simplifiedChinese), key)
+        }
+        XCTAssertEqual(L10n.format("%lld ENROLLED", language: .simplifiedChinese, 2), "已录入 2 个")
+    }
+
     @MainActor
     func testDaemonEnvironmentKeepsOnlyExplicitRuntimeAndProviderSettings() {
         let filtered = DaemonController.daemonEnvironment(from: [

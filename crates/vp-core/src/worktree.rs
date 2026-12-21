@@ -767,22 +767,31 @@ pub fn merge_fork_branch(
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
-    let conflicts = conflicted_paths(session_worktree).unwrap_or_default();
-    let abort_error = run_git(session_worktree, &["merge", "--abort"]).err();
-    if !conflicts.is_empty() {
+    let error = abort_merge_result(session_worktree, anyhow!(detail), "merging fork branch");
+    if let Some(conflict) = error.downcast_ref::<GitMergeConflict>() {
+        // An abort failure must not be reported as a cleanly aborted conflict.
+        if merge_in_progress(session_worktree)? {
+            return Err(error);
+        }
         Ok(ForkMergeOutcome {
             merged: false,
-            conflicts,
-            detail,
+            conflicts: conflict.paths.clone(),
+            detail: format!("{error:#}"),
         })
     } else {
-        match abort_error {
-            Some(error) => Err(anyhow!(
-                "fork merge failed: {detail}; merge --abort also failed: {error}"
-            )),
-            None => Err(anyhow!("fork merge failed: {detail}")),
-        }
+        Err(error)
     }
+}
+
+fn merge_in_progress(root: &Path) -> Result<bool> {
+    let path = git_output(root, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let path = PathBuf::from(path);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    }
+    .exists())
 }
 
 /// Create a worktree for an imported session at an explicit path. If the
@@ -1098,7 +1107,8 @@ pub fn create_verification_checkout(
         &root,
         &[
             "clone",
-            "--shared",
+            "--no-hardlinks",
+            "--dissociate",
             "--no-checkout",
             &root.to_string_lossy(),
             &path.to_string_lossy(),
@@ -1107,15 +1117,29 @@ pub fn create_verification_checkout(
     .output()
     .context("cloning verification checkout")?;
     if !output.status.success() {
-        let _ = std::fs::remove_dir_all(&path);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("git clone verification checkout failed: {stderr}");
+        return Err(verification_setup_error(
+            &path,
+            anyhow!("git clone verification checkout failed: {stderr}"),
+        ));
     }
     if let Err(error) = git_output(&path, &["checkout", "--detach", commit]) {
-        let _ = std::fs::remove_dir_all(&path);
-        return Err(error).context("checking out verification commit");
+        return Err(verification_setup_error(
+            &path,
+            error.context("checking out verification commit"),
+        ));
     }
     Ok(path)
+}
+
+fn verification_setup_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    match remove_verification_dir(path) {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!(
+            "also failed to clean verification checkout {}: {cleanup}",
+            path.display()
+        )),
+    }
 }
 
 /// Maximum entries scanned by one verification-checkout sweep.
@@ -1327,7 +1351,8 @@ pub fn remove_new_untracked_files(root: &Path, before: &HashSet<String>) -> Resu
         }
         match std::fs::symlink_metadata(&candidate) {
             Ok(metadata) if metadata.is_dir() => {
-                let _ = std::fs::remove_dir_all(&candidate);
+                std::fs::remove_dir_all(&candidate)
+                    .with_context(|| format!("removing untracked directory {path}"))?;
             }
             Ok(_) => {
                 std::fs::remove_file(&candidate)

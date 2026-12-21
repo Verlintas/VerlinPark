@@ -96,7 +96,8 @@ struct CustosReceiptsCard: View {
                         Capsule().strokeBorder(mirrorTint(status).opacity(0.24), lineWidth: 1)
                     }
                     .help(status.stateDetail)
-                    .accessibilityLabel("CUSTOS receipt mirror \(status.stateLabel)")
+                    .accessibilityLabel(L10n.t("CUSTOS receipt mirror"))
+                    .accessibilityValue(L10n.t(status.stateLabel))
             }
             Button {
                 Task { await model.reloadCustosReceipts() }
@@ -474,7 +475,7 @@ struct CustosReceiptsCard: View {
 
     private func metric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased())
+            Text(L10n.t(title).uppercased())
                 .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(VPTheme.textTertiary)
             Text(value)
@@ -484,6 +485,9 @@ struct CustosReceiptsCard: View {
                 .truncationMode(.middle)
         }
         .frame(minWidth: 92, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.t(title))
+        .accessibilityValue(value)
     }
 
     private func mirrorTint(_ status: CustosReceiptMirrorStatusView) -> Color {

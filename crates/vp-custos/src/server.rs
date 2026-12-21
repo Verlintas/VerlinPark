@@ -9,6 +9,8 @@
 //! is no other mutation method, token, TCP listener, or agent-facing surface.
 
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,7 +156,8 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         set_dir_mode(parent)?;
     }
-    remove_stale_socket(&config.socket_path)?;
+    let _socket_lock = lock_socket_path(&config.socket_path)?;
+    remove_stale_socket(&config.socket_path).await?;
     let listener = UnixListener::bind(&config.socket_path)
         .with_context(|| format!("binding {}", config.socket_path.display()))?;
     set_socket_mode(&config.socket_path)?;
@@ -486,13 +489,10 @@ async fn dispatch(state: &AppState, request: RpcRequest) -> RpcResponse {
                         serde_json::to_value(value).unwrap_or(Value::Null),
                     )
                 }
-                Ok(Err(error)) => {
-                    RpcResponse::error(request.id, "DIAGNOSTICS_FAILED", format!("{error:#}"))
-                }
-                Err(error) => RpcResponse::error(
+                Ok(Err(_)) | Err(_) => RpcResponse::error(
                     request.id,
                     "DIAGNOSTICS_FAILED",
-                    format!("diagnostics task failed: {error}"),
+                    "could not generate the local diagnostics bundle",
                 ),
             }
         }
@@ -925,12 +925,50 @@ async fn write_core_heartbeat(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-fn remove_stale_socket(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
+fn lock_socket_path(path: &Path) -> Result<fs::File> {
+    let name = path.file_name().context("socket path must name a file")?;
+    let mut lock_name = name.to_os_string();
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(if cfg!(target_os = "macos") {
+            0x0100
+        } else {
+            0x20000
+        })
+        .open(&lock_path)
+        .context("opening Custos socket lock")?;
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() || metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+        bail!("Custos socket lock is not a private regular file");
     }
-    if std::os::unix::net::UnixStream::connect(path).is_ok() {
-        bail!("custos socket is already live: {}", path.display());
+    fs2::FileExt::try_lock_exclusive(&lock).context("Custos socket path is already locked")?;
+    Ok(lock)
+}
+
+async fn remove_stale_socket(path: &Path) -> Result<()> {
+    let socket = match fs::symlink_metadata(path) {
+        Ok(socket) if socket.file_type().is_socket() => socket,
+        Ok(_) => bail!("refusing to replace a non-socket at {}", path.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("checking the Custos socket path"),
+    };
+    let probe = tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(path))
+        .await
+        .context("Custos socket probe timed out; refusing to remove it")?;
+    match probe {
+        Ok(_) => bail!("custos socket is already live: {}", path.display()),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+        Err(error) => return Err(error).context("cannot rule out a live Custos socket"),
+    }
+    let current = fs::symlink_metadata(path)?;
+    if socket.dev() != current.dev() || socket.ino() != current.ino() {
+        bail!("Custos socket changed during the liveness check");
     }
     fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
     Ok(())
@@ -964,6 +1002,24 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let config = ServerConfig::new(dir.path().to_path_buf(), CustosRole::Core, true);
         assert!(config.socket_path.ends_with("custos/custos.sock"));
+    }
+
+    #[tokio::test]
+    async fn socket_lock_excludes_second_server_and_reclaims_only_stale_sockets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.sock");
+        let lock = lock_socket_path(&path).unwrap();
+        assert!(lock_socket_path(&path).is_err());
+        let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(remove_stale_socket(&path).await.is_err());
+        assert!(path.exists());
+        drop(live);
+        remove_stale_socket(&path).await.unwrap();
+        fs::write(&path, b"keep").unwrap();
+        assert!(remove_stale_socket(&path).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        drop(lock);
+        assert!(lock_socket_path(&path).is_ok());
     }
 
     #[tokio::test]

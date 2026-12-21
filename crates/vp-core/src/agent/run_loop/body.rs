@@ -277,7 +277,7 @@ pub(in crate::agent) async fn run_loop_body(
             .await
             .map_err(|error| anyhow!("shell secret-root scan task failed: {error}"))?;
     secret_roots.extend(shell_policy.read_deny.iter().map(PathBuf::from));
-    let tool_context = ToolContext {
+    let mut tool_context = ToolContext {
         root: spec.worktree.clone(),
         project_root: PathBuf::from(&project.root),
         sandbox_root: engine
@@ -304,6 +304,9 @@ pub(in crate::agent) async fn run_loop_body(
             project.id.clone(),
         ))),
     };
+    if spec.role == AgentRole::Verifier {
+        tool_context.restrict_for_verification();
+    }
     let run_contract = derive_contract_for_run(engine, project, session, spec).await?;
     let run_contract_policy = engine
         .get_contract_policy(&project.id)

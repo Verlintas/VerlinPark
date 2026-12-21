@@ -18,7 +18,7 @@
 //! the VerlinPark database and never mutates daemon state directly.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -620,13 +620,22 @@ pub fn read_discovery(data_dir: &Path) -> Result<Discovery, ActionError> {
 /// The data directory, its `run/` directory, and `daemon.json` must all be
 /// non-symlinks owned by `expected_uid`; the data and run directories must not
 /// be group/other writable; and the discovery file must be a private regular
-/// file. This prevents a root action from being redirected to an attacker
-/// controlled loopback endpoint via a user-owned data directory or discovery
-/// file.
+/// file. This checks filesystem ownership, not endpoint identity: a process
+/// running as the expected daemon UID can still replace discovery.
 pub fn read_discovery_for_owner(
     data_dir: &Path,
     expected_uid: u32,
 ) -> Result<Discovery, ActionError> {
+    if !data_dir.is_absolute()
+        || data_dir == Path::new("/")
+        || data_dir
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(ActionError::Discovery(
+            "data directory must be an absolute path without parent traversal".into(),
+        ));
+    }
     crate::layout::validate_parent_components(data_dir)?;
     let dir_meta = fs::symlink_metadata(data_dir).map_err(|source| ActionError::Io {
         path: data_dir.to_path_buf(),
@@ -693,10 +702,42 @@ pub fn read_discovery_for_owner(
             "discovery file is readable by group/other".into(),
         ));
     }
-    let bytes = fs::read(&path).map_err(|source| ActionError::Io {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(if cfg!(target_os = "macos") {
+            0x0100
+        } else {
+            0x20000
+        })
+        .open(&path)
+        .map_err(|source| ActionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let opened = file.metadata().map_err(|source| ActionError::Io {
         path: path.clone(),
         source,
     })?;
+    if !opened.is_file()
+        || opened.uid() != expected_uid
+        || opened.mode() & 0o077 != 0
+        || opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+    {
+        return Err(ActionError::Discovery(
+            "discovery file changed while opening".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DISCOVERY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| ActionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_DISCOVERY_BYTES {
+        return Err(ActionError::Discovery("discovery file is too large".into()));
+    }
     let discovery: Discovery = serde_json::from_slice(&bytes)
         .map_err(|error| ActionError::Discovery(error.to_string()))?;
     if discovery.token.is_empty() || discovery.port == 0 {
@@ -994,6 +1035,16 @@ pub fn apply_local_service_restart(
         ));
     };
     let label = service_target.service.launch_label();
+    let expected_plist = record
+        .layout
+        .launch_daemons_dir
+        .join(format!("{label}.plist"));
+    let (binary, role) = match service_target.service {
+        vp_protocol::custos::CustosService::RootMonitor => (crate::installer::MONITOR_BINARY, None),
+        service => (crate::installer::ROLE_BINARY, Some(service.as_str())),
+    };
+    let expected_program = layout.bin_dir().join(binary);
+    let expected_user = role.map_or_else(|| "root".to_string(), |role| format!("_custos_{role}"));
     let reservation = local_reserve(
         layout,
         expected_uid,
@@ -1028,8 +1079,15 @@ pub fn apply_local_service_restart(
     )?;
     let service_identity = format!("system/{label}");
     let result = (|| -> Result<(), ActionError> {
-        let previous_pid =
-            launchctl_pid_snapshot(runner, vec!["print".to_string(), service_identity.clone()]);
+        let before = runner
+            .run(&CommandRequest::new(
+                "/bin/launchctl",
+                vec!["print".to_string(), service_identity.clone()],
+            ))
+            .map_err(|error| ActionError::Runner(error.to_string()))?;
+        verify_launchctl_identity(&before, &service_identity)?;
+        verify_service_installation(&before, &expected_plist, &expected_program, &expected_user)?;
+        let previous_pid = parse_launchctl_pid(&String::from_utf8_lossy(&before.stdout));
         runner
             .run(&CommandRequest::new(
                 "/bin/launchctl",
@@ -1047,6 +1105,7 @@ pub fn apply_local_service_restart(
             ))
             .map_err(|error| ActionError::Runner(error.to_string()))?;
         verify_launchctl_print_running_for(&printed, &service_identity, previous_pid)?;
+        verify_service_installation(&printed, &expected_plist, &expected_program, &expected_user)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1197,10 +1256,38 @@ fn launchctl_pid_snapshot(runner: &dyn CommandRunner, args: Vec<String>) -> Opti
     parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn verify_launchctl_print_running_for(
+fn verify_service_installation(
+    output: &crate::runner::CommandOutput,
+    expected_plist: &Path,
+    expected_program: &Path,
+    expected_user: &str,
+) -> Result<(), ActionError> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let field = |key: &str| {
+        text.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once(" = ")?;
+            (name == key).then_some(value)
+        })
+    };
+    let user = field("username").or_else(|| field("user name"));
+    if field("path").map(Path::new) != Some(expected_plist)
+        || field("program").map(Path::new) != Some(expected_program)
+        || !match user {
+            Some(user) => user == expected_user,
+            // launchd can omit the default user in the system domain.
+            None => expected_user == "root",
+        }
+    {
+        return Err(ActionError::Runner(
+            "launchctl print postcondition does not match the installed plist, program, or service user".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_launchctl_identity(
     output: &crate::runner::CommandOutput,
     expected_identity: &str,
-    previous_pid: Option<u32>,
 ) -> Result<(), ActionError> {
     if output.stdout.is_empty() {
         return Err(ActionError::Runner(
@@ -1208,13 +1295,25 @@ fn verify_launchctl_print_running_for(
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    if !text.contains(expected_identity) {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let expected_header = format!("{expected_identity} = {{");
+    if lines.next() != Some(expected_header.as_str()) {
         return Err(ActionError::Runner(format!(
             "launchctl print postcondition did not report the expected service {expected_identity}"
         )));
     }
+    Ok(())
+}
+
+fn verify_launchctl_print_running_for(
+    output: &crate::runner::CommandOutput,
+    expected_identity: &str,
+    previous_pid: Option<u32>,
+) -> Result<(), ActionError> {
+    verify_launchctl_identity(output, expected_identity)?;
+    let text = String::from_utf8_lossy(&output.stdout);
     let pid = parse_launchctl_pid(&text);
-    if !text.contains("state = running") && pid.is_none() {
+    if !text.lines().any(|line| line.trim() == "state = running") || pid.is_none() {
         return Err(ActionError::Runner(
             "launchctl print postcondition did not report a running service".into(),
         ));

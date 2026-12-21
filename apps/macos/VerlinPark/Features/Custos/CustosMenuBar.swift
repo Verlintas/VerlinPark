@@ -20,11 +20,15 @@ struct CustosMenuBarMenu: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        Text("CUSTOS  /  \(model.stateWord)")
-        Text(model.protectionLabel)
+        Text("CUSTOS  /  \(L10n.t(model.stateWord))")
+            .accessibilityLabel(L10n.t("CUSTOS status"))
+            .accessibilityValue(L10n.t(model.stateWord))
+        Text(L10n.t(model.protectionLabel))
         Divider()
-        Text("PRESENCE  /  \(presence.stateWord)")
-        Text(presence.statusLine)
+        Text("PRESENCE  /  \(L10n.t(presence.stateWord))")
+            .accessibilityLabel(L10n.t("Presence status"))
+            .accessibilityValue(L10n.t(presence.stateWord))
+        Text(L10n.t(presence.statusLine))
         if let error = presence.lastError, presence.state != .active {
             Text(error)
         }

@@ -42,11 +42,12 @@ struct CustosPresenceSetupView: View {
                     .foregroundStyle(CustosTheme.textTertiary)
             }
             Spacer()
-            Text(presence.stateWord)
+            Text(L10n.t(presence.stateWord))
                 .font(CustosTheme.mono(10, weight: .bold))
                 .tracking(1.2)
                 .foregroundStyle(CustosTheme.presenceColor(presence.state))
-                .accessibilityLabel("Presence state: \(presence.stateWord)")
+                .accessibilityLabel(L10n.t("Presence state"))
+                .accessibilityValue(L10n.t(presence.stateWord))
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
@@ -59,7 +60,9 @@ struct CustosPresenceSetupView: View {
             row("CAMERA", presence.cameraAuthorizationLabel, tint: cameraTint)
             row(
                 "OWNER",
-                presence.hasEnrollment ? "\(presence.authorizedFaceCount) ENROLLED" : "NOT ENROLLED",
+                presence.hasEnrollment
+                    ? L10n.format("%lld ENROLLED", presence.authorizedFaceCount)
+                    : L10n.t("NOT ENROLLED"),
                 tint: presence.hasEnrollment ? CustosTheme.phosphor : CustosTheme.watch
             )
             row(
@@ -93,17 +96,19 @@ struct CustosPresenceSetupView: View {
                 String(format: "%.2f", presence.liveClosestMatch),
                 tint: presence.liveClosestMatch >= 0.38 ? CustosTheme.phosphor : CustosTheme.watch
             )
-            Text(presence.statusLine)
+            Text(L10n.t(presence.statusLine))
                 .font(CustosTheme.mono(8))
                 .foregroundStyle(CustosTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Presence status: \(presence.statusLine)")
+                .accessibilityLabel(L10n.t("Presence status"))
+                .accessibilityValue(L10n.t(presence.statusLine))
             if let error = presence.lastError {
                 Text(error)
                     .font(CustosTheme.mono(8))
                     .foregroundStyle(CustosTheme.hazard)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("Presence error: \(error)")
+                    .accessibilityLabel(L10n.t("Presence error"))
+                    .accessibilityValue(error)
             }
         }
         .padding(16)
@@ -199,12 +204,12 @@ struct CustosPresenceSetupView: View {
 
     private func section(_ title: String, _ detail: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(title)
+            Text(L10n.t(title))
                 .font(CustosTheme.mono(8, weight: .bold))
                 .tracking(1.4)
                 .foregroundStyle(CustosTheme.iceDim)
             Spacer()
-            Text(detail)
+            Text(L10n.t(detail))
                 .font(CustosTheme.mono(7))
                 .foregroundStyle(CustosTheme.textTertiary)
         }
@@ -212,15 +217,18 @@ struct CustosPresenceSetupView: View {
 
     private func row(_ label: String, _ value: String, tint: Color) -> some View {
         HStack {
-            Text(label)
+            Text(L10n.t(label))
                 .font(CustosTheme.mono(8, weight: .medium))
                 .foregroundStyle(CustosTheme.textTertiary)
                 .frame(width: 96, alignment: .leading)
-            Text(value)
+            Text(L10n.t(value))
                 .font(CustosTheme.mono(8, weight: .bold))
                 .foregroundStyle(tint)
             Spacer()
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.t(label))
+        .accessibilityValue(L10n.t(value))
     }
 
     private func boundary(_ text: String) -> some View {
@@ -228,7 +236,7 @@ struct CustosPresenceSetupView: View {
             Text("//")
                 .font(CustosTheme.mono(7, weight: .bold))
                 .foregroundStyle(CustosTheme.hazard)
-            Text(text)
+            Text(L10n.t(text))
                 .font(CustosTheme.mono(8))
                 .foregroundStyle(CustosTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -237,7 +245,7 @@ struct CustosPresenceSetupView: View {
 
     private func actionButton(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
+            Text(L10n.t(title))
                 .font(CustosTheme.mono(7.5, weight: .bold))
                 .tracking(0.6)
                 .foregroundStyle(tint)
@@ -246,6 +254,6 @@ struct CustosPresenceSetupView: View {
                 .overlay(Rectangle().strokeBorder(tint.opacity(0.55), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title.replacingOccurrences(of: "  ", with: " "))
+        .accessibilityLabel(L10n.t(title).replacingOccurrences(of: "  ", with: " "))
     }
 }

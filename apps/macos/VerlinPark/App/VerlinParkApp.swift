@@ -126,12 +126,14 @@ struct VerlinParkApp: App {
             CustosWindowView()
                 .environment(custosModel)
                 .environment(presence)
+                .environment(\.locale, language.locale)
         }
         .defaultSize(width: 920, height: 840)
 
         Window("CUSTOS Presence", id: "custos-presence") {
             CustosPresenceSetupView()
                 .environment(presence)
+                .environment(\.locale, language.locale)
         }
         .defaultSize(width: 620, height: 720)
 
@@ -139,9 +141,11 @@ struct VerlinParkApp: App {
             CustosMenuBarMenu()
                 .environment(custosModel)
                 .environment(presence)
+                .environment(\.locale, language.locale)
         } label: {
             CustosMenuBarLabel()
                 .environment(custosModel)
+                .environment(\.locale, language.locale)
         }
         .menuBarExtraStyle(.menu)
     }

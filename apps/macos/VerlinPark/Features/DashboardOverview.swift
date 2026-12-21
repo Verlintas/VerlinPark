@@ -299,7 +299,7 @@ private struct DashboardAttentionCard: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     SectionLabel(title: "Needs attention")
-                    Text(model.dashboardStatus ?? "Alerts are derived from live daemon state.")
+                    Text(model.dashboardStatus ?? L10n.t("Alerts are derived from live daemon state."))
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -363,6 +363,7 @@ private struct DashboardAttentionCard: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .accessibilityLabel(L10n.format("Open alert: %@", alert.title))
             }
         }
         .padding(8)

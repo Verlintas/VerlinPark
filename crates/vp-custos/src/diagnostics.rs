@@ -1228,12 +1228,9 @@ fn read_daemon_version(data_dir: &Path) -> Option<String> {
     let bytes = read_bounded(&path, 64 * 1024)?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let version = value.get("version")?.as_str()?;
-    let version = scrub_text(version).trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version.chars().take(80).collect())
-    }
+    // Only emit the installed build's version, not arbitrary discovery text.
+    // The observer and daemon are shipped together; mismatches are unknown.
+    (version == CUSTOS_VERSION).then(|| version.to_string())
 }
 
 fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -1243,11 +1240,42 @@ fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
     if !metadata.file_type().is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
-    let mut reader = file.take(max);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(if cfg!(target_os = "macos") {
+            0x0100
+        } else {
+            0x20000
+        })
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = file.take(max + 1);
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn daemon_version_does_not_echo_untrusted_discovery_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    fs::create_dir(&run).unwrap();
+    let path = run.join("daemon.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"version": CUSTOS_VERSION})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        read_daemon_version(dir.path()).as_deref(),
+        Some(CUSTOS_VERSION)
+    );
+    fs::write(&path, br#"{"version":"0.1.0-private-token"}"#).unwrap();
+    assert_eq!(read_daemon_version(dir.path()), None);
 }
 
 fn open_read_only(path: &Path) -> Result<Connection> {

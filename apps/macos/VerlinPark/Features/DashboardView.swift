@@ -167,6 +167,7 @@ struct DashboardView: View {
             .vpFieldSurface(radius: 7, focused: filterFocused)
             .padding(.bottom, 2)
             .help("Filter sections by title or description")
+            .accessibilityLabel(L10n.t("Filter Manage Dash sections"))
 
             if filteredSections.isEmpty {
                 Text("No sections match.")
@@ -222,6 +223,8 @@ struct DashboardView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(VPPressableButtonStyle(scale: 0.985))
+                .accessibilityLabel(item.title)
+                .accessibilityValue(section == item ? L10n.t("Selected") : L10n.t("Not selected"))
                 .onHover { hovering in
                     if hovering {
                         hoveredSection = item
@@ -291,6 +294,7 @@ struct DashboardView: View {
         .pickerStyle(.menu)
         .controlSize(.small)
         .help("Switch project without closing Manage Dash")
+        .accessibilityLabel(L10n.t("Project selector"))
     }
 
     private var sessionPicker: some View {
@@ -310,6 +314,7 @@ struct DashboardView: View {
         .controlSize(.small)
         .disabled(model.selectedProjectID == nil)
         .help("Switch session without closing Manage Dash")
+        .accessibilityLabel(L10n.t("Session selector"))
     }
 
     private var connectionFooter: some View {

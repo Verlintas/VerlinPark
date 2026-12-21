@@ -155,7 +155,7 @@ struct CustosTierBadge: View {
     }
 
     var body: some View {
-        Text(status.tierDisplayLabel)
+        Text(L10n.t(status.tierDisplayLabel))
             .font(.system(size: 7, weight: .semibold, design: .monospaced))
             .tracking(0.4)
             .foregroundStyle(tint)
@@ -166,7 +166,8 @@ struct CustosTierBadge: View {
                 Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1)
             }
             .help(status.markerStatusLabel)
-            .accessibilityLabel("CUSTOS tier \(status.tierDisplayLabel)")
+            .accessibilityLabel(L10n.t("CUSTOS tier"))
+            .accessibilityValue(L10n.t(status.tierDisplayLabel))
     }
 }
 
@@ -267,6 +268,7 @@ private struct CustosPolicyEditor: View {
                     Text("Large-plan threshold")
                         .font(.system(size: 9.5, design: .monospaced))
                     TextField("1...1000", text: draftBinding(\.largePlanThresholdText))
+                        .accessibilityLabel(L10n.t("Large-plan threshold"))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 74)
                         .help("Plans above this task count are gated. Bounded 1...1000.")
@@ -628,10 +630,10 @@ struct CustosSetupNotice: View {
                 .foregroundStyle(tint)
                 .frame(width: 14)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(L10n.t(title))
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundStyle(tint)
-                Text(text)
+                Text(L10n.t(text))
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(VPTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

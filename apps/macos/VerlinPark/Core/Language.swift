@@ -73,6 +73,12 @@ enum L10n {
     }
 
     static func t(_ key: String) -> String {
+        t(key, language: language)
+    }
+
+    /// Explicit-language lookup also lets state/resource tests verify both
+    /// supported languages without mutating the operator's saved preference.
+    static func t(_ key: String, language: AppLanguage) -> String {
         guard language != .english,
               let path = Bundle.main.path(forResource: language.rawValue, ofType: "lproj"),
               let bundle = Bundle(path: path)
@@ -84,5 +90,9 @@ enum L10n {
 
     static func format(_ key: String, _ arguments: CVarArg...) -> String {
         String(format: t(key), locale: language.locale, arguments: arguments)
+    }
+
+    static func format(_ key: String, language: AppLanguage, _ arguments: CVarArg...) -> String {
+        String(format: t(key, language: language), locale: language.locale, arguments: arguments)
     }
 }

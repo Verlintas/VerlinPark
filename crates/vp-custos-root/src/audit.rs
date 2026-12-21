@@ -6,9 +6,8 @@
 //! Appends take an advisory lock on `audit/audit.lock` and are fsynced; this is
 //! same-host, single-executor coordination, not a distributed lock.
 //!
-//! The chain is not externally anchored in this slice. A root/admin attacker can
-//! rewrite the whole file; ADR-0247 treats root as outside the guarantee. The
-//! local monotonic epoch and future portable anchor are separate work.
+//! A separate local head file detects log-only truncation. A root/admin
+//! attacker can rewrite both files; no external trust anchor is used.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
@@ -490,7 +489,16 @@ fn scan_chain(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, Audi
     let path = layout.audit_log();
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(empty_chain()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match read_head_anchor(layout, expected_uid)? {
+                Some(anchor) if anchor.entries != 0 || anchor.head_hash != GENESIS_HASH => {
+                    Err(AuditError::InvalidHead(
+                        "audit log is missing but an audit head remains".into(),
+                    ))
+                }
+                _ => Ok(empty_chain()),
+            };
+        }
         Err(source) => return Err(AuditError::Io { path, source }),
     }
     let file = open_validated_file(&path, expected_uid, FILE_PRIVATE_MODE, false)?;
@@ -502,7 +510,7 @@ fn scan_chain(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, Audi
     let mut line_number = 0u64;
     loop {
         line.clear();
-        let read = reader
+        let read = std::io::Read::take(&mut reader, (MAX_AUDIT_LINE_BYTES + 1) as u64)
             .read_until(b'\n', &mut line)
             .map_err(|source| AuditError::Io {
                 path: path.clone(),
@@ -514,6 +522,11 @@ fn scan_chain(layout: &RootLayout, expected_uid: u32) -> Result<AuditChain, Audi
         line_number += 1;
         if line.len() > MAX_AUDIT_LINE_BYTES {
             return Err(AuditError::LineTooLong { line: line_number });
+        }
+        if line.last() != Some(&b'\n') {
+            return Err(AuditError::InvalidHead(format!(
+                "unterminated audit record on line {line_number}"
+            )));
         }
         if line_number > MAX_AUDIT_ENTRIES {
             return Err(AuditError::TooManyEntries);
