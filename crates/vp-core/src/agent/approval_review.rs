@@ -914,6 +914,41 @@ async fn review_approval_with_timeout(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::agent) async fn review_approval_for_test(
+    engine: &Engine,
+    config: &AgentConfig,
+    session: &Session,
+    budget: &SessionBudget,
+    reviewer: &Supervisor,
+    approval: &Approval,
+    requester: &AgentSpec,
+    tool: &str,
+    input: &Value,
+    risk: RiskLevel,
+    reason: &str,
+    contract: Option<&TaskContract>,
+    review_timeout: Duration,
+) -> ReviewOutcome {
+    review_approval_with_timeout(
+        engine,
+        config,
+        session,
+        budget,
+        reviewer,
+        approval,
+        requester,
+        tool,
+        input,
+        risk,
+        reason,
+        contract,
+        review_timeout,
+    )
+    .await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

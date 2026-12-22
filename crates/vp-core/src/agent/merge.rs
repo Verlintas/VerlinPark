@@ -867,15 +867,60 @@ async fn set_merge_entry_status(
     status: &str,
     detail: Option<String>,
 ) -> Result<Option<MergeQueueEntry>> {
+    let current = engine.get_merge_queue_entry(entry_id).await?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    set_merge_entry_status_fenced(
+        engine,
+        entry_id,
+        status,
+        detail,
+        current.attempt,
+        &current.status,
+    )
+    .await
+}
+
+async fn set_merge_entry_status_fenced(
+    engine: &Engine,
+    entry_id: &str,
+    status: &str,
+    detail: Option<String>,
+    expected_attempt: u32,
+    expected_status: &str,
+) -> Result<Option<MergeQueueEntry>> {
     let mut last_error = None;
     for attempt in 0..MERGE_STATUS_WRITE_ATTEMPTS {
-        match engine
-            .update_merge_queue_entry(entry_id, status, detail.clone())
-            .await
-        {
-            Ok(updated) => return Ok(updated),
-            Err(error) => {
+        let store = engine.store().clone();
+        let id = entry_id.to_string();
+        let next_status = status.to_string();
+        let next_detail = detail.clone();
+        let prior_status = expected_status.to_string();
+        let updated = tokio::task::spawn_blocking(move || {
+            store.update_merge_queue_entry_with_event_fenced(
+                &id,
+                &next_status,
+                next_detail.as_deref(),
+                Some(expected_attempt),
+                Some(&prior_status),
+            )
+        })
+        .await;
+        match updated {
+            Ok(Ok(Some((entry, event)))) => {
+                let _ = engine.events.send(event);
+                return Ok(Some(entry));
+            }
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(error)) => {
                 last_error = Some(error);
+                if attempt + 1 < MERGE_STATUS_WRITE_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
+                }
+            }
+            Err(error) => {
+                last_error = Some(anyhow!(error));
                 if attempt + 1 < MERGE_STATUS_WRITE_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
                 }
@@ -926,6 +971,23 @@ async fn fail_merge_entry(
     reason: &str,
 ) {
     match set_merge_entry_status(engine, entry_id, "failed", Some(detail.to_string())).await {
+        Ok(None) => {
+            if let Err(error) = engine
+                .append_event(
+                    session_id,
+                    "merge_queue.reconciliation_required",
+                    serde_json::json!({
+                        "entry_id": entry_id,
+                        "reason": "stale_integrator_status_write",
+                        "requested_status": "failed",
+                        "integrator_reason": reason,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(%error, entry_id, "failed to record stale integrator reconciliation evidence");
+            }
+        }
         Ok(_) => {}
         Err(error) => {
             tracing::error!(

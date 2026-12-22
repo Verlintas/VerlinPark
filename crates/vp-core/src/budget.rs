@@ -22,10 +22,13 @@ pub struct ScopeRequest {
     pub input_price_per_m: f64,
     pub output_price_per_m: f64,
     /// Cache-read/write input-side prices. Unset/zero fall back to
-    /// `input_price_per_m`; reservations price all input at the highest
-    /// configured input-side price because the cache mix is unknown pre-call.
+    /// `input_price_per_m`.
     pub cache_read_price_per_m: f64,
     pub cache_write_price_per_m: f64,
+    /// A usable pre-call cache mix forecast. When absent, reservations retain
+    /// the conservative highest-price behavior.
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Conservative reservation price for all input tokens of one call: the
@@ -39,6 +42,23 @@ fn reservation_input_price(request: &ScopeRequest) -> f64 {
     .into_iter()
     .filter(|price| price.is_finite() && *price > 0.0)
     .fold(0.0, f64::max)
+}
+
+fn reservation_input_cost(request: &ScopeRequest, input_tokens: u64) -> f64 {
+    let Some(cache_read) = request.cache_read_tokens else {
+        return token_cost(input_tokens, reservation_input_price(request));
+    };
+    let cache_read = cache_read.min(input_tokens);
+    let cache_write = request
+        .cache_write_tokens
+        .unwrap_or(0)
+        .min(input_tokens.saturating_sub(cache_read));
+    let uncached = input_tokens
+        .saturating_sub(cache_read)
+        .saturating_sub(cache_write);
+    token_cost(uncached, request.input_price_per_m)
+        + token_cost(cache_read, request.cache_read_price_per_m)
+        + token_cost(cache_write, request.cache_write_price_per_m)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,7 +326,7 @@ impl BudgetRegistry {
                 if remaining < 0.0 {
                     return Err(rejection(pool, request, BudgetReason::Cost));
                 }
-                let input_cost = token_cost(input_estimate, reservation_input_price(request));
+                let input_cost = reservation_input_cost(request, input_estimate);
                 if input_cost > remaining && request.output_price_per_m <= 0.0 {
                     return Err(rejection(pool, request, BudgetReason::Cost));
                 }
@@ -351,7 +371,7 @@ impl BudgetRegistry {
                 continue;
             };
             let want_tokens = input_estimate.saturating_add(granted);
-            let want_cost = token_cost(input_estimate, reservation_input_price(request))
+            let want_cost = reservation_input_cost(request, input_estimate)
                 + token_cost(granted, request.output_price_per_m);
             if let Some(limit) = pool.limit_tokens {
                 let used = pool.observed_tokens.saturating_add(pool.reserved_tokens);
@@ -510,6 +530,8 @@ mod tests {
             output_price_per_m: 0.0,
             cache_read_price_per_m: 0.0,
             cache_write_price_per_m: 0.0,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         }
     }
 
@@ -742,6 +764,46 @@ mod tests {
     }
 
     #[test]
+    fn usable_cache_forecast_prices_read_and_write_subsets_exactly() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let mut request = request("task", "T1", 10_000);
+        request.limit_cost = Some(0.0015);
+        request.input_price_per_m = 1.0;
+        request.cache_read_price_per_m = 0.1;
+        request.cache_write_price_per_m = 2.0;
+        request.cache_read_tokens = Some(500);
+        request.cache_write_tokens = Some(250);
+        // 250*$1 + 500*$0.1 + 250*$2 per million = $0.0008.
+        let lease = registry.grant(&[request], 1_000, 0, 0).unwrap();
+        assert_eq!(lease.granted_output_tokens(), 0);
+    }
+
+    #[test]
+    fn cache_forecast_handles_reverse_price_configuration() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let mut request = request("task", "T1", 10_000);
+        request.limit_cost = Some(0.0003);
+        request.input_price_per_m = 2.0;
+        request.cache_read_price_per_m = 0.1;
+        request.cache_write_price_per_m = 0.2;
+        request.cache_read_tokens = Some(900);
+        request.cache_write_tokens = Some(100);
+        // $0.00011 is below the cap; the old highest-price reservation would
+        // incorrectly reject this call.
+        assert!(registry.grant(&[request], 1_000, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn unknown_cache_forecast_keeps_highest_price_fallback() {
+        let registry = Arc::new(BudgetRegistry::new());
+        let mut request = request("task", "T1", 10_000);
+        request.limit_cost = Some(0.0015);
+        request.input_price_per_m = 1.0;
+        request.cache_write_price_per_m = 2.0;
+        assert!(registry.grant(&[request], 1_000, 0, 0).is_err());
+    }
+
+    #[test]
     fn clear_while_a_lease_is_live_keeps_the_reservation_visible() {
         let registry = Arc::new(BudgetRegistry::new());
         let mut department = request("department", "impl", 100);
@@ -797,6 +859,8 @@ mod tests {
             output_price_per_m: 0.0,
             cache_read_price_per_m: 0.0,
             cache_write_price_per_m: 0.0,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         };
         let lease = registry
             .grant(&[task, department, project], 10, 100, 10)

@@ -165,6 +165,62 @@ final class CustosPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testPublishedPresenceIncludesDaemonHealthContractFields() throws {
+        let previous = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"]
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("presence-contract-\(UUID().uuidString)")
+        defer {
+            if let previous {
+                setenv("VERLINPARK_DATA_DIR", previous, 1)
+            } else {
+                unsetenv("VERLINPARK_DATA_DIR")
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
+        setenv("VERLINPARK_DATA_DIR", directory.path, 1)
+        let model = CustosPresenceModel(faceStore: FakePresenceFaceStore(faces: [[1, 0]]))
+        model.testingActivate(enrollment: [[1, 0]])
+        XCTAssertTrue(model.testingPublishState())
+        let url = directory.appendingPathComponent("run/presence.json")
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        )
+        XCTAssertEqual(object["state"] as? String, "active")
+        XCTAssertEqual(object["camera_ok"] as? Bool, true)
+        XCTAssertEqual(object["fail_closed"] as? Bool, false)
+        XCTAssertEqual(object["enrolled"] as? Bool, true)
+        XCTAssertNotNil(object["model_available"] as? Bool)
+    }
+
+    @MainActor
+    func testTestingActivationWithoutEnrollmentPublishesFailClosed() throws {
+        let previous = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"]
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("presence-unenrolled-\(UUID().uuidString)")
+        defer {
+            if let previous {
+                setenv("VERLINPARK_DATA_DIR", previous, 1)
+            } else {
+                unsetenv("VERLINPARK_DATA_DIR")
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
+        setenv("VERLINPARK_DATA_DIR", directory.path, 1)
+        let model = CustosPresenceModel(faceStore: FakePresenceFaceStore())
+        model.testingActivate()
+        model.testingSetState(.active)
+        XCTAssertTrue(model.testingPublishState())
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: Data(contentsOf: directory.appendingPathComponent("run/presence.json"))
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(object["enrolled"] as? Bool, false)
+        XCTAssertEqual(object["fail_closed"] as? Bool, false)
+        XCTAssertEqual(object["locked"] as? Bool, false)
+    }
+
+    @MainActor
     func testStateWriteFailureIsSurfacedNotSwallowed() throws {
         let previous = ProcessInfo.processInfo.environment["VERLINPARK_DATA_DIR"]
         let tempFile = FileManager.default.temporaryDirectory

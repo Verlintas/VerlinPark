@@ -391,6 +391,20 @@ fn restore_backup_with_limits(
     }
     verify_sqlite_header(&scratch.path.join(DATABASE_FILENAME))?;
 
+    // Stage preserved rollback state inside the replacement directory before
+    // the first rename. This keeps anchor failures outside the swap window:
+    // either the complete directory is installed, or the original remains in
+    // place.
+    if let Some(anchor_file) = &preserved_anchor {
+        anchor::AnchorStore::from_file(&scratch.path.join(anchor::ANCHOR_FILENAME))
+            .write(anchor_file)
+            .context("staging the anti-rollback anchor for the v1 restore")?;
+    }
+    if let Some(events) = &preserved_anchor_events {
+        write_private(&scratch.path.join(anchor::ANCHOR_EVENTS_FILENAME), events)
+            .context("staging the backup anchor audit log for the v1 restore")?;
+    }
+
     // Close the race with a daemon that started after the first check.
     if let Some(reason) = daemon_appears_running(data_dir)? {
         bail!(
@@ -429,15 +443,6 @@ fn restore_backup_with_limits(
             .with_context(|| format!("moving restored data into {}", data_dir.display()));
     }
     scratch.disarm();
-    if let Some(anchor_file) = &preserved_anchor {
-        anchor_store
-            .write(anchor_file)
-            .context("restoring the anti-rollback anchor after the v1 restore swap")?;
-    }
-    if let Some(events) = &preserved_anchor_events {
-        write_private(&data_dir.join(anchor::ANCHOR_EVENTS_FILENAME), events)
-            .context("restoring the backup anchor audit log after the v1 restore swap")?;
-    }
     if let Some(previous) = previous
         && let Err(error) = fs::remove_dir_all(&previous)
     {

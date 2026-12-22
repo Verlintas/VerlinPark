@@ -375,3 +375,22 @@
 **验证：** Rust **5,466 passed / 0 failed / 6 ignored**；Swift **844 passed**（696 app + 10 browser + 138 computer helper）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`swiftformat --lint`、`xcodebuild test` 全部通过。
 
 **仍开放：** 审计报告剩余 MEDIUM/LOW（包括 PC-22..30 部分、store 其余 mapper、AP-7 provider failure/timeout 端到端测试、CUSTOS daemon-signed challenge-response、Verifier 进一步只读边界）；live provider、72h soak、Scenario 8 live GUI、完整 release preflight/DMG、Developer ID；CUSTOS root 新签名/回执/rotation 改动未重新 VM drill；Presence 真机 smoke；AppModel 进一步拆分/localization/accessibility/UI 自动化。
+
+
+---
+
+## 十二、第六轮修复 + 第一次回归复查（2026-12-22）
+
+按“隔几轮复查”的循环，对已提交修复 diff `a75f5bd6..f38902b9` 做了 5 份只读回归审计，详见 `docs/audits/2026-12-22-regression-review/00-INDEX.md`（01 approvals/runtime、02 store/backup、03 merge/process、04 CUSTOS/Swift、05 providers/budget）。回归审计发现的修复引入型问题已修：
+
+- **审批/运行时（ADR-0330）**：并行 shell 收紧为只读命令 allowlist，变更命令回退串行；supervisor denial 持久化失败 fail-closed + `approval.resolution_failed`；有界事件查询改为取最新窗口后时间排序；rebuild 接受自然过期模板；并行权威审批评估移 `spawn_blocking`。
+- **Store/backup（ADR-0331）**：v1 restore 在 swap 前先 stage anchor/audit log；synchronous 值在 PRAGMA 前校验；import 解析 `base_commit^{commit}` 并验证已有分支；manifest refresh 覆盖完整 source 变更族；replay snapshot RAII；progress JSON fail-closed。
+- **Merge/process（ADR-0332/0335）**：merge queue status 加 attempt + prior-status CAS fence；仅 marker 的 stop 恢复记 `unknown`；remote import 持久 expiring ownership record + orphan sweep 保护；merge-drain 持久原子 claim（schema v3 迁移）；修正 ProcessSupervisor 文档声明。
+- **CUSTOS/Swift（ADR-0333）**：root failure settlement 传播 receipt/audit 失败；Presence 发布 `model_available`/`enrolled`，未录入/缺模型拒绝激活并 fail-closed；capture 通知按 session/device 绑定并处理 interruption-ended；模型 teardown；Swift 698 app + 10 browser + 138 computer = 846 测试通过。
+- **Providers/context（ADR-0334/0336）**：OpenAI cumulative tool-arg snapshot 正确替换；MCP SSE 限制空 `data:` 行数并计分隔符字节；manual compaction 解析真实 epoch；cache-price scope 预留按 uncached/cache-read/cache-write 分段；ACP SDK 侧 256 消息有界队列。
+
+**其它本轮修复（ADR-0326–0329）**：store 关键 mapper fail-closed；imported team-template metadata/hash 校验；compaction cache epoch/ token framing/ checkpoint 字符边界；remote ledger 重启保留 in-flight；AP-7 supervisor review failure/timeout/cost-cap e2e 测试；CUSTOS Ed25519 challenge/receipt helper（live RPC 字段仍待 protocol 扩展）、launchd/plist/diagnostics 加固。
+
+**验证：** Rust **5,481 passed / 0 failed / 6 ignored**；Swift **846 passed**（698 app + 10 browser + 138 computer helper）；fmt、clippy `-D warnings`、SwiftFormat、xcodebuild test 全绿。
+
+**仍开放：** RG-M3/RG-M6 端到端回归测试尚未补；RG-A7/RG-M5 覆盖有限；RG-C3 AVFoundation owned-vs-unrelated 通知测试依赖真机 TCC；`vp-store` schema concurrent-open 偶发 `database is locked`；live provider/72h soak/Scenario 8 live GUI/完整 release preflight/DMG/Developer ID；CUSTOS root 新签名/回执/rotation/challenge 未重新 VM drill；Presence 真机 smoke；剩余 MEDIUM/LOW。

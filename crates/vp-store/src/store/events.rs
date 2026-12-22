@@ -798,8 +798,13 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT session_id, seq, type, payload, created_at
-             FROM events WHERE session_id = ?1 AND type = ?2
-             ORDER BY seq ASC LIMIT ?3",
+             FROM (
+                 SELECT session_id, seq, type, payload, created_at
+                 FROM events
+                 WHERE session_id = ?1 AND type = ?2
+                 ORDER BY seq DESC LIMIT ?3
+             )
+             ORDER BY seq ASC",
         )?;
         let rows = statement
             .query_map(params![session_id, kind, limit.clamp(1, 10_000)], |row| {

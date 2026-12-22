@@ -594,7 +594,22 @@ pub async fn rebuild_database(data_dir: &Path, dry_run: bool) -> Result<RebuildR
                 crate::approvals::validate_tool_pattern(&template.tool_pattern)?;
                 crate::approvals::validate_risk_levels(&template.risk_levels, action)?;
                 crate::approvals::validate_path_globs(&template.path_globs)?;
-                crate::approvals::validate_template_expiry(template.expires_at.as_deref(), time::OffsetDateTime::now_utc())?;
+                // Expiry is a normal persisted lifecycle state. Rebuild validates
+                // timestamp shape and the bounded lifetime, but must preserve an
+                // already-expired template so it remains inspectable and simply
+                // cannot match at runtime.
+                if let Some(expires_at) = template.expires_at.as_deref() {
+                    let parsed = time::OffsetDateTime::parse(
+                        expires_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map_err(|_| anyhow!("expires_at must be an RFC3339 timestamp"))?;
+                    if parsed - time::OffsetDateTime::now_utc()
+                        > time::Duration::seconds(crate::approvals::MAX_TEMPLATE_LIFETIME_SECS)
+                    {
+                        anyhow::bail!("template expiry must be at most 366 days in the future");
+                    }
+                }
                 crate::approvals::validate_max_uses(template.max_uses)?;
                 if template.project_id != snapshot.project.id || !names.insert(template.name.to_ascii_lowercase()) || template.used_count > template.max_uses.unwrap_or(u32::MAX) { anyhow::bail!("invalid approval template in project manifest"); }
             }

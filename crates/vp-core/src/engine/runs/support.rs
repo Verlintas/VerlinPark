@@ -24,21 +24,24 @@ impl Engine {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            let result = (|| -> Result<ReplayData> {
+            struct SnapshotCleanup(std::path::PathBuf);
+            impl Drop for SnapshotCleanup {
+                fn drop(&mut self) {
+                    if let Err(error) = std::fs::remove_dir_all(&self.0)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%error, dir = %self.0.display(), "failed to remove replay snapshot directory");
+                    }
+                }
+            }
+            let _cleanup = SnapshotCleanup(snapshot_dir.clone());
+            (|| -> Result<ReplayData> {
                 let database = store.data_dir().join("verlinpark.db");
                 let snapshot_db = snapshot_dir.join("verlinpark.db");
                 vp_store::snapshot_database(&database, &snapshot_db)?;
                 let snapshot_store = vp_store::Store::open(&snapshot_dir)?;
                 load_replay_data_from_store(&snapshot_store, &id)
-            })();
-            if let Err(error) = std::fs::remove_dir_all(&snapshot_dir) {
-                tracing::warn!(
-                    %error,
-                    dir = %snapshot_dir.display(),
-                    "failed to remove replay snapshot directory"
-                );
-            }
-            result
+            })()
         })
         .await?
     }

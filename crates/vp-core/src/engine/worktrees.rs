@@ -700,6 +700,10 @@ impl Engine {
         let store = self.store.clone();
         let queue = tokio::task::spawn_blocking(move || store.list_all_merge_queue_entries(5_000))
             .await??;
+        let store = self.store.clone();
+        let active_imports =
+            tokio::task::spawn_blocking(move || store.list_active_remote_import_operations())
+                .await??;
         let session_project = sessions
             .into_iter()
             .map(|session| (session.id, session.project_id))
@@ -738,6 +742,23 @@ impl Engine {
                     .entry(project_id.clone())
                     .or_default()
                     .insert(entry.branch.clone());
+            }
+        }
+        for operation in active_imports {
+            protected_refs
+                .entry(operation.project_id.clone())
+                .or_default();
+            if let Some(reference) = operation.imported_ref {
+                protected_refs
+                    .entry(operation.project_id.clone())
+                    .or_default()
+                    .insert(reference);
+            }
+            if let Some(branch) = operation.branch {
+                protected_branches
+                    .entry(operation.project_id)
+                    .or_default()
+                    .insert(branch);
             }
         }
         let data_dir = self.store.data_dir().to_path_buf();

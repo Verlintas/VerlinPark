@@ -366,17 +366,33 @@ impl OpenAiCompatibleProvider {
                                     .pointer("/function/arguments")
                                     .and_then(Value::as_str)
                                 {
-                                    // Some gateways repeat the complete argument
-                                    // JSON in later chunks; do not duplicate an
-                                    // already-complete payload.
-                                    let repeated_complete = !arguments.is_empty()
-                                        && entry.arguments == arguments
-                                        && serde_json::from_str::<Value>(&entry.arguments)
-                                            .is_ok();
-                                    if !repeated_complete && !arguments.is_empty() {
-                                        argument_bytes =
-                                            argument_bytes.saturating_add(arguments.len());
-                                        if argument_bytes > crate::MAX_TOOL_ARGUMENT_BYTES {
+                                    // Gateways use both JSON deltas and cumulative snapshots.
+                                    // A valid snapshot which extends the current partial value
+                                    // replaces it; otherwise preserve the real delta stream.
+                                    if !arguments.is_empty() {
+                                        let incoming_json = serde_json::from_str::<Value>(arguments).ok();
+                                        let current_json = serde_json::from_str::<Value>(&entry.arguments).ok();
+                                        let same_json = incoming_json.is_some()
+                                            && current_json.as_ref() == incoming_json.as_ref();
+                                        let cumulative = incoming_json.is_some()
+                                            && !entry.arguments.is_empty()
+                                            && (current_json.is_none()
+                                                || current_json.is_some()
+                                                    && arguments.len() >= entry.arguments.len()
+                                                || arguments
+                                                    .trim_start()
+                                                    .starts_with(entry.arguments.trim()));
+                                        if same_json {
+                                            // Repeated complete snapshot, including harmless
+                                            // whitespace differences.
+                                        } else if cumulative {
+                                            argument_bytes = argument_bytes.saturating_sub(entry.arguments.len());
+                                            entry.arguments.clear();
+                                        }
+                                        if !same_json {
+                                            argument_bytes = argument_bytes.saturating_add(arguments.len());
+                                        }
+                                        if !same_json && argument_bytes > crate::MAX_TOOL_ARGUMENT_BYTES {
                                             if let Some(usage) = pending_usage.take() {
                                                 yield Ok(usage);
                                             }
@@ -387,7 +403,9 @@ impl OpenAiCompatibleProvider {
                                             terminated = true;
                                             break;
                                         }
-                                        entry.arguments.push_str(arguments);
+                                        if !same_json {
+                                            entry.arguments.push_str(arguments);
+                                        }
                                     }
                                 }
                             }
@@ -1442,6 +1460,26 @@ mod tests {
             .expect("tool call");
         assert_eq!(call.name, "read_file");
         assert_eq!(call.arguments, "{\"path\":\"a.txt\"}");
+    }
+
+    #[tokio::test]
+    async fn openai_cumulative_tool_argument_snapshot_replaces_partial_delta() {
+        let server = openai_sse_server(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" {\\\"path\\\": \\\"a.txt\\\"} \"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        let events = drain_openai(&server).await;
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::ToolCall(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(call.arguments, " {\"path\": \"a.txt\"} ");
     }
 
     #[tokio::test]

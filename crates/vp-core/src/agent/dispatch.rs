@@ -793,14 +793,48 @@ pub(super) async fn authorize_tool_call(
                                     reviewer.name, reviewer.role
                                 ));
                                 supervisor_resolved = true;
-                                engine
+                                let resolved = match engine
                                     .resolve_approval_as(
                                         &approval.id,
                                         false,
                                         "supervisor",
                                         Some(&reviewer.agent_id),
                                     )
+                                    .await
+                                {
+                                    Ok(resolved) => resolved,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            approval_id = %approval.id,
+                                            "failed to persist supervisor denial"
+                                        );
+                                        false
+                                    }
+                                };
+                                if !resolved {
+                                    // Keep the effective decision denied even if the durable
+                                    // resolution failed. Do not fall through to the receiver:
+                                    // there is no live provider wait after a supervisor denial.
+                                    supervisor_denial = Some(format!(
+                                        "{} Approval resolution failed; tool call denied fail-closed and requires reconciliation.",
+                                        supervisor_denial
+                                            .as_deref()
+                                            .unwrap_or("Supervisor denied this tool call."),
+                                    ));
+                                    emit(
+                                        engine,
+                                        &session.id,
+                                        spec,
+                                        "approval.resolution_failed",
+                                        serde_json::json!({
+                                            "approval_id": approval.id,
+                                            "source": "supervisor",
+                                            "decision": "denied",
+                                        }),
+                                    )
                                     .await?;
+                                }
                             }
                             super::approval_review::ReviewOutcome::Failed(kind) => {
                                 if unattended {

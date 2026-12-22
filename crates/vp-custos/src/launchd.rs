@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -423,9 +423,7 @@ fn status_with_uid(
     uid: u32,
 ) -> Result<RoleAgentStatus> {
     let plist_path = paths.plist_path(role);
-    let installed = fs::symlink_metadata(&plist_path)
-        .map(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink())
-        .unwrap_or(false);
+    let installed = installed_plist_is_trusted(role, paths, uid);
     let target = service_target(uid, role);
     let domain = gui_domain(uid);
 
@@ -583,10 +581,13 @@ fn write_plist_atomic(path: &Path, contents: &str, paths: &LaunchdPaths, uid: u3
     let temp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        options
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(no_follow_flag());
+        let mut file = options
             .open(&temp)
             .with_context(|| format!("creating {}", temp.display()))?;
         file.write_all(contents.as_bytes())
@@ -595,12 +596,78 @@ fn write_plist_atomic(path: &Path, contents: &str, paths: &LaunchdPaths, uid: u3
             .with_context(|| format!("syncing {}", temp.display()))?;
         set_plist_mode(&temp)?;
         fs::rename(&temp, path).with_context(|| format!("installing {}", path.display()))?;
+        validate_installed_plist(path, contents, uid)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+fn installed_plist_is_trusted(role: CustosRole, paths: &LaunchdPaths, uid: u32) -> bool {
+    let path = paths.plist_path(role);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > 64 * 1024
+    {
+        return false;
+    }
+    trusted_plist_metadata(&path, uid)
+}
+
+fn validate_installed_plist(path: &Path, expected: &str, uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("checking installed plist {}", path.display()))?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o022 != 0
+    {
+        bail!(
+            "installed plist has unsafe owner, mode, or file type: {}",
+            path.display()
+        );
+    }
+    let actual = fs::read_to_string(path)
+        .with_context(|| format!("reading installed plist {}", path.display()))?;
+    if actual != expected {
+        bail!("installed plist contents do not match the deterministic role plist");
+    }
+    Ok(())
+}
+
+fn trusted_plist_metadata(path: &Path, uid: u32) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.file_type().is_file()
+        && !metadata.file_type().is_symlink()
+        && metadata.uid() == uid
+        && metadata.mode() & 0o022 == 0
+        && metadata.len() <= 64 * 1024
+}
+
+#[cfg(unix)]
+fn no_follow_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(target_os = "linux")]
+    {
+        0x20000
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
 }
 
 fn require_absolute(path: &Path, what: &str) -> Result<()> {

@@ -2026,12 +2026,19 @@ impl ProcessSupervisor {
                         row.finished_at = Some(now);
                         row.retention_deadline = Some(supervisor.retention_deadline());
                         if let Some(signal) = intent {
-                            row.state = "stopped".to_string();
+                            // A durable marker proves that a stop was requested,
+                            // not that this process observed the signal. After a
+                            // daemon restart the exit status is unobservable;
+                            // preserve that ambiguity as `unknown` and retain
+                            // the marker for later operator reconciliation.
+                            row.state = "unknown".to_string();
                             row.signal = Some(signal);
-                            row.detail = Some(format!("stopped by signal {signal}"));
+                            row.detail = Some(format!(
+                                "stop signal {signal} was requested, but process disappearance was not observed"
+                            ));
                             let _ = supervisor
                                 .store
-                                .update_supervised_process_with_event(&row, PROCESS_STOPPED_EVENT);
+                                .update_supervised_process_with_event(&row, PROCESS_UNKNOWN_EVENT);
                         } else {
                             row.state = "lost".to_string();
                             row.detail = Some(

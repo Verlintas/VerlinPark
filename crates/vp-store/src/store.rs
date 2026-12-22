@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -532,11 +532,31 @@ const PROGRAM_MILESTONE_COLUMNS: &str = "id, program_id, key, title, acceptance,
      attempts, max_attempts, next_attempt_at, result, last_error, write_scope, objective, \
      profile, token_budget, cost_budget_usd, created_at, updated_at, completed_at";
 
+/// Decode JSON stored in a projection row without silently turning corruption
+/// into an empty value.  The column index and logical field are retained in
+/// rusqlite's conversion error so callers can identify the bad row/field.
+fn decode_row_json<T: DeserializeOwned>(
+    row_index: usize,
+    raw: &str,
+    field: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            row_index,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed stored {field} JSON: {error}"),
+            )),
+        )
+    })
+}
+
 fn map_intake_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeTask> {
     let write_scope: String = row.get(7)?;
     let acceptance: String = row.get(8)?;
     let labels: String = row.get(21)?;
-    let deps: String = row.get(24).unwrap_or_else(|_| "[]".to_string());
+    let deps: String = row.get(24)?;
     Ok(IntakeTask {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -545,9 +565,9 @@ fn map_intake_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeTask> {
         profile: row.get(4)?,
         kind: row.get(5)?,
         priority: row.get(6)?,
-        write_scope: serde_json::from_str(&write_scope).unwrap_or_default(),
-        acceptance: serde_json::from_str(&acceptance).unwrap_or_default(),
-        deps: serde_json::from_str(&deps).unwrap_or_default(),
+        write_scope: decode_row_json(7, &write_scope, "intake write_scope")?,
+        acceptance: decode_row_json(8, &acceptance, "intake acceptance")?,
+        deps: decode_row_json(24, &deps, "intake deps")?,
         token_budget: row
             .get::<_, Option<i64>>(9)?
             .map(|value| value.max(0) as u64),
@@ -564,7 +584,7 @@ fn map_intake_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeTask> {
         last_error: row.get(18)?,
         result_summary: row.get(19)?,
         origin: row.get(20)?,
-        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        labels: decode_row_json(21, &labels, "intake labels")?,
         created_at: row.get(22)?,
         updated_at: row.get(23)?,
     })
@@ -719,7 +739,7 @@ fn map_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
         char_count: row.get::<_, i64>(11)?.max(0) as usize,
         token_count: row.get::<_, i64>(12)?.max(0) as u64,
         error: row.get(13)?,
-        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        labels: decode_row_json(14, &labels, "source labels")?,
         collection: row.get(18).unwrap_or(None),
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
@@ -741,10 +761,10 @@ fn map_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<Skill> {
         when_to_use: row.get(5)?,
         version: row.get(6)?,
         instructions: row.get(7)?,
-        tool_allow: serde_json::from_str(&tool_allow).unwrap_or_default(),
-        tool_deny: serde_json::from_str(&tool_deny).unwrap_or_default(),
-        profiles: serde_json::from_str(&profiles).unwrap_or_default(),
-        roles: serde_json::from_str(&roles).unwrap_or_default(),
+        tool_allow: decode_row_json(8, &tool_allow, "skill tool_allow")?,
+        tool_deny: decode_row_json(9, &tool_deny, "skill tool_deny")?,
+        profiles: decode_row_json(10, &profiles, "skill profiles")?,
+        roles: decode_row_json(11, &roles, "skill roles")?,
         enabled: row.get::<_, i64>(12)? != 0,
         source: row.get(13)?,
         sha256: row.get(14)?,
@@ -760,8 +780,8 @@ fn map_approval_template(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalTe
         name: row.get(2)?,
         enabled: row.get::<_, i64>(3)? != 0,
         tool_pattern: row.get(4)?,
-        risk_levels: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
-        path_globs: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
+        risk_levels: decode_row_json(5, &row.get::<_, String>(5)?, "approval risk_levels")?,
+        path_globs: decode_row_json(6, &row.get::<_, String>(6)?, "approval path_globs")?,
         action: row.get(7)?,
         expires_at: row.get(8)?,
         max_uses: row
@@ -3723,8 +3743,8 @@ fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask
         title: row.get(5)?,
         priority: row.get(6)?,
         status: row.get(7)?,
-        deps: serde_json::from_str(&deps).unwrap_or_default(),
-        write_scope: serde_json::from_str(&write_scope).unwrap_or_default(),
+        deps: decode_row_json(8, &deps, "scheduled task deps")?,
+        write_scope: decode_row_json(9, &write_scope, "scheduled task write_scope")?,
         attempts: row.get::<_, i64>(10)?.max(0) as u32,
         enqueued_at: row.get(11)?,
         started_at: row.get(12)?,
@@ -3759,7 +3779,16 @@ fn map_scaling_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScalingDeci
         project_id: row.get(2)?,
         session_id: row.get(3)?,
         plan_revision: row.get::<_, i64>(5)?.max(0) as u64,
-        action: vp_protocol::scaling::ScalingAction::parse(&action).unwrap_or_default(),
+        action: vp_protocol::scaling::ScalingAction::parse(&action).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid stored scaling action: {action}"),
+                )),
+            )
+        })?,
         current_workers: row.get::<_, i64>(7)?.clamp(0, 10) as u32,
         current_labour: row.get::<_, i64>(8)?.clamp(0, 40) as u32,
         target_workers: row.get::<_, i64>(9)?.clamp(0, 10) as u32,
@@ -3769,7 +3798,7 @@ fn map_scaling_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScalingDeci
         ready_tasks: row.get::<_, i64>(13)?.max(0) as u32,
         running_tasks: row.get::<_, i64>(14)?.max(0) as u32,
         inputs_hash: row.get(15)?,
-        reasons: serde_json::from_str(&reasons).unwrap_or_default(),
+        reasons: decode_row_json(16, &reasons, "scaling decision reasons")?,
         manager_recommended: row.get::<_, i64>(17)? != 0,
         manager_evidence: row.get(18)?,
         applied: row.get::<_, i64>(19)? != 0,
@@ -3777,7 +3806,8 @@ fn map_scaling_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScalingDeci
         idle_since_labour: row.get(21)?,
         replay_inputs: row
             .get::<_, Option<String>>(23)?
-            .and_then(|json| serde_json::from_str(&json).ok()),
+            .map(|json| decode_row_json(23, &json, "scaling replay_inputs"))
+            .transpose()?,
         created_at: row.get(22)?,
     })
 }
@@ -5515,7 +5545,7 @@ fn map_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> 
         to_name: row.get(5)?,
         kind: row.get(6)?,
         body: row.get(7)?,
-        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+        payload: decode_row_json(8, &payload, "agent message payload")?,
         status: row.get(9)?,
         created_at: row.get(10)?,
         read_at: row.get(11)?,
@@ -5539,8 +5569,8 @@ fn map_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Artifact> {
         sha256: row.get(12)?,
         path: row.get(13)?,
         data_base64: None,
-        version: row.get::<_, i64>(15).unwrap_or(1).max(1) as u32,
-        provenance: parse_artifact_provenance(row.get::<_, String>(16).unwrap_or_default())?,
+        version: row.get::<_, i64>(15)?.max(1) as u32,
+        provenance: parse_artifact_provenance(row.get::<_, String>(16)?)?,
         created_at: row.get(14)?,
     })
 }
@@ -5598,7 +5628,7 @@ fn map_artifact_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactVer
         size_bytes: row.get::<_, i64>(8)?.max(0) as u64,
         sha256: row.get(9)?,
         path: row.get(10)?,
-        provenance: parse_artifact_provenance(row.get::<_, String>(12).unwrap_or_default())?,
+        provenance: parse_artifact_provenance(row.get::<_, String>(12)?)?,
         created_at: row.get(11)?,
     })
 }
@@ -5686,12 +5716,12 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
         kind: row.get(5)?,
         title: row.get(6)?,
         body: row.get(7)?,
-        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        tags: decode_row_json(8, &tags, "memory tags")?,
         created_at: row.get(9)?,
         status: row.get(10)?,
         source: row.get(11)?,
-        evidence: serde_json::from_str(&evidence).unwrap_or_default(),
-        supersedes: serde_json::from_str(&supersedes).unwrap_or_default(),
+        evidence: decode_row_json(12, &evidence, "memory evidence")?,
+        supersedes: decode_row_json(13, &supersedes, "memory supersedes")?,
         superseded_by: row.get(14)?,
         pinned: row.get::<_, i64>(15)? != 0,
         use_count: u32::try_from(row.get::<_, i64>(16)?).unwrap_or(u32::MAX),
@@ -6703,6 +6733,11 @@ fn transport_name(transport: McpTransport) -> &'static str {
 
 fn map_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(u64, ProgressRound)> {
     let plan_revision = row.get::<_, i64>(0)?.max(0) as u64;
+    let satisfied = row.get::<_, String>(5)?;
+    let in_loop = row.get::<_, String>(6)?;
+    let progressing = row.get::<_, String>(7)?;
+    let blockers = row.get::<_, String>(8)?;
+    let evidence = row.get::<_, String>(11)?;
     Ok((
         plan_revision,
         ProgressRound {
@@ -6710,31 +6745,36 @@ fn map_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(u64, ProgressR
             agent_id: row.get(2)?,
             agent_name: row.get(3)?,
             task_id: row.get(4)?,
-            satisfied: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
-            in_loop: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-            progressing: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
-            blockers: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
+            satisfied: decode_stored_json(5, "progress satisfied", &satisfied)?,
+            in_loop: decode_stored_json(6, "progress in_loop", &in_loop)?,
+            progressing: decode_stored_json(7, "progress progressing", &progressing)?,
+            blockers: decode_stored_json(8, "progress blockers", &blockers)?,
             next_task: row.get(9)?,
             instruction: row.get(10)?,
-            evidence: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+            evidence: decode_stored_json(11, "progress evidence", &evidence)?,
             created_at: Some(row.get(12)?),
         },
     ))
 }
 
 fn map_progress_round(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProgressRound> {
+    let satisfied = row.get::<_, String>(4)?;
+    let in_loop = row.get::<_, String>(5)?;
+    let progressing = row.get::<_, String>(6)?;
+    let blockers = row.get::<_, String>(7)?;
+    let evidence = row.get::<_, String>(10)?;
     Ok(ProgressRound {
         round_id: row.get(0)?,
         agent_id: row.get(1)?,
         agent_name: row.get(2)?,
         task_id: row.get(3)?,
-        satisfied: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
-        in_loop: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
-        progressing: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-        blockers: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+        satisfied: decode_stored_json(4, "progress satisfied", &satisfied)?,
+        in_loop: decode_stored_json(5, "progress in_loop", &in_loop)?,
+        progressing: decode_stored_json(6, "progress progressing", &progressing)?,
+        blockers: decode_stored_json(7, "progress blockers", &blockers)?,
         next_task: row.get(8)?,
         instruction: row.get(9)?,
-        evidence: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
+        evidence: decode_stored_json(10, "progress evidence", &evidence)?,
         created_at: Some(row.get(11)?),
     })
 }
@@ -6961,6 +7001,7 @@ mod processes;
 mod programs;
 mod projects;
 mod remote;
+mod remote_imports;
 mod runs;
 mod runtime;
 mod scheduler;
@@ -6971,6 +7012,7 @@ mod schema_custos_containment;
 mod schema_custos_policy;
 mod schema_guard;
 mod schema_run_policy;
+mod schema_runtime;
 mod sessions;
 mod sources;
 mod test_cache;
@@ -7015,6 +7057,22 @@ mod tests;
 
 #[cfg(test)]
 mod schema_hardening_tests;
+
+#[cfg(test)]
+mod critical_mapper_tests {
+    use super::decode_row_json;
+
+    #[test]
+    fn malformed_stored_json_is_rejected_with_field_context() {
+        let error = decode_row_json::<Vec<String>>(8, "{broken", "agent message payload")
+            .expect_err("malformed projection JSON must not become a default");
+        assert!(
+            error
+                .to_string()
+                .contains("malformed stored agent message payload JSON")
+        );
+    }
+}
 
 #[cfg(test)]
 mod hardening_tests {

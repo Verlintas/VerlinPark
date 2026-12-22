@@ -14,10 +14,8 @@ use rusqlite::Connection;
 ///   transaction on open, so an old v0/v1 database upgrades in place without
 ///   dropping data.
 ///
-/// Future non-additive schema changes bump this constant, append an entry to
-/// [`SCHEMA_MIGRATIONS`], and gate their DDL on the recorded version. Refusal to
-/// open a newer version is the downgrade guard.
-pub const STORE_SCHEMA_VERSION: i64 = 2;
+/// Future schema changes bump this constant and append an ordered ledger entry.
+pub const STORE_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaMigration {
@@ -38,6 +36,10 @@ pub const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         version: 2,
         name: "transactional_schema_migrations",
     },
+    SchemaMigration {
+        version: 3,
+        name: "durable_remote_import_and_merge_drain_claims",
+    },
 ];
 
 /// Configure a freshly opened database connection and start the schema
@@ -46,16 +48,19 @@ pub const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
 pub fn prepare_connection(conn: &Connection, db_path: &std::path::Path) -> Result<i64> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let schema_version = check_downgrade(conn)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    // NORMAL is the throughput default. Power-loss-sensitive deployments can
-    // opt into FULL; unsupported values fail closed rather than being ignored.
+    // Validate configuration before any PRAGMA that can mutate SQLite state.
+    // In particular, an invalid value must not leave WAL/SHM sidecars behind
+    // after Store::open fails.
     let synchronous = std::env::var("VERLINPARK_SQLITE_SYNCHRONOUS")
         .unwrap_or_else(|_| "NORMAL".to_string())
         .to_ascii_uppercase();
     if !matches!(synchronous.as_str(), "NORMAL" | "FULL") {
         anyhow::bail!("VERLINPARK_SQLITE_SYNCHRONOUS must be NORMAL or FULL");
     }
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // NORMAL is the throughput default. Power-loss-sensitive deployments can
+    // opt into FULL; unsupported values fail closed rather than being ignored.
     conn.pragma_update(None, "synchronous", synchronous.as_str())?;
     crate::paths::ensure_private_file(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;

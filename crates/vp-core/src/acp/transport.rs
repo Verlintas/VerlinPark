@@ -31,7 +31,6 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::internal_error;
 use agent_client_protocol::{Agent, Channel, Client, ConnectTo};
 use anyhow::{Context, Result, anyhow, bail};
-use futures_channel::mpsc as futures_mpsc;
 use futures_util::future::{Either, select};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::cookie::Jar;
@@ -60,6 +59,12 @@ pub(crate) const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// How long a best-effort DELETE/Close may take during shutdown.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Transport-side admission bound for messages headed to the SDK channel.
+/// The SDK's public Channel is unbounded, so the transport fails closed when
+/// this handoff cannot keep up rather than silently dropping protocol frames.
+const SDK_QUEUE_CAPACITY: usize = 256;
+type SdkMessage = std::result::Result<RpcMessage, agent_client_protocol::Error>;
+type SdkSender = mpsc::Sender<SdkMessage>;
 
 /// Observable transport counters shared with a probe or diagnostic surface.
 ///
@@ -368,6 +373,15 @@ async fn run_http(config: RemoteTransportConfig, channel: Channel) -> Result<()>
     };
     let state = Arc::new(HttpState::new());
     let (event_tx, mut event_rx) = mpsc::channel::<InboundEvent>(256);
+    let (sdk_tx, mut sdk_rx) = mpsc::channel::<SdkMessage>(SDK_QUEUE_CAPACITY);
+    let sdk_incoming_tx = incoming_tx.clone();
+    let _sdk_forward = tokio::spawn(async move {
+        while let Some(message) = sdk_rx.recv().await {
+            if sdk_incoming_tx.unbounded_send(message).is_err() {
+                break;
+            }
+        }
+    });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     // A guard is used instead of relying on the driver running to
@@ -400,7 +414,7 @@ async fn run_http(config: RemoteTransportConfig, channel: Channel) -> Result<()>
                     &mut tasks,
                     &shutdown_rx,
                     &event_tx,
-                    &incoming_tx,
+                    &sdk_tx,
                 ).await {
                     result = Err(error);
                     break;
@@ -425,7 +439,7 @@ async fn run_http(config: RemoteTransportConfig, channel: Channel) -> Result<()>
                             &mut tasks,
                             &shutdown_rx,
                             &event_tx,
-                            &incoming_tx,
+                            &sdk_tx,
                         ).await {
                             result = Err(error);
                             break;
@@ -441,8 +455,7 @@ async fn run_http(config: RemoteTransportConfig, channel: Channel) -> Result<()>
         task.abort();
     }
     if let Err(error) = &result {
-        let _ =
-            incoming_tx.unbounded_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
+        let _ = sdk_tx.try_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
     }
     result
 }
@@ -457,9 +470,7 @@ async fn handle_http_outgoing(
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     shutdown: &watch::Receiver<bool>,
     event_tx: &mpsc::Sender<InboundEvent>,
-    incoming_tx: &futures_mpsc::UnboundedSender<
-        std::result::Result<RpcMessage, agent_client_protocol::Error>,
-    >,
+    incoming_tx: &SdkSender,
 ) -> Result<()> {
     let serialized = serialize_message(message, config.max_message_bytes)?;
     let is_request = matches!(message, RpcMessage::Request(_));
@@ -478,7 +489,9 @@ async fn handle_http_outgoing(
         {
             // The agent rejected initialization. Deliver the error and stop:
             // there is no negotiated connection to use.
-            let _ = incoming_tx.unbounded_send(Ok(message));
+            incoming_tx
+                .try_send(Ok(message))
+                .map_err(|_| anyhow!("ACP SDK queue is full"))?;
             bail!("ACP agent rejected initialize");
         }
         // The connection-scoped stream must be live before the caller sends
@@ -493,7 +506,9 @@ async fn handle_http_outgoing(
             StreamKind::Connection,
         )
         .await?;
-        let _ = incoming_tx.unbounded_send(Ok(message));
+        incoming_tx
+            .try_send(Ok(message))
+            .map_err(|_| anyhow!("ACP SDK queue is full"))?;
         return Ok(());
     }
 
@@ -562,9 +577,7 @@ async fn handle_inbound_http_message(
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     shutdown: &watch::Receiver<bool>,
     event_tx: &mpsc::Sender<InboundEvent>,
-    incoming_tx: &futures_mpsc::UnboundedSender<
-        std::result::Result<RpcMessage, agent_client_protocol::Error>,
-    >,
+    incoming_tx: &SdkSender,
 ) -> Result<()> {
     match &message {
         RpcMessage::Response(response) => {
@@ -600,7 +613,9 @@ async fn handle_inbound_http_message(
         .diagnostics
         .messages_received
         .fetch_add(1, Ordering::Relaxed);
-    let _ = incoming_tx.unbounded_send(Ok(message));
+    incoming_tx
+        .try_send(Ok(message))
+        .map_err(|_| anyhow!("ACP SDK queue is full"))?;
     Ok(())
 }
 
@@ -1013,6 +1028,15 @@ async fn run_websocket(config: RemoteTransportConfig, channel: Channel) -> Resul
         mut rx,
         tx: incoming_tx,
     } = channel;
+    let (sdk_tx, mut sdk_rx) = mpsc::channel::<SdkMessage>(SDK_QUEUE_CAPACITY);
+    let sdk_incoming_tx = incoming_tx.clone();
+    let _sdk_forward = tokio::spawn(async move {
+        while let Some(message) = sdk_rx.recv().await {
+            if sdk_incoming_tx.unbounded_send(message).is_err() {
+                break;
+            }
+        }
+    });
     let handshake = async {
         let mut request = config
             .endpoint
@@ -1042,8 +1066,8 @@ async fn run_websocket(config: RemoteTransportConfig, channel: Channel) -> Resul
     let (socket, response) = match handshake {
         Ok(value) => value,
         Err(error) => {
-            let _ = incoming_tx
-                .unbounded_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
+            let _ = sdk_tx.try_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
+            _sdk_forward.abort();
             return Err(error);
         }
     };
@@ -1108,7 +1132,10 @@ async fn run_websocket(config: RemoteTransportConfig, channel: Channel) -> Resul
                         }
                         match parse_message_text(text.as_str(), max) {
                             Ok(message) => {
-                                let _ = incoming_tx.unbounded_send(Ok(message));
+                                if sdk_tx.try_send(Ok(message)).is_err() {
+                                    result = Err(anyhow!("ACP SDK queue is full"));
+                                    break;
+                                }
                             }
                             Err(error) => {
                                 result = Err(anyhow!(
@@ -1153,8 +1180,7 @@ async fn run_websocket(config: RemoteTransportConfig, channel: Channel) -> Resul
         let _ = tokio::time::timeout(CLOSE_GRACE, sink.send(WsMessage::Close(None))).await;
     }
     if let Err(error) = &result {
-        let _ =
-            incoming_tx.unbounded_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
+        let _ = sdk_tx.try_send(Err(internal_error(bounded_error(&format!("{error:#}")))));
     }
     result
 }

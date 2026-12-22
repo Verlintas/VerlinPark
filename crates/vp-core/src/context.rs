@@ -204,7 +204,7 @@ pub(crate) fn bound_structured_state(mut state: ContextStructuredState) -> Conte
     }
     state.active_task_title = state
         .active_task_title
-        .map(|value| truncate_at_char_boundary(value.trim(), 300).to_string());
+        .map(|value| truncate_chars(value.trim(), 300).to_string());
     state.active_task_department = state
         .active_task_department
         .map(|value| truncate_at_char_boundary(value.trim(), 200).to_string());
@@ -212,21 +212,21 @@ pub(crate) fn bound_structured_state(mut state: ContextStructuredState) -> Conte
         .active_task_acceptance
         .into_iter()
         .take(MAX_CONTEXT_CHECKPOINT_ACCEPTANCE_ITEMS)
-        .map(|item| truncate_at_char_boundary(item.trim(), 500).to_string())
+        .map(|item| truncate_chars(item.trim(), 500).to_string())
         .filter(|item| !item.is_empty())
         .collect();
     state.active_task_write_scope = state
         .active_task_write_scope
         .into_iter()
         .take(MAX_CONTEXT_CHECKPOINT_WRITE_SCOPE_ITEMS)
-        .map(|item| truncate_at_char_boundary(item.trim(), 300).to_string())
+        .map(|item| truncate_chars(item.trim(), 300).to_string())
         .filter(|item| !item.is_empty())
         .collect();
     state.recent_completed_task_ids = state
         .recent_completed_task_ids
         .into_iter()
         .take(16)
-        .map(|item| truncate_at_char_boundary(item.trim(), 200).to_string())
+        .map(|item| truncate_chars(item.trim(), 200).to_string())
         .filter(|item| !item.is_empty())
         .collect();
     state.generated_at = truncate_at_char_boundary(state.generated_at.trim(), 64).to_string();

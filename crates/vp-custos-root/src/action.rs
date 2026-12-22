@@ -791,10 +791,10 @@ pub struct LocalActionOutcome {
     pub receipt_sha256: String,
 }
 
-struct LocalReservation {
-    receipt_path: PathBuf,
-    replay_path: PathBuf,
-    receipt_file_name: String,
+pub(crate) struct LocalReservation {
+    pub(crate) receipt_path: PathBuf,
+    pub(crate) replay_path: PathBuf,
+    pub(crate) receipt_file_name: String,
 }
 
 fn local_reserve(
@@ -965,7 +965,7 @@ fn local_start(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn local_record_failure(
+pub(crate) fn local_record_failure(
     layout: &RootLayout,
     expected_uid: u32,
     reservation: &LocalReservation,
@@ -977,6 +977,7 @@ fn local_record_failure(
     epoch: u64,
     signer_roles: Vec<Role>,
     now_unix: i64,
+    original: &ActionError,
 ) -> Result<CustosActionReceipt, ActionError> {
     let failed = CustosActionReceipt::new_scoped(
         "",
@@ -991,8 +992,8 @@ fn local_record_failure(
     );
     let bytes = canonical_json(&failed)?;
     let sha = sha256_hex(&bytes);
-    let _ = rewrite_private_file(&reservation.receipt_path, &bytes);
-    let _ = append_audit(
+    let receipt_error = rewrite_private_file(&reservation.receipt_path, &bytes).err();
+    let audit_error = append_audit(
         layout,
         expected_uid,
         AuditEvent {
@@ -1006,7 +1007,15 @@ fn local_record_failure(
             receipt_file: reservation.receipt_file_name.clone(),
             receipt_sha256: sha,
         },
-    );
+    )
+    .err();
+    if receipt_error.is_some() || audit_error.is_some() {
+        return Err(ActionError::FailureSettlement {
+            original: original.to_string(),
+            receipt: receipt_error.map(|error| error.to_string()),
+            audit: audit_error.map(|error| error.to_string()),
+        });
+    }
     Ok(failed)
 }
 
@@ -1109,7 +1118,7 @@ pub fn apply_local_service_restart(
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = local_record_failure(
+        let failure = local_record_failure(
             layout,
             expected_uid,
             &reservation,
@@ -1121,8 +1130,9 @@ pub fn apply_local_service_restart(
             record.epoch,
             verified.signer_roles,
             now_unix,
+            &error,
         );
-        return Err(error);
+        return Err(failure.err().unwrap_or(error));
     }
     Ok(LocalActionOutcome {
         receipt,
@@ -1213,7 +1223,7 @@ pub fn apply_local_daemon_restart(
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = local_record_failure(
+        let failure = local_record_failure(
             layout,
             expected_uid,
             &reservation,
@@ -1225,8 +1235,9 @@ pub fn apply_local_daemon_restart(
             record.epoch,
             verified.signer_roles,
             now_unix,
+            &error,
         );
-        return Err(error);
+        return Err(failure.err().unwrap_or(error));
     }
     Ok(LocalActionOutcome {
         receipt,
@@ -1677,7 +1688,8 @@ pub fn apply_local_verified_restore(
     })();
 
     if let Err(error) = outcome {
-        let _ = local_record_failure(
+        let original = ActionError::Runner(error);
+        let failure = local_record_failure(
             layout,
             expected_uid,
             &reservation,
@@ -1689,8 +1701,9 @@ pub fn apply_local_verified_restore(
             record.epoch,
             verified.signer_roles,
             now_unix,
+            &original,
         );
-        return Err(ActionError::Runner(error));
+        return Err(failure.err().unwrap_or(original));
     }
     Ok(LocalActionOutcome {
         receipt,
@@ -2170,6 +2183,14 @@ pub enum ActionError {
     Discovery(String),
     #[error("service restart command failed: {0}")]
     Runner(String),
+    #[error(
+        "local action failed: {original}; failure evidence could not be fully recorded; receipt: {receipt:?}; audit: {audit:?}; intent reservation is retained and requires operator reconciliation"
+    )]
+    FailureSettlement {
+        original: String,
+        receipt: Option<String>,
+        audit: Option<String>,
+    },
     #[error(transparent)]
     Client(#[from] ActionClientError),
     #[error(transparent)]

@@ -560,6 +560,7 @@ async fn handle_mutating(
                 error: None,
                 started_at,
                 completed_at: vp_protocol::now_rfc3339(),
+                in_flight: false,
             };
             if let Ok(mut ledger) = state.ledger.lock() {
                 ledger.complete(entry)?;

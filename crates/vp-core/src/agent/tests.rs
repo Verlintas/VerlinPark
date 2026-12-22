@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::approval_review::Supervisor;
 use crate::tools::AgentTool;
 use async_trait::async_trait;
 use std::collections::VecDeque;
@@ -102,6 +103,12 @@ impl Provider for SupervisorReviewProvider {
         let last_role = last.map(|message| message.role.as_str());
         let events = if system.contains("supervisor agent reviewing") {
             vec![
+                StreamEvent::Usage {
+                    input_tokens: 120,
+                    output_tokens: 12,
+                    cache_read_tokens: 20,
+                    cache_write_tokens: 0,
+                },
                 StreamEvent::ToolCall(ToolCall {
                     id: "review-decision".into(),
                     name: "review_approval".into(),
@@ -193,6 +200,51 @@ impl Provider for SupervisorReviewProvider {
         Ok(Box::pin(futures_util::stream::iter(
             events.into_iter().map(Ok),
         )))
+    }
+}
+
+enum ReviewProviderMode {
+    ErrorAfterUsage,
+    Timeout,
+}
+
+struct ReviewAccountingProvider {
+    mode: ReviewProviderMode,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl Provider for ReviewAccountingProvider {
+    fn id(&self) -> &str {
+        "review-accounting"
+    }
+
+    async fn stream_chat(&self, request: ChatRequest) -> Result<EventStream, ProviderError> {
+        if !request
+            .system
+            .as_deref()
+            .unwrap_or_default()
+            .contains("supervisor agent reviewing")
+        {
+            return Ok(Box::pin(futures_util::stream::iter(vec![Ok(
+                StreamEvent::TextDelta("unused".into()),
+            )])));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.mode {
+            ReviewProviderMode::ErrorAfterUsage => Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::Usage {
+                    input_tokens: 200,
+                    output_tokens: 30,
+                    cache_read_tokens: 50,
+                    cache_write_tokens: 10,
+                }),
+                Err(ProviderError::Stream("review connection reset".into())),
+            ]))),
+            ReviewProviderMode::Timeout => Ok(Box::pin(futures_util::stream::pending::<
+                Result<StreamEvent, ProviderError>,
+            >())),
+        }
     }
 }
 
@@ -23797,6 +23849,293 @@ async fn strict_worker_write_is_reviewed_by_its_supervisor() {
         .find(|event| event.kind == "approval.review.decided")
         .expect("review decision event");
     assert_eq!(decided.payload["decision"], "approve");
+    let usage = events
+        .iter()
+        .find(|event| {
+            event.kind == "agent.usage"
+                && event.payload["agent_role"] == "manager"
+                && event.payload["input_tokens"] == 120
+        })
+        .expect("supervisor review usage event");
+    assert_eq!(usage.payload["output_tokens"], 12);
+    assert_eq!(usage.payload["cache_read_tokens"], 20);
+}
+
+async fn review_accounting_fixture(
+    mode: ReviewProviderMode,
+    cost_budget_usd: Option<f64>,
+) -> (
+    TempDir,
+    Engine,
+    AgentService,
+    vp_protocol::types::Project,
+    vp_protocol::types::Session,
+    AgentConfig,
+    SessionBudget,
+    Supervisor,
+    AgentSpec,
+    vp_protocol::types::Approval,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let dir = TempDir::new().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider: Arc<dyn Provider> = Arc::new(ReviewAccountingProvider {
+        mode,
+        calls: calls.clone(),
+    });
+    let (engine, service, project) = test_service_with_provider(&dir, provider);
+    let session = engine
+        .create_session_with_limits(
+            project.id.clone(),
+            "approval review accounting".into(),
+            Some(100_000),
+            cost_budget_usd,
+            None,
+        )
+        .await
+        .unwrap();
+    engine
+        .create_leader_agent(&session.id, "leader")
+        .await
+        .unwrap();
+    let mut config = service.config.read().unwrap().as_ref().unwrap().clone();
+    // Review accounting needs explicit reviewer prices to exercise USD
+    // reservation/settlement paths.
+    config.role_models.leader.input_usd_per_million = Some(1.0);
+    config.role_models.leader.output_usd_per_million = Some(2.0);
+    config.role_models.leader.cache_read_usd_per_million = Some(0.5);
+    config.role_models.leader.cache_write_usd_per_million = Some(1.5);
+    let requester = help_spec(AgentRole::Worker, AgentProfile::Coding);
+    let reviewer = Supervisor {
+        agent_id: "leader".into(),
+        name: "Leader".into(),
+        role: "leader".into(),
+        title: None,
+        department: None,
+    };
+    let (approval, _receiver) = engine
+        .request_approval_with_risk(
+            &session.id,
+            "review-accounting-call",
+            "write_file",
+            json!({"path": "review.txt", "content": "review"}),
+            Some(json!({
+                "agent_id": &requester.id,
+                "agent_name": &requester.name,
+                "agent_role": "worker"
+            })),
+            Some("workspace_write"),
+            Some("review this workspace write"),
+        )
+        .await
+        .unwrap();
+    let budget = load_session_budget(&engine, &session, Some(&config))
+        .await
+        .unwrap();
+    (
+        dir, engine, service, project, session, config, budget, reviewer, requester, approval,
+        calls,
+    )
+}
+
+#[tokio::test]
+async fn supervisor_review_provider_failure_settles_partial_usage_and_leaves_approval_pending() {
+    let (
+        _dir,
+        engine,
+        _service,
+        _project,
+        session,
+        config,
+        budget,
+        reviewer,
+        requester,
+        approval,
+        calls,
+    ) = review_accounting_fixture(ReviewProviderMode::ErrorAfterUsage, Some(1.0)).await;
+    let outcome = approval_review::review_approval_for_test(
+        &engine,
+        &config,
+        &session,
+        &budget,
+        &reviewer,
+        &approval,
+        &requester,
+        "write_file",
+        &json!({"path": "review.txt", "content": "review"}),
+        RiskLevel::WorkspaceWrite,
+        "review this workspace write",
+        None,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        approval_review::ReviewOutcome::Failed("provider")
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(budget.spent() >= 230, "reported review tokens must settle");
+    assert!(
+        budget.cost_spent() > 0.0,
+        "reported review cost must settle"
+    );
+    let retry = budget.reserve_tokens(100_000);
+    assert!(
+        retry.is_none(),
+        "the settled usage must remain accounted for"
+    );
+    let stored = engine
+        .list_approvals(Some(session.id.clone()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == approval.id)
+        .expect("stored approval");
+    assert_eq!(stored.status, "pending");
+    let events = engine
+        .list_events(session.id.clone(), 0, 100)
+        .await
+        .unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event.kind == "approval.review.failed")
+        .expect("provider failure audit");
+    assert_eq!(failed.payload["kind"], "provider");
+    assert_eq!(failed.payload["fallback"], "user");
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.kind == "agent.usage" && event.payload["estimated"] == false })
+    );
+}
+
+#[tokio::test]
+async fn supervisor_review_timeout_settles_estimated_usage_and_leaves_approval_pending() {
+    let (
+        _dir,
+        engine,
+        _service,
+        _project,
+        session,
+        config,
+        budget,
+        reviewer,
+        requester,
+        approval,
+        calls,
+    ) = review_accounting_fixture(ReviewProviderMode::Timeout, Some(1.0)).await;
+    let outcome = approval_review::review_approval_for_test(
+        &engine,
+        &config,
+        &session,
+        &budget,
+        &reviewer,
+        &approval,
+        &requester,
+        "write_file",
+        &json!({"path": "review.txt", "content": "review"}),
+        RiskLevel::WorkspaceWrite,
+        "review this workspace write",
+        None,
+        Duration::from_millis(10),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        approval_review::ReviewOutcome::Failed("timeout")
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(budget.spent() > 0, "timeout must settle estimated tokens");
+    assert!(
+        budget.cost_spent() > 0.0,
+        "timeout must settle estimated cost"
+    );
+    let stored = engine
+        .list_approvals(Some(session.id.clone()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == approval.id)
+        .expect("stored approval");
+    assert_eq!(stored.status, "pending");
+    let events = engine
+        .list_events(session.id.clone(), 0, 100)
+        .await
+        .unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event.kind == "approval.review.failed")
+        .expect("timeout audit");
+    assert_eq!(failed.payload["kind"], "timeout");
+    assert_eq!(failed.payload["fallback"], "user");
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.kind == "agent.usage" && event.payload["estimated"] == true })
+    );
+}
+
+#[tokio::test]
+async fn supervisor_review_cost_cap_fails_before_provider_and_keeps_approval_pending() {
+    let (
+        _dir,
+        engine,
+        _service,
+        _project,
+        session,
+        config,
+        budget,
+        reviewer,
+        requester,
+        approval,
+        calls,
+    ) = review_accounting_fixture(ReviewProviderMode::ErrorAfterUsage, Some(0.000000001)).await;
+    let outcome = approval_review::review_approval_for_test(
+        &engine,
+        &config,
+        &session,
+        &budget,
+        &reviewer,
+        &approval,
+        &requester,
+        "write_file",
+        &json!({"path": "review.txt", "content": "review"}),
+        RiskLevel::WorkspaceWrite,
+        "review this workspace write",
+        None,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        approval_review::ReviewOutcome::Failed("budget")
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "budget failure must not call provider"
+    );
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.cost_spent(), 0.0);
+    let stored = engine
+        .list_approvals(Some(session.id.clone()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == approval.id)
+        .expect("stored approval");
+    assert_eq!(stored.status, "pending");
+    let events = engine
+        .list_events(session.id.clone(), 0, 100)
+        .await
+        .unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event.kind == "approval.review.failed")
+        .expect("budget audit");
+    assert_eq!(failed.payload["kind"], "budget");
+    assert_eq!(failed.payload["fallback"], "user");
+    assert!(!events.iter().any(|event| event.kind == "agent.usage"));
 }
 
 #[tokio::test]

@@ -38,8 +38,9 @@ use vp_protocol::discovery::Discovery;
 use vp_protocol::rpc::{RpcError, RpcRequest, RpcResponse, codes};
 
 use crate::action::{
-    RestoreRequest, apply_action, apply_local_daemon_restart, apply_local_service_restart,
-    apply_local_verified_restore, parse_target_json, target_helper, verify_action_intent,
+    LocalReservation, RestoreRequest, apply_action, apply_local_daemon_restart,
+    apply_local_service_restart, apply_local_verified_restore, local_record_failure,
+    parse_target_json, target_helper, verify_action_intent,
 };
 use crate::audit::verify_audit_chain;
 use crate::canonical::sha256_hex;
@@ -1444,6 +1445,94 @@ fn transport_rpc_and_receipt_failures_fail_closed_without_audit() {
         let chain = verify_audit_chain(&fixture.layout, fixture.uid).expect("audit chain");
         assert_eq!(chain.entries, 0, "{behavior:?}");
     }
+}
+
+#[test]
+fn local_failure_settlement_surfaces_receipt_and_audit_evidence_errors() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let receipt_path = fixture.layout.receipt_file(&signed.payload.intent_id);
+    let replay_path = fixture.layout.replay_file(&signed.payload.intent_id);
+    fs::create_dir(&receipt_path).expect("make receipt path unwritable");
+    let reservation = LocalReservation {
+        receipt_path: receipt_path.clone(),
+        replay_path: replay_path.clone(),
+        receipt_file_name: receipt_path
+            .file_name()
+            .expect("receipt name")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let original = crate::action::ActionError::Runner("side effect failed".into());
+    let error = local_record_failure(
+        &fixture.layout,
+        fixture.uid,
+        &reservation,
+        "service",
+        Some("core"),
+        SELF_04,
+        "target-hash",
+        &signed.payload.intent_id,
+        EPOCH,
+        vec![Role::Core, Role::Warden],
+        NOW,
+        &original,
+    )
+    .expect_err("receipt rewrite failure must be surfaced");
+    let text = error.to_string();
+    assert!(text.contains("side effect failed"));
+    assert!(text.contains("receipt:"));
+    assert!(text.contains("operator reconciliation"));
+    assert!(receipt_path.is_dir());
+}
+
+#[test]
+fn local_failure_settlement_writes_failed_receipt_when_audit_append_fails() {
+    let fixture = Fixture::new();
+    let target = fixture.service();
+    let signed = fixture.signed_intent_with(&target, SELF_04, NOW - 10, NOW + 60);
+    let receipt_path = fixture.layout.receipt_file(&signed.payload.intent_id);
+    let replay_path = fixture.layout.replay_file(&signed.payload.intent_id);
+    fs::write(&receipt_path, b"requested").expect("receipt");
+    let audit_path = fixture.layout.audit_log();
+    if audit_path.exists() {
+        fs::remove_file(&audit_path).expect("remove audit log");
+    }
+    fs::create_dir(&audit_path).expect("make audit path invalid");
+    let reservation = LocalReservation {
+        receipt_path: receipt_path.clone(),
+        replay_path,
+        receipt_file_name: receipt_path
+            .file_name()
+            .expect("receipt name")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let original = crate::action::ActionError::Runner("side effect failed".into());
+    let error = local_record_failure(
+        &fixture.layout,
+        fixture.uid,
+        &reservation,
+        "service",
+        Some("core"),
+        SELF_04,
+        "target-hash",
+        &signed.payload.intent_id,
+        EPOCH,
+        vec![Role::Core, Role::Warden],
+        NOW,
+        &original,
+    )
+    .expect_err("audit append failure must be surfaced");
+    let text = error.to_string();
+    assert!(text.contains("side effect failed"));
+    assert!(text.contains("audit:"));
+    assert!(text.contains("operator reconciliation"));
+    let receipt: CustosActionReceipt =
+        serde_json::from_slice(&fs::read(&receipt_path).expect("failed receipt"))
+            .expect("receipt JSON");
+    assert_eq!(receipt.status, "failed");
 }
 
 #[test]

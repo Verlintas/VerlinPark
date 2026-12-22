@@ -17,12 +17,9 @@ impl Store {
             .with_context(|| format!("opening database in {}", data_dir.display()))?;
         let schema_version = super::schema_guard::prepare_connection(&conn, &db_path)?;
         let schema_result = (|| -> Result<DaemonIdentity> {
+            super::schema_runtime::ensure_runtime_tables(&conn)?;
             conn.execute_batch(
             r#"
-            CREATE TABLE IF NOT EXISTS store_meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS projects (
                 id            TEXT PRIMARY KEY,
                 name          TEXT NOT NULL,

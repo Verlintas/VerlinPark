@@ -562,6 +562,57 @@ pub(in crate::agent) async fn compact_context_if_needed(
     runtime: &mut CompactionRuntime,
     strategy: ContextStrategy,
 ) -> Result<bool> {
+    let current_cache_epoch = engine
+        .latest_event_of_kind(&session.id, "context.prompt_prefix")
+        .await?
+        .and_then(|event| crate::cache_epoch::CacheEpoch::from_event_payload(&event.payload))
+        .map(|epoch| epoch.hash);
+    compact_context_if_needed_with_epoch(
+        engine,
+        config,
+        session,
+        spec,
+        budget,
+        control,
+        conversation,
+        conversation_ids,
+        compact_threshold,
+        hard_limit,
+        base_tokens,
+        calibration,
+        force,
+        prefix_hash,
+        current_cache_epoch.as_deref(),
+        current_cache_epoch.as_deref(),
+        prepare_ratio,
+        runtime,
+        strategy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::agent) async fn compact_context_if_needed_with_epoch(
+    engine: &Engine,
+    config: &AgentConfig,
+    session: &Session,
+    spec: &AgentSpec,
+    budget: &SessionBudget,
+    control: &RunControl,
+    conversation: &mut Vec<ChatMessage>,
+    conversation_ids: &mut Vec<Option<String>>,
+    compact_threshold: u64,
+    hard_limit: u64,
+    base_tokens: u64,
+    calibration: f64,
+    force: bool,
+    prefix_hash: &str,
+    prior_cache_epoch: Option<&str>,
+    current_cache_epoch: Option<&str>,
+    prepare_ratio: f64,
+    runtime: &mut CompactionRuntime,
+    strategy: ContextStrategy,
+) -> Result<bool> {
     let started = Instant::now();
     if budget.exhausted() {
         return Ok(false);
@@ -691,21 +742,15 @@ pub(in crate::agent) async fn compact_context_if_needed(
     // not silently re-derive an identity from changed in-memory state. A
     // manual compaction on a session with no prefix event records `None`
     // rather than inventing an epoch.
-    let cache_epoch_before = engine
-        .recent_events_of_kind(&session.id, "context.prompt_prefix", 1)
-        .await?
-        .into_iter()
-        .last()
-        .and_then(|event| {
-            event
-                .payload
-                .get("cache_epoch")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| crate::cache_epoch::is_cache_epoch(value))
-                .map(str::to_string)
-        });
-    let cache_epoch_after = cache_epoch_before.clone();
-    let cache_epoch_recorded = cache_epoch_before.is_some();
+    let cache_epoch_before = prior_cache_epoch
+        .or(current_cache_epoch)
+        .filter(|value| crate::cache_epoch::is_cache_epoch(value))
+        .map(str::to_string);
+    let cache_epoch_after = current_cache_epoch
+        .or(cache_epoch_before.as_deref())
+        .filter(|value| crate::cache_epoch::is_cache_epoch(value))
+        .map(str::to_string);
+    let cache_epoch_recorded = cache_epoch_before.is_some() && cache_epoch_after.is_some();
     let cache_epoch_changed = cache_epoch_before != cache_epoch_after;
     let conversation_tokens_before_cache = estimate_messages_tokens(conversation);
     let state = load_compaction_structured_state(engine, session, spec).await;

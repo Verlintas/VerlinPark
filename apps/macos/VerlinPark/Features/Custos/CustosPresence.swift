@@ -33,6 +33,7 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let callbackLock = NSLock()
     private let frameLock = NSLock()
     private var configured = false
+    private var captureDevice: AVCaptureDevice?
     private var frameIndex = 0
     private var running = false
     private var lastFrameTimestamp: Date?
@@ -142,6 +143,7 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 userInfo: [NSLocalizedDescriptionKey: "No front camera is available."]
             )
         }
+        captureDevice = device
         let input = try AVCaptureDeviceInput(device: device)
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
@@ -172,24 +174,27 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private func installObservers() {
         guard observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
-        let events: [(Notification.Name, String)] = [
+        let events: [(Notification.Name, AnyObject?, String)] = [
             (
                 AVCaptureSession.wasInterruptedNotification,
+                session,
                 "Camera interrupted (another app may be using it, or the system put it to sleep)."
             ),
             (
                 AVCaptureSession.runtimeErrorNotification,
+                session,
                 "Camera runtime error."
             ),
             (
                 AVCaptureDevice.wasDisconnectedNotification,
+                captureDevice,
                 "Camera device was disconnected."
             ),
         ]
-        for (name, message) in events {
+        for (name, object, message) in events {
             let token = center.addObserver(
                 forName: name,
-                object: nil,
+                object: object,
                 queue: nil
             ) { [weak self] notification in
                 guard let self else { return }
@@ -208,6 +213,25 @@ final class PresenceCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             observerTokens.append(token)
         }
+        let ended = center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            queue.async {
+                guard self.running else { return }
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                if !self.session.isRunning {
+                    self.emitError(
+                        "Camera interruption ended, but the capture session could not recover. Disable and enable Presence to retry."
+                    )
+                }
+            }
+        }
+        observerTokens.append(ended)
     }
 
     deinit {
@@ -1050,6 +1074,28 @@ final class CustosPresenceModel {
         }
     }
 
+    deinit {
+        MainActor.assumeIsolated {
+            teardown()
+        }
+    }
+
+    private func teardown() {
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+        }
+        pauseTask?.cancel()
+        enrollTask?.cancel()
+        heartbeatTask?.cancel()
+        cameraWatchdogTask?.cancel()
+        publishRetryTask?.cancel()
+        frameTask?.cancel()
+        errorTask?.cancel()
+        frameContinuation?.finish()
+        errorContinuation?.finish()
+        camera.stop()
+    }
+
     var stateWord: String {
         state.word
     }
@@ -1130,13 +1176,20 @@ final class CustosPresenceModel {
             publishState()
             return
         }
+        guard hasEnrollment else {
+            camera.stop()
+            state = .unavailable
+            failClosedActive = true
+            lastError = "No authorized face is enrolled. Presence remains unavailable until enrollment is complete."
+            statusLine = "Unavailable: enroll an authorized face before enabling Presence."
+            publishState()
+            return
+        }
         state = .active
         failClosedActive = false
         unknownSince = nil
         enabledAt = Date()
-        statusLine = hasEnrollment
-            ? "Active. Watching for unauthorized faces."
-            : "Active, but no authorized face is enrolled. Enroll to enable locking."
+        statusLine = "Active. Watching for unauthorized faces."
         publishState()
         startHeartbeat()
         startCameraWatchdog()
@@ -1646,6 +1699,8 @@ final class CustosPresenceModel {
             "updated_at": ISO8601DateFormatter().string(from: Date()),
             "camera_ok": !failClosedActive && state != .permissionDenied && state != .unavailable,
             "fail_closed": failClosedActive,
+            "model_available": CustosFaceEmbedder.shared.isAvailable,
+            "enrolled": hasEnrollment,
         ]
         if let frameDate {
             payload["last_frame_at"] = ISO8601DateFormatter().string(from: frameDate)

@@ -4316,6 +4316,8 @@ impl PlanBudgetScope {
                 output_price_per_m: output_price,
                 cache_read_price_per_m: cache_read_price,
                 cache_write_price_per_m: cache_write_price,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             });
         }
         if (self.department_tokens.is_some() || self.department_cost.is_some())
@@ -4335,6 +4337,8 @@ impl PlanBudgetScope {
                 output_price_per_m: output_price,
                 cache_read_price_per_m: cache_read_price,
                 cache_write_price_per_m: cache_write_price,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             });
         }
         if (self.project_tokens.is_some() || self.project_cost.is_some())
@@ -4354,6 +4358,8 @@ impl PlanBudgetScope {
                 output_price_per_m: output_price,
                 cache_read_price_per_m: cache_read_price,
                 cache_write_price_per_m: cache_write_price,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             });
         }
         requests

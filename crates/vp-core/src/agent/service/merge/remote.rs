@@ -209,6 +209,52 @@ impl AgentService {
         .await?;
 
         let keep_import_refs = params.keep_import_refs.unwrap_or(policy.keep_import_refs);
+        let import_store = self.engine.store().clone();
+        let operation = tokio::task::spawn_blocking({
+            let project_id = project.id.clone();
+            let session_id = session.id.clone();
+            let import_id = import_id.clone();
+            move || {
+                import_store.begin_remote_import_operation(
+                    &import_id,
+                    &project_id,
+                    &session_id,
+                    "remote-integration",
+                    std::time::Duration::from_secs(6 * 60 * 60),
+                )
+            }
+        })
+        .await??;
+        let _import_guard = RemoteImportOperationGuard {
+            store: self.engine.store().clone(),
+            id: operation.operation_id.clone(),
+            token: operation.lease_token.clone(),
+        };
+        let predicted_ref =
+            remote_integration::import_ref(&session.id, &import_id).map_err(anyhow::Error::new)?;
+        let predicted_branch = format!("verlinpark/{}--remote-{import_id}", session.id);
+        let predicted_worktree = self
+            .engine
+            .store()
+            .data_dir()
+            .join("worktrees")
+            .join(&project.id)
+            .join(&session.id)
+            .join(format!("remote-{import_id}"));
+        let operation_store = self.engine.store().clone();
+        let operation_id = operation.operation_id.clone();
+        let operation_token = operation.lease_token.clone();
+        let predicted_worktree = predicted_worktree.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || {
+            operation_store.update_remote_import_operation(
+                &operation_id,
+                &operation_token,
+                Some(&predicted_ref),
+                Some(&predicted_branch),
+                Some(&predicted_worktree),
+            )
+        })
+        .await??;
         let mut downloaded_guard = TempBundleGuard { path: None };
         let (bundle_path, mut bundle) = if let Some(downloaded) = downloaded {
             downloaded
@@ -357,6 +403,20 @@ impl AgentService {
                 return Err(error.into());
             }
         };
+        let import_store = self.engine.store().clone();
+        let operation_id = operation.operation_id.clone();
+        let operation_token = operation.lease_token.clone();
+        let reference = imported.imported_ref.clone();
+        tokio::task::spawn_blocking(move || {
+            import_store.update_remote_import_operation(
+                &operation_id,
+                &operation_token,
+                Some(&reference),
+                None,
+                None,
+            )
+        })
+        .await??;
         emit(
             &self.engine,
             &session.id,
@@ -428,6 +488,22 @@ impl AgentService {
                 return Err(error.into());
             }
         };
+        let import_store = self.engine.store().clone();
+        let operation_id = operation.operation_id.clone();
+        let operation_token = operation.lease_token.clone();
+        let reference = imported.imported_ref.clone();
+        let branch = remote_worktree.branch.clone();
+        let worktree_path = remote_worktree.path.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || {
+            import_store.update_remote_import_operation(
+                &operation_id,
+                &operation_token,
+                Some(&reference),
+                Some(&branch),
+                Some(&worktree_path),
+            )
+        })
+        .await??;
         let agent_name = truncate_to(&format!("Remote {}", bundle.branch), 60);
         let agent = match self
             .engine
@@ -889,6 +965,13 @@ impl AgentService {
                 return Err(error);
             }
         };
+        let _ = tokio::task::spawn_blocking({
+            let store = self.engine.store().clone();
+            let id = operation.operation_id.clone();
+            let token = operation.lease_token.clone();
+            move || store.release_remote_import_operation(&id, &token)
+        })
+        .await?;
         let entry = match self
             .engine
             .set_merge_queue_verification(
@@ -1241,5 +1324,19 @@ impl AgentService {
             }),
         )
         .await;
+    }
+}
+
+struct RemoteImportOperationGuard {
+    store: vp_store::Store,
+    id: String,
+    token: String,
+}
+impl Drop for RemoteImportOperationGuard {
+    fn drop(&mut self) {
+        let store = self.store.clone();
+        let id = self.id.clone();
+        let token = self.token.clone();
+        let _ = store.release_remote_import_operation(&id, &token);
     }
 }

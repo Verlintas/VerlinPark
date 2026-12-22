@@ -162,11 +162,37 @@ impl AgentService {
         if session.status == "landed" {
             anyhow::bail!("session is already landed");
         }
+        let claim_store = self.engine.store().clone();
+        let claim_entry = entry.id.clone();
+        let claim_attempt = entry.attempt;
+        let claim_owner = format!("merge-retry:{}", Uuid::now_v7());
+        let claim_owner_for_store = claim_owner.clone();
+        let claim = tokio::task::spawn_blocking(move || {
+            claim_store.claim_merge_drain(
+                &claim_entry,
+                claim_attempt,
+                &claim_owner_for_store,
+                std::time::Duration::from_secs(30 * 60),
+            )
+        })
+        .await??;
+        let Some(claim_token) = claim else {
+            anyhow::bail!("merge queue entry is already claimed by another retry/drainer");
+        };
         crate::ensure_session_quiescent(&session, "retry a merge")?;
         self.engine
             .ensure_custos_merge_allowed(&entry.session_id, &entry.branch, Some(&entry.id))
             .await?;
-        self.begin_operation(&entry.session_id)?;
+        if let Err(error) = self.begin_operation(&entry.session_id) {
+            let store = self.engine.store().clone();
+            let id = entry.id.clone();
+            let owner = claim_owner.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store.release_merge_drain(&id, &owner, &claim_token)
+            })
+            .await;
+            return Err(error);
+        }
         let previous_status = match self
             .begin_persisted_operation_status(&entry.session_id, "retry a merge")
             .await
@@ -174,6 +200,14 @@ impl AgentService {
             Ok(previous) => previous,
             Err(error) => {
                 self.end_operation(&entry.session_id);
+                let store = self.engine.store().clone();
+                let id = entry.id.clone();
+                let owner = claim_owner.clone();
+                let token = claim_token.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.release_merge_drain(&id, &owner, &token)
+                })
+                .await;
                 return Err(error);
             }
         };
@@ -181,6 +215,12 @@ impl AgentService {
         self.restore_operation_status(&entry.session_id, &previous_status)
             .await;
         self.end_operation(&entry.session_id);
+        let store = self.engine.store().clone();
+        let id = entry.id.clone();
+        let owner = claim_owner;
+        let token = claim_token;
+        let _ = tokio::task::spawn_blocking(move || store.release_merge_drain(&id, &owner, &token))
+            .await;
         result
     }
 

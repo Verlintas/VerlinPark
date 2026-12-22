@@ -211,6 +211,23 @@ fn rejects_batches_malformed_and_ambiguous_messages() {
 }
 
 #[test]
+fn sdk_handoff_queue_fails_closed_when_consumer_is_stalled() {
+    let (tx, _rx) = tokio::sync::mpsc::channel::<SdkMessage>(SDK_QUEUE_CAPACITY);
+    let message = Ok(parse_message_text(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#,
+        1024,
+    )
+    .unwrap());
+    for _ in 0..SDK_QUEUE_CAPACITY {
+        tx.try_send(message.clone()).unwrap();
+    }
+    assert!(
+        tx.try_send(message).is_err(),
+        "stalled SDK queue must be bounded"
+    );
+}
+
+#[test]
 fn session_header_rules_match_the_rfd() {
     for method in [
         "session/prompt",

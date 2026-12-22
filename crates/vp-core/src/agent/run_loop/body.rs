@@ -32,100 +32,8 @@ impl std::fmt::Display for EmptyProviderTurnError {
 
 impl std::error::Error for EmptyProviderTurnError {}
 
-type ParallelPending = (
-    usize,
-    usize,
-    String,
-    String,
-    Value,
-    Option<Arc<dyn crate::tools::AgentTool>>,
-);
-
-fn effective_output_cap(configured: Option<u32>) -> u64 {
-    u64::from(configured.unwrap_or(4096).max(1))
-}
-
-#[derive(Clone)]
-struct ParallelCandidate {
-    index: usize,
-    call_id: String,
-    name: String,
-    input: Value,
-    tool: Option<Arc<dyn crate::tools::AgentTool>>,
-    risk: RiskLevel,
-}
-
-struct ParallelPreparedCall {
-    index: usize,
-    call_id: String,
-    name: String,
-    input: Value,
-    effect_input: Value,
-    risk: RiskLevel,
-    tool: Option<Arc<dyn crate::tools::AgentTool>>,
-    planned_effect: Option<crate::effect::ToolEffectPlan>,
-    effect_begin: Option<EffectReceipt>,
-    journal_pair: Option<(vp_protocol::types::RunStep, vp_protocol::types::RunToolCall)>,
-    override_output: Option<ToolOutput>,
-}
-
-async fn cleanup_parallel_prepared(
-    engine: &Engine,
-    session: &Session,
-    spec: &AgentSpec,
-    journal: &crate::run_journal::RunJournal,
-    prepared: &mut [ParallelPreparedCall],
-    approval_mode: ApprovalMode,
-    reason: &str,
-) {
-    for call in prepared.iter_mut() {
-        let pair = call.journal_pair.take();
-        let effect_begin = call.effect_begin.take();
-        let planned = call.planned_effect.take();
-        let mut output = ToolOutput::error_coded(
-            call.name.as_str(),
-            crate::tooling::errors::ToolErrorCode::TOOL_FAILED,
-            format!("not executed: {reason}"),
-        );
-        if let Err(error) = finish_tool_call(
-            engine,
-            session,
-            spec,
-            journal,
-            &call.call_id,
-            &call.name,
-            &call.effect_input,
-            &mut output,
-            0,
-            Some(call.risk),
-            approval_mode,
-            None,
-            planned.as_ref(),
-            effect_begin,
-            pair.as_ref(),
-            Some(("parallel_batch", serde_json::json!({"aborted": reason}))),
-        )
-        .await
-        {
-            tracing::warn!(%error, tool = %call.name, call_id = %call.call_id, "failed to clean up a prepared parallel tool call");
-        }
-    }
-}
-
-fn legacy_cache_tracker_seed(payload: &serde_json::Value) -> serde_json::Value {
-    let mut seed = payload.clone();
-    if let Some(raw) = payload
-        .get("raw_message_prefix_hash")
-        .and_then(serde_json::Value::as_str)
-        && let Some(object) = seed.as_object_mut()
-    {
-        object.insert(
-            "message_prefix_hash".to_string(),
-            serde_json::Value::String(raw.to_string()),
-        );
-    }
-    seed
-}
+mod parallel_support;
+use parallel_support::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::agent) async fn run_loop_body(
@@ -1145,7 +1053,7 @@ pub(in crate::agent) async fn run_loop_body(
             let compaction_before = crate::run_journal::journal_cursors(engine, &session.id)
                 .await?
                 .0;
-            let compaction_changed = compact_context_if_needed(
+            let compaction_changed = compact_context_if_needed_with_epoch(
                 engine,
                 config,
                 session,
@@ -1160,6 +1068,8 @@ pub(in crate::agent) async fn run_loop_body(
                 calibration.factor,
                 false,
                 &prefix_hash,
+                previous_epoch.as_ref().map(|epoch| epoch.hash.as_str()),
+                Some(&prompt_epoch.hash),
                 config.compact_prepare_ratio,
                 &mut compaction_runtime,
                 context_strategy(spec.role),
@@ -1570,6 +1480,28 @@ pub(in crate::agent) async fn run_loop_body(
                 prices.cache_read,
                 prices.cache_write,
             );
+            // The stable prompt prefix is the only deterministic pre-call
+            // cache forecast. On the first call it is written; subsequent
+            // calls in the same epoch read it. If the provider/policy does
+            // not expose caching, leave the mix unknown so the registry keeps
+            // its conservative highest-price fallback.
+            let cache_mix = if cache_plan.enabled {
+                let stable_tokens = estimate_context_tokens(&stable_prefix);
+                Some(if epoch_observed_calls == 0 {
+                    (0, stable_tokens)
+                } else {
+                    (stable_tokens, 0)
+                })
+            } else {
+                None
+            };
+            let mut requests = requests;
+            if let Some((cache_read_tokens, cache_write_tokens)) = cache_mix {
+                for request in &mut requests {
+                    request.cache_read_tokens = Some(cache_read_tokens);
+                    request.cache_write_tokens = Some(cache_write_tokens);
+                }
+            }
             match engine.budget_registry().grant_governed(
                 &requests,
                 governor_gate.as_ref(),
@@ -2326,6 +2258,11 @@ pub(in crate::agent) async fn run_loop_body(
                 let parallel_ok = if call.name == "shell" {
                     input.get("parallel").and_then(Value::as_bool) == Some(true)
                         && assessment.risk <= RiskLevel::WorkspaceWrite
+                        && input.get("background").and_then(Value::as_bool) != Some(true)
+                        && input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(parallel_shell_is_read_only)
                 } else {
                     is_parallel_safe_tool(&call.name)
                 };
@@ -2425,15 +2362,27 @@ pub(in crate::agent) async fn run_loop_body(
                         &spec.worktree,
                         &gui_policy,
                     );
-                    let evaluation = engine.evaluate_tool_permission(
-                        &session.id,
-                        &session.project_id,
-                        &assessment,
-                        &candidate.name,
-                        &candidate.input,
-                        config.approval_mode,
-                        spec.auto_approve,
-                    )?;
+                    let engine_for_eval = engine.clone();
+                    let session_id = session.id.clone();
+                    let project_id = session.project_id.clone();
+                    let candidate_name = candidate.name.clone();
+                    let candidate_input = candidate.input.clone();
+                    let mode = config.approval_mode;
+                    let auto_approve = spec.auto_approve;
+                    let assessment_for_eval = assessment.clone();
+                    let evaluation = tokio::task::spawn_blocking(move || {
+                        engine_for_eval.evaluate_tool_permission(
+                            &session_id,
+                            &project_id,
+                            &assessment_for_eval,
+                            &candidate_name,
+                            &candidate_input,
+                            mode,
+                            auto_approve,
+                        )
+                    })
+                    .await
+                    .context("parallel approval evaluation task failed")??;
                     if !matches!(
                         evaluation.decision,
                         crate::permissions::ApprovalDecision::Allow { .. }
@@ -2954,6 +2903,22 @@ pub(in crate::agent) async fn run_loop_body(
     }
 
     Err(anyhow!("maximum turns reached"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parallel_shell_is_read_only;
+
+    #[test]
+    fn parallel_shell_gate_rejects_workspace_mutations() {
+        assert!(!parallel_shell_is_read_only("printf x > src/shared.txt"));
+        assert!(!parallel_shell_is_read_only(
+            "git add src/shared.txt && git commit -m change"
+        ));
+        assert!(!parallel_shell_is_read_only("sleep 10 &"));
+        assert!(parallel_shell_is_read_only("sleep 1; printf one"));
+        assert!(parallel_shell_is_read_only("git status --short"));
+    }
 }
 
 #[cfg(test)]

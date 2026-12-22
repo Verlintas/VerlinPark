@@ -410,6 +410,22 @@ fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool 
     ) {
         return true;
     }
+    // Source creation, import, metadata, refresh, and deletion all change the
+    // project snapshot. Keep the read/search/status methods out of this broad
+    // family predicate.
+    if method.starts_with("source.")
+        && !matches!(
+            method,
+            "source.list"
+                | "source.get"
+                | "source.collections"
+                | "source.search"
+                | "source.freshness"
+                | "source.embedding.status"
+        )
+    {
+        return true;
+    }
     if method.starts_with("agent.workspace.")
         && !matches!(method, "agent.workspace.list" | "agent.workspace.get")
     {
@@ -589,6 +605,16 @@ mod manifest_refresh_tests {
             "project.agent_identity_policy.set",
             "source.set_collection",
             "source.set_labels",
+            "source.add",
+            "source.add_note",
+            "source.add_file",
+            "source.add_url",
+            "source.import",
+            "source.update",
+            "source.delete",
+            "source.refresh",
+            "source.reindex",
+            "source.embedding.reindex",
         ] {
             assert!(
                 should_record_project_manifest(method, &ok),
@@ -609,6 +635,12 @@ mod manifest_refresh_tests {
             "program.status",
             "team.template.diff",
             "workspace.tree",
+            "source.list",
+            "source.get",
+            "source.collections",
+            "source.search",
+            "source.freshness",
+            "source.embedding.status",
         ] {
             assert!(
                 !should_record_project_manifest(read_only, &ok),

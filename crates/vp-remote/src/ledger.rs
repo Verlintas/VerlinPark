@@ -38,6 +38,11 @@ pub struct LedgerEntry {
     pub error: Option<RemoteError>,
     pub started_at: String,
     pub completed_at: String,
+    /// An intent is persisted before a mutating helper operation starts. An
+    /// interrupted intent is deliberately replayed as `InProgress` after a
+    /// restart; it is never silently treated as fresh (RM-26).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +151,11 @@ impl OperationLedger {
                         ledger.order.retain(|id| id != &entry.operation_id);
                     }
                     ledger.order.push_back(entry.operation_id.clone());
+                    if entry.in_flight {
+                        ledger.inflight.insert(entry.operation_id.clone());
+                    } else {
+                        ledger.inflight.remove(&entry.operation_id);
+                    }
                     ledger.entries.insert(entry.operation_id.clone(), entry);
                 }
                 Err(error) => {
@@ -208,6 +218,25 @@ impl OperationLedger {
             )));
         }
         self.inflight.insert(operation_id.to_string());
+        let intent = LedgerEntry {
+            operation_id: operation_id.to_string(),
+            method: method.to_string(),
+            request_hash: request_hash.to_string(),
+            success: false,
+            result: None,
+            error: None,
+            started_at: vp_protocol::now_rfc3339(),
+            completed_at: String::new(),
+            in_flight: true,
+        };
+        if self.path.is_some()
+            && let Err(error) = self.append(&intent)
+        {
+            self.inflight.remove(operation_id);
+            return Err(error);
+        }
+        self.order.push_back(operation_id.to_string());
+        self.entries.insert(operation_id.to_string(), intent);
         Ok(LedgerBegin::Fresh)
     }
 
@@ -237,6 +266,7 @@ impl OperationLedger {
             self.order.retain(|id| id != &entry.operation_id);
         }
         entry.completed_at = vp_protocol::now_rfc3339();
+        entry.in_flight = false;
         self.inflight.remove(&entry.operation_id);
         self.order.push_back(entry.operation_id.clone());
         self.entries
@@ -267,6 +297,7 @@ impl OperationLedger {
             error: Some(error),
             started_at: vp_protocol::now_rfc3339(),
             completed_at: vp_protocol::now_rfc3339(),
+            in_flight: false,
         })
     }
 
@@ -408,6 +439,7 @@ mod tests {
             error: None,
             started_at: vp_protocol::now_rfc3339(),
             completed_at: vp_protocol::now_rfc3339(),
+            in_flight: false,
         }
     }
 
@@ -585,6 +617,7 @@ mod additional_tests {
                     error: None,
                     started_at: vp_protocol::now_rfc3339(),
                     completed_at: vp_protocol::now_rfc3339(),
+                    in_flight: false,
                 })
                 .unwrap();
         }
@@ -613,6 +646,7 @@ mod additional_tests {
                     error: None,
                     started_at: vp_protocol::now_rfc3339(),
                     completed_at: vp_protocol::now_rfc3339(),
+                    in_flight: false,
                 })
                 .unwrap();
         }

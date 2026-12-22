@@ -590,6 +590,7 @@ impl Store {
             }
         }
         for record in &bundle.team_templates {
+            validate_imported_template_record(record)?;
             let encoded = serde_json::to_string(&record.template)?;
             let existing: Option<ExistingTeamTemplateRow> = tx
                 .query_row(
@@ -653,6 +654,12 @@ impl Store {
             }
         }
         for link in &bundle.project_team_templates {
+            if link.project_id != bundle.project.id {
+                return Err(anyhow!(
+                    "imported team template link {} belongs to another project",
+                    link.template_id
+                ));
+            }
             // Restored links are archive evidence, never a local apply.
             tx.execute(
                 "INSERT OR IGNORE INTO project_team_templates
@@ -1560,6 +1567,28 @@ impl Store {
             project_was_new,
         )
     }
+}
+
+fn validate_imported_template_record(
+    record: &vp_protocol::types::TeamTemplateRecord,
+) -> Result<()> {
+    if record.id.trim().is_empty()
+        || record.template.template_id != record.id
+        || record.name != record.template.name
+        || record.version != record.template.version
+        || record.schema_version != record.template.schema_version
+        || record.content_hash != record.template.content_hash
+    {
+        return Err(anyhow!(
+            "template record metadata does not match its portable body: {}",
+            record.id
+        ));
+    }
+    let recomputed = vp_protocol::types::compute_team_template_hash(&record.template)?;
+    if recomputed != record.content_hash {
+        return Err(anyhow!("template record hash mismatch: {}", record.id));
+    }
+    Ok(())
 }
 
 fn tables_with_column(conn: &Connection, column: &str) -> Result<Vec<String>> {

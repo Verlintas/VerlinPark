@@ -45,6 +45,7 @@
 pub mod action;
 pub mod audit;
 pub mod canonical;
+pub mod challenge;
 pub mod daemon_client;
 pub mod executor;
 pub mod install;
@@ -77,6 +78,10 @@ pub use action::{
 };
 pub use audit::{
     AuditChain, AuditEntry, AuditEvent, AuditRecord, append_audit, verify_audit_chain,
+};
+pub use challenge::{
+    ChallengeError, ChallengeReplay, DaemonChallenge, RootResponseReceipt, challenge_hash,
+    issue_challenge, issue_root_receipt, verify_challenge, verify_root_receipt,
 };
 pub use daemon_client::{
     ActionClientError, DaemonTransport, HttpRequest, HttpResponse, TcpDaemonTransport,

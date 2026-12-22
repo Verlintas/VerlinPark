@@ -31,6 +31,7 @@ use super::{McpSessionInfo, timeout_plain, transport};
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_DATA_LINES: usize = 16 * 1024;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ struct BoundedSseDecoder {
     buffer: Vec<u8>,
     event_name: String,
     data_lines: Vec<String>,
+    data_bytes: usize,
     ready: VecDeque<McpSseEvent>,
     max_event_bytes: usize,
     max_line_bytes: usize,
@@ -59,6 +61,7 @@ impl BoundedSseDecoder {
             buffer: Vec::new(),
             event_name: String::new(),
             data_lines: Vec::new(),
+            data_bytes: 0,
             ready: VecDeque::new(),
             max_event_bytes: MAX_SSE_EVENT_BYTES,
             max_line_bytes: MAX_SSE_LINE_BYTES,
@@ -129,14 +132,23 @@ impl BoundedSseDecoder {
                 self.event_name = value.to_string();
             }
             "data" => {
-                let total: usize =
-                    self.data_lines.iter().map(String::len).sum::<usize>() + value.len();
+                if self.data_lines.len() >= MAX_SSE_DATA_LINES {
+                    return Err(format!(
+                        "MCP SSE event exceeds {MAX_SSE_DATA_LINES} data lines"
+                    ));
+                }
+                let separator = usize::from(!self.data_lines.is_empty());
+                let total = self
+                    .data_bytes
+                    .saturating_add(separator)
+                    .saturating_add(value.len());
                 if total > self.max_event_bytes {
                     return Err(format!(
                         "MCP SSE event exceeds {} bytes",
                         self.max_event_bytes
                     ));
                 }
+                self.data_bytes = total;
                 self.data_lines.push(value.to_string());
             }
             _ => {}
@@ -151,6 +163,7 @@ impl BoundedSseDecoder {
         }
         let event = std::mem::take(&mut self.event_name);
         let data = std::mem::take(&mut self.data_lines).join("\n");
+        self.data_bytes = 0;
         self.ready.push_back(McpSseEvent {
             event: if event.is_empty() {
                 "message".to_string()
@@ -1096,6 +1109,21 @@ mod bounded_transport_tests {
         }
         let error = error.expect("line cap must trigger");
         assert!(error.contains("line exceeds"), "{error}");
+    }
+
+    #[test]
+    fn rm6_sse_decoder_bounds_empty_data_lines_and_counts_separators() {
+        let mut decoder = BoundedSseDecoder::new();
+        let input = (0..=MAX_SSE_DATA_LINES)
+            .map(|_| "data:\n")
+            .collect::<String>();
+        let error = decoder.push(input.as_bytes()).unwrap_err();
+        assert!(error.contains("data lines"), "{error}");
+
+        let mut decoder = BoundedSseDecoder::new();
+        decoder.max_event_bytes = 2;
+        let error = decoder.push(b"data: a\ndata: b\n").unwrap_err();
+        assert!(error.contains("event exceeds"), "{error}");
     }
 
     #[test]

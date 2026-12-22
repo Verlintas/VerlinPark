@@ -122,12 +122,29 @@ pub(super) fn estimate_request_tokens(request: &ChatRequest) -> u64 {
     // provider call. This estimate stays conservative without making a normal
     // 20k-token session impossible on its first turn.
     const BUDGET_HEADROOM_PERCENT: u64 = 25;
-    let mut tokens = request.system.as_deref().map_or(0, estimate_context_tokens);
+    // Provider wire formats add role/name delimiters even when the textual
+    // payload is empty. Keep this small fixed framing in the estimate so tiny
+    // requests do not reserve zero for their structural envelope.
+    const MESSAGE_FRAMING_TOKENS: u64 = 4;
+    const TOOL_CALL_FRAMING_TOKENS: u64 = 6;
+    const TOOL_SCHEMA_FRAMING_TOKENS: u64 = 8;
+    let mut tokens = request
+        .system
+        .as_deref()
+        .map_or(0, |text| estimate_context_tokens(text).saturating_add(2));
     for message in &request.messages {
-        tokens = tokens.saturating_add(estimate_context_tokens(&message.content));
+        tokens = tokens
+            .saturating_add(MESSAGE_FRAMING_TOKENS)
+            .saturating_add(estimate_context_tokens(&message.role))
+            .saturating_add(estimate_context_tokens(&message.content));
+        if let Some(tool_call_id) = &message.tool_call_id {
+            tokens = tokens.saturating_add(estimate_context_tokens(tool_call_id));
+        }
         if let Some(tool_calls) = &message.tool_calls {
             for call in tool_calls {
                 tokens = tokens
+                    .saturating_add(TOOL_CALL_FRAMING_TOKENS)
+                    .saturating_add(estimate_context_tokens(&call.id))
                     .saturating_add(estimate_context_tokens(&call.name))
                     .saturating_add(estimate_context_tokens(&call.arguments));
             }
@@ -135,6 +152,7 @@ pub(super) fn estimate_request_tokens(request: &ChatRequest) -> u64 {
     }
     for tool in &request.tools {
         tokens = tokens
+            .saturating_add(TOOL_SCHEMA_FRAMING_TOKENS)
             .saturating_add(estimate_context_tokens(&tool.name))
             .saturating_add(estimate_context_tokens(&tool.description));
         if let Ok(parameters) = serde_json::to_string(&tool.parameters) {

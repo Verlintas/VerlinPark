@@ -3,6 +3,40 @@
 use super::*;
 
 impl Store {
+    pub fn claim_merge_drain(
+        &self,
+        entry_id: &str,
+        attempt: u32,
+        owner_id: &str,
+        ttl: std::time::Duration,
+    ) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let token = Uuid::now_v7().to_string();
+        let expires = (OffsetDateTime::now_utc()
+            + time::Duration::seconds(ttl.as_secs().min(i64::MAX as u64) as i64))
+        .format(&Rfc3339)?;
+        let changed = conn.execute(
+            "INSERT INTO merge_drain_claims(entry_id, attempt, owner_id, lease_token, expires_at, acquired_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM merge_queue WHERE id = ?1 AND attempt = ?2 AND status IN ('queued','interrupted','failed','conflict'))
+             ON CONFLICT(entry_id) DO UPDATE SET attempt = excluded.attempt, owner_id = excluded.owner_id,
+             lease_token = excluded.lease_token, expires_at = excluded.expires_at, acquired_at = excluded.acquired_at
+             WHERE merge_drain_claims.expires_at <= excluded.acquired_at",
+            params![entry_id, attempt, owner_id, token, expires, now_rfc3339()],
+        )?;
+        Ok((changed != 0).then_some(token))
+    }
+
+    pub fn release_merge_drain(
+        &self,
+        entry_id: &str,
+        owner_id: &str,
+        lease_token: &str,
+    ) -> Result<bool> {
+        let conn = self.lock()?;
+        Ok(conn.execute("DELETE FROM merge_drain_claims WHERE entry_id = ?1 AND owner_id = ?2 AND lease_token = ?3", params![entry_id, owner_id, lease_token])? != 0)
+    }
+
     /// Attach a supplemental evidence digest to a queue row. This deliberately
     /// does not touch `verifier_approved`, `status`, or `commit`.
     pub fn set_merge_queue_remote_test_with_event(
@@ -339,14 +373,50 @@ impl Store {
         status: &str,
         detail: Option<&str>,
     ) -> Result<Option<(MergeQueueEntry, Event)>> {
+        self.update_merge_queue_entry_with_event_fenced(id, status, detail, None, None)
+    }
+
+    /// Compare-and-set queue state for an owner which is finishing an attempt.
+    /// A missing result is intentionally indistinguishable from a terminal row:
+    /// callers must re-read and emit reconciliation evidence rather than write
+    /// over a replacement attempt.
+    pub fn update_merge_queue_entry_with_event_fenced(
+        &self,
+        id: &str,
+        status: &str,
+        detail: Option<&str>,
+        expected_attempt: Option<u32>,
+        expected_status: Option<&str>,
+    ) -> Result<Option<(MergeQueueEntry, Event)>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE merge_queue
-             SET status = ?1, detail = COALESCE(?2, detail), updated_at = ?3
-             WHERE id = ?4 AND status <> 'merged'",
-            params![status, detail, now_rfc3339(), id],
-        )?;
+        let mut sql = String::from(
+            "UPDATE merge_queue SET status = ?1, detail = COALESCE(?2, detail), updated_at = ?3 WHERE id = ?4 AND status <> 'merged'",
+        );
+        if expected_attempt.is_some() {
+            sql.push_str(" AND attempt = ?5");
+        }
+        if expected_status.is_some() {
+            sql.push_str(if expected_attempt.is_some() {
+                " AND status = ?6"
+            } else {
+                " AND status = ?5"
+            });
+        }
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(status.to_string()),
+            Box::new(detail.map(str::to_string)),
+            Box::new(now_rfc3339()),
+            Box::new(id.to_string()),
+        ];
+        if let Some(attempt) = expected_attempt {
+            values.push(Box::new(attempt));
+        }
+        if let Some(state) = expected_status {
+            values.push(Box::new(state.to_string()));
+        }
+        let params = rusqlite::params_from_iter(values.iter().map(|value| value.as_ref()));
+        let changed = tx.execute(&sql, params)?;
         if changed == 0 {
             return Ok(None);
         }

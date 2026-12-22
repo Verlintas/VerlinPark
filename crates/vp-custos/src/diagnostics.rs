@@ -1415,7 +1415,7 @@ fn write_zip_file(path: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> 
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .context("diagnostics archive path has no file name")?;
-    let temporary = path.with_file_name(format!(".{file_name}.partial"));
+    let temporary = path.with_file_name(format!(".{file_name}.partial-{}", std::process::id()));
 
     let result = write_zip_partial(&temporary, files);
     if let Err(error) = result {

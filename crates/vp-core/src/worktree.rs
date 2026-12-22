@@ -809,6 +809,15 @@ pub fn rehydrate(
     if worktree.exists() {
         anyhow::bail!("worktree path already exists: {}", worktree.display());
     }
+    let resolved_base = if base_commit.trim().is_empty() {
+        None
+    } else {
+        let reference = format!("{}^{{commit}}", base_commit.trim());
+        Some(
+            git_output(&root, &["rev-parse", "--verify", &reference])
+                .with_context(|| format!("resolving imported base commit {base_commit:?}"))?,
+        )
+    };
     if let Some(parent) = worktree.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating worktree directory {}", parent.display()))?;
@@ -818,11 +827,33 @@ pub fn rehydrate(
         .to_str()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8"))?;
     if branch_exists(&root, branch)? {
+        if let Some(base) = resolved_base.as_deref() {
+            let relationship =
+                git_command(&root, &["merge-base", "--is-ancestor", base.trim(), branch])
+                    .status()
+                    .context("checking imported branch/base relationship")?;
+            if !relationship.success() {
+                anyhow::bail!(
+                    "existing branch {branch:?} does not contain imported base commit {}",
+                    base.trim()
+                );
+            }
+        }
         run_git(&root, &["worktree", "add", path, branch])?;
     } else if base_commit.trim().is_empty() {
         run_git(&root, &["worktree", "add", "-b", branch, path, "HEAD"])?;
     } else {
-        run_git(&root, &["worktree", "add", "-b", branch, path, base_commit])?;
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path,
+                resolved_base.as_deref().unwrap_or(base_commit),
+            ],
+        )?;
     }
     Ok(())
 }
