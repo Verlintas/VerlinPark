@@ -43,3 +43,11 @@ introduced by fixes, not re-score old open audit findings.
 
 Verification after round-6 fixes: **5,481 Rust passed / 0 failed / 6 ignored**; **846 Swift passed**
 (698 app + 10 browser helper + 138 computer helper); fmt, clippy `-D warnings`, SwiftFormat and xcodebuild test passed.
+
+
+## Round-7 follow-up (2026-12-26)
+
+- RG-M3/RG-M6 end-to-end regression tests added (ADR-0337); schema concurrent-open stress test added with serialized open window + 30s busy timeout.
+- RG-A7 authorization parity and RG-M5 cancellation join implemented/tested (ADR-0338).
+- CUSTOS live challenge RPC wiring remains open pending a trusted daemon public-key publication/verification path (root helpers and ADR-0329 remain).
+- Swift RG-C3 notification seam tests / AppModel polish remain open.

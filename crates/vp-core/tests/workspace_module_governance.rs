@@ -13,17 +13,14 @@ use std::path::{Path, PathBuf};
 
 const MAX_SOURCE_LINES: usize = 3_000;
 
-/// Files above `MAX_SOURCE_LINES` at HEAD 1066214c. The cap is the measured
+/// Files above `MAX_SOURCE_LINES` at HEAD 502bf628. The cap is the measured
 /// line count; growth fails the governance tests until the file is split.
 const GRANDFATHERED: &[(&str, usize)] = &[
     ("crates/vp-cli/src/cli.rs", 4838),
     ("crates/vp-core/src/agent.rs", 5000),
-    ("crates/vp-core/src/computer.rs", 5600),
     ("crates/vp-core/src/custos_action.rs", 3415),
     ("crates/vp-core/src/diagnosis.rs", 4274),
-    ("crates/vp-core/src/process_supervisor.rs", 5621),
     ("crates/vp-core/src/tooling/code.rs", 3904),
-    ("crates/vp-core/src/tooling/lsp.rs", 5205),
     ("crates/vp-core/src/tooling/office.rs", 3906),
     ("crates/vp-core/src/tooling/project.rs", 3333),
     ("crates/vp-protocol/src/custos.rs", 3798),

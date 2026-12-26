@@ -24688,6 +24688,82 @@ async fn parallel_tool_run_preemption_still_aborts_every_tool() {
 }
 
 #[tokio::test]
+async fn parallel_cancel_joins_subprocess_backed_tool_before_batch_settlement() {
+    let run = crate::preemption::Token::disabled();
+    let (tool, completed, dropped) = parallel_fake("shell", std::time::Duration::from_millis(120));
+    let child = crate::preemption::Token::tool_child(&run, None);
+    let running = tokio::spawn({
+        let child = child.clone();
+        async move {
+            run_tool_with_token_deadline(&child, "shell", async {
+                tool.execute(&test_context(), serde_json::json!({})).await
+            })
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    child.trigger(
+        crate::preemption::Reason::Explicit,
+        crate::preemption::Phase::Tool,
+        true,
+    );
+    // The parallel batch drains its JoinSet before settling effects/journal.
+    // This task reports a typed, unknown-side-effect cancellation only after
+    // the tool future has dropped, which models a subprocess adapter's joined
+    // termination path.
+    let (output, snapshot) = running.await.unwrap();
+    assert!(output.is_error);
+    let snapshot = snapshot.expect("cancel snapshot");
+    assert!(snapshot.side_effects_unknown);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!completed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn parallel_safe_tool_set_excludes_tools_with_extra_execution_authority() {
+    let admitted = [
+        "read_file",
+        "list_dir",
+        "grep",
+        "find_files",
+        "file_info",
+        "read_files",
+        "project_profile",
+        "git",
+        "repo_map",
+        "find_symbol",
+        "find_references",
+        "dependency_graph",
+        "build_context",
+        "affected_tests",
+        "read_tool_output",
+        "remote_read",
+        "remote_list",
+        "remote_git",
+        "fetch_url",
+        "web_search",
+        "search_sources",
+        "data_query",
+        "read_pdf",
+        "read_image",
+        "read_document",
+        "archive_list",
+        "media_info",
+        "tool_help",
+    ];
+    for name in admitted {
+        assert!(
+            is_parallel_safe_tool(name),
+            "expected {name} to be admitted"
+        );
+        assert!(!matches!(
+            name,
+            "run_script" | "computer" | "mcp" | "process" | "local_http" | "remote_exec"
+        ));
+    }
+}
+
+#[tokio::test]
 async fn frozen_tool_bundle_matches_the_role_matrix_and_stays_stable() {
     let dir = TempDir::new().unwrap();
     let (_engine, service, _project) = test_service(&dir);

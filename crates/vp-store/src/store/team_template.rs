@@ -103,6 +103,16 @@ fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTemplateRecord> {
     let template: TeamTemplate = serde_json::from_str(&raw).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
     })?;
+    validate_imported_template_shape(&template).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid stored portable team template: {error}"),
+            )),
+        )
+    })?;
     Ok(TeamTemplateRecord {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -113,6 +123,99 @@ fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTemplateRecord> {
         created_at: row.get(6)?,
         source_project_id: row.get(7)?,
     })
+}
+
+/// Store-level portable-shape guard used when archives are imported without
+/// `vp-core`. Core performs the richer target-aware validation on normal
+/// template operations; bundle persistence must at least reject unsafe text,
+/// duplicate identifiers, and invalid authority/tool references.
+pub(crate) fn validate_imported_template_shape(template: &TeamTemplate) -> Result<()> {
+    use vp_protocol::types::TEAM_TEMPLATE_MAX_JSON_BYTES;
+    let encoded = serde_json::to_vec(template)?;
+    if encoded.len() > TEAM_TEMPLATE_MAX_JSON_BYTES {
+        anyhow::bail!("portable template exceeds JSON byte limit");
+    }
+    let safe_text = |value: &str, label: &str| -> Result<()> {
+        if value.chars().count() > 8_192 || value.chars().any(char::is_control) {
+            anyhow::bail!("portable template {label} is oversized or contains controls");
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.contains("/users/") || lower.contains("/home/") || lower.contains("://") {
+            anyhow::bail!("portable template {label} contains a path or URL");
+        }
+        Ok(())
+    };
+    safe_text(&template.name, "name")?;
+    let mut departments = std::collections::HashSet::new();
+    for department in &template.departments {
+        if !departments.insert(department.name.trim().to_ascii_lowercase()) {
+            anyhow::bail!("portable template repeats department {}", department.name);
+        }
+        safe_text(&department.name, "department name")?;
+        safe_text(&department.objective, "department objective")?;
+        safe_text(&department.manager.title, "manager title")?;
+        for worker in &department.workers {
+            safe_text(&worker.title, "worker title")?;
+            if worker.role != "worker" {
+                anyhow::bail!("portable template department worker has invalid role");
+            }
+        }
+    }
+    if template.leader.role != "leader" {
+        anyhow::bail!("portable template requires a leader");
+    }
+    for (role, policy) in &template.tool_policy {
+        let mut names = std::collections::HashSet::new();
+        for name in policy.allow.iter().chain(&policy.deny) {
+            if name.trim().is_empty() || name.chars().count() > 128 || !names.insert(name) {
+                anyhow::bail!("portable template tool policy {role} has invalid/duplicate names");
+            }
+        }
+        if policy.allow.iter().any(|name| policy.deny.contains(name)) {
+            anyhow::bail!("portable template tool policy {role} both allows and denies a tool");
+        }
+    }
+    for value in [
+        template.rules.delegation.as_str(),
+        template.rules.review.as_str(),
+        template.rules.acceptance.as_str(),
+        template.rules.escalation.as_str(),
+        template.rules.retirement.as_str(),
+        template.rules.handoff.as_str(),
+        template.rules.communication.as_str(),
+        template.conventions.coding.as_str(),
+        template.conventions.commit.as_str(),
+        template.conventions.test.as_str(),
+    ] {
+        safe_text(value, "text field")?;
+    }
+    Ok(())
+}
+
+fn validate_imported_template_record(record: &TeamTemplateRecord) -> Result<()> {
+    if record.id.trim().is_empty()
+        || record.id != record.template.template_id
+        || record.name != record.template.name
+        || record.version != record.template.version
+        || record.schema_version != record.template.schema_version
+        || record.content_hash != record.template.content_hash
+    {
+        anyhow::bail!("template record metadata does not match portable body");
+    }
+    validate_imported_template_shape(&record.template).map_err(|error| {
+        template_error(
+            team_template_codes::TEMPLATE_REPLAY_INVALID,
+            format!("invalid portable template: {error}"),
+        )
+    })?;
+    let hash = vp_protocol::types::compute_team_template_hash(&record.template)?;
+    if hash != record.content_hash {
+        return Err(template_error(
+            team_template_codes::TEMPLATE_REPLAY_INVALID,
+            "template record content hash mismatch",
+        ));
+    }
+    Ok(())
 }
 
 fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTemplateEvent> {
@@ -280,6 +383,7 @@ pub fn register_team_template(
     source_project_id: Option<&str>,
     event_kind: &str,
 ) -> Result<(TeamTemplateEntry, TeamTemplateEvent, bool)> {
+    validate_imported_template_shape(template)?;
     let project_id = project_id.trim();
     let mut conn = store.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -808,6 +912,12 @@ pub fn list_team_template_events_for_project(
 }
 
 pub fn insert_team_template_snapshot(store: &Store, record: &TeamTemplateRecord) -> Result<()> {
+    validate_imported_template_record(record).map_err(|error| {
+        template_error(
+            team_template_codes::TEMPLATE_REPLAY_INVALID,
+            format!("template snapshot {} is invalid: {error}", record.id),
+        )
+    })?;
     let recomputed =
         vp_protocol::types::compute_team_template_hash(&record.template).map_err(|error| {
             template_error(
@@ -889,6 +999,9 @@ pub fn insert_project_team_template_snapshot(
 }
 
 pub fn insert_team_template_event_snapshot(store: &Store, event: &TeamTemplateEvent) -> Result<()> {
+    if event.id.trim().is_empty() || event.seq == 0 || !payload_is_bounded_audit(&event.payload) {
+        anyhow::bail!("template event has invalid id, sequence, or payload shape");
+    }
     if !TEAM_TEMPLATE_EVENT_KINDS.contains(&event.kind.as_str()) {
         return Err(template_error(
             team_template_codes::TEMPLATE_REPLAY_INVALID,

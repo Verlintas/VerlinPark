@@ -34,16 +34,15 @@ use vp_protocol::types::{
     ProcessPolicy, Program, ProgramEvent, ProgramMilestone, ProgramMilestoneStatus, ProgramPolicy,
     ProgramStatus, ProgramUsage, Project, ProjectAutoBudgetEvent, ProjectBudget, ProjectRunPolicy,
     ProjectTeamTemplate, ProjectUsageSession, PromptPrefixAggregate, PromptPrefixObservation,
-    PromptPrefixRecord, PromptSectionRef, Question, RunBudgetSnapshot, RunCheckpoint, RunStep,
-    RunToolCall, ScheduledTask, SearchHit, Session, SessionAutoBudgetRecord, SessionBundle,
-    SessionContinuation, SessionInstructionState, SessionRun, SessionRunPolicy,
-    SessionWorkerWorkspace, ShellPolicy, Skill, Source, SourceChunk, SourceCollection,
-    SourceEmbeddingIntegrity, SourceEmbeddingJobStatus, SourceEmbeddingPolicy,
-    SourceEmbeddingStatusResult, SourceEmbeddingUsage, SourceRetrievalPolicy, SourceSearchHit,
-    SourceStats, SteeringMessage, StoredMessage, SupervisedProcess, TaskSchedulerPolicy, TaskStall,
-    TeamPlan, TeamTemplateEvent, TeamTemplateRecord, TodoItem, ToolOutputAuditResult,
-    ToolOutputPolicy, ToolOutputToolStat, UsageEntry, WorktreeRetentionPolicy, WriteLease,
-    cache_hit_ratio,
+    PromptPrefixRecord, PromptSectionRef, Question, RunCheckpoint, RunStep, RunToolCall,
+    ScheduledTask, SearchHit, Session, SessionAutoBudgetRecord, SessionBundle, SessionContinuation,
+    SessionInstructionState, SessionRun, SessionRunPolicy, SessionWorkerWorkspace, ShellPolicy,
+    Skill, Source, SourceChunk, SourceCollection, SourceEmbeddingIntegrity,
+    SourceEmbeddingJobStatus, SourceEmbeddingPolicy, SourceEmbeddingStatusResult,
+    SourceEmbeddingUsage, SourceRetrievalPolicy, SourceSearchHit, SourceStats, SteeringMessage,
+    StoredMessage, SupervisedProcess, TaskSchedulerPolicy, TaskStall, TeamPlan, TeamTemplateEvent,
+    TeamTemplateRecord, TodoItem, ToolOutputAuditResult, ToolOutputPolicy, ToolOutputToolStat,
+    UsageEntry, WorktreeRetentionPolicy, WriteLease, cache_hit_ratio,
 };
 
 use vp_protocol::types::{
@@ -813,7 +812,7 @@ fn map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
         session_id: row.get(1)?,
         tool_call_id: row.get(2)?,
         tool: row.get(3)?,
-        input: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or(serde_json::Value::Null),
+        input: decode_stored_json(4, "approval input", &row.get::<_, String>(4)?)?,
         status: row.get(5)?,
         created_at: row.get(6)?,
         resolved_at: row.get(7)?,
@@ -833,6 +832,11 @@ fn map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
         notify: row.get::<_, i64>(21)? != 0,
         notify_key: row.get(22)?,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
+    map_approval(row)
 }
 
 #[derive(Debug, Clone)]
@@ -2521,8 +2525,29 @@ fn validate_session_bundle(bundle: &SessionBundle) -> Result<()> {
                 record.id
             ));
         }
+        crate::store::team_template::validate_imported_template_shape(&record.template)
+            .map_err(|error| anyhow!("bundle template {} is invalid: {error}", record.id))?;
         if !template_ids.insert(record.id.clone()) {
             return Err(anyhow!("bundle template {} is duplicated", record.id));
+        }
+    }
+    // A malformed archive can consume large amounts of memory before its
+    // per-record validation runs. Bound both the in-memory event count and
+    // total canonical payload bytes at this trust boundary.
+    const MAX_BUNDLE_EVENTS: usize = 1_000_000;
+    const MAX_BUNDLE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+    let mut total_event_bytes = 0usize;
+    if bundle.events.len() > MAX_BUNDLE_EVENTS {
+        return Err(anyhow!("bundle has too many session events"));
+    }
+    for event in &bundle.events {
+        total_event_bytes = total_event_bytes
+            .checked_add(serde_json::to_vec(event)?.len())
+            .ok_or_else(|| anyhow!("bundle event byte count overflow"))?;
+        if total_event_bytes > MAX_BUNDLE_TOTAL_BYTES {
+            return Err(anyhow!(
+                "bundle session events exceed the 512 MiB total limit"
+            ));
         }
     }
     let mut template_link_ids = std::collections::HashSet::new();
@@ -4426,7 +4451,7 @@ fn map_effect_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<EffectReceipt
         provider_key: row.get(8)?,
         external_id: row.get(9)?,
         response_hash: row.get(10)?,
-        evidence: serde_json::from_str(&evidence_json).unwrap_or_default(),
+        evidence: decode_stored_json(11, "effect receipt evidence", &evidence_json)?,
         created_at: row.get(12)?,
         resolved_at: row.get(13)?,
     })
@@ -4640,7 +4665,7 @@ fn map_run_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunStep> {
         status: row.get(6)?,
         input_hash: row.get(7)?,
         output_hash: row.get(8)?,
-        payload: serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null),
+        payload: decode_stored_json(9, "run step payload", &payload_json)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
@@ -4656,7 +4681,9 @@ fn map_run_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunToolCall> {
         tool_name: row.get(4)?,
         input_fingerprint: row.get(5)?,
         status: row.get(6)?,
-        result: result_json.and_then(|json| serde_json::from_str(&json).ok()),
+        result: result_json
+            .map(|json| decode_stored_json(7, "run tool result", &json))
+            .transpose()?,
         error: row.get(8)?,
         consumed_by_run_id: row.get(9)?,
         consumed_at: row.get(10)?,
@@ -4683,7 +4710,9 @@ fn map_context_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextCh
         worktree_head: row.get(12)?,
         tokens_before: row.get::<_, i64>(13)?.max(0) as u64,
         tokens_after: row.get::<_, i64>(14)?.max(0) as u64,
-        structured_state: structured_state.and_then(|value| serde_json::from_str(&value).ok()),
+        structured_state: structured_state
+            .map(|value| decode_stored_json(15, "context checkpoint structured_state", &value))
+            .transpose()?,
         source_compaction_seq: row
             .get::<_, Option<i64>>(16)?
             .map(|value| value.max(0) as u64),
@@ -4761,7 +4790,7 @@ fn map_supervised_process(row: &rusqlite::Row<'_>) -> rusqlite::Result<Supervise
         session_id: row.get(1)?,
         name: row.get(2)?,
         command: row.get(3)?,
-        argv: serde_json::from_str(&argv).unwrap_or_default(),
+        argv: decode_stored_json(4, "supervised process argv", &argv)?,
         cwd: row.get(5)?,
         worktree: row.get(6)?,
         env_hash: row.get(7)?,
@@ -5058,11 +5087,16 @@ fn map_run_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunCheckpoint
         turn: row.get::<_, i64>(4)?.max(0) as u32,
         message_cursor: row.get::<_, i64>(5)?.max(0) as u64,
         event_cursor: row.get::<_, i64>(6)?.max(0) as u64,
-        budget: serde_json::from_str::<RunBudgetSnapshot>(&budget_json).unwrap_or_default(),
+        budget: decode_stored_json(7, "run checkpoint budget", &budget_json)?,
         worktree_head: row.get(8)?,
         plan_revision: row.get::<_, i64>(9)?.max(0) as u32,
         created_at: row.get(10)?,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_map_run_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunCheckpoint> {
+    map_run_checkpoint(row)
 }
 
 fn insert_event_tx(
@@ -5148,8 +5182,12 @@ fn map_prompt_prefix_observation(
         tool_bundle_hash: row.get(5)?,
         core_hash: row.get(6)?,
         project_hash: row.get(7)?,
-        core_sections: serde_json::from_str(&core_sections).unwrap_or_default(),
-        project_sections: serde_json::from_str(&project_sections).unwrap_or_default(),
+        core_sections: decode_stored_json(8, "prompt prefix core_sections", &core_sections)?,
+        project_sections: decode_stored_json(
+            9,
+            "prompt prefix project_sections",
+            &project_sections,
+        )?,
         first_seen: row.get(10)?,
         last_seen: row.get(11)?,
         observed_input_tokens: row.get::<_, i64>(12)?.max(0) as u64,
@@ -5169,8 +5207,12 @@ fn map_prompt_prefix_aggregate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Prom
         tool_bundle_hash: row.get(4)?,
         core_hash: row.get(5)?,
         project_hash: row.get(6)?,
-        core_sections: serde_json::from_str(&core_sections).unwrap_or_default(),
-        project_sections: serde_json::from_str(&project_sections).unwrap_or_default(),
+        core_sections: decode_stored_json(7, "prompt aggregate core_sections", &core_sections)?,
+        project_sections: decode_stored_json(
+            8,
+            "prompt aggregate project_sections",
+            &project_sections,
+        )?,
         first_seen: row.get(9)?,
         last_seen: row.get(10)?,
         observed_input_tokens: row.get::<_, i64>(11)?.max(0) as u64,
@@ -5333,8 +5375,12 @@ fn computed_prompt_prefix_aggregate(
         tool_bundle_hash,
         core_hash,
         project_hash,
-        core_sections: serde_json::from_str(&core_sections).unwrap_or_default(),
-        project_sections: serde_json::from_str(&project_sections).unwrap_or_default(),
+        core_sections: decode_stored_json(5, "prompt aggregate core_sections", &core_sections)?,
+        project_sections: decode_stored_json(
+            6,
+            "prompt aggregate project_sections",
+            &project_sections,
+        )?,
         first_seen,
         last_seen,
         observed_input_tokens: input.max(0) as u64,
@@ -6681,7 +6727,16 @@ fn map_acp_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcpAgent> {
         auto_approve: row.get::<_, i64>(6)? != 0,
         timeout_secs: row.get::<_, i64>(7)? as u64,
         created_at: row.get(8)?,
-        transport: AcpTransport::parse(&transport).unwrap_or_default(),
+        transport: AcpTransport::parse(&transport).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("malformed stored ACP transport {transport:?}"),
+                )),
+            )
+        })?,
         endpoint: row.get(10)?,
         auth_header_env: row.get(11)?,
         headers: decode_stored_json(12, "ACP agent headers", &headers)?,
@@ -6787,12 +6842,17 @@ fn map_question(row: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
         agent_id: row.get(2)?,
         agent_name: row.get(3)?,
         question: row.get(4)?,
-        options: serde_json::from_str(&options).unwrap_or_default(),
+        options: decode_stored_json(5, "question options", &options)?,
         status: row.get(6)?,
         answer: row.get(7)?,
         created_at: row.get(8)?,
         answered_at: row.get(9)?,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_map_question(row: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
+    map_question(row)
 }
 
 /// Emit one or more bounded `test_cache.pruned` events for a session. Chunking
@@ -6837,8 +6897,8 @@ fn map_stored_test_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTes
         duration_ms: row.get::<_, i64>(12)?.max(0) as u64,
         output_ref: row.get(13)?,
         output_bytes: row.get::<_, i64>(14)?.max(0) as u64,
-        covered_paths: serde_json::from_str(&covered_paths).unwrap_or_default(),
-        warnings: serde_json::from_str(&warnings).unwrap_or_default(),
+        covered_paths: decode_stored_json(15, "test result covered_paths", &covered_paths)?,
+        warnings: decode_stored_json(16, "test result warnings", &warnings)?,
         warning_count: row.get::<_, i64>(17)?.max(0) as u64,
         failure_count: row.get::<_, i64>(18)?.max(0) as u64,
         created_at: row.get(20)?,

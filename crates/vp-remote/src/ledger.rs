@@ -237,6 +237,8 @@ impl OperationLedger {
         }
         self.order.push_back(operation_id.to_string());
         self.entries.insert(operation_id.to_string(), intent);
+        self.trim_memory();
+        self.compact_if_needed()?;
         Ok(LedgerBegin::Fresh)
     }
 
@@ -262,19 +264,23 @@ impl OperationLedger {
                 "ledger entry cannot be successful and carry an error",
             ));
         }
+        // Persist the terminal record before changing the in-memory state. If
+        // the append/fsync fails, keep the intent in-flight so a duplicate is
+        // not mistaken for a fresh mutation in this process.
+        entry.completed_at = vp_protocol::now_rfc3339();
+        entry.in_flight = false;
+        if self.path.is_some() {
+            self.append(&entry)?;
+        }
         if self.entries.contains_key(&entry.operation_id) {
             self.order.retain(|id| id != &entry.operation_id);
         }
-        entry.completed_at = vp_protocol::now_rfc3339();
-        entry.in_flight = false;
         self.inflight.remove(&entry.operation_id);
         self.order.push_back(entry.operation_id.clone());
         self.entries
             .insert(entry.operation_id.clone(), entry.clone());
         self.trim_memory();
-        if self.path.is_some() {
-            self.append(&entry)?;
-        }
+        let _ = self.compact_if_needed();
         Ok(())
     }
 
@@ -382,18 +388,25 @@ impl OperationLedger {
             )
         })?;
         self.file_bytes = self.file_bytes.saturating_add(bytes.len() as u64 + 1);
-        if self.file_bytes > (self.max_entries as u64).saturating_mul(64 * 1024) {
-            self.compact().map_err(|error| {
-                RemoteError::new(
-                    RemoteErrorCode::LedgerError,
-                    format!(
-                        "cannot compact operation ledger {}: {error}",
-                        path.display()
-                    ),
-                )
-            })?;
-        }
         Ok(())
+    }
+
+    fn compact_if_needed(&mut self) -> Result<(), RemoteError> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        if self.file_bytes <= (self.max_entries as u64).saturating_mul(64 * 1024) {
+            return Ok(());
+        }
+        self.compact().map_err(|error| {
+            RemoteError::new(
+                RemoteErrorCode::LedgerError,
+                format!(
+                    "cannot compact operation ledger {}: {error}",
+                    path.display()
+                ),
+            )
+        })
     }
 
     fn compact(&mut self) -> std::io::Result<()> {
@@ -585,6 +598,26 @@ mod tests {
         let mut invalid = entry("op", "exec", &hash, serde_json::json!(1));
         invalid.error = Some(RemoteError::new(RemoteErrorCode::Timeout, "timeout"));
         assert!(ledger.complete(invalid).is_err());
+        assert_eq!(
+            ledger.begin("op", "exec", &hash).unwrap(),
+            LedgerBegin::InProgress
+        );
+    }
+
+    #[test]
+    fn failed_durable_completion_keeps_operation_in_progress() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let hash = OperationLedger::request_hash("exec", &serde_json::json!({}));
+        let mut ledger = OperationLedger::open(&path, 8).unwrap();
+        ledger.begin("op", "exec", &hash).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            ledger
+                .complete(entry("op", "exec", &hash, serde_json::json!("done")))
+                .is_err()
+        );
         assert_eq!(
             ledger.begin("op", "exec", &hash).unwrap(),
             LedgerBegin::InProgress

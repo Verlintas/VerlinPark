@@ -925,7 +925,7 @@ fn backup_database(data_dir: &Path) -> Result<Option<PathBuf>> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+        .map_err(|error| anyhow!("reading rebuild backup timestamp: {error}"))?;
     let backup = data_dir.join(format!("verlinpark.db.pre-rebuild-{stamp}"));
     if backup.exists() {
         return Err(anyhow!(

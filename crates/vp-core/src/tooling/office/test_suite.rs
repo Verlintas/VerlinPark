@@ -28,6 +28,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn oversized_office_container_is_rejected_before_parser_admission() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("large.docx");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        let output = ReadDocument
+            .execute(&context(dir.path()), json!({"path": "large.docx"}))
+            .await
+            .unwrap();
+        assert!(output.content.contains("document exceeds"));
+        assert_eq!(
+            output.structured.as_ref().unwrap()["code"],
+            "FILE_TOO_LARGE"
+        );
+    }
+
     fn write_zip(path: &Path, entries: &[(&str, &str)]) {
         let file = File::create(path).unwrap();
         let mut writer = ZipWriter::new(file);

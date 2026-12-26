@@ -228,6 +228,40 @@ fn sdk_handoff_queue_fails_closed_when_consumer_is_stalled() {
 }
 
 #[test]
+fn direct_http_reader_checks_streamed_body_limit_without_length() {
+    use axum::Router;
+    use axum::body::{Body, Bytes};
+    use axum::routing::get;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                let chunk = Bytes::from(vec![b'x'; 1024]);
+                Body::from_stream(tokio_stream::iter(
+                    (0..4).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let response = reqwest::get(format!("http://{address}/big")).await.unwrap();
+        assert!(response.content_length().is_none());
+        let error = read_bounded_response_text(response, 1024, "ACP test direct response")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeded 1024 bytes"));
+        server.abort();
+    });
+}
+
+#[test]
 fn session_header_rules_match_the_rfd() {
     for method in [
         "session/prompt",
@@ -404,4 +438,39 @@ async fn rm3_direct_http_responses_are_bounded_while_streaming() {
         .to_string();
     assert!(error.contains("exceeded 2048 bytes"), "{error}");
     handle.abort();
+}
+
+#[test]
+fn accepted_acp_response_body_is_still_bounded() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use axum::Router;
+        use axum::body::{Body, Bytes};
+        use axum::routing::get;
+        let app = Router::new().route(
+            "/accepted",
+            get(|| async {
+                (
+                    axum::http::StatusCode::ACCEPTED,
+                    Body::from(Bytes::from(vec![b'x'; 2048])),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let response = reqwest::get(format!("http://{address}/accepted"))
+            .await
+            .unwrap();
+        let error = read_bounded_response_text(response, 1024, "accepted response")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeded 1024 bytes"));
+        server.abort();
+    });
 }

@@ -2244,6 +2244,20 @@ pub(in crate::agent) async fn run_loop_body(
                     eligible = false;
                     break;
                 }
+                // Keep the parallel fast path inside the same role, consent,
+                // and execution restrictions as the sequential dispatcher.
+                // Anything needing argument-sensitive authorization must fall
+                // back to the shared serial path.
+                if spec.role == AgentRole::Verifier
+                    && matches!(call.name.as_str(), "process" | "local_http" | "remote_exec")
+                {
+                    eligible = false;
+                    break;
+                }
+                if matches!(call.name.as_str(), "run_script" | "computer") {
+                    eligible = false;
+                    break;
+                }
                 let tool = config.tools.get(&call.name);
                 if tool.is_none() && call.name != "read_tool_output" {
                     eligible = false;
@@ -2255,6 +2269,24 @@ pub(in crate::agent) async fn run_loop_body(
                     &spec.worktree,
                     &gui_policy,
                 );
+                if assessment.risk != RiskLevel::ReadOnly {
+                    let store = engine.store().clone();
+                    let project_id = session.project_id.clone();
+                    let containment = tokio::task::spawn_blocking(move || {
+                        let daemon = store.active_custos_daemon_containment()?;
+                        let project = store
+                            .active_custos_project_containment(&project_id)?
+                            .filter(|row| {
+                                row.mode == vp_protocol::custos::PROJECT_CONTAINMENT_MODE_SAFE_MODE
+                            });
+                        anyhow::Ok(daemon.is_some() || project.is_some())
+                    })
+                    .await;
+                    if !matches!(containment, Ok(Ok(false))) {
+                        eligible = false;
+                        break;
+                    }
+                }
                 let parallel_ok = if call.name == "shell" {
                     input.get("parallel").and_then(Value::as_bool) == Some(true)
                         && assessment.risk <= RiskLevel::WorkspaceWrite
@@ -2284,6 +2316,14 @@ pub(in crate::agent) async fn run_loop_body(
                     if !crate::contract::authorize(&contract_spec, contract, &run_contract_policy)
                         .is_allow()
                     {
+                        eligible = false;
+                        break;
+                    }
+                    // Any call that would consume a contract mutation budget
+                    // stays on the sequential dispatcher so write/commit caps
+                    // are charged and rechecked in provider order. Read-only
+                    // shell candidates have a zero delta and remain eligible.
+                    if !crate::contract::mutation_delta(&contract_spec).is_zero() {
                         eligible = false;
                         break;
                     }
@@ -2693,12 +2733,34 @@ pub(in crate::agent) async fn run_loop_body(
                     }
                 }
                 if batch_aborted.is_some() || join_error.is_some() {
-                    set.abort_all();
-                    while set.join_next().await.is_some() {}
+                    // Child preemption tokens have already observed the run
+                    // cancellation. Join every spawned tool before settling
+                    // journal/effect state: aborting a future cannot prove a
+                    // blocking subprocess has exited.
+                    if batch_aborted.is_some() && !batch_token.is_preempted() {
+                        batch_token.trigger(
+                            crate::preemption::Reason::Explicit,
+                            crate::preemption::Phase::Tool,
+                            true,
+                        );
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        match joined {
+                            Ok(item) => results.push(item),
+                            Err(error) if join_error.is_none() => {
+                                join_error = Some(anyhow!(
+                                    "parallel tool task failed while draining: {error}"
+                                ));
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     let reason = join_error
                         .as_ref()
                         .map(|error| format!("{error:#}"))
-                        .unwrap_or_else(|| "cancelled during parallel batch".to_string());
+                        .unwrap_or_else(|| {
+                            "cancelled during parallel batch after all started tools stopped; subprocess side effects may be unknown".to_string()
+                        });
                     cleanup_parallel_prepared(
                         engine,
                         session,

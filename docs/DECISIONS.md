@@ -4,6 +4,8 @@
 > 格式：Architecture Decision Record（ADR）  
 > 规则：已接受的决策不删除；如果改变，新增一条“Supersedes”记录。
 
+
+
 ---
 
 ## 决策总览
@@ -340,6 +342,11 @@
 | [0334](adr/0334-provider-context-regression-fixes.md) | Regression fixes: OpenAI cumulative tool-arg snapshots replace partials; MCP SSE bounded data-line count/separators; manual compaction resolves real epoch; tests | Accepted (2026-12-22) | Providers/Context |
 | [0335](adr/0335-remote-import-drainer-fences.md) | Durable expiring remote-import ownership records protect artifacts during import/enqueue; atomic durable merge-drain claims fence retry preparation; schema v3 migration | Accepted (2026-12-22) | Merge/Store/Operations |
 | [0336](adr/0336-cache-reservation-acp-queue.md) | Scope cost reservations split uncached/cache-read/cache-write forecasts with conservative fallback; bounded 256-message ACP SDK handoff queue fails connection on overflow; tests | Accepted (2026-12-22) | Budget/ACP |
+| [0337](adr/0337-remote-import-drainer-tests-schema-lock.md) | Serialize in-process Store open/migration (30s busy timeout) with concurrent-open stress test; remote-import ownership acquisition/replacement and merge-drain concurrent claim/release regression tests | Accepted (2026-12-26) | Store/Operations/Tests |
+| [0338](adr/0338-parallel-authorization-parity-cancel-join.md) | Parallel admission applies Verifier/experimental/CUSTOS/contract-mutation checks (read-only shell remains parallel; mutating shell sequential); cancellation joins tasks before cleanup | Accepted (2026-12-26) | Runtime/Tooling |
+| [0340](adr/0340-store-mappers-templates-backup.md) | Additional critical stored-JSON mappers fail closed; bundle import template/event/project checks and event caps; manifest refresh includes claim mutations | Accepted (2026-12-26) | Persistence/Store |
+| [0341](adr/0341-provider-remote-media-leftovers5.md) | Remote ledger persists completion before releasing in-flight; ACP accepted-response body draining bounded; in-process PDF/Office parser concurrency capped at two per family | Accepted (2026-12-26) | Providers/Remote/Tooling |
+| [0343](adr/0343-more-core-monolith-splits.md) | Split `process_supervisor`, `computer`, and `tooling/lsp` into thin parents + governed child modules; removed three allowlist entries | Accepted (2026-12-26) | Code Quality/Governance |
 
 ---
 

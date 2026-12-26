@@ -457,6 +457,14 @@ fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool 
     {
         return true;
     }
+    if method.starts_with("claim.")
+        && matches!(
+            method,
+            "claim.create" | "claim.verify" | "claim.supersede" | "claim.archive"
+        )
+    {
+        return true;
+    }
     false
 }
 
@@ -615,6 +623,19 @@ mod manifest_refresh_tests {
             "source.refresh",
             "source.reindex",
             "source.embedding.reindex",
+            "source.embedding.policy.set",
+            "project.memory_policy.set",
+            "project.contract_policy.set",
+            "project.effect_policy.set",
+            "project.gate_policy.set",
+            "project.otel_policy.set",
+            "project.run_policy.set",
+            "team.template.import",
+            "team.template.apply",
+            "claim.create",
+            "claim.verify",
+            "claim.supersede",
+            "claim.archive",
         ] {
             assert!(
                 should_record_project_manifest(method, &ok),
@@ -641,6 +662,13 @@ mod manifest_refresh_tests {
             "source.search",
             "source.freshness",
             "source.embedding.status",
+            "project.contract_policy.get",
+            "project.effect_policy.get",
+            "team.template.list",
+            "team.template.get",
+            "team.template.preview",
+            "claim.list",
+            "claim.check",
         ] {
             assert!(
                 !should_record_project_manifest(read_only, &ok),

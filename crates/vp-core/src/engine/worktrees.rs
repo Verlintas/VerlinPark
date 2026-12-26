@@ -821,6 +821,7 @@ impl Engine {
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn init_repo(path: &Path) {
@@ -1151,5 +1152,113 @@ mod tests {
             &imported.imported_ref
         ));
         assert!(!worktree.path.exists());
+    }
+
+    #[tokio::test]
+    async fn remote_import_operation_protects_ref_and_worktree_until_release_or_expiry() {
+        let data = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        let engine = Engine::new(Store::open(data.path()).unwrap());
+        let project = engine
+            .add_project(
+                repo.path().to_string_lossy().to_string(),
+                Some("remote-import-lease".into()),
+            )
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(project.id.clone(), "remote import lease".into(), None)
+            .await
+            .unwrap();
+        std::fs::write(repo.path().join("remote.txt"), "remote\n").unwrap();
+        crate::worktree::commit_all(repo.path(), "remote change").unwrap();
+        let head = crate::worktree::head_commit(repo.path()).unwrap();
+        let bundle_dir = TempDir::new().unwrap();
+        let bundle = bundle_dir.path().join("remote.bundle");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["bundle", "create", bundle.to_str().unwrap(), "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        for (import_id, expire) in [("held-import", false), ("expired-import", true)] {
+            let operation = engine
+                .store()
+                .begin_remote_import_operation(
+                    import_id,
+                    &project.id,
+                    &session.id,
+                    "test-owner",
+                    Duration::from_secs(3600),
+                )
+                .unwrap();
+            let imported = crate::remote_integration::import_bundle(
+                repo.path(),
+                &bundle,
+                &head,
+                None,
+                &session.id,
+                import_id,
+                true,
+            )
+            .unwrap();
+            let remote_worktree = crate::remote_integration::create_remote_worktree(
+                repo.path(),
+                data.path(),
+                &project.id,
+                &session.id,
+                import_id,
+                &imported.imported_ref,
+            )
+            .unwrap();
+            assert!(
+                engine
+                    .store()
+                    .update_remote_import_operation(
+                        import_id,
+                        &operation.lease_token,
+                        Some(&imported.imported_ref),
+                        Some(&remote_worktree.branch),
+                        Some(&remote_worktree.path.to_string_lossy()),
+                    )
+                    .unwrap()
+            );
+
+            // Even with artifacts old enough for the zero-second sweep, the
+            // active operation protects both the imported ref and worktree.
+            assert_eq!(engine.sweep_remote_integration_orphans(0).await.unwrap(), 0);
+            assert!(crate::remote_integration::import_ref_exists(
+                repo.path(),
+                &imported.imported_ref
+            ));
+            assert!(remote_worktree.path.exists());
+
+            if expire {
+                let conn = rusqlite::Connection::open(data.path().join("verlinpark.db")).unwrap();
+                conn.execute("UPDATE remote_import_operations SET expires_at = '2000-01-01T00:00:00Z' WHERE operation_id = ?1", [&operation.operation_id]).unwrap();
+            } else {
+                assert!(
+                    engine
+                        .store()
+                        .release_remote_import_operation(import_id, &operation.lease_token)
+                        .unwrap()
+                );
+            }
+            let removed = engine.sweep_remote_integration_orphans(0).await.unwrap();
+            assert!(
+                removed >= 2,
+                "released/expired operation should allow ref and worktree reclamation; removed={removed}"
+            );
+            assert!(!crate::remote_integration::import_ref_exists(
+                repo.path(),
+                &imported.imported_ref
+            ));
+            assert!(!remote_worktree.path.exists());
+        }
     }
 }

@@ -1,5 +1,18 @@
 use anyhow::Result;
 use rusqlite::Connection;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+static SCHEMA_OPEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Process-local lock for the WAL negotiation + schema migration window.
+/// SQLite still serializes independent processes through busy_timeout and
+/// BEGIN IMMEDIATE; this avoids same-process WAL-mode upgrade races.
+pub(super) fn lock_schema_open() -> MutexGuard<'static, ()> {
+    SCHEMA_OPEN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// On-disk schema generation.
 ///
@@ -46,7 +59,10 @@ pub const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
 /// transaction. ST-12: `busy_timeout` is installed before any PRAGMA that can
 /// take a database lock; the downgrade guard runs before WAL/file changes.
 pub fn prepare_connection(conn: &Connection, db_path: &std::path::Path) -> Result<i64> {
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    // Opening may wait behind a checkpoint/backup or another process doing a
+    // schema upgrade. Keep this finite and comfortably above normal migration
+    // time; failures still propagate and migrations remain fail-closed.
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
     let schema_version = check_downgrade(conn)?;
     // Validate configuration before any PRAGMA that can mutate SQLite state.
     // In particular, an invalid value must not leave WAL/SHM sidecars behind

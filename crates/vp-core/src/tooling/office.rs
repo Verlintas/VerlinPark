@@ -56,6 +56,9 @@ const MAX_WARNINGS: usize = 40;
 /// The worker may finish after the timeout; its result is discarded and is
 /// never exposed to the model.
 const DOCUMENT_EXTRACTION_TIMEOUT: Duration = Duration::from_secs(30);
+// A timed-out spawn_blocking parser may continue running; hold the permit in
+// that closure to cap detached parser work rather than releasing on timeout.
+static DOCUMENT_PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Debug, Clone)]
 struct DocumentError {
@@ -370,9 +373,22 @@ impl AgentTool for ReadDocument {
         };
         let extraction_path = path.clone();
         let extraction_options = options.clone();
+        let permit =
+            match tokio::time::timeout(DOCUMENT_EXTRACTION_TIMEOUT, DOCUMENT_PARSE_SLOTS.acquire())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return Ok(ToolOutput::error_structured(
+                        "document parser capacity was unavailable within the 30s bound",
+                        json!({"code": "TIMEOUT", "path": relative, "format": format.as_str()}),
+                    ));
+                }
+            };
         let outcome = tokio::time::timeout(
             DOCUMENT_EXTRACTION_TIMEOUT,
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 extract_document(&extraction_path, format, &extraction_options)
             }),
         )

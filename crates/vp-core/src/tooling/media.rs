@@ -31,6 +31,9 @@ pub const TRANSCODE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const TRANSCODE_DEFAULT_BYTES: u64 = 64 * 1024 * 1024;
 pub const TRANSCODE_MIN_BYTES: u64 = 1024 * 1024;
 pub const MEDIA_PREVIEW_BYTES: usize = 4 * 1024;
+// Parsing cannot be cancelled once its blocking closure starts. Keep this
+// detached-work risk bounded even when callers repeatedly time out.
+static PDF_PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Debug, Default)]
 struct PdfMetadata {
@@ -169,9 +172,20 @@ impl AgentTool for ReadPdf {
         // Bound the blocking parser wait instead of letting a crafted PDF pin a
         // blocking worker indefinitely (RM-15). The blocking task is detached on
         // timeout; the daemon returns promptly with a typed error.
+        let permit =
+            match tokio::time::timeout(Duration::from_secs(30), PDF_PARSE_SLOTS.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return Ok(ToolOutput::error_structured(
+                        "PDF parser capacity was unavailable within the 30s bound",
+                        json!({"code": "TIMEOUT", "path": relative}),
+                    ));
+                }
+            };
         let extraction = tokio::time::timeout(
             Duration::from_secs(30),
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let text = pdf_extract::extract_text(&extraction_path);
                 let metadata = pdf_metadata(&extraction_path);
                 (text, metadata)

@@ -750,6 +750,15 @@ async fn post_message(
         .fetch_add(1, Ordering::Relaxed);
     let status = response.status();
     if status.as_u16() == 202 || status.as_u16() == 204 {
+        // Accepted/no-content is normally bodyless, but servers and proxies
+        // can still attach bytes. Drain through the same cap so an ignored
+        // response cannot bypass the transport's body-reader bound.
+        let _ = read_bounded_response_text(
+            response,
+            config.max_message_bytes,
+            "ACP accepted response body",
+        )
+        .await?;
         return Ok(PostReply::Accepted);
     }
     if status == reqwest::StatusCode::OK {

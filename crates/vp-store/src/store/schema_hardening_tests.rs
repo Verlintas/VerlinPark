@@ -178,3 +178,40 @@ fn concurrent_opens_serialize_schema_initialization() {
     }
     let _store = Store::open(data.path()).unwrap();
 }
+
+#[test]
+fn repeated_concurrent_open_stress_keeps_schema_ledger_current() {
+    for round in 0..12 {
+        let data = TempDir::new().unwrap();
+        let path = data.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let handles = (0..12)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let store = Store::open(path)?;
+                    store.project_count()?;
+                    Ok::<(), anyhow::Error>(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap().unwrap_or_else(|error| {
+                panic!("concurrent open failed in stress round {round}: {error:#}")
+            });
+        }
+        let conn = Connection::open(data.path().join("verlinpark.db")).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, STORE_SCHEMA_VERSION);
+        let ledger: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(ledger, STORE_SCHEMA_VERSION);
+    }
+}

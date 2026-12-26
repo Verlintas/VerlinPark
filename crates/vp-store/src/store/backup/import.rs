@@ -674,6 +674,12 @@ impl Store {
             )?;
         }
         for event in &bundle.team_template_events {
+            if event.project_id != bundle.project.id {
+                return Err(anyhow!(
+                    "bundle template event {} belongs to a different project",
+                    event.id
+                ));
+            }
             let expected_payload = serde_json::to_string(&event.payload)?;
             let existing: Option<(String, String, String, String, String)> = tx
                 .query_row(
@@ -697,7 +703,17 @@ impl Store {
                         && template_id == event.template_id
                         && name == event.name
                         && version == event.version
-                        && content_hash == event.content_hash => {}
+                        && content_hash == event.content_hash
+                        && {
+                            let stored_payload: Option<String> = tx
+                                .query_row(
+                                    "SELECT payload FROM team_template_events WHERE id = ?1",
+                                    params![event.id],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            stored_payload.as_deref() == Some(expected_payload.as_str())
+                        } => {}
                 Some(_) => {
                     return Err(anyhow!(
                         "bundle template event {} conflicts with the local audit stream",

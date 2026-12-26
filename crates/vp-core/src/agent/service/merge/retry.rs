@@ -906,6 +906,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_stale_drainers_claim_one_entry_and_do_not_duplicate_retry_prep() {
+        let (data, _repo, engine, _project, session, service_a) = fixture().await;
+        let entry = enqueue_queued(&engine, &session).await;
+        backdate_merge_entry(data.path(), &entry.id);
+        let service_b = service_a.clone();
+        let (left, right) = tokio::join!(
+            service_a.reconcile_stale_merge_queue(30, 100),
+            service_b.reconcile_stale_merge_queue(30, 100),
+        );
+        let total = left.unwrap() + right.unwrap();
+        assert_eq!(total, 1, "only one drainer may own/retry a stale row");
+        let events = engine
+            .list_events(session.id.clone(), 0, 200)
+            .await
+            .unwrap();
+        let attempts = engine
+            .get_merge_queue_entry(&entry.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt;
+        assert!(attempts <= 2, "duplicate retry preparation: {events:#?}");
+        let settlements = events
+            .iter()
+            .filter(|event| {
+                event.kind == "integrator.finished" && event.payload["entry_id"] == entry.id
+            })
+            .count();
+        assert!(settlements <= 1, "duplicate drain settlement: {events:#?}");
+    }
+
+    #[tokio::test]
+    async fn expired_merge_drain_claim_is_replaced_by_a_new_owner() {
+        let (data, _repo, engine, _project, session, _service) = fixture().await;
+        let entry = enqueue_queued(&engine, &session).await;
+        let first = engine
+            .store()
+            .claim_merge_drain(&entry.id, entry.attempt, "first", Duration::from_secs(3600))
+            .unwrap()
+            .unwrap();
+        assert!(
+            engine
+                .store()
+                .claim_merge_drain(
+                    &entry.id,
+                    entry.attempt,
+                    "second",
+                    Duration::from_secs(3600),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let conn = rusqlite::Connection::open(data.path().join("verlinpark.db")).unwrap();
+        conn.execute(
+            "UPDATE merge_drain_claims SET expires_at = '2000-01-01T00:00:00Z' WHERE entry_id = ?1",
+            [&entry.id],
+        )
+        .unwrap();
+        let replacement = engine
+            .store()
+            .claim_merge_drain(
+                &entry.id,
+                entry.attempt,
+                "second",
+                Duration::from_secs(3600),
+            )
+            .unwrap()
+            .expect("expired claim should be replaceable");
+        assert_ne!(first, replacement);
+        assert!(
+            !engine
+                .store()
+                .release_merge_drain(&entry.id, "first", &first)
+                .unwrap()
+        );
+        assert!(
+            engine
+                .store()
+                .release_merge_drain(&entry.id, "second", &replacement)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_store_drain_claim_has_one_winner() {
+        let (_data, _repo, engine, _project, session, _service) = fixture().await;
+        let entry = enqueue_queued(&engine, &session).await;
+        let store_a = engine.store().clone();
+        let store_b = engine.store().clone();
+        let id_a = entry.id.clone();
+        let id_b = entry.id.clone();
+        let attempt = entry.attempt;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_a = barrier.clone();
+        let barrier_b = barrier.clone();
+        let left = tokio::task::spawn_blocking(move || {
+            barrier_a.wait();
+            store_a.claim_merge_drain(&id_a, attempt, "drainer-a", Duration::from_secs(300))
+        });
+        let right = tokio::task::spawn_blocking(move || {
+            barrier_b.wait();
+            store_b.claim_merge_drain(&id_b, attempt, "drainer-b", Duration::from_secs(300))
+        });
+        let claims = [left.await.unwrap().unwrap(), right.await.unwrap().unwrap()];
+        assert_eq!(claims.iter().filter(|claim| claim.is_some()).count(), 1);
+    }
+
+    #[tokio::test]
     async fn drain_settles_custos_blocked_entries_as_failed_with_reason() {
         let (data, _repo, engine, project, session, service) = fixture().await;
         let entry = enqueue_queued(&engine, &session).await;

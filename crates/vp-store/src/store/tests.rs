@@ -1,12 +1,49 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use vp_protocol::types::RunBudgetSnapshot;
 
 fn test_store() -> (TempDir, Store, TempDir) {
     let data = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
     let store = Store::open(data.path()).unwrap();
     (data, store, repo)
+}
+
+#[test]
+fn malformed_stored_json_mappers_fail_with_column_context() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let error = conn
+        .query_row(
+            "SELECT 'id', 'session', 'call', 'tool', '{bad', 'pending', 'now', NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0,
+                    NULL, 0, NULL, 0, NULL",
+            [],
+            test_map_approval,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("approval input"), "{error}");
+
+    let error = conn
+        .query_row(
+            "SELECT 'id', 'session', 'run', 1, 1, 0, 0, '{bad', NULL, 0, 'now'",
+            [],
+            test_map_run_checkpoint,
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("run checkpoint budget"),
+        "{error}"
+    );
+
+    let error = conn
+        .query_row(
+            "SELECT 'id', 'session', 'agent', 'name', 'question', '{bad', 'pending', NULL, 'now', NULL",
+            [],
+            test_map_question,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("question options"), "{error}");
 }
 
 #[test]

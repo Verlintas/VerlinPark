@@ -1,12 +1,6 @@
 //! Detached daemon/root challenge receipts for the CUSTOS action bridge.
 //!
-//! This is the wire-ready cryptographic slice for CS-40. The current
-//! `vp-protocol` `CustosActionReceipt` schema has `deny_unknown_fields` and no
-//! signature slot, so `action::apply_action` cannot attach these fields without
-//! breaking protocol compatibility. Callers may use this module to verify a
-//! detached receipt while the protocol extension is staged. The future shared
-//! schema must carry `challenge` and `root_receipt` objects (or equivalent
-//! fields) and bind both hashes to the existing action receipt.
+//! Cryptographic challenge and root-response receipt helpers.
 
 use std::collections::BTreeSet;
 

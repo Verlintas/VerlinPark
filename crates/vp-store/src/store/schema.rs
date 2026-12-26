@@ -7,6 +7,9 @@ use super::*;
 
 impl Store {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        // Serialize in-process open/migration so concurrent first opens cannot
+        // race WAL setup before BEGIN IMMEDIATE; later Store traffic stays concurrent.
+        let _schema_open = super::schema_guard::lock_schema_open();
         let data_dir = data_dir.as_ref().to_path_buf();
         paths::ensure_private_dir(&data_dir)?;
         paths::ensure_private_dir(&data_dir.join("run"))?;

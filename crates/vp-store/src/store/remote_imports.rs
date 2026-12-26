@@ -28,12 +28,21 @@ impl Store {
             + time::Duration::seconds(ttl.as_secs().min(i64::MAX as u64) as i64))
         .format(&Rfc3339)?;
         let token = Uuid::now_v7().to_string();
-        conn.execute(
+        let changed = conn.execute(
             "INSERT INTO remote_import_operations
              (operation_id, project_id, session_id, owner_id, lease_token, expires_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(operation_id) DO UPDATE SET project_id = excluded.project_id,
+             session_id = excluded.session_id, owner_id = excluded.owner_id,
+             lease_token = excluded.lease_token, expires_at = excluded.expires_at,
+             imported_ref = NULL, branch = NULL, worktree = NULL,
+             created_at = excluded.created_at, updated_at = excluded.updated_at
+             WHERE remote_import_operations.expires_at <= excluded.created_at",
             params![operation_id, project_id, session_id, owner_id, token, expires, now],
         )?;
+        if changed == 0 {
+            anyhow::bail!("remote import operation is already owned by a live lease");
+        }
         Ok(RemoteImportOperation {
             operation_id: operation_id.to_string(),
             project_id: project_id.to_string(),
@@ -56,6 +65,7 @@ impl Store {
         worktree: Option<&str>,
     ) -> Result<bool> {
         let conn = self.lock()?;
+        let now = now_rfc3339();
         Ok(conn.execute(
             "UPDATE remote_import_operations SET imported_ref = COALESCE(?1, imported_ref),
              branch = COALESCE(?2, branch), worktree = COALESCE(?3, worktree), updated_at = ?4
@@ -64,7 +74,7 @@ impl Store {
                 imported_ref,
                 branch,
                 worktree,
-                now_rfc3339(),
+                now,
                 operation_id,
                 lease_token
             ],

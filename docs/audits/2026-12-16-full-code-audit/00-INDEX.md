@@ -394,3 +394,16 @@
 **验证：** Rust **5,481 passed / 0 failed / 6 ignored**；Swift **846 passed**（698 app + 10 browser + 138 computer helper）；fmt、clippy `-D warnings`、SwiftFormat、xcodebuild test 全绿。
 
 **仍开放：** RG-M3/RG-M6 端到端回归测试尚未补；RG-A7/RG-M5 覆盖有限；RG-C3 AVFoundation owned-vs-unrelated 通知测试依赖真机 TCC；`vp-store` schema concurrent-open 偶发 `database is locked`；live provider/72h soak/Scenario 8 live GUI/完整 release preflight/DMG/Developer ID；CUSTOS root 新签名/回执/rotation/challenge 未重新 VM drill；Presence 真机 smoke；剩余 MEDIUM/LOW。
+
+
+---
+
+## 十三、第七轮修复（2026-12-26）
+
+- **Store/ops（ADR-0337）**：进程内 Store open/migration 串行化 + SQLite busy timeout 30s，12 线程 × 12 轮 open stress test；RG-M3 remote-import ownership 获取/替换与 RG-M6 并发 drainer claim/release 回归测试补齐。
+- **Runtime（ADR-0338）**：并行准入应用 Verifier 限制、experimental consent、CUSTOS safe-mode containment、contract mutation delta 检查（只读 shell 仍可并行，变更 shell 回退串行）；取消时先触发 batch preemption 再 join 未完成任务，之后才 effect/journal cleanup。
+- **Store（ADR-0340）**：更多关键 stored-JSON mapper fail-closed；bundle import 增加 template/event/project 校验与 event 数量/字节上限；manifest refresh 纳入 claim mutations。
+- **Providers/tooling（ADR-0341）**：remote ledger 完成记录持久化成功后才清 in-flight marker；ACP accepted-response body draining 有界；PDF/Office in-process parser 并发限制为每类 2 slot。
+- **质量治理（ADR-0343）**：`process_supervisor.rs`、`computer.rs`、`tooling/lsp.rs` 拆为薄 parent + 子模块（全部 <3,000 行）并从 governance allowlist 移除；修复移动后测试模块 wrapper 与 `safety_suite.rs`。
+- **未完成**：live CUSTOS challenge RPC 接线（缺可信 daemon 公钥发布路径，保留 ADR-0329 待办）；Swift notification seam/AppModel polish（agent 拒绝摄像头相关工作）。
+- **验证**：Rust **5,493 passed / 0 failed / 6 ignored**；Swift 维持 **846 passed**（698 app + 10 browser + 138 computer helper）；fmt/clippy 全绿。
