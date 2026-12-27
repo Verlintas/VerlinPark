@@ -1644,6 +1644,21 @@ fn rollback_imported_session_rows(
     validate_storage_id("project", project_id)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+    let session: Option<(String, String)> = tx
+        .query_row(
+            "SELECT project_id, status FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((owner, status)) = session else {
+        return Ok(());
+    };
+    if owner != project_id || status != "imported" {
+        anyhow::bail!(
+            "refusing to roll back a session that is not an archive of the specified project"
+        );
+    }
     let artifact_paths: Vec<String> = {
         let mut stmt =
             tx.prepare("SELECT path FROM artifacts WHERE session_id = ?1 AND path IS NOT NULL")?;
@@ -1658,7 +1673,12 @@ fn rollback_imported_session_rows(
         )?;
     }
     tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
-    if project_was_new {
+    let has_other_sessions = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id = ?1)",
+        params![project_id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if project_was_new && !has_other_sessions {
         let project_tables = tables_with_column(&tx, "project_id")?;
         for table in &project_tables {
             tx.execute(

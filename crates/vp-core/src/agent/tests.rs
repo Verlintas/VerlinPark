@@ -23258,6 +23258,15 @@ async fn remote_integration_status_reports_counts_and_retained_refs() {
         .await
         .unwrap();
     engine
+        .set_merge_queue_verification(
+            &merged.id,
+            Some(true),
+            Some("approved by verifier".into()),
+            Some("local only".into()),
+        )
+        .await
+        .unwrap();
+    engine
         .update_merge_queue_entry(&merged.id, "merged", Some("ok".into()))
         .await
         .unwrap();
@@ -23282,15 +23291,6 @@ async fn remote_integration_status_reports_counts_and_retained_refs() {
         .unwrap();
     engine
         .update_merge_queue_entry(&conflict.id, "conflict", Some("conflict".into()))
-        .await
-        .unwrap();
-    engine
-        .set_merge_queue_verification(
-            &merged.id,
-            Some(true),
-            Some("approved by verifier".into()),
-            Some("local only".into()),
-        )
         .await
         .unwrap();
     let status = engine

@@ -19,8 +19,8 @@ struct CustosReceiptsCard: View {
             header
             CustosSetupNotice(
                 icon: "lock.doc",
-                title: "Read-only receipt evidence",
-                text: "This card only reads custos.receipts.status, "
+                title: L10n.t("Read-only receipt evidence"),
+                text: L10n.t("This card only reads custos.receipts.status, ")
                     + "custos.receipts.list, and custos.receipts.imported.list. It never "
                     + "reconciles, prunes, erases, compacts, imports, or exports. SQLite "
                     + "stays authoritative; the local hash chain is unsigned and not "
@@ -73,8 +73,8 @@ struct CustosReceiptsCard: View {
                 .foregroundStyle(VPTheme.accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                SectionLabel(title: "CUSTOS receipts")
-                Text("Local evidence mirror")
+                SectionLabel(title: L10n.t("CUSTOS receipts"))
+                Text(L10n.t("Local evidence mirror"))
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Text("Daemon-wide · read-only inspection")
                     .font(.system(size: 8, design: .monospaced))
@@ -112,7 +112,7 @@ struct CustosReceiptsCard: View {
                 "Refresh custos.receipts.status, custos.receipts.list, and "
                     + "custos.receipts.imported.list; nothing is mutated"
             )
-            .accessibilityLabel("Refresh CUSTOS receipt status")
+            .accessibilityLabel(L10n.t("Refresh CUSTOS receipt status"))
         }
     }
 
@@ -126,14 +126,14 @@ struct CustosReceiptsCard: View {
         } else if isBusy {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Loading the daemon receipt-mirror status…")
+                Text(L10n.t("Loading the daemon receipt-mirror status…"))
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(VPTheme.textSecondary)
             }
         } else if let error = model.custosReceiptsStatusError {
             CustosSetupNotice(
                 icon: "xmark.octagon.fill",
-                title: "Receipt mirror unavailable",
+                title: L10n.t("Receipt mirror unavailable"),
                 text: error.displayText,
                 tint: VPTheme.warning
             )
@@ -146,7 +146,7 @@ struct CustosReceiptsCard: View {
             .foregroundStyle(VPTheme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
         } else {
-            Text("No receipt mirror status is loaded. Refresh to ask the daemon.")
+            Text(L10n.t("No receipt mirror status is loaded. Refresh to ask the daemon."))
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(VPTheme.textSecondary)
         }
@@ -228,7 +228,7 @@ struct CustosReceiptsCard: View {
     private var receiptsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("RECENT RECEIPTS")
+                Text(L10n.t("RECENT RECEIPTS"))
                     .font(.system(size: 7, weight: .semibold, design: .monospaced))
                     .tracking(0.7)
                     .foregroundStyle(VPTheme.textTertiary)
@@ -243,7 +243,7 @@ struct CustosReceiptsCard: View {
             if let error = model.custosReceiptsListError {
                 CustosSetupNotice(
                     icon: "exclamationmark.triangle.fill",
-                    title: "Receipt list unavailable",
+                    title: L10n.t("Receipt list unavailable"),
                     text: error.displayText,
                     tint: VPTheme.warning
                 )
@@ -325,7 +325,7 @@ struct CustosReceiptsCard: View {
             if let error = model.custosImportedBundlesError {
                 CustosSetupNotice(
                     icon: "exclamationmark.triangle.fill",
-                    title: "Imported bundle list unavailable",
+                    title: L10n.t("Imported bundle list unavailable"),
                     text: error.displayText,
                     tint: VPTheme.warning
                 )
@@ -414,7 +414,7 @@ struct CustosReceiptsCard: View {
             .frame(maxWidth: 380)
             .disabled(isBusy)
             .help("Filter the newest receipt window by status; this reloads the list only.")
-            .accessibilityLabel("Receipt status filter")
+            .accessibilityLabel(L10n.t("Receipt status filter"))
 
             Picker(
                 "Window",
@@ -436,7 +436,7 @@ struct CustosReceiptsCard: View {
             .help(
                 "Newest receipt window, 20–200 rows. The RPC has no offset paging, so older rows stay in the CLI."
             )
-            .accessibilityLabel("Receipt window size")
+            .accessibilityLabel(L10n.t("Receipt window size"))
         }
     }
 
@@ -464,7 +464,7 @@ struct CustosReceiptsCard: View {
             Button {
                 Task { await model.reloadCustosReceipts() }
             } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+                Label(L10n.t("Refresh"), systemImage: "arrow.clockwise")
                     .font(.system(size: 9, weight: .medium))
             }
             .buttonStyle(.bordered)
@@ -721,7 +721,7 @@ private struct CustosReceiptDetailSheet: View {
                 .foregroundStyle(VPTheme.accent)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 4) {
-                SectionLabel(title: "CUSTOS receipt")
+                SectionLabel(title: L10n.t("CUSTOS receipt"))
                 HStack(spacing: 7) {
                     Text(receipt.actionLabel)
                         .font(.system(size: 18, weight: .semibold, design: .rounded))
@@ -747,7 +747,7 @@ private struct CustosReceiptDetailSheet: View {
                     .textSelection(.enabled)
             }
             Spacer(minLength: 4)
-            Button("Close") { dismiss() }
+            Button(L10n.t("Close")) { dismiss() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
         }

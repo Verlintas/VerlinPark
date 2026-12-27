@@ -4,6 +4,7 @@
 //! privileged command goes through `RealRunner` and every ownership change
 //! through `RealOwnership`. `verify` and `uninstall` are explicit.
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -57,6 +58,7 @@ fn run() -> Result<(), String> {
         "key-history" => key_history_command(args),
         "revoke-role-key" => revoke_role_key_command(args),
         "revoke-install-key" => revoke_install_key_command(args),
+        "enroll-daemon-key" => enroll_daemon_key_command(args),
         "uninstall" => uninstall_command(args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -479,6 +481,35 @@ fn revoke_install_key_command(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn enroll_daemon_key_command(mut args: Vec<String>) -> Result<(), String> {
+    let json = take_switch(&mut args, "--json");
+    let replace = take_switch(&mut args, "--replace");
+    let yes = take_switch(&mut args, "--yes");
+    if replace && !yes {
+        return Err("replacing an enrolled daemon key requires --yes".to_string());
+    }
+    let source = take_value(&mut args, "--pubkey")
+        .ok_or_else(|| "enroll-daemon-key requires --pubkey PATH".to_string())?;
+    let (layout, _locations) = parse_common(&mut args)?;
+    reject_leftovers(&args)?;
+    let bytes = fs::read(&source).map_err(|error| format!("read daemon public key: {error}"))?;
+    let public_key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "daemon public key must be exactly 32 raw bytes".to_string())?;
+    let destination = layout.published_daemon_challenge_key();
+    vp_custos_root::enroll_daemon_key(&destination, &public_key, replace)
+        .map_err(|error| error.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"enrolled": true, "path": destination, "bytes": 32})
+        );
+    } else {
+        println!("enrolled daemon challenge key: {}", destination.display());
+    }
+    Ok(())
+}
+
 fn parse_role(text: &str) -> Result<Role, String> {
     Role::ALL
         .into_iter()
@@ -565,7 +596,8 @@ fn print_help() {
            rotate-install-key --yes [--grace-secs N] [--json] [paths...]\n\
            key-history [--json] [paths...]\n\
            revoke-role-key --role R --key-id ID --yes [--json] [paths...]\n\
-           revoke-install-key --key-id ID --yes [--json] [paths...]\n\
+            revoke-install-key --key-id ID --yes [--json] [paths...]\n\
+            enroll-daemon-key --pubkey PATH [--replace --yes] [--json] [paths...]\n\
            uninstall --yes [--purge] [--purge-users] [paths...]\n\
          \n\
          install refuses without exactly one of --dry-run or --yes. --dry-run runs\n\

@@ -276,6 +276,8 @@ mod custos_session_action_rpc_tests {
                     now_unix() + 60,
                 ),
                 intent: None,
+                challenge: None,
+                challenge_response: None,
             }
         }
     }

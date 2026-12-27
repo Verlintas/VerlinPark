@@ -1,5 +1,7 @@
 use serde_json::json;
 
+pub(crate) mod custos_challenge;
+
 use vp_protocol::claim::{
     ClaimArchiveParams, ClaimCheckParams, ClaimConflictsParams, ClaimCreateParams,
     ClaimHistoryParams, ClaimListParams, ClaimSupersedeParams, ClaimVerifyParams,
@@ -407,6 +409,7 @@ fn should_record_project_manifest(method: &str, response: &RpcResponse) -> bool 
             | "approval.template.update"
             | "approval.template.delete"
             | "approval.template.from_approval"
+            | "team.template.replay"
     ) {
         return true;
     }

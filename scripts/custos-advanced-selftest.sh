@@ -7,7 +7,7 @@
 # and uninstalls. No network, no LLM, no Apple signing.
 #
 # Usage:
-#   sudo ./scripts/custos-advanced-selftest.sh [--purge-users] [--skip-build] [--keep-installed]
+#   sudo ./scripts/custos-advanced-selftest.sh [--purge-users] [--skip-build] [--keep-installed] [--daemon-challenge-pubkey PATH]
 #
 # --skip-build uses prebuilt target/release/custos-* binaries (copy them from a
 # matching macOS host when the VM has no Rust toolchain). --keep-installed
@@ -63,11 +63,13 @@ fi
 PURGE_USERS=0
 SKIP_BUILD="${CUSTOS_SKIP_BUILD:-0}"
 KEEP_INSTALLED=0
+DAEMON_CHALLENGE_PUBKEY="${CUSTOS_DAEMON_CHALLENGE_PUBKEY:-}"
 for arg in "$@"; do
   case "$arg" in
     --purge-users) PURGE_USERS=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --keep-installed) KEEP_INSTALLED=1 ;;
+    --daemon-challenge-pubkey=*) DAEMON_CHALLENGE_PUBKEY="${arg#*=}" ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -267,6 +269,17 @@ for binary in custos-install custos-monitor custos-executor custos-role; do
 done
 assert_absent "$ROOT_DIR/public/advanced.json"
 assert_absent "$ROOT_DIR/public/observations/advanced.json"
+
+if [ -n "$DAEMON_CHALLENGE_PUBKEY" ]; then
+  echo "== enroll daemon challenge key"
+  [ -f "$DAEMON_CHALLENGE_PUBKEY" ] || fail "daemon challenge public key is missing"
+  "$ROOT_DIR/bin/custos-install" enroll-daemon-key --pubkey "$DAEMON_CHALLENGE_PUBKEY" \
+    --root "$ROOT_DIR" --launch-daemons "$LAUNCH_DIR" --role-state-root "$ROLE_ROOT" \
+    > "$EVIDENCE/daemon-challenge-enrollment.out" 2>&1 \
+    || { cat "$EVIDENCE/daemon-challenge-enrollment.out"; fail "daemon challenge key enrollment failed"; }
+  assert_file "$ROOT_DIR/public/keys/daemon-challenge.pub" "root wheel 444"
+  pass
+fi
 
 echo "== install verify before SELFTEST-01"
 "$ROOT_DIR/bin/custos-install" verify --root "$ROOT_DIR" \

@@ -103,6 +103,11 @@ impl RootLayout {
         self.public_keys_dir().join("key-history.json")
     }
 
+    /// Explicitly operator-enrolled daemon challenge verification key.
+    pub fn published_daemon_challenge_key(&self) -> PathBuf {
+        self.public_keys_dir().join("daemon-challenge.pub")
+    }
+
     pub fn published_role_key(&self, role: crate::intent::Role) -> PathBuf {
         self.public_keys_dir()
             .join(format!("{}.pub", role.as_str()))

@@ -81,7 +81,8 @@ pub use audit::{
 };
 pub use challenge::{
     ChallengeError, ChallengeReplay, DaemonChallenge, RootResponseReceipt, challenge_hash,
-    issue_challenge, issue_root_receipt, verify_challenge, verify_root_receipt,
+    enroll_daemon_key, issue_challenge, issue_root_receipt, read_enrolled_daemon_key,
+    verify_challenge, verify_root_receipt,
 };
 pub use daemon_client::{
     ActionClientError, DaemonTransport, HttpRequest, HttpResponse, TcpDaemonTransport,

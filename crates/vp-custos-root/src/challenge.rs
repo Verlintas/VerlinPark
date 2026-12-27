@@ -3,11 +3,14 @@
 //! Cryptographic challenge and root-response receipt helpers.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::canonical::{canonical_json, sha256_hex};
@@ -18,35 +21,13 @@ pub const ROOT_RECEIPT_SCHEMA: &str = "verlinpark.custos_root_response_receipt/v
 const CHALLENGE_DOMAIN: &[u8] = b"VP-CUSTOS-DAEMON-CHALLENGE-V1\0";
 const ROOT_RECEIPT_DOMAIN: &[u8] = b"VP-CUSTOS-ROOT-RESPONSE-RECEIPT-V1\0";
 pub const MAX_CHALLENGE_TTL_SECS: i64 = 120;
+pub const DAEMON_CHALLENGE_KEY_RELATIVE: &str = "keys/daemon-challenge.pub";
 const MAX_NONCE_CHARS: usize = 256;
 const MAX_DIGEST_CHARS: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonChallenge {
-    pub schema: String,
-    pub nonce: String,
-    pub action_id: String,
-    pub target_hash: String,
-    pub intent_digest: String,
-    pub expires_at_unix: i64,
-    pub daemon_key_id: String,
-    pub signature: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RootResponseReceipt {
-    pub schema: String,
-    pub challenge_hash: String,
-    pub action_id: String,
-    pub target_hash: String,
-    pub intent_digest: String,
-    pub receipt_hash: String,
-    pub expires_at_unix: i64,
-    pub root_key_id: String,
-    pub signature: String,
-}
+pub use vp_protocol::custos::{
+    CustosDaemonChallenge as DaemonChallenge, CustosRootChallengeResponse as RootResponseReceipt,
+};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ChallengeError {
@@ -64,6 +45,63 @@ pub enum ChallengeError {
     Binding,
     #[error("challenge encoding failed: {0}")]
     Encoding(String),
+    #[error("daemon challenge key is missing or malformed")]
+    KeyFile,
+    #[error("daemon challenge key path is unsafe")]
+    KeyPath,
+}
+
+pub fn read_enrolled_daemon_key(
+    path: &Path,
+    expected_uid: Option<u32>,
+) -> Result<[u8; 32], ChallengeError> {
+    let link = fs::symlink_metadata(path).map_err(|_| ChallengeError::KeyFile)?;
+    let metadata = fs::metadata(path).map_err(|_| ChallengeError::KeyFile)?;
+    if !link.file_type().is_file() || link.file_type().is_symlink() || metadata.len() != 32 {
+        return Err(ChallengeError::KeyFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if expected_uid.is_some_and(|uid| metadata.uid() != uid) || metadata.mode() & 0o022 != 0 {
+            return Err(ChallengeError::KeyFile);
+        }
+    }
+    fs::read(path)
+        .map_err(|_| ChallengeError::KeyFile)?
+        .try_into()
+        .map_err(|_| ChallengeError::KeyFile)
+}
+
+pub fn enroll_daemon_key(
+    path: &Path,
+    public_key: &[u8; 32],
+    replace_existing: bool,
+) -> Result<(), ChallengeError> {
+    let parent = path.parent().ok_or(ChallengeError::KeyPath)?;
+    fs::create_dir_all(parent).map_err(|_| ChallengeError::KeyFile)?;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(ChallengeError::KeyPath);
+        }
+        if !replace_existing {
+            return Err(ChallengeError::KeyFile);
+        }
+    }
+    let tmp = parent.join(format!(".daemon-challenge.pub.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(&tmp)
+        .map_err(|_| ChallengeError::KeyFile)?;
+    use std::io::Write as _;
+    file.write_all(public_key)
+        .map_err(|_| ChallengeError::KeyFile)?;
+    file.sync_all().map_err(|_| ChallengeError::KeyFile)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))
+        .map_err(|_| ChallengeError::KeyFile)?;
+    fs::rename(tmp, path).map_err(|_| ChallengeError::KeyFile)
 }
 
 fn signed_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, ChallengeError> {
@@ -254,6 +292,8 @@ fn validate_challenge_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
 
     fn keys() -> (MarkerKey, MarkerKey) {
         (
@@ -326,6 +366,30 @@ mod tests {
                 100
             ),
             Err(ChallengeError::Binding)
+        );
+    }
+
+    #[test]
+    fn enrolled_key_is_explicit_and_validated() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("public/daemon-challenge.pub");
+        let key = [17u8; 32];
+        enroll_daemon_key(&path, &key, false).unwrap();
+        assert_eq!(read_enrolled_daemon_key(&path, None).unwrap(), key);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            enroll_daemon_key(&path, &[18u8; 32], false),
+            Err(ChallengeError::KeyFile)
+        );
+        enroll_daemon_key(&path, &[18u8; 32], true).unwrap();
+        assert_eq!(read_enrolled_daemon_key(&path, None).unwrap(), [18u8; 32]);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            read_enrolled_daemon_key(&path, None),
+            Err(ChallengeError::KeyFile)
         );
     }
 }

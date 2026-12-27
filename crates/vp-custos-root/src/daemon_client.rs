@@ -430,6 +430,8 @@ mod tests {
                 signature: Some("c2ln".into()),
             },
             intent: None,
+            challenge: None,
+            challenge_response: None,
         }
     }
 

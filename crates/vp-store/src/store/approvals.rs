@@ -905,7 +905,6 @@ impl Store {
                AND (?1 IS NULL OR a.session_id = ?1)
                AND (?2 IS NULL OR s.project_id = ?2)
                AND s.status != 'imported'
-               AND s.status != 'imported'
              ORDER BY a.created_at ASC, a.id ASC
              LIMIT 5000"
         ))?;
@@ -973,7 +972,7 @@ impl Store {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {APPROVAL_COLUMNS}, s.project_id FROM approvals a
                  JOIN sessions s ON s.id = a.session_id
-                 WHERE a.status = 'pending'
+                 WHERE a.status = 'pending' AND s.status <> 'imported'
                  ORDER BY a.created_at ASC, a.id ASC
                  LIMIT 5000"
             ))?;
@@ -1015,8 +1014,14 @@ impl Store {
             }
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
-            if let Some((approval, event)) =
-                expire_approval_tx(&tx, &approval.id, "stale", &now_string)?
+            let eligible = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND status <> 'imported')",
+                params![approval.session_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if eligible
+                && let Some((approval, event)) =
+                    expire_approval_tx(&tx, &approval.id, "stale", &now_string)?
             {
                 tx.commit()?;
                 if let Err(error) = self.append_event_mirror(&event) {

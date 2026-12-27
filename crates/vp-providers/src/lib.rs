@@ -199,6 +199,27 @@ pub enum ProviderError {
     Api { status: u16, body: String },
     #[error("provider stream error: {0}")]
     Stream(String),
+    /// The provider filtered the completion content after generation.
+    #[error("provider filtered the completion: {message}")]
+    ContentFiltered {
+        provider: String,
+        reason: String,
+        message: String,
+    },
+    /// The provider refused to complete the request.
+    #[error("provider refused the completion: {message}")]
+    Refused {
+        provider: String,
+        reason: String,
+        message: String,
+    },
+    /// The provider returned a terminal reason that this adapter does not know.
+    #[error("provider returned an unknown completion reason: {message}")]
+    UnknownCompletion {
+        provider: String,
+        reason: String,
+        message: String,
+    },
     #[error("provider response parse error: {0}")]
     Parse(String),
     #[error("provider does not support this request: {0}")]

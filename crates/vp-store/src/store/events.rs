@@ -47,10 +47,10 @@ impl Store {
     pub(super) fn append_event_mirror(&self, event: &Event) -> Result<()> {
         validate_storage_id("session", &event.session_id)?;
         let dir = self.data_dir.join("sessions").join(&event.session_id);
-        paths::ensure_private_dir(&dir)?;
         let path = dir.join("events.jsonl");
         let marker = dir.join("events.jsonl.error");
         let result = (|| -> Result<()> {
+            paths::ensure_private_dir(&dir)?;
             let mut line = serde_json::to_vec(event)?;
             line.push(b'\n');
             let _guard = self
@@ -81,7 +81,7 @@ impl Store {
                 }
             }
             Err(error) => {
-                self.record_event_mirror_failure(&dir, &marker, event, error);
+                self.record_event_mirror_failure(&marker, event, error);
             }
         }
         result
@@ -90,13 +90,7 @@ impl Store {
     /// Persist a bounded marker file next to the mirror when a mirror append
     /// fails after the SQLite commit (ST-13). `server.doctor` surfaces it so
     /// recovery does not silently depend on an incomplete mirror.
-    fn record_event_mirror_failure(
-        &self,
-        dir: &Path,
-        marker: &Path,
-        event: &Event,
-        error: &anyhow::Error,
-    ) {
+    fn record_event_mirror_failure(&self, marker: &Path, event: &Event, error: &anyhow::Error) {
         let payload = serde_json::json!({
             "session_id": event.session_id,
             "seq": event.seq,
@@ -106,12 +100,7 @@ impl Store {
         });
         let write = serde_json::to_vec(&payload)
             .map_err(anyhow::Error::from)
-            .and_then(|encoded| {
-                paths::ensure_private_dir(dir)?;
-                std::fs::write(marker, encoded)?;
-                paths::ensure_private_file(marker)?;
-                Ok(())
-            });
+            .and_then(|encoded| write_atomic_private_file(marker, &encoded, "error"));
         if let Err(marker_error) = write {
             tracing::error!(
                 %marker_error,
@@ -163,7 +152,7 @@ impl Store {
         // allowed, but duplicates/out-of-order rows are corrupt input.
         let mut previous_seq = 0u64;
         for event in events {
-            if event.seq == 0 || event.seq <= previous_seq {
+            if event.seq == 0 || event.seq <= previous_seq || i64::try_from(event.seq).is_err() {
                 return Err(anyhow!(
                     "events for session {session_id} must have strictly increasing non-zero seq values (found {} after {previous_seq})",
                     event.seq
@@ -988,6 +977,10 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<SearchHit>> {
         let limit = limit.clamp(1, 500);
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
         // ST-22: merge FTS and substring/LIKE hits instead of returning early
         // on the first ASCII FTS hit. An ASCII query can match one message via
         // its FTS token and another only as a mid-token substring; both must be
@@ -1009,13 +1002,7 @@ impl Store {
                 merged.push(hit);
             }
         }
-        merged.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| left.source.cmp(&right.source))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        merged.sort_by(compare_search_hits);
         merged.truncate(limit as usize);
         Ok(merged)
     }
@@ -1039,7 +1026,7 @@ impl Store {
              JOIN sessions s ON s.id = m.session_id
              WHERE messages_fts MATCH ?1
                AND (?2 IS NULL OR s.project_id = ?2)
-             ORDER BY m.created_at DESC LIMIT ?3",
+             ORDER BY m.created_at DESC, m.id ASC LIMIT ?3",
         )?;
         let messages = message_stmt.query_map(params![fts, project_id, limit], |row| {
             let content: String = row.get(5)?;
@@ -1067,7 +1054,7 @@ impl Store {
              JOIN sessions s ON s.id = e.session_id
              WHERE events_fts MATCH ?1
                AND (?2 IS NULL OR s.project_id = ?2)
-             ORDER BY e.created_at DESC LIMIT ?3",
+             ORDER BY e.created_at DESC, e.session_id || ':' || e.seq ASC LIMIT ?3",
         )?;
         let events = event_stmt.query_map(params![fts, project_id, limit], |row| {
             let payload: String = row.get(4)?;
@@ -1090,7 +1077,7 @@ impl Store {
             hits.push(hit?);
         }
 
-        hits.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        hits.sort_by(compare_search_hits);
         hits.truncate(limit as usize);
         Ok(hits)
     }
@@ -1112,7 +1099,7 @@ impl Store {
              FROM messages m JOIN sessions s ON s.id = m.session_id
              WHERE m.content LIKE ?1 ESCAPE '\\'
                AND (?2 IS NULL OR s.project_id = ?2)
-             ORDER BY m.created_at DESC LIMIT ?3",
+             ORDER BY m.created_at DESC, m.id ASC LIMIT ?3",
         )?;
         let messages = message_stmt.query_map(params![pattern, project_id, limit], |row| {
             let content: String = row.get(5)?;
@@ -1138,7 +1125,7 @@ impl Store {
              FROM events e JOIN sessions s ON s.id = e.session_id
              WHERE e.payload LIKE ?1 ESCAPE '\\'
                AND (?2 IS NULL OR s.project_id = ?2)
-             ORDER BY e.created_at DESC LIMIT ?3",
+             ORDER BY e.created_at DESC, e.session_id || ':' || e.seq ASC LIMIT ?3",
         )?;
         let events = event_stmt.query_map(params![pattern, project_id, limit], |row| {
             let payload: String = row.get(4)?;
@@ -1161,7 +1148,7 @@ impl Store {
             hits.push(hit?);
         }
 
-        hits.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        hits.sort_by(compare_search_hits);
         hits.truncate(limit as usize);
         Ok(hits)
     }
@@ -1276,6 +1263,14 @@ impl Store {
         )?;
         Ok(count > 0)
     }
+}
+
+fn compare_search_hits(left: &SearchHit, right: &SearchHit) -> std::cmp::Ordering {
+    right
+        .created_at
+        .cmp(&left.created_at)
+        .then_with(|| left.source.cmp(&right.source))
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 /// Write a mirror replacement through a private temp file + atomic rename.

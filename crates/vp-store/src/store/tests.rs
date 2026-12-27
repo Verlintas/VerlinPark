@@ -1041,6 +1041,24 @@ fn searches_messages_with_fts_prefix_and_like_fallback() {
             None,
         )
         .unwrap();
+    store
+        .append_message(
+            &session.id,
+            "user",
+            "param settings are available",
+            &serde_json::json!([]),
+            None,
+        )
+        .unwrap();
+    store
+        .append_message(
+            &session.id,
+            "user",
+            "xparamx is only a substring match",
+            &serde_json::json!([]),
+            None,
+        )
+        .unwrap();
 
     let prefix = store.search("hyper", Some(&project.id), 10).unwrap();
     assert_eq!(prefix.len(), 1);
@@ -1049,8 +1067,18 @@ fn searches_messages_with_fts_prefix_and_like_fallback() {
     // No FTS token starts with "param"; the LIKE fallback still finds the
     // substring inside "hyperparameterization".
     let substring = store.search("param", Some(&project.id), 10).unwrap();
-    assert_eq!(substring.len(), 1);
-    assert!(substring[0].snippet.contains("hyperparameterization"));
+    assert_eq!(substring.len(), 3);
+    assert!(
+        substring
+            .iter()
+            .any(|hit| hit.snippet.contains("hyperparameterization"))
+    );
+    assert!(
+        substring
+            .iter()
+            .any(|hit| hit.snippet.contains("param settings"))
+    );
+    assert!(substring.iter().any(|hit| hit.snippet.contains("xparamx")));
 
     store
         .append_message(

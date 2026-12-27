@@ -17,15 +17,10 @@ const MAX_SOURCE_LINES: usize = 3_000;
 /// line count; growth fails the governance tests until the file is split.
 const GRANDFATHERED: &[(&str, usize)] = &[
     ("crates/vp-cli/src/cli.rs", 4838),
-    ("crates/vp-core/src/agent.rs", 5000),
     ("crates/vp-core/src/custos_action.rs", 3415),
-    ("crates/vp-core/src/diagnosis.rs", 4274),
-    ("crates/vp-core/src/tooling/code.rs", 3904),
     ("crates/vp-core/src/tooling/office.rs", 3906),
     ("crates/vp-core/src/tooling/project.rs", 3333),
-    ("crates/vp-protocol/src/custos.rs", 3798),
     ("crates/vp-protocol/src/types.rs", 28822),
-    ("crates/vp-store/src/store.rs", 7500),
 ];
 
 fn workspace_root() -> PathBuf {

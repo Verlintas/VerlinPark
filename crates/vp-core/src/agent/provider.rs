@@ -83,6 +83,9 @@ pub(super) fn stream_error_retryable(error: &ProviderError) -> bool {
         | ProviderError::Parse(_)
         | ProviderError::Unsupported(_)
         | ProviderError::Limit(_)
+        | ProviderError::ContentFiltered { .. }
+        | ProviderError::Refused { .. }
+        | ProviderError::UnknownCompletion { .. }
         | ProviderError::OutputTruncated { .. }
         | ProviderError::Preempted { .. } => false,
     }

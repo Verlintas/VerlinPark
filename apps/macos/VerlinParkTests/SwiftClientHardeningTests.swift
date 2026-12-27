@@ -21,6 +21,23 @@ final class SwiftClientHardeningTests: XCTestCase {
         XCTAssertEqual(L10n.format("%lld ENROLLED", language: .simplifiedChinese, 2), "已录入 2 个")
     }
 
+    func testLocalizationResourcesContainCustosReceiptAndPolicySurfaceKeys() {
+        let keys = [
+            "CUSTOS receipts", "CUSTOS receipt", "CUSTOS admission",
+            "Local evidence mirror", "Read-only receipt evidence",
+            "Refresh CUSTOS receipt status", "Refresh CUSTOS status",
+            "Receipt status filter", "Receipt window size",
+            "Receipt mirror unavailable", "Receipt list unavailable",
+            "Imported bundle list unavailable", "PROJECT POLICY",
+            "READ-ONLY GATE MATRIX", "High-value project",
+            "Save CUSTOS policy", "Unsaved changes", "No policy changes",
+        ]
+        for key in keys {
+            XCTAssertEqual(L10n.t(key, language: .english), key)
+            XCTAssertNotEqual(L10n.t(key, language: .simplifiedChinese), key, key)
+        }
+    }
+
     @MainActor
     func testDaemonEnvironmentKeepsOnlyExplicitRuntimeAndProviderSettings() {
         let filtered = DaemonController.daemonEnvironment(from: [

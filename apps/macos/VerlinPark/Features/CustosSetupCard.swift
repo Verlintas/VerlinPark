@@ -58,11 +58,11 @@ struct CustosPolicyCard: View {
                 .foregroundStyle(VPTheme.accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                SectionLabel(title: "CUSTOS admission")
+                SectionLabel(title: L10n.t("CUSTOS admission"))
                 Text(project.name)
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .lineLimit(1)
-                Text("Observer / Advanced project setup")
+                Text(L10n.t("Observer / Advanced project setup"))
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundStyle(VPTheme.textTertiary)
                     .lineLimit(1)
@@ -81,7 +81,7 @@ struct CustosPolicyCard: View {
             .controlSize(.small)
             .disabled(model.custosStatusBusy || model.custosSaveBusy)
             .help("Refresh project.custos.status without changing the policy.")
-            .accessibilityLabel("Refresh CUSTOS status")
+            .accessibilityLabel(L10n.t("Refresh CUSTOS status"))
             if let status {
                 CustosTierBadge(status: status)
             }
@@ -114,7 +114,7 @@ struct CustosPolicyCard: View {
     private func daemonWarnings(_ status: ProjectCustosStatusView) -> some View {
         if !status.warnings.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
-                Text("DAEMON WARNINGS")
+                Text(L10n.t("DAEMON WARNINGS"))
                     .font(.system(size: 7, weight: .semibold, design: .monospaced))
                     .foregroundStyle(VPTheme.textTertiary)
                 ForEach(Array(status.warnings.prefix(6).enumerated()), id: \.offset) { _, warning in
@@ -186,19 +186,22 @@ private struct CustosTierSummary: View {
                 metric("Observer acknowledgement", status.observerAcknowledgementLabel)
             }
             if let policy = status.policy {
-                Text("High-value project: \(policy.highValue ? "yes" : "no")")
+                Text(L10n.format("High-value project: %@", policy.highValue ? L10n.t("yes") : L10n.t("no")))
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(policy.highValue ? VPTheme.warning : .secondary)
                 if policy.highValue {
                     Text(
-                        "High-value work always requires Advanced. An Observer acknowledgement cannot satisfy it."
+                        L10n
+                            .t(
+                                "High-value work always requires Advanced. An Observer acknowledgement cannot satisfy it."
+                            )
                     )
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(VPTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text("The daemon did not report a project policy; editing is disabled.")
+                Text(L10n.t("The daemon did not report a project policy; editing is disabled."))
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(VPTheme.warning)
             }
@@ -238,7 +241,7 @@ private struct CustosPolicyEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("PROJECT POLICY")
+                Text(L10n.t("PROJECT POLICY"))
                     .font(.system(size: 7, weight: .semibold, design: .monospaced))
                     .tracking(0.7)
                     .foregroundStyle(VPTheme.textTertiary)
@@ -253,13 +256,13 @@ private struct CustosPolicyEditor: View {
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(VPTheme.warning)
             } else {
-                Toggle("High-value project", isOn: draftBinding(\.highValue))
+                Toggle(L10n.t("High-value project"), isOn: draftBinding(\.highValue))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .help(
                         "High-value projects always require CUSTOS Advanced. Observer acknowledgement cannot allow them."
                     )
-                Text("High-value work cannot be admitted by an Observer acknowledgement.")
+                Text(L10n.t("High-value work cannot be admitted by an Observer acknowledgement."))
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -281,7 +284,7 @@ private struct CustosPolicyEditor: View {
                 Divider().opacity(0.2)
 
                 Toggle(
-                    "I acknowledge that Observer cannot contain or recover this work",
+                    L10n.t("I acknowledge that Observer cannot contain or recover this work"),
                     isOn: draftBinding(\.observerUnattendedAck)
                 )
                 .toggleStyle(.switch)
@@ -324,8 +327,8 @@ private struct CustosPolicyEditor: View {
                 HStack(spacing: 8) {
                     Text(
                         model.custosDraft.hasChanges
-                            ? "Unsaved changes"
-                            : "No policy changes"
+                            ? L10n.t("Unsaved changes")
+                            : L10n.t("No policy changes")
                     )
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(
@@ -334,7 +337,7 @@ private struct CustosPolicyEditor: View {
                             : VPTheme.textTertiary
                     )
                     Spacer()
-                    Button("Save CUSTOS policy") {
+                    Button(L10n.t("Save CUSTOS policy")) {
                         Task { await model.saveCustosPolicy() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -375,7 +378,7 @@ private struct CustosGateMatrixView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("READ-ONLY GATE MATRIX")
+                Text(L10n.t("READ-ONLY GATE MATRIX"))
                     .font(.system(size: 7, weight: .semibold, design: .monospaced))
                     .tracking(0.7)
                     .foregroundStyle(VPTheme.textTertiary)

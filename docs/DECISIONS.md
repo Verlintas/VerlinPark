@@ -347,6 +347,11 @@
 | [0340](adr/0340-store-mappers-templates-backup.md) | Additional critical stored-JSON mappers fail closed; bundle import template/event/project checks and event caps; manifest refresh includes claim mutations | Accepted (2026-12-26) | Persistence/Store |
 | [0341](adr/0341-provider-remote-media-leftovers5.md) | Remote ledger persists completion before releasing in-flight; ACP accepted-response body draining bounded; in-process PDF/Office parser concurrency capped at two per family | Accepted (2026-12-26) | Providers/Remote/Tooling |
 | [0343](adr/0343-more-core-monolith-splits.md) | Split `process_supervisor`, `computer`, and `tooling/lsp` into thin parents + governed child modules; removed three allowlist entries | Accepted (2026-12-26) | Code Quality/Governance |
+| [0344](adr/0344-custos-daemon-challenge-rpc.md) | CUSTOS daemon generates/loads 0600 Ed25519 challenge key and publishes pubkey; root `custos-install enroll-daemon-key` enrollment/replace; protocol optional challenge/challenge_response fields; live two-step action RPC integration remains documented follow-up | Accepted (2026-12-28) | CUSTOS/Security |
+| [0345](adr/0345-swift-appmodel-localization-round2.md) | AppModel reduced to ~11.9k lines via Approvals/Workspace/Claims extensions; CUSTOS receipt/policy strings localized EN/ZH; accessibility labels + resource lookup tests | Accepted (2026-12-28) | macOS Client/Localization |
+| [0346](adr/0346-more-core-store-monolith-splits.md) | Split `agent.rs`, `diagnosis.rs`, `tooling/code.rs`, and `store.rs` into thin parents + child modules (all <3,000 lines) and removed governance allowlist entries | Accepted (2026-12-28) | Code Quality/Governance |
+| [0347](adr/0347-provider-remote-context-leftovers6.md) | Structured `ContentFiltered`/`Refused`/`UnknownCompletion` provider errors (non-retryable); MCP ack bounded body reader + diagnostics; remaining lifecycle/transport/context items documented | Accepted (2026-12-28) | Providers/Remote |
+| [0348](adr/0348-store-search-backup-edges.md) | Deterministic search ordering/empty-query/FTS+LIKE merge; mirror error marker semantics/atomic writes and rebuild rejection; imported approval/merge rollback/project removal/manifest refresh edge hardening | Accepted (2026-12-28) | Store/Search/Backup |
 
 ---
 

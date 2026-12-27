@@ -101,6 +101,8 @@ async fn run() -> Result<()> {
 async fn run_daemon(data_dir: PathBuf, port: Option<u16>) -> Result<()> {
     paths::ensure_private_dir(&data_dir)?;
     let _lock_file = acquire_instance_lock(&data_dir)?;
+    let _daemon_challenge_public_key =
+        dispatch::custos_challenge::ensure_daemon_challenge_key(&data_dir)?;
 
     let store = Store::open(&data_dir)?;
     match store.reconcile_custos_receipt_mirror() {

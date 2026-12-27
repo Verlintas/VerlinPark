@@ -1819,6 +1819,8 @@ fn apply_action_inner(
         target: target.clone(),
         attestation: attestation.clone(),
         intent: Some(protocol_intent(signed)),
+        challenge: None,
+        challenge_response: None,
     };
     let receipt = call_apply(transport, &discovery, &params, timeout)?;
     validate_receipt(&receipt, signed, target, &target_hash)?;

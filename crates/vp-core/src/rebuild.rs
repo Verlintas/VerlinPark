@@ -791,6 +791,15 @@ struct PreparedSession {
 }
 
 fn read_mirror_events(path: &Path, directory_id: &str) -> Result<Vec<Event>> {
+    let marker = path.with_file_name("events.jsonl.error");
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => anyhow::bail!(
+            "event mirror {} has an unresolved append failure marker",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("checking {}", marker.display())),
+    }
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening event mirror {}", path.display()))?;
     let mut events = Vec::new();

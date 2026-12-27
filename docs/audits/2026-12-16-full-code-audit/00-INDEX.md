@@ -407,3 +407,17 @@
 - **质量治理（ADR-0343）**：`process_supervisor.rs`、`computer.rs`、`tooling/lsp.rs` 拆为薄 parent + 子模块（全部 <3,000 行）并从 governance allowlist 移除；修复移动后测试模块 wrapper 与 `safety_suite.rs`。
 - **未完成**：live CUSTOS challenge RPC 接线（缺可信 daemon 公钥发布路径，保留 ADR-0329 待办）；Swift notification seam/AppModel polish（agent 拒绝摄像头相关工作）。
 - **验证**：Rust **5,493 passed / 0 failed / 6 ignored**；Swift 维持 **846 passed**（698 app + 10 browser + 138 computer helper）；fmt/clippy 全绿。
+
+
+---
+
+## 十四、第八轮修复（2026-12-28）
+
+- **CUSTOS challenge 信任路径（ADR-0344）**：daemon 生成/加载 0600 Ed25519 challenge seed 并发布公钥；root 新增 `custos-install enroll-daemon-key --pubkey PATH`（已有拒绝覆盖，轮换 `--replace --yes`，enrolled key 0444）；`CustosActionApplyParams` 增加向后兼容 `challenge`/`challenge_response` 字段；VM selftest 脚本支持 `--daemon-challenge-pubkey`。**live 两步 RPC 仍未接入 action 执行**（ADR-0344 记录 challenge RPC、root 验签/签名、daemon expiry/binding/root key/replay 校验、restart-safe replay 的后续步骤）。
+- **Swift（ADR-0345）**：`AppModel.swift` 12,841 → 11,947 行，拆出 Approvals/Workspace/Claims extensions；CUSTOS receipt/policy 本地化与 accessibility metadata；资源 lookup 测试；699 app + 10 browser + 138 computer = 847 测试通过。
+- **质量治理（ADR-0346）**：`agent.rs` 4,743 → 2,583 + `agent/budget.rs`；`diagnosis.rs` 4,274 → 1,895 + `diagnosis/scan.rs`/`graph.rs`；`tooling/code.rs` 3,904 → 2,496 + `code/core.rs`；`store.rs` 7,270 → 303 + `split_part1/2/3.rs`；四个模块移出 governance allowlist。
+- **Providers/remote（ADR-0347）**：结构化 `ContentFiltered`/`Refused`/`UnknownCompletion` provider error 且 non-retryable；MCP ack bounded body reader + debug 诊断。
+- **Store/search/backup（ADR-0348）**：确定性搜索排序、空 query、FTS+LIKE 合并测试；mirror error marker 持久/原子写/rebuild 拒绝；imported approval、merge rollback、project removal、manifest refresh 边界。
+- **集成修复**：并行只读 shell 在 contract 存在时仍允许（零 mutation delta）；leader-only 模板校验放宽；事件 mirror 成功 append 清 marker；daemon challenge 测试 chmod 修复；`vp-protocol/custos.rs` 测试移出以满足 3k 治理。
+- **验证**：Rust **5,496 passed / 0 failed / 6 ignored**；Swift **847 passed**（699 app + 10 browser + 138 computer helper）；fmt/clippy/SwiftFormat 全绿。
+- **下一轮**：对第七、八轮提交（`502bf628..HEAD`）做第二次只读回归复查，继续修复循环。

@@ -514,10 +514,15 @@ fn completion_failure(provider_id: &str, reason: &str) -> Option<ProviderError> 
         "content_filter" => "the provider filtered the response content",
         "refusal" => "the provider refused to complete the request",
         _ => {
-            return Some(ProviderError::Stream(format!(
+            let message = format!(
                 "provider `{provider_id}` ended the stream with unrecognized finish_reason \
                  `{reason}`; the completion state is unknown and the turn is not accepted"
-            )));
+            );
+            return Some(ProviderError::UnknownCompletion {
+                provider: provider_id.to_string(),
+                reason: reason.to_string(),
+                message,
+            });
         }
     };
     let message = format!(
@@ -531,8 +536,18 @@ fn completion_failure(provider_id: &str, reason: &str) -> Option<ProviderError> 
             reason: reason.to_string(),
             message,
         })
+    } else if reason == "content_filter" {
+        Some(ProviderError::ContentFiltered {
+            provider: provider_id.to_string(),
+            reason: reason.to_string(),
+            message,
+        })
     } else {
-        Some(ProviderError::Stream(message))
+        Some(ProviderError::Refused {
+            provider: provider_id.to_string(),
+            reason: reason.to_string(),
+            message,
+        })
     }
 }
 
@@ -767,6 +782,9 @@ mod tests {
     fn stream_error_message(events: &[std::result::Result<StreamEvent, ProviderError>]) -> &str {
         match events.iter().find_map(|event| event.as_ref().err()) {
             Some(ProviderError::Stream(message)) => message.as_str(),
+            Some(ProviderError::ContentFiltered { message, .. }) => message.as_str(),
+            Some(ProviderError::Refused { message, .. }) => message.as_str(),
+            Some(ProviderError::UnknownCompletion { message, .. }) => message.as_str(),
             Some(ProviderError::OutputTruncated { message, .. }) => message.as_str(),
             other => panic!("expected a provider stream error, got {other:?}"),
         }
@@ -820,6 +838,10 @@ mod tests {
         let message = stream_error_message(&events);
         assert!(message.contains("content_filter"), "{message}");
         assert!(message.contains("filtered"), "{message}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Err(ProviderError::ContentFiltered { reason, .. }) if reason == "content_filter"
+        )));
     }
 
     #[tokio::test]
@@ -882,6 +904,10 @@ mod tests {
         let message = stream_error_message(&events);
         assert!(message.contains("mystery"), "{message}");
         assert!(message.contains("unrecognized"), "{message}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Err(ProviderError::UnknownCompletion { reason, .. }) if reason == "mystery"
+        )));
     }
 
     #[tokio::test]

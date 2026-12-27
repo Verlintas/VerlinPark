@@ -217,6 +217,8 @@ mod custos_action_rpc_tests {
                 target: target.clone(),
                 attestation,
                 intent: Some(intent),
+                challenge: None,
+                challenge_response: None,
             }
         }
 

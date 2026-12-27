@@ -52,7 +52,7 @@ impl Store {
             "UPDATE merge_queue
              SET remote_test_evidence_id = ?1, remote_test_digest = ?2,
                  remote_test_status = ?3, updated_at = ?4
-             WHERE id = ?5 AND source = 'remote'",
+             WHERE id = ?5 AND source = 'remote' AND status <> 'merged'",
             params![evidence_id, digest, status, now_rfc3339(), entry_id],
         )?;
         if changed == 0 {
@@ -208,7 +208,7 @@ impl Store {
             "UPDATE merge_queue
              SET verifier_approved = ?1, verifier_summary = ?2,
                  environment_caveat = ?3, updated_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND status <> 'merged'",
             params![
                 approved.map(i64::from),
                 summary,
@@ -256,7 +256,7 @@ impl Store {
         let changed = tx.execute(
             "UPDATE merge_queue
              SET status = 'merging', pre_merge_commit = ?1, updated_at = ?2
-             WHERE id = ?3 AND status <> 'merged'",
+             WHERE id = ?3 AND status IN ('queued', 'interrupted', 'failed', 'conflict')",
             params![pre_merge_commit, now_rfc3339(), id],
         )?;
         if changed == 0 {
@@ -649,7 +649,7 @@ impl Store {
         detail: Option<&str>,
     ) -> Result<Option<MergeQueueEntry>> {
         let conn = self.lock()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE merge_queue
              SET status = 'queued', attempt = attempt + 1, commit_hash = ?1,
                  base_commit = ?2, detail = ?3, updated_at = ?4,
@@ -657,6 +657,9 @@ impl Store {
              WHERE id = ?5 AND status IN ('conflict', 'failed', 'interrupted')",
             params![commit, base_commit, detail, now_rfc3339(), id],
         )?;
+        if changed == 0 {
+            return Ok(None);
+        }
         drop(conn);
         self.get_merge_queue_entry(id)
     }

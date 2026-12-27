@@ -555,7 +555,14 @@ impl HttpSession {
         if let Ok(response) = tokio::time::timeout(ACK_TIMEOUT, request.send()).await
             && let Ok(response) = response
         {
-            let _ = tokio::time::timeout(ACK_TIMEOUT, read_body(response)).await;
+            let status = response.status();
+            let body = tokio::time::timeout(ACK_TIMEOUT, read_body(response)).await;
+            if !status.is_success() {
+                tracing::debug!(%status, "MCP server notification response returned non-success");
+            }
+            if let Err(error) = body {
+                tracing::debug!(%error, "MCP server notification response body could not be drained");
+            }
         }
         Ok(())
     }
